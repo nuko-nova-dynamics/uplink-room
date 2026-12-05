@@ -111,6 +111,51 @@ describe("messages.feed", () => {
     expect(tail.nextSeq).toBe(5);
   });
 
+  test("tail scan without afterSeq continues past more than 200 trailing deleted tombstones", async () => {
+    const t = newRoom();
+    const { admin, teamId } = await newTeam(t);
+    const [general] = await admin.as.query(api.channels.list, { teamId });
+    const channelId = general!.channelId;
+    const members = await admin.as.query(api.teams.members, { teamId });
+    const authorId = members[0]!.memberId;
+
+    const m1 = await admin.as.mutation(api.messages.post, { teamId, channelId, body: "Older #1" });
+    const m2 = await admin.as.mutation(api.messages.post, { teamId, channelId, body: "Older #2" });
+
+    // Insert 220 trailing deleted tombstones (as retained when a deleted root has replies).
+    const tombstoneCount = 220;
+    await t.run(async (ctx) => {
+      const now = Date.now();
+      for (let i = 1; i <= tombstoneCount; i++) {
+        await ctx.db.insert("messages", {
+          teamId,
+          channelId,
+          authorId,
+          body: "",
+          format: "markdown",
+          mentionedTasks: [],
+          mentionedRuns: [],
+          seq: 2 + i,
+          deletedAt: now + i,
+        });
+      }
+      await ctx.db.patch(channelId, { lastSeq: 2 + tombstoneCount });
+    });
+
+    const tail = await admin.as.query(api.messages.feed, { teamId, channelId, limit: 1 });
+    expect(tail.messages.map((m) => [m.messageId, m.seq])).toEqual([[m2, 2]]);
+    expect(tail.hasMore).toBe(true);
+    expect(tail.lastSeq).toBe(2 + tombstoneCount);
+    expect(tail.nextSeq).toBe(2 + tombstoneCount);
+
+    const allTail = await admin.as.query(api.messages.feed, { teamId, channelId, limit: 5 });
+    expect(allTail.messages.map((m) => [m.messageId, m.seq])).toEqual([
+      [m1, 1],
+      [m2, 2],
+    ]);
+    expect(allTail.hasMore).toBe(false);
+  });
+
   test("enforces private channel membership, key channel restrictions, live.query watch, and arg validation", async () => {
     const t = newRoom();
     const { admin, teamId } = await newTeam(t);

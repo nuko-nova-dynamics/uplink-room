@@ -1244,12 +1244,10 @@ export const { person: feed, agent: feedAgent } = roomQuery({
       }
       nextSeq = hasMore ? lastScannedSeq : Math.max(startSeq <= headSeq ? lastScannedSeq : headSeq, headSeq);
     } else {
-      const rows = await ctx.db
+      for await (const row of ctx.db
         .query("messages")
         .withIndex("by_channel_seq", (q) => q.eq("channelId", channel._id).gt("seq", 0))
-        .order("desc")
-        .take(scanSize);
-      for (const row of rows) {
+        .order("desc")) {
         if (row.seq === undefined || row.deletedAt !== undefined || row.system !== undefined || row.echoOf !== undefined) {
           continue;
         }
@@ -1258,9 +1256,6 @@ export const { person: feed, agent: feedAgent } = roomQuery({
           break;
         }
         picked.push(row);
-      }
-      if (!hasMore && rows.length === scanSize) {
-        hasMore = true;
       }
       picked.reverse();
     }
