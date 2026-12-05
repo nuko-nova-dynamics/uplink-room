@@ -504,13 +504,18 @@ async function runSingleStreamAttempt(ctx: {
 
       if (msg.method === "notifications/events/active") {
         activeAt = Date.now();
+        // Only adopt the server's active cursor as the initial baseline when we have no
+        // prior cursor yet (starting from "now"). When resuming from an existing cursor,
+        // `active.cursor` may already reflect the end of an outstanding backlog replay, so
+        // keep `handledCursor` unchanged until each replayed event is actually handled.
         if (
           !options.signal.aborted &&
           !settled &&
           !handlerFailure &&
           queuedEvents === 0 &&
-          ((typeof params.cursor === "string" && params.cursor.length > 0) ||
-            (params.cursor === null && ctx.getCursor() === null))
+          ctx.getCursor() === null &&
+          typeof params.cursor === "string" &&
+          params.cursor.length > 0
         ) {
           ctx.setCursor(params.cursor);
         }

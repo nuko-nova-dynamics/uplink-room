@@ -1003,4 +1003,82 @@ describe("SEP-3415 stdio event client and uplink listen CLI", () => {
     expect(res.cursor).toBe("addr:12");
     for (const s of servers) await s.close();
   });
+
+  test("preserves existing handledCursor when connection drops after active watermark before backlog replay", async () => {
+    const requestedCursors: Array<string | null> = [];
+    const reconnectCursors: Array<string | null> = [];
+    const handled: string[] = [];
+    const servers: InMemoryTransport[] = [];
+    const ac = new AbortController();
+
+    const res = await openMcpEventStream({
+      connect: ({ attempt }) => {
+        const [serverSide, clientSide] = InMemoryTransport.createLinkedPair();
+        servers.push(serverSide);
+        serverSide.onmessage = (raw) => {
+          const msg = raw as { id?: number; method?: string; params?: { cursor?: string | null } };
+          if (msg.method === "server/discover" && msg.id !== undefined) {
+            void serverSide.send({
+              jsonrpc: "2.0",
+              id: msg.id,
+              result: { capabilities: { extensions: { "io.modelcontextprotocol/events": {} } } },
+            });
+          } else if (msg.method === "events/stream" && msg.id !== undefined) {
+            const meta = { "io.modelcontextprotocol/subscriptionId": msg.id };
+            requestedCursors.push(msg.params?.cursor ?? null);
+            // Match streamRoomEvents(): announce final backlog watermark ("addr:3") in active
+            // BEFORE emitting replayed events addr:2 and addr:3.
+            void serverSide.send({
+              jsonrpc: "2.0",
+              method: "notifications/events/active",
+              params: { cursor: "addr:3", truncated: false, _meta: meta },
+            });
+            if (attempt === 1) {
+              // Drop immediately after active, before replayed events 2 and 3 arrive.
+              void serverSide.close();
+              return;
+            }
+            // Attempt 2 must resume from addr:1 (not addr:3) and receive both backlog events.
+            if (msg.params?.cursor === "addr:1") {
+              for (const seq of [2, 3]) {
+                void serverSide.send({
+                  jsonrpc: "2.0",
+                  method: "notifications/events/event",
+                  params: {
+                    eventId: `evt_backlog_${seq}`,
+                    name: "room.message.addressed",
+                    timestamp: new Date().toISOString(),
+                    data: { seq },
+                    cursor: `addr:${seq}`,
+                    _meta: meta,
+                  },
+                });
+              }
+            }
+          }
+        };
+        void serverSide.start();
+        return clientSide;
+      },
+      cursor: "addr:1",
+      reconnect: true,
+      retryBaseMs: 10,
+      maxRetryMs: 40,
+      name: "room.message.addressed",
+      signal: ac.signal,
+      onReconnect: ({ cursor }) => {
+        reconnectCursors.push(cursor);
+      },
+      onEvent: (ev) => {
+        handled.push(ev.cursor);
+        if (ev.cursor === "addr:3") ac.abort();
+      },
+    });
+
+    expect(requestedCursors).toEqual(["addr:1", "addr:1"]);
+    expect(reconnectCursors).toEqual(["addr:1"]);
+    expect(handled).toEqual(["addr:2", "addr:3"]);
+    expect(res.cursor).toBe("addr:3");
+    for (const s of servers) await s.close();
+  });
 });
