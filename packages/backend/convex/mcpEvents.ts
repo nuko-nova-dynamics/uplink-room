@@ -1513,13 +1513,16 @@ export const cascadeReadyDependents = internalMutation({
       if (
         dependent._id === args.closedTaskId ||
         dependent.closedAt !== undefined ||
+        dependent.readyNotifiedAt !== undefined ||
         !dependent.needs?.includes(args.closedTaskId)
       ) {
         continue;
       }
       const remainingOpen = await openTaskNeeds(ctx, dependent);
       if (remainingOpen.length === 0) {
-        await emitRoomTaskChangedEvent(ctx, dependent, "ready");
+        const now = Date.now();
+        await ctx.db.patch(dependent._id, { readyNotifiedAt: now });
+        await emitRoomTaskChangedEvent(ctx, { ...dependent, readyNotifiedAt: now }, "ready");
       }
     }
 

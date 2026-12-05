@@ -1086,6 +1086,8 @@ export default defineSchema({
      * At most MAX_NEEDS, in the same team, never itself or a task that waits for it.
      */
     needs: v.optional(v.array(v.id("tasks"))),
+    /** Timestamp when this task's latest unblocked/ready state was claimed for MCP event emission. */
+    readyNotifiedAt: v.optional(v.number()),
   })
     .index("by_team", ["teamId"])
     .index("by_team_closed", ["teamId", "closedAt"])

@@ -75,7 +75,13 @@ export const { person: create, agent: createAgent } = roomMutation({
       const needs = args.needs ? await checkNeeds(ctx, actor, null, args.needs) : [];
       const taskId = await insertTask(ctx, actor, args);
       if (needs.length) await ctx.db.patch(taskId, { needs });
-      const created = (await ctx.db.get(taskId))!;
+      let created = (await ctx.db.get(taskId))!;
+      const openNeeds = await openTaskNeeds(ctx, created);
+      if (openNeeds.length === 0) {
+        const now = Date.now();
+        await ctx.db.patch(taskId, { readyNotifiedAt: now });
+        created = { ...created, readyNotifiedAt: now };
+      }
       await emitRoomTaskChangedEvent(ctx, created, "created");
       return taskId;
     }),
@@ -150,7 +156,7 @@ export const { person: update, agent: updateAgent } = roomMutation({
     }
     const wasOpenNeeds = task.closedAt === undefined ? (await openTaskNeeds(ctx, task)).length : -1;
     await ctx.db.patch(task._id, patch);
-    const updated = (await ctx.db.get(task._id))!;
+    let updated = (await ctx.db.get(task._id))!;
     const nowOpenNeeds = updated.closedAt === undefined ? (await openTaskNeeds(ctx, updated)).length : -1;
     const movedIntoProject =
       args.projectId !== undefined &&
@@ -158,6 +164,16 @@ export const { person: update, agent: updateAgent } = roomMutation({
       updated.projectId !== task.projectId;
     const becameReady =
       updated.closedAt === undefined && nowOpenNeeds === 0 && (wasOpenNeeds > 0 || movedIntoProject);
+    if (updated.closedAt === undefined) {
+      if (nowOpenNeeds > 0 && updated.readyNotifiedAt !== undefined) {
+        await ctx.db.patch(task._id, { readyNotifiedAt: undefined });
+        updated = { ...updated, readyNotifiedAt: undefined };
+      } else if (nowOpenNeeds === 0 && (becameReady || updated.readyNotifiedAt === undefined)) {
+        const now = Date.now();
+        await ctx.db.patch(task._id, { readyNotifiedAt: now });
+        updated = { ...updated, readyNotifiedAt: now };
+      }
+    }
     await emitRoomTaskChangedEvent(ctx, updated, becameReady ? "ready" : "updated");
     // Waiting for fewer tasks can make it ready to start from the queue.
     if (needsChanged) {
@@ -395,8 +411,15 @@ export const { person: createMany, agent: createManyAgent } = roomMutation({
         if (item.queue) await enqueue(ctx, actor, (await ctx.db.get(ids[i]!))!, item.queue);
       }
       for (const id of ids) {
-        const created = await ctx.db.get(id);
-        if (created) await emitRoomTaskChangedEvent(ctx, created, "created");
+        let created = await ctx.db.get(id);
+        if (!created) continue;
+        const openNeeds = await openTaskNeeds(ctx, created);
+        if (openNeeds.length === 0) {
+          const now = Date.now();
+          await ctx.db.patch(id, { readyNotifiedAt: now });
+          created = { ...created, readyNotifiedAt: now };
+        }
+        await emitRoomTaskChangedEvent(ctx, created, "created");
       }
       await audit(ctx, actor, "task.plan_created", ids[0]!, { count: ids.length });
       return { tasks: args.tasks.map((item, i) => ({ ...(item.key !== undefined ? { key: item.key } : {}), taskId: ids[i]! })) };

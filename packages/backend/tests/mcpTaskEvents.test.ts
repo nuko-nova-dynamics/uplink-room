@@ -311,6 +311,72 @@ describe("SEP-3415 room.task.changed on remote /mcp", () => {
       [buildId, "created"],
       [deployId, "ready"],
     ]);
+
+    // 8. Concurrent closure of two prerequisites (A and B) before either background cascade runs
+    //    MUST emit exactly ONE `ready` transition for C (deduplicated via readyNotifiedAt)!
+    const multiPlan = await admin.as.mutation(api.tasks.createMany, {
+      teamId,
+      tasks: [
+        { key: "pA", title: "Prereq A", projectId: projectA.projectId },
+        { key: "pB", title: "Prereq B", projectId: projectA.projectId },
+        { key: "pC", title: "Join C", projectId: projectA.projectId, needs: ["pA", "pB"] },
+      ],
+    });
+    const taskA = multiPlan.tasks[0]!.taskId;
+    const taskB = multiPlan.tasks[1]!.taskId;
+    const taskC = multiPlan.tasks[2]!.taskId;
+    await t.finishInProgressScheduledFunctions();
+    const beforeMultiCloseCursor = (
+      await mcp(
+        t,
+        "events/poll",
+        { name: "room.task.changed", arguments: { projectId: projectA.projectId, readyOnly: true }, cursor: null },
+        token,
+      )
+    ).body.result.cursor as string;
+
+    const runA = await t.run(async (ctx) =>
+      ctx.db.insert("runs", {
+        teamId,
+        taskId: taskA,
+        title: "Run A",
+        harness: "codex",
+        state: "done",
+        stateChangedAt: Date.now(),
+        driverId: adminMemberId,
+        startedBy: adminMemberId,
+      }),
+    );
+    const runB = await t.run(async (ctx) =>
+      ctx.db.insert("runs", {
+        teamId,
+        taskId: taskB,
+        title: "Run B",
+        harness: "codex",
+        state: "done",
+        stateChangedAt: Date.now(),
+        driverId: adminMemberId,
+        startedBy: adminMemberId,
+      }),
+    );
+    // Close BOTH A and B back-to-back BEFORE either scheduled cascadeReadyDependents runs!
+    await admin.as.mutation(api.tasks.keepRun, { teamId, taskId: taskA, runId: runA });
+    await admin.as.mutation(api.tasks.keepRun, { teamId, taskId: taskB, runId: runB });
+    await t.finishInProgressScheduledFunctions();
+
+    const afterMultiClose = await mcp(
+      t,
+      "events/poll",
+      {
+        name: "room.task.changed",
+        arguments: { projectId: projectA.projectId, readyOnly: true },
+        cursor: beforeMultiCloseCursor,
+      },
+      token,
+    );
+    expect(afterMultiClose.body.result.events.map((e: any) => [e.data.taskId, e.data.change])).toEqual([
+      [taskC, "ready"],
+    ]);
   });
 
   test("enforces ADR 0049 channel-limited keys and ADR 0016 private-channel task redaction live on poll and webhook", async () => {

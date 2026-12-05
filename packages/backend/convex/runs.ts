@@ -611,6 +611,7 @@ export const { person: file, agent: fileAgent } = roomMutation({
         ...(args.newTask.projectId ? { projectId: args.newTask.projectId } : {}),
         ownerId,
         createdBy: actor.member._id,
+        readyNotifiedAt: Date.now(),
         // A task made for a private run is as private as the run.
         ...(run.directChannelId ? { directChannelId: run.directChannelId } : {}),
       });
