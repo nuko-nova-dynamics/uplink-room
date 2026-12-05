@@ -1157,9 +1157,11 @@ export async function emitRoomTaskChangedEvent(
       !(directChannel !== null && (await memberCanSee(ctx, directChannel, member._id)));
     const title = hidden ? privateTitle(directChannel, "task") : shortPreview(task.title);
     const visibleOpenNeedIds: Id<"tasks">[] = [];
-    for (const need of openNeeds) {
-      if (await taskOutsideChannels(ctx, visActor, need)) continue;
-      visibleOpenNeedIds.push(need._id);
+    if (!hidden) {
+      for (const need of openNeeds) {
+        if (await taskOutsideChannels(ctx, visActor, need)) continue;
+        visibleOpenNeedIds.push(need._id);
+      }
     }
     const ready = task.closedAt === undefined && !hidden && openNeeds.length === 0;
     const taskReady = ready && (change === "created" || change === "ready");
@@ -1205,8 +1207,9 @@ export async function emitRoomTaskChangedEvent(
 }
 
 /**
- * After `closedTask` closes, emits `room.task.changed` with `change: "ready"` for every open task
- * in the team whose prerequisite `needs` included `closedTask` and are now all closed (ADR 0050).
+ * Schedules a paginated background scan outside `tasks.keepRun` to emit `room.task.changed`
+ * (`change: "ready"`) for open dependent tasks unblocked by `closedTask` (ADR 0050).
+ * Keeps task closure O(1) regardless of team task history size.
  */
 export async function emitNewlyReadyDependentTasks(
   ctx: MutationCtx,
@@ -1218,23 +1221,10 @@ export async function emitNewlyReadyDependentTasks(
     .first();
   if (!hasConnector) return;
 
-  const teamTasks = await ctx.db
-    .query("tasks")
-    .withIndex("by_team", (q) => q.eq("teamId", closedTask.teamId))
-    .collect();
-  for (const dependent of teamTasks) {
-    if (
-      dependent._id === closedTask._id ||
-      dependent.closedAt !== undefined ||
-      !dependent.needs?.includes(closedTask._id)
-    ) {
-      continue;
-    }
-    const remainingOpen = await openTaskNeeds(ctx, dependent);
-    if (remainingOpen.length === 0) {
-      await emitRoomTaskChangedEvent(ctx, dependent, "ready");
-    }
-  }
+  await ctx.scheduler.runAfter(0, internal.mcpEvents.cascadeReadyDependents, {
+    teamId: closedTask.teamId,
+    closedTaskId: closedTask._id,
+  });
 }
 
 /**

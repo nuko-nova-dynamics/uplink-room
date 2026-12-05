@@ -1088,6 +1088,7 @@ export default defineSchema({
     needs: v.optional(v.array(v.id("tasks"))),
   })
     .index("by_team", ["teamId"])
+    .index("by_team_closed", ["teamId", "closedAt"])
     .index("by_project", ["projectId"])
     .index("by_owner", ["ownerId"]),
 

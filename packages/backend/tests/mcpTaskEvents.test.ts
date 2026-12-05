@@ -371,6 +371,7 @@ describe("SEP-3415 room.task.changed on remote /mcp", () => {
         ownerId: adminMemberId,
         createdBy: adminMemberId,
         directChannelId: secretChannelId,
+        needs: [allowedTaskId],
       }),
     );
     // Update the private task's description to emit a room.task.changed event
@@ -380,7 +381,7 @@ describe("SEP-3415 room.task.changed on remote /mcp", () => {
       description: "Confidential details",
     });
 
-    // Poll ALL task events: allowedTaskId shows raw title; privateTaskId is REDACTED (private:true, ready:false); projectB never emitted!
+    // Poll ALL task events: allowedTaskId shows raw title; privateTaskId is REDACTED (private:true, ready:false, openNeedIds:[]); projectB never emitted!
     const allPolled = await mcp(
       t,
       "events/poll",
@@ -392,8 +393,44 @@ describe("SEP-3415 room.task.changed on remote /mcp", () => {
     const allowedEv = events.find((e) => e.data.taskId === allowedTaskId);
     expect(allowedEv?.data).toMatchObject({ title: "Allowed projectA work", private: false, ready: true });
     const privateEv = events.find((e) => e.data.taskId === privateTaskId);
-    expect(privateEv?.data).toMatchObject({ private: true, ready: false });
+    expect(privateEv?.data).toMatchObject({ private: true, ready: false, openNeedIds: [] });
     expect(String(privateEv?.data.title)).not.toContain("Top secret board acquisition");
+
+    // Also verify live redaction clears openNeedIds when channel access is revoked AFTER emission:
+    await admin.as.mutation(api.channels.addMembers, {
+      teamId,
+      channelId: secretChannelId,
+      memberIds: [approved.memberId],
+    });
+    const beforePrivMemberEv = (
+      await mcp(t, "events/poll", { name: "room.task.changed", arguments: {}, cursor: null }, token)
+    ).body.result.cursor as string;
+    await admin.as.mutation(api.tasks.update, {
+      teamId,
+      taskId: privateTaskId,
+      description: "Visible while in channel",
+    });
+    await admin.as.mutation(api.channels.removeMember, {
+      teamId,
+      channelId: secretChannelId,
+      memberId: approved.memberId,
+    });
+    const afterRevokedPoll = await mcp(
+      t,
+      "events/poll",
+      { name: "room.task.changed", arguments: {}, cursor: beforePrivMemberEv },
+      token,
+    );
+    expect(afterRevokedPoll.body.result.events).toHaveLength(1);
+    expect(afterRevokedPoll.body.result.events[0].data).toMatchObject({
+      taskId: privateTaskId,
+      private: true,
+      ready: false,
+      openNeedIds: [],
+    });
+    expect(String(afterRevokedPoll.body.result.events[0].data.title)).not.toContain(
+      "Top secret board acquisition",
+    );
 
     // Poll readyOnly: true -> privateTaskId MUST NOT appear!
     const readyPolled = await mcp(

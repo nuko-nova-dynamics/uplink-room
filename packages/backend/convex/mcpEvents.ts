@@ -25,11 +25,13 @@ import {
   buildChannelMessageData,
   canonicalizeArguments,
   channelMessageEventId,
+  emitRoomTaskChangedEvent,
   encodeCursor,
   encodeEventCursor,
   grantTtlMs,
   isMcpEventName,
   makeWebhookId,
+  openTaskNeeds,
   parseCursor,
   retryDelayForAttempt,
   subscriptionIdentity,
@@ -377,7 +379,7 @@ async function liveEventData(
       title: privateTitle(channel, "task"),
       private: true,
       ready: false,
-      ...(openNeedIds !== data.openNeedIds ? { openNeedIds } : {}),
+      openNeedIds: [],
     };
   }
   if (row.name !== "room.pair.message" || !row.pairMessageId) return row.data;
@@ -1485,6 +1487,47 @@ export const recordDeliveryResult = internalMutation({
     if (sendImmediateGap) {
       await ctx.scheduler.runAfter(0, internal.mcpEventsNode.sendGap, {
         subscriptionDocId: sub._id,
+      });
+    }
+    return null;
+  },
+});
+
+/**
+ * Paginated background cascade scheduled by `tasks.keepRun` to emit `room.task.changed`
+ * (`change: "ready"`) for open dependent tasks unblocked by `closedTaskId` in bounded batches.
+ */
+export const cascadeReadyDependents = internalMutation({
+  args: {
+    teamId: v.id("teams"),
+    closedTaskId: v.id("tasks"),
+    cursor: v.optional(v.union(v.string(), v.null())),
+  },
+  handler: async (ctx, args) => {
+    const page = await ctx.db
+      .query("tasks")
+      .withIndex("by_team_closed", (q) => q.eq("teamId", args.teamId).eq("closedAt", undefined))
+      .paginate({ numItems: 100, cursor: args.cursor ?? null });
+
+    for (const dependent of page.page) {
+      if (
+        dependent._id === args.closedTaskId ||
+        dependent.closedAt !== undefined ||
+        !dependent.needs?.includes(args.closedTaskId)
+      ) {
+        continue;
+      }
+      const remainingOpen = await openTaskNeeds(ctx, dependent);
+      if (remainingOpen.length === 0) {
+        await emitRoomTaskChangedEvent(ctx, dependent, "ready");
+      }
+    }
+
+    if (!page.isDone) {
+      await ctx.scheduler.runAfter(0, internal.mcpEvents.cascadeReadyDependents, {
+        teamId: args.teamId,
+        closedTaskId: args.closedTaskId,
+        cursor: page.continueCursor,
       });
     }
     return null;
