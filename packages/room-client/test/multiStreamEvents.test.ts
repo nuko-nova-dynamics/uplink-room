@@ -423,7 +423,8 @@ describe("multi-stream fan-in (--event messages,runs,tasks,pair)", () => {
       { args: ["wait", "--event", "messages,runs", "--ready"], expected: "--ready require tasks" },
       { args: ["wait", "--event", "messages,pair"], expected: "--event pair requires --pair" },
       { args: ["wait", "--event", "messages,runs", "--after", "42"], expected: "prefix each --after cursor" },
-      { args: ["wait", "--event", "messages,runs", "--state-file", "/tmp/x.json"], expected: "single event stream" },
+      { args: ["wait", "--event", "messages,tasks", "--state-file", "/tmp/x.json"], expected: "room.task.changed" },
+      { args: ["wait", "--event", "messages,runs", "--state-file", "   "], expected: "non-empty file path" },
       { args: ["wait", "--event", "runs,tasks", "--thread", "m1"], expected: "requires messages in --event" },
     ];
     for (const { args, expected } of badCombos) {

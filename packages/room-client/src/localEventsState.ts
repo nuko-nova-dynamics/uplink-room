@@ -12,6 +12,7 @@ import { dirname } from "node:path";
 import type { EventFilter } from "./eventFilters.ts";
 
 export const LOCAL_EVENTS_STATE_VERSION = 1;
+export const MULTI_STREAM_STATE_VERSION = 2;
 export const DEFAULT_MAX_LOCAL_EVENT_IDS = 4_096;
 
 export type PersistentLocalEventName =
@@ -234,6 +235,11 @@ function parsePersistedStateFile(
   }
   const obj = parsed as Record<string, unknown>;
   if (obj.version !== LOCAL_EVENTS_STATE_VERSION) {
+    if (obj.version === MULTI_STREAM_STATE_VERSION) {
+      throw new Error(
+        `State file "${filePath}" belongs to a multi-stream (--event) subscription (version ${MULTI_STREAM_STATE_VERSION}), not a single-stream subscription. Use a separate --state-file.`,
+      );
+    }
     throw new Error(
       `Unsupported events state file version in "${filePath}": expected ${LOCAL_EVENTS_STATE_VERSION}, got ${String(obj.version)}.`,
     );
@@ -398,6 +404,360 @@ export class LocalEventsStateStore {
         scope: this.scope,
         cursor: snap.cursor,
         seenEventIds: normalizeLocalSeenEventIds(snap.seenEventIds, this.#maxEventIds),
+        updatedAt: new Date().toISOString(),
+      };
+      await atomicWriteFile(this.filePath, `${JSON.stringify(doc, null, 2)}\n`);
+    });
+    this.#writeChain = run.catch(() => {});
+    await run;
+  }
+
+  async drain(): Promise<void> {
+    await this.#writeChain;
+  }
+}
+
+// --- Multi-stream durable state persistence (`--event ... --state-file`, schema v2) ---
+
+export type MultiStreamEventsScope = {
+  /** Normalized Uplink Room base URL. */
+  url: string;
+  /** Canonical sorted list of persistent event streams. */
+  names: PersistentLocalEventName[];
+  /** Non-secret authenticated team member identity (`members.me`). */
+  memberId: string;
+  /** Non-secret authenticated Pair participant identity when `room.pair.message` is included. */
+  pairMemberId?: string;
+  teamId?: string;
+  channelId?: string;
+  pairId?: string;
+  runIds?: string[];
+  /** Canonical JSON encoding of active filters per stream (for every stream in `names`). */
+  filterKeys: Partial<Record<PersistentLocalEventName, string>>;
+};
+
+export type MultiStreamEventsPersistedState = {
+  version: 2;
+  scope: MultiStreamEventsScope;
+  cursors: Partial<Record<PersistentLocalEventName, string | null>>;
+  /** Per-stream bounded handled event IDs so rewinding or burst traffic on one stream never affects another. */
+  seenEventIds: Partial<Record<PersistentLocalEventName, string[]>>;
+  updatedAt: string;
+};
+
+export type MultiStreamEventsSnapshot = {
+  cursors: Partial<Record<PersistentLocalEventName, string | null>>;
+  seenEventIds: Partial<Record<PersistentLocalEventName, readonly string[]>>;
+};
+
+function isPersistentLocalEventName(value: unknown): value is PersistentLocalEventName {
+  return (
+    value === "room.message.addressed" ||
+    value === "room.run.changed" ||
+    value === "room.pair.message"
+  );
+}
+
+/** Normalizes multi-stream target parameters and caller identity into a deterministic scope descriptor. */
+export function buildMultiStreamEventsScope(params: {
+  url: string;
+  names: readonly PersistentLocalEventName[];
+  memberId: string;
+  pairMemberId?: string;
+  teamId?: string;
+  channelId?: string;
+  pairId?: string;
+  runIds?: readonly string[];
+  filtersByStream?: ReadonlyMap<PersistentLocalEventName, EventFilter>;
+}): MultiStreamEventsScope {
+  const normalizedUrl = normalizeLocalEventsUrl(params.url);
+  const sortedNames = [...new Set(params.names)].sort() as PersistentLocalEventName[];
+  if (sortedNames.length < 2) {
+    throw new Error("Multi-stream events scope requires at least two persistent event streams.");
+  }
+  const memberId = params.memberId.trim();
+  if (!memberId) {
+    throw new Error("memberId must be a non-empty authenticated identity.");
+  }
+  const pairMemberId = params.pairMemberId?.trim() || undefined;
+  if (sortedNames.includes("room.pair.message") && !pairMemberId) {
+    throw new Error("pairMemberId must be a non-empty Pair participant identity when room.pair.message is included.");
+  }
+  const sortedRunIds = params.runIds?.length
+    ? [...new Set(params.runIds.map((id) => id.trim()).filter(Boolean))].sort()
+    : undefined;
+  const filterKeys: Partial<Record<PersistentLocalEventName, string>> = {};
+  for (const name of sortedNames) {
+    filterKeys[name] = stableFilterKey(params.filtersByStream?.get(name));
+  }
+  return {
+    url: normalizedUrl,
+    names: sortedNames,
+    memberId,
+    ...(pairMemberId ? { pairMemberId } : {}),
+    ...(params.teamId ? { teamId: params.teamId } : {}),
+    ...(params.channelId ? { channelId: params.channelId } : {}),
+    ...(params.pairId ? { pairId: params.pairId } : {}),
+    ...(sortedRunIds?.length ? { runIds: sortedRunIds } : {}),
+    filterKeys,
+  };
+}
+
+function multiScopesEqual(a: MultiStreamEventsScope, b: MultiStreamEventsScope): boolean {
+  if (
+    a.url !== b.url ||
+    a.memberId !== b.memberId ||
+    a.pairMemberId !== b.pairMemberId ||
+    a.teamId !== b.teamId ||
+    a.channelId !== b.channelId ||
+    a.pairId !== b.pairId ||
+    a.names.length !== b.names.length
+  ) {
+    return false;
+  }
+  for (let i = 0; i < a.names.length; i++) {
+    const name = a.names[i]!;
+    if (name !== b.names[i]) return false;
+    if ((a.filterKeys[name] ?? "{}") !== (b.filterKeys[name] ?? "{}")) return false;
+  }
+  const aRuns = a.runIds ?? [];
+  const bRuns = b.runIds ?? [];
+  if (aRuns.length !== bRuns.length) return false;
+  return aRuns.every((id, idx) => id === bRuns[idx]);
+}
+
+function formatMultiScopeSummary(s: MultiStreamEventsScope): string {
+  const parts = [`[${s.names.join(",")}] @ ${s.url}`];
+  parts.push(`member=${s.memberId}`);
+  if (s.pairMemberId) parts.push(`pairMember=${s.pairMemberId}`);
+  if (s.teamId) parts.push(`team=${s.teamId}`);
+  if (s.channelId) parts.push(`channel=${s.channelId}`);
+  if (s.pairId) parts.push(`pair=${s.pairId}`);
+  if (s.runIds?.length) parts.push(`runs=${s.runIds.join(",")}`);
+  const nonEmptyFilters = s.names
+    .filter((name) => (s.filterKeys[name] ?? "{}") !== "{}")
+    .map((name) => `${name}=${s.filterKeys[name]}`);
+  if (nonEmptyFilters.length > 0) parts.push(`filters=${nonEmptyFilters.join(";")}`);
+  return parts.join(" ");
+}
+
+function parsePersistedMultiStreamStateFile(
+  filePath: string,
+  raw: string,
+  maxEventIds: number,
+): MultiStreamEventsPersistedState {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch (err) {
+    throw new Error(
+      `Invalid JSON in events state file "${filePath}": ${err instanceof Error ? err.message : String(err)}`,
+    );
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw new Error(`Invalid events state file "${filePath}": expected a JSON object.`);
+  }
+  const obj = parsed as Record<string, unknown>;
+  if (obj.version !== MULTI_STREAM_STATE_VERSION) {
+    if (obj.version === LOCAL_EVENTS_STATE_VERSION) {
+      throw new Error(
+        `State file "${filePath}" belongs to a single-stream subscription (version ${LOCAL_EVENTS_STATE_VERSION}), not a multi-stream (--event) subscription. Use a separate --state-file.`,
+      );
+    }
+    throw new Error(
+      `Unsupported events state file version in "${filePath}": expected ${MULTI_STREAM_STATE_VERSION}, got ${String(obj.version)}.`,
+    );
+  }
+
+  const rawScope = obj.scope;
+  if (!rawScope || typeof rawScope !== "object" || Array.isArray(rawScope)) {
+    throw new Error(`Invalid events state file "${filePath}": missing scope metadata.`);
+  }
+  const s = rawScope as Record<string, unknown>;
+  if (
+    typeof s.url !== "string" ||
+    !Array.isArray(s.names) ||
+    s.names.length < 2 ||
+    !s.names.every((n) => isPersistentLocalEventName(n)) ||
+    typeof s.memberId !== "string" ||
+    !s.memberId.trim() ||
+    (s.pairMemberId !== undefined && (typeof s.pairMemberId !== "string" || !s.pairMemberId.trim())) ||
+    (s.teamId !== undefined && typeof s.teamId !== "string") ||
+    (s.channelId !== undefined && typeof s.channelId !== "string") ||
+    (s.pairId !== undefined && typeof s.pairId !== "string") ||
+    (s.runIds !== undefined &&
+      (!Array.isArray(s.runIds) || !s.runIds.every((id) => typeof id === "string"))) ||
+    !s.filterKeys ||
+    typeof s.filterKeys !== "object" ||
+    Array.isArray(s.filterKeys)
+  ) {
+    throw new Error(`Invalid events state file "${filePath}": malformed multi-stream scope metadata.`);
+  }
+
+  const sortedNames = [...new Set(s.names as PersistentLocalEventName[])].sort() as PersistentLocalEventName[];
+  if (sortedNames.length < 2) {
+    throw new Error(`Invalid events state file "${filePath}": multi-stream scope requires at least two streams.`);
+  }
+  if (sortedNames.includes("room.pair.message") && typeof s.pairMemberId !== "string") {
+    throw new Error(`Invalid events state file "${filePath}": missing pairMemberId in multi-stream scope.`);
+  }
+  const rawFilterKeys = s.filterKeys as Record<string, unknown>;
+  const filterKeys: Partial<Record<PersistentLocalEventName, string>> = {};
+  for (const name of sortedNames) {
+    const val = rawFilterKeys[name];
+    if (typeof val !== "string") {
+      throw new Error(`Invalid events state file "${filePath}": malformed filterKeys for ${name}.`);
+    }
+    filterKeys[name] = val;
+  }
+
+  const loadedScope: MultiStreamEventsScope = {
+    url: s.url,
+    names: sortedNames,
+    memberId: s.memberId.trim(),
+    ...(typeof s.pairMemberId === "string" ? { pairMemberId: s.pairMemberId.trim() } : {}),
+    ...(typeof s.teamId === "string" ? { teamId: s.teamId } : {}),
+    ...(typeof s.channelId === "string" ? { channelId: s.channelId } : {}),
+    ...(typeof s.pairId === "string" ? { pairId: s.pairId } : {}),
+    ...(Array.isArray(s.runIds) && s.runIds.length > 0 ? { runIds: [...(s.runIds as string[])].sort() } : {}),
+    filterKeys,
+  };
+
+  if (!obj.cursors || typeof obj.cursors !== "object" || Array.isArray(obj.cursors)) {
+    throw new Error(`Invalid events state file "${filePath}": cursors must be an object.`);
+  }
+  const rawCursors = obj.cursors as Record<string, unknown>;
+  const cursors: Partial<Record<PersistentLocalEventName, string | null>> = {};
+  for (const name of sortedNames) {
+    const cur = rawCursors[name];
+    if (cur !== undefined && cur !== null && typeof cur !== "string") {
+      throw new Error(`Invalid events state file "${filePath}": cursor for ${name} must be a string or null.`);
+    }
+    cursors[name] = cur === undefined ? null : cur;
+  }
+
+  if (!obj.seenEventIds || typeof obj.seenEventIds !== "object" || Array.isArray(obj.seenEventIds)) {
+    throw new Error(`Invalid events state file "${filePath}": seenEventIds must be an object keyed by stream name.`);
+  }
+  const rawSeenByStream = obj.seenEventIds as Record<string, unknown>;
+  const seenEventIds: Partial<Record<PersistentLocalEventName, string[]>> = {};
+  for (const name of sortedNames) {
+    const rawList = rawSeenByStream[name];
+    if (rawList !== undefined && !Array.isArray(rawList)) {
+      throw new Error(`Invalid events state file "${filePath}": seenEventIds for ${name} must be an array.`);
+    }
+    const filtered = Array.isArray(rawList)
+      ? rawList.filter((id): id is string => typeof id === "string" && id.length > 0)
+      : [];
+    seenEventIds[name] = normalizeLocalSeenEventIds(filtered, maxEventIds);
+  }
+
+  return {
+    version: MULTI_STREAM_STATE_VERSION,
+    scope: loadedScope,
+    cursors,
+    seenEventIds,
+    updatedAt: typeof obj.updatedAt === "string" ? obj.updatedAt : new Date().toISOString(),
+  };
+}
+
+/**
+ * Fast local preflight check before making network calls: fails immediately on corrupt JSON,
+ * unsupported schema version (including single-stream v1 files), or an obvious `(url, names)` mismatch.
+ */
+export async function preflightMultiStreamEventsStateFile(
+  filePath: string,
+  expected: { url: string; names: readonly PersistentLocalEventName[] },
+  maxEventIds = DEFAULT_MAX_LOCAL_EVENT_IDS,
+): Promise<void> {
+  let raw: string;
+  try {
+    raw = await readFile(filePath, "utf8");
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException | undefined)?.code === "ENOENT") {
+      return;
+    }
+    throw err;
+  }
+  const parsed = parsePersistedMultiStreamStateFile(filePath, raw, maxEventIds);
+  const normalizedUrl = normalizeLocalEventsUrl(expected.url);
+  const expectedNames = [...new Set(expected.names)].sort();
+  const namesMatch =
+    parsed.scope.names.length === expectedNames.length &&
+    parsed.scope.names.every((n, i) => n === expectedNames[i]);
+  if (parsed.scope.url !== normalizedUrl || !namesMatch) {
+    throw new Error(
+      `State file "${filePath}" belongs to (${formatMultiScopeSummary(parsed.scope)}), ` +
+        `not ([${expectedNames.join(",")}] @ ${normalizedUrl}). Use a separate --state-file.`,
+    );
+  }
+}
+
+/**
+ * Loads and validates a persisted multi-stream state file against `expectedScope`.
+ * Returns `undefined` when the file does not exist (`ENOENT`).
+ */
+export async function loadMultiStreamEventsState(
+  filePath: string,
+  expectedScope: MultiStreamEventsScope,
+  maxEventIds = DEFAULT_MAX_LOCAL_EVENT_IDS,
+): Promise<MultiStreamEventsPersistedState | undefined> {
+  let raw: string;
+  try {
+    raw = await readFile(filePath, "utf8");
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException | undefined)?.code === "ENOENT") {
+      return undefined;
+    }
+    throw err;
+  }
+  const parsed = parsePersistedMultiStreamStateFile(filePath, raw, maxEventIds);
+  if (!multiScopesEqual(parsed.scope, expectedScope)) {
+    throw new Error(
+      `State file "${filePath}" belongs to (${formatMultiScopeSummary(parsed.scope)}), ` +
+        `not (${formatMultiScopeSummary(expectedScope)}). Use a separate --state-file.`,
+    );
+  }
+  return {
+    ...parsed,
+    scope: expectedScope,
+  };
+}
+
+/**
+ * Serialized atomic writer for `MultiStreamEventsPersistedState` (schema v2).
+ */
+export class MultiStreamEventsStateStore {
+  readonly filePath: string;
+  readonly scope: MultiStreamEventsScope;
+  readonly #maxEventIds: number;
+  #writeChain: Promise<void> = Promise.resolve();
+
+  constructor(
+    filePath: string,
+    scope: MultiStreamEventsScope,
+    options: { maxEventIds?: number } = {},
+  ) {
+    this.filePath = filePath;
+    this.scope = scope;
+    this.#maxEventIds = Math.max(16, Math.floor(options.maxEventIds ?? DEFAULT_MAX_LOCAL_EVENT_IDS));
+  }
+
+  async save(getSnapshot: () => MultiStreamEventsSnapshot): Promise<void> {
+    const run = this.#writeChain.then(async () => {
+      const snap = getSnapshot();
+      const cursors: Partial<Record<PersistentLocalEventName, string | null>> = {};
+      const seenEventIds: Partial<Record<PersistentLocalEventName, string[]>> = {};
+      for (const name of this.scope.names) {
+        const cur = snap.cursors[name];
+        cursors[name] = cur === undefined ? null : cur;
+        seenEventIds[name] = normalizeLocalSeenEventIds(snap.seenEventIds[name] ?? [], this.#maxEventIds);
+      }
+      const doc: MultiStreamEventsPersistedState = {
+        version: MULTI_STREAM_STATE_VERSION,
+        scope: this.scope,
+        cursors,
+        seenEventIds,
         updatedAt: new Date().toISOString(),
       };
       await atomicWriteFile(this.filePath, `${JSON.stringify(doc, null, 2)}\n`);
