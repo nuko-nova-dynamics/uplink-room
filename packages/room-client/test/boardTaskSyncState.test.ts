@@ -1000,4 +1000,109 @@ describe("durable --state-file persistence for bridge-board --tasks", () => {
     expect(board.messages.find((m) => m.id === bOut.id)?.task?.needs).toEqual([bPrereqId]);
     expect(board.needsPostCalls).toEqual([]);
   });
+
+  test("persists adopted-task needsReconcile marker across a crash between restore() and Board replay", async () => {
+    const t = newBackend();
+    const { teamId, admin, key, generalId } = await newTeamWithAgent(t, [
+      "room.read",
+      "messages.post",
+      "work.manage",
+    ]);
+    const hub = createLiveWatchHub(t, key);
+    const board = createFakeTaskBoard();
+    const stateFile = await makeTempStateFile();
+
+    // Run 1: map prerequisite task P1 and persist clean state file
+    const ac1 = new AbortController();
+    let ready1 = false;
+    const synced1: BoardTaskSyncEvent[] = [];
+    const run1 = bridgeBoardAndRoom(hub.client, {
+      boardUrl: "http://board.test",
+      boardChannel: "dev",
+      boardFetch: board.fetchImpl,
+      uplinkChannelId: generalId,
+      syncTasks: true,
+      stateFile,
+      watch: hub.watch,
+      signal: ac1.signal,
+      onReady: () => {
+        ready1 = true;
+      },
+      onTaskSync: (ev) => synced1.push(ev),
+    });
+    await waitUntil(() => ready1);
+
+    const uPrereq = await admin.mutation(api.tasks.create, { teamId, title: "Prereq P2" });
+    await hub.notify();
+    await waitUntil(() => synced1.some((e) => e.uplinkTaskId === uPrereq));
+    const bPrereqId = synced1.find((e) => e.uplinkTaskId === uPrereq)!.boardTaskId;
+
+    ac1.abort();
+    await run1;
+
+    // Uncheckpointed inbound create + offline Board `task.needs_changed` adding `bPrereqId`
+    const bIn = board.createTask({ channel: "dev", text: "Adopted then crashed before replay" });
+    const uIn = await admin.mutation(api.tasks.create, {
+      teamId,
+      title: "Adopted then crashed before replay",
+      description: upsertBoardStatusFooter("", "http://board.test", "dev", bIn.id, "ready"),
+    });
+    board.setNeeds(bIn.id, [bPrereqId]);
+
+    // Run 2: abort immediately as soon as `/events` replay is requested (right after restore() adopted & checkpointed!)
+    const ac2 = new AbortController();
+    const crashBeforeReplayFetch: typeof fetch = async (input, init) => {
+      const req = new Request(input, init);
+      const url = new URL(req.url);
+      if (req.method === "GET" && url.pathname === "/events") {
+        ac2.abort();
+        throw new DOMException("Aborted before replay", "AbortError");
+      }
+      return await board.fetchImpl(input, init);
+    };
+    await bridgeBoardAndRoom(hub.client, {
+      boardUrl: "http://board.test",
+      boardChannel: "dev",
+      boardFetch: crashBeforeReplayFetch,
+      uplinkChannelId: generalId,
+      syncTasks: true,
+      stateFile,
+      watch: hub.watch,
+      signal: ac2.signal,
+    });
+
+    // Intermediate checkpoint persisted the adopted mapping WITH `needsReconcile: true`!
+    const midState = JSON.parse(await readFile(stateFile, "utf8")) as PersistedBoardSyncState;
+    const midMapping = midState.tasks?.mappings.find((m) => m.boardTaskId === bIn.id);
+    expect(midMapping?.needsReconcile).toBe(true);
+
+    // Run 3: restart from that intermediate checkpoint -> replays `task.needs_changed`, updates Room, clears marker, zero Board overwrites!
+    const ac3 = new AbortController();
+    let ready3 = false;
+    const run3 = bridgeBoardAndRoom(hub.client, {
+      boardUrl: "http://board.test",
+      boardChannel: "dev",
+      boardFetch: board.fetchImpl,
+      uplinkChannelId: generalId,
+      syncTasks: true,
+      stateFile,
+      watch: hub.watch,
+      signal: ac3.signal,
+      onReady: () => {
+        ready3 = true;
+      },
+    });
+    await waitUntil(() => ready3);
+    ac3.abort();
+    await run3;
+
+    const uInAfter = await admin.query(api.tasks.get, { teamId, taskId: uIn as never });
+    expect((uInAfter.needs ?? []).map((n) => n.taskId)).toEqual([uPrereq]);
+    expect(board.messages.find((m) => m.id === bIn.id)?.task?.needs).toEqual([bPrereqId]);
+    expect(board.needsPostCalls).toEqual([]);
+
+    const finalState = JSON.parse(await readFile(stateFile, "utf8")) as PersistedBoardSyncState;
+    const finalMapping = finalState.tasks?.mappings.find((m) => m.boardTaskId === bIn.id);
+    expect(finalMapping?.needsReconcile).toBeUndefined();
+  });
 });

@@ -60,6 +60,8 @@ export type PersistedTaskMapping = {
   column: string;
   closed: boolean;
   needsKey: string;
+  /** True while an adopted pre-flush task still awaits offline Board dependency replay before `startLive()`. */
+  needsReconcile?: boolean;
 };
 
 export type PersistedTaskSyncState = {
@@ -219,7 +221,8 @@ function parseTaskSyncState(raw: unknown): PersistedTaskSyncState | null {
       typeof m.title !== "string" ||
       typeof m.column !== "string" ||
       typeof m.closed !== "boolean" ||
-      typeof m.needsKey !== "string"
+      typeof m.needsKey !== "string" ||
+      (m.needsReconcile !== undefined && typeof m.needsReconcile !== "boolean")
     ) {
       return null;
     }
@@ -230,6 +233,7 @@ function parseTaskSyncState(raw: unknown): PersistedTaskSyncState | null {
       column: m.column,
       closed: m.closed,
       needsKey: m.needsKey,
+      ...(m.needsReconcile === true ? { needsReconcile: true } : {}),
     });
   }
   return {
