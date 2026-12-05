@@ -25,6 +25,7 @@ export const LOCAL_MCP_EVENT_NAMES = [
   "room.message.addressed",
   "room.run.changed",
   "room.pair.message",
+  "room.task.changed",
 ] as const;
 export type LocalMcpEventName = (typeof LOCAL_MCP_EVENT_NAMES)[number];
 
@@ -139,6 +140,55 @@ export const LOCAL_MCP_EVENT_DESCRIPTORS: readonly LocalMcpEventDescriptor[] = [
       required: ["pairId", "messageId", "seq", "body", "at", "from"],
     },
   },
+  {
+    name: "room.task.changed",
+    description:
+      "A task on the team or project board was created, became ready (all prerequisite needs closed), changed column/state/dependencies, closed, or reopened. Live push-only stream backed by tasks.board over Convex WebSocket.",
+    delivery: ["push"],
+    inputSchema: {
+      type: "object",
+      properties: {
+        projectId: { type: "string", description: "Optional projectId to narrow task events to one project." },
+        readyOnly: {
+          type: "boolean",
+          description:
+            "When true, emit only when an open non-private task becomes ready (zero open prerequisite needs).",
+        },
+        teamId: { type: "string", description: "Optional teamId (required only for CLI sign-ins in multiple teams)." },
+      },
+      additionalProperties: false,
+    },
+    payloadSchema: {
+      type: "object",
+      properties: {
+        taskId: { type: "string" },
+        change: { type: "string", enum: ["created", "ready", "updated", "closed", "reopened"] },
+        title: { type: "string" },
+        projectId: { type: "string" },
+        column: { type: "string" },
+        state: { type: "string" },
+        settled: { type: "boolean" },
+        ready: { type: "boolean" },
+        private: { type: "boolean" },
+        closedAt: { type: "number" },
+        createdAt: { type: "number" },
+        openNeedIds: { type: "array", items: { type: "string" } },
+        owner: { type: "object" },
+      },
+      required: [
+        "taskId",
+        "change",
+        "title",
+        "column",
+        "state",
+        "settled",
+        "ready",
+        "private",
+        "createdAt",
+        "openNeedIds",
+      ],
+    },
+  },
 ];
 
 export type EventOccurrence = {
@@ -191,6 +241,93 @@ type PairMessagesResult = {
   messages: PairMessageView[];
 };
 
+type TaskBoardCard = {
+  taskId: string;
+  projectId?: string;
+  title: string;
+  private?: boolean;
+  owner?: { memberId?: string; name?: string; [key: string]: unknown };
+  createdAt: number;
+  state: string;
+  settled?: boolean;
+  column: string;
+  closedAt?: number;
+  needs?: Array<{ taskId: string; title?: string; closed: boolean }>;
+};
+
+type TaskChangeKind = "created" | "ready" | "updated" | "closed" | "reopened";
+
+type TaskSnapshot = {
+  closed: boolean;
+  ready: boolean;
+  private: boolean;
+  openNeedIds: string[];
+  fingerprint: string;
+  transitionCount: number;
+};
+
+function snapshotTaskCard(card: TaskBoardCard, prevTransitionCount = 0): TaskSnapshot {
+  const closed = card.closedAt !== undefined;
+  const isPrivate = card.private === true;
+  const openNeedIds = isPrivate
+    ? []
+    : [...new Set((card.needs ?? []).filter((n) => !n.closed).map((n) => n.taskId))].sort();
+  // Private tasks have redacted `needs` in `tasks.board`, so never mark them ready to non-members.
+  const ready = !closed && !isPrivate && openNeedIds.length === 0;
+  const ownerId = typeof card.owner?.memberId === "string" ? card.owner.memberId : "";
+  const fingerprint = JSON.stringify([
+    closed ? 1 : 0,
+    isPrivate ? 1 : 0,
+    card.column,
+    card.state,
+    card.settled === true ? 1 : 0,
+    card.title,
+    card.projectId ?? "",
+    ownerId,
+    openNeedIds,
+  ]);
+  return {
+    closed,
+    ready,
+    private: isPrivate,
+    openNeedIds,
+    fingerprint,
+    transitionCount: prevTransitionCount,
+  };
+}
+
+function taskCardToOccurrence(
+  card: TaskBoardCard,
+  snap: TaskSnapshot,
+  change: TaskChangeKind,
+  seq: number,
+  timestampMs = Date.now(),
+): EventOccurrence {
+  return {
+    eventId: makeEventId(
+      `room.task.changed:${card.taskId}:${change}:${snap.transitionCount}:${snap.fingerprint}`,
+    ),
+    name: "room.task.changed",
+    timestamp: new Date(timestampMs).toISOString(),
+    data: {
+      taskId: card.taskId,
+      change,
+      title: card.title,
+      ...(card.projectId ? { projectId: card.projectId } : {}),
+      column: card.column,
+      state: card.state,
+      settled: card.settled === true,
+      ready: snap.ready,
+      private: snap.private,
+      ...(card.closedAt !== undefined ? { closedAt: card.closedAt } : {}),
+      createdAt: card.createdAt,
+      openNeedIds: snap.openNeedIds,
+      ...(card.owner ? { owner: card.owner } : {}),
+    },
+    cursor: formatCursor("room.task.changed", seq),
+  };
+}
+
 export function isLocalMcpEventName(name: string): name is LocalMcpEventName {
   return (LOCAL_MCP_EVENT_NAMES as readonly string[]).includes(name);
 }
@@ -204,6 +341,7 @@ export function makeEventId(seed: string): string {
 function cursorPrefix(name: LocalMcpEventName): string {
   if (name === "room.message.addressed") return "addr";
   if (name === "room.pair.message") return "pair";
+  if (name === "room.task.changed") return "task";
   return "run";
 }
 
@@ -253,7 +391,9 @@ export function parseDurationMs(raw: string): number | null {
 
 function isTerminalAuthError(error: unknown, name?: LocalMcpEventName): boolean {
   if (!(error instanceof RoomApiError)) return false;
-  if (name === "room.pair.message" && error.code === "not_found") return true;
+  if ((name === "room.pair.message" || name === "room.task.changed") && error.code === "not_found") {
+    return true;
+  }
   return (
     error.code === "unauthorized" ||
     error.code === "forbidden" ||
@@ -282,7 +422,14 @@ function mapRoomError(error: unknown): ProtocolError {
 function parseArguments(
   name: LocalMcpEventName,
   raw: unknown,
-): { teamId?: string; channelId?: string; runIds?: string[]; pairId?: string } {
+): {
+  teamId?: string;
+  channelId?: string;
+  runIds?: string[];
+  pairId?: string;
+  projectId?: string;
+  readyOnly?: boolean;
+} {
   if (raw === undefined || raw === null) {
     if (name === "room.pair.message") {
       throw new ProtocolError(MCP_EVENTS_ERROR.INVALID_PARAMS, "arguments.pairId must be a non-empty string.");
@@ -293,7 +440,14 @@ function parseArguments(
     throw new ProtocolError(MCP_EVENTS_ERROR.INVALID_PARAMS, "arguments must be an object.");
   }
   const obj = raw as Record<string, unknown>;
-  const out: { teamId?: string; channelId?: string; runIds?: string[]; pairId?: string } = {};
+  const out: {
+    teamId?: string;
+    channelId?: string;
+    runIds?: string[];
+    pairId?: string;
+    projectId?: string;
+    readyOnly?: boolean;
+  } = {};
   if (name === "room.pair.message") {
     if (typeof obj.pairId !== "string" || !obj.pairId.trim()) {
       throw new ProtocolError(MCP_EVENTS_ERROR.INVALID_PARAMS, "arguments.pairId must be a non-empty string.");
@@ -313,6 +467,19 @@ function parseArguments(
         throw new ProtocolError(MCP_EVENTS_ERROR.INVALID_PARAMS, "arguments.channelId must be a non-empty string.");
       }
       out.channelId = obj.channelId;
+    }
+  } else if (name === "room.task.changed") {
+    if (obj.projectId !== undefined) {
+      if (typeof obj.projectId !== "string" || !obj.projectId.trim()) {
+        throw new ProtocolError(MCP_EVENTS_ERROR.INVALID_PARAMS, "arguments.projectId must be a non-empty string.");
+      }
+      out.projectId = obj.projectId.trim();
+    }
+    if (obj.readyOnly !== undefined) {
+      if (typeof obj.readyOnly !== "boolean") {
+        throw new ProtocolError(MCP_EVENTS_ERROR.INVALID_PARAMS, "arguments.readyOnly must be a boolean.");
+      }
+      out.readyOnly = obj.readyOnly;
     }
   } else {
     if (obj.runIds !== undefined) {
@@ -399,6 +566,13 @@ export async function pollRoomEvents(
   client: RoomClient,
   options: PollRoomEventsOptions,
 ): Promise<PollRoomEventsResult> {
+  if (options.name === "room.task.changed") {
+    throw new ProtocolError(
+      MCP_EVENTS_ERROR.UNSUPPORTED,
+      "room.task.changed is a live push-only event stream; use events/stream instead of events/poll.",
+      { feature: "deliveryMode", value: "poll" },
+    );
+  }
   const args = parseArguments(options.name, options.arguments);
   const parsedCursor = parseCursor(options.name, options.cursor, { allowBareNumber: options.allowBareCursor });
   const maxEvents = Math.min(Math.max(Math.floor(options.maxEvents ?? 50), 1), 100);
@@ -595,8 +769,63 @@ export async function streamRoomEvents(
   let initialTruncated = false;
   let fetchedCursorNum: number;
   let deliveredCursorNum: number;
+  const taskStateMap = new Map<string, TaskSnapshot>();
 
-  if (startCursorNum === null) {
+  if (options.name === "room.task.changed") {
+    const taskBoardArgs = {
+      ...teamArg,
+      ...(args.projectId ? { projectId: args.projectId } : {}),
+      includeClosed: true,
+    };
+    let baseline: TaskBoardCard[];
+    try {
+      const raw = await client.call("tasks.board", taskBoardArgs, { signal: options.signal });
+      baseline = Array.isArray(raw) ? (raw as TaskBoardCard[]) : [];
+    } catch (error) {
+      if (options.signal.aborted) {
+        return { cursor: formatCursor("room.task.changed", startCursorNum ?? 0), terminated: false };
+      }
+      throw mapRoomError(error);
+    }
+    const baseSeq = startCursorNum ?? 0;
+    fetchedCursorNum = baseSeq;
+    deliveredCursorNum = baseSeq;
+    // Live diff stream has no server-side replay log across disconnects; signal truncation per SEP-3415.
+    initialTruncated = startCursorNum !== null;
+    for (const card of baseline) {
+      taskStateMap.set(card.taskId, snapshotTaskCard(card, 0));
+    }
+    if (startCursorNum === null && options.maxAgeMs !== undefined && options.maxAgeMs > 0) {
+      const since = Date.now() - options.maxAgeMs;
+      const replayCandidates = baseline
+        .map((card) => ({ card, snap: taskStateMap.get(card.taskId)! }))
+        .filter(({ card, snap }) => {
+          if (card.closedAt !== undefined && card.closedAt >= since) return !args.readyOnly;
+          if (card.createdAt >= since) return !args.readyOnly || snap.ready;
+          return false;
+        })
+        .sort(
+          (a, b) =>
+            (a.card.closedAt ?? a.card.createdAt) - (b.card.closedAt ?? b.card.createdAt),
+        );
+      for (const { card, snap } of replayCandidates) {
+        const change: TaskChangeKind =
+          card.closedAt !== undefined && card.closedAt >= since ? "closed" : "created";
+        const bumped: TaskSnapshot = { ...snap, transitionCount: snap.transitionCount + 1 };
+        taskStateMap.set(card.taskId, bumped);
+        fetchedCursorNum += 1;
+        initialEvents.push(
+          taskCardToOccurrence(
+            card,
+            bumped,
+            change,
+            fetchedCursorNum,
+            card.closedAt ?? card.createdAt,
+          ),
+        );
+      }
+    }
+  } else if (startCursorNum === null) {
     const initial = await pollRoomEvents(client, {
       name: options.name,
       arguments: options.arguments,
@@ -885,6 +1114,57 @@ export async function streamRoomEvents(
               }
             })
             .catch(handlePairDrainError);
+        },
+        handleError,
+      );
+      return;
+    }
+
+    if (options.name === "room.task.changed") {
+      const taskBoardArgs = {
+        ...teamArg,
+        ...(args.projectId ? { projectId: args.projectId } : {}),
+        includeClosed: true,
+      };
+      unwatch = watchFn(
+        "tasks.board",
+        taskBoardArgs,
+        (raw) => {
+          if (settled || options.signal.aborted) return;
+          const snapshot = Array.isArray(raw) ? (raw as TaskBoardCard[]) : [];
+          chain = chain.then(async () => {
+            if (settled || options.signal.aborted) return;
+            const presentIds = new Set<string>();
+            for (const card of snapshot) {
+              if (settled || options.signal.aborted) return;
+              presentIds.add(card.taskId);
+              const prev = taskStateMap.get(card.taskId);
+              const next = snapshotTaskCard(card, prev?.transitionCount ?? 0);
+              let change: TaskChangeKind | null = null;
+              if (!prev) {
+                change = next.closed ? "closed" : "created";
+              } else if (prev.fingerprint !== next.fingerprint) {
+                if (!prev.closed && next.closed) change = "closed";
+                else if (prev.closed && !next.closed) change = "reopened";
+                else if (!prev.ready && next.ready) change = "ready";
+                else change = "updated";
+              }
+              if (!change) continue;
+              const updated: TaskSnapshot = { ...next, transitionCount: next.transitionCount + 1 };
+              taskStateMap.set(card.taskId, updated);
+              if (
+                args.readyOnly &&
+                !(updated.ready && (change === "ready" || change === "created" || change === "reopened"))
+              ) {
+                continue;
+              }
+              lastCursorNum += 1;
+              await emitUnique(taskCardToOccurrence(card, updated, change, lastCursorNum));
+            }
+            for (const id of taskStateMap.keys()) {
+              if (!presentIds.has(id)) taskStateMap.delete(id);
+            }
+          });
         },
         handleError,
       );
@@ -1396,6 +1676,8 @@ export type WaitForRoomEventsOptions = {
   channelId?: string;
   runIds?: string[];
   pairId?: string;
+  projectId?: string;
+  readyOnly?: boolean;
   teamId?: string;
   after?: string | number;
   afterMessageId?: string;
@@ -1420,6 +1702,13 @@ export async function waitForRoomEvents(
   options: WaitForRoomEventsOptions = {},
 ): Promise<WaitForRoomEventsResult> {
   const name: LocalMcpEventName = options.name ?? "room.message.addressed";
+  if (name === "room.task.changed" && options.after !== undefined) {
+    throw new RoomApiError(
+      "invalid",
+      "after cursor is not supported for room.task.changed (live push-only stream).",
+      400,
+    );
+  }
   if (options.afterMessageId !== undefined) {
     if (options.after !== undefined) {
       throw new RoomApiError("invalid", "Cannot specify both after and afterMessageId.", 400);
@@ -1502,11 +1791,17 @@ export async function waitForRoomEvents(
         ? options.pairId
           ? { pairId: options.pairId }
           : {}
-        : {
-            ...(options.teamId ? { teamId: options.teamId } : {}),
-            ...(channelId ? { channelId } : {}),
-            ...(options.runIds?.length ? { runIds: options.runIds } : {}),
-          };
+        : name === "room.task.changed"
+          ? {
+              ...(options.teamId ? { teamId: options.teamId } : {}),
+              ...(options.projectId ? { projectId: options.projectId } : {}),
+              ...(options.readyOnly ? { readyOnly: true } : {}),
+            }
+          : {
+              ...(options.teamId ? { teamId: options.teamId } : {}),
+              ...(channelId ? { channelId } : {}),
+              ...(options.runIds?.length ? { runIds: options.runIds } : {}),
+            };
 
     const res = await streamRoomEvents(
       client,
@@ -1556,6 +1851,8 @@ export type TailRoomEventsOptions = {
   channelId?: string;
   runIds?: string[];
   pairId?: string;
+  projectId?: string;
+  readyOnly?: boolean;
   teamId?: string;
   after?: string | number;
   afterMessageId?: string;
@@ -1571,6 +1868,13 @@ export async function tailRoomEvents(
   onEvent: (event: EventOccurrence) => void,
 ): Promise<{ cursor: string }> {
   const name: LocalMcpEventName = options.name ?? "room.message.addressed";
+  if (name === "room.task.changed" && options.after !== undefined) {
+    throw new RoomApiError(
+      "invalid",
+      "after cursor is not supported for room.task.changed (live push-only stream).",
+      400,
+    );
+  }
   if (options.afterMessageId !== undefined) {
     if (options.after !== undefined) {
       throw new RoomApiError("invalid", "Cannot specify both after and afterMessageId.", 400);
@@ -1611,11 +1915,17 @@ export async function tailRoomEvents(
       ? options.pairId
         ? { pairId: options.pairId }
         : {}
-      : {
-          ...(options.teamId ? { teamId: options.teamId } : {}),
-          ...(channelId ? { channelId } : {}),
-          ...(options.runIds?.length ? { runIds: options.runIds } : {}),
-        };
+      : name === "room.task.changed"
+        ? {
+            ...(options.teamId ? { teamId: options.teamId } : {}),
+            ...(options.projectId ? { projectId: options.projectId } : {}),
+            ...(options.readyOnly ? { readyOnly: true } : {}),
+          }
+        : {
+            ...(options.teamId ? { teamId: options.teamId } : {}),
+            ...(channelId ? { channelId } : {}),
+            ...(options.runIds?.length ? { runIds: options.runIds } : {}),
+          };
   const res = await streamRoomEvents(
     client,
     {
@@ -1654,6 +1964,15 @@ export function formatEventLine(ev: EventOccurrence): string {
     const from = (ev.data.from as { name?: string } | undefined)?.name ?? "Someone";
     const body = String(ev.data.body ?? "").replace(/\s+/g, " ").trim();
     return `[${ev.cursor}] pair ${pairId} · ${from}: ${body}`;
+  }
+  if (ev.name === "room.task.changed") {
+    const taskId = String(ev.data.taskId ?? "");
+    const change = String(ev.data.change ?? "updated");
+    const title = String(ev.data.title ?? "").replace(/\s+/g, " ").trim();
+    const column = String(ev.data.column ?? "");
+    const openNeeds = Array.isArray(ev.data.openNeedIds) ? ev.data.openNeedIds.length : 0;
+    const waitNote = openNeeds > 0 ? `, waiting on ${openNeeds}` : "";
+    return `[${ev.cursor}] task ${taskId} (${change}${waitNote}) · ${title} [${column}]`;
   }
   const runId = String(ev.data.runId ?? "");
   const state = String(ev.data.state ?? "");

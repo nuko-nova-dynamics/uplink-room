@@ -202,7 +202,7 @@ describe("SEP-3415 local MCP Events (uplink-mcp)", () => {
       expect.arrayContaining(["room.message.addressed", "room.run.changed"]),
     );
     for (const ev of listResult.events) {
-      expect(ev.delivery).toEqual(["push", "poll"]);
+      expect(ev.delivery).toEqual(ev.name === "room.task.changed" ? ["push"] : ["push", "poll"]);
     }
 
     // 3. Unknown event returns -32023 NotFound; webhook subscribe returns -32026 Unsupported
