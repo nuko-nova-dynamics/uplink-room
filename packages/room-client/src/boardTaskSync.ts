@@ -1262,17 +1262,6 @@ export function createBoardTaskBridge(
         throw err;
       }
     }
-
-    // Also reconcile any open Room task whose Room `needs` still include reopenedUplinkTaskId
-    // so outgoing Room -> Board dependencies include reopenedBoardTaskId again.
-    const fresh = (await client.call(
-      "tasks.board",
-      { ...opts.teamArg, ...projectArg, includeClosed: true },
-      { signal: opts.signal },
-    )) as UplinkTaskCard[];
-    if (!opts.signal.aborted && Array.isArray(fresh)) {
-      enqueueTasksSnapshot(fresh);
-    }
   };
 
   return {
@@ -1367,9 +1356,13 @@ export function createBoardTaskBridge(
       const boardTaskId = String(row.message?.id ?? row.payload?.id ?? "");
       if (!boardTaskId) return true;
 
-      if (row.type === "task.completed") {
+      if (row.type === "task.completed" && !boardToUplinkTask.has(boardTaskId)) {
         completedBoardTaskIds.add(boardTaskId);
-      } else if (TASK_STATE_EVENTS.has(row.type) && row.message?.task?.state !== "completed") {
+      } else if (
+        TASK_STATE_EVENTS.has(row.type) &&
+        row.message?.task?.state !== "completed" &&
+        !boardToUplinkTask.has(boardTaskId)
+      ) {
         completedBoardTaskIds.delete(boardTaskId);
       }
 
@@ -1475,13 +1468,17 @@ export function createBoardTaskBridge(
         const stateLine = formatBoardStateLine(row, state);
         const isCompleted = row.type === "task.completed" || state === "completed";
         const isReopened = row.type === "task.reopened";
-        if (isCompleted) {
-          completedBoardTaskIds.add(boardTaskId);
-        } else {
-          completedBoardTaskIds.delete(boardTaskId);
-        }
-        try {
-          await withBarrier(opts.inFlightBoardToRoom, async () => {
+        // Hold the inbound barrier continuously across the status update AND dependent
+        // reconciliation so a concurrent Room watch snapshot cannot observe updated
+        // `completedBoardTaskIds` before dependent `lastSyncedUplink.needsKey` is reconciled.
+        let needPostReopenRefresh = false;
+        await withBarrier(opts.inFlightBoardToRoom, async () => {
+          if (isCompleted) {
+            completedBoardTaskIds.add(boardTaskId);
+          } else {
+            completedBoardTaskIds.delete(boardTaskId);
+          }
+          try {
             const current = (await client.call(
               "tasks.get",
               { ...opts.teamArg, taskId: uplinkTaskId },
@@ -1511,18 +1508,29 @@ export function createBoardTaskBridge(
               state,
               at: new Date().toISOString(),
             });
-          });
-        } catch (err) {
-          if (isPermanentRoomError(err)) {
-            opts.onError?.(err as Error);
-            return true;
+          } catch (err) {
+            if (isPermanentRoomError(err)) {
+              opts.onError?.(err as Error);
+              return;
+            }
+            throw err;
           }
-          throw err;
-        }
-        if (isCompleted) {
-          await releaseRoomDependentsForCompletedBoardTask(boardTaskId, uplinkTaskId);
-        } else if (isReopened) {
-          await reconcileDependentsForReopenedBoardTask(boardTaskId, uplinkTaskId);
+          if (isCompleted) {
+            await releaseRoomDependentsForCompletedBoardTask(boardTaskId, uplinkTaskId);
+          } else if (isReopened) {
+            await reconcileDependentsForReopenedBoardTask(boardTaskId, uplinkTaskId);
+            needPostReopenRefresh = true;
+          }
+        });
+        if (needPostReopenRefresh && !opts.signal.aborted) {
+          const fresh = (await client.call(
+            "tasks.board",
+            { ...opts.teamArg, ...projectArg, includeClosed: true },
+            { signal: opts.signal },
+          )) as UplinkTaskCard[];
+          if (!opts.signal.aborted && Array.isArray(fresh)) {
+            enqueueTasksSnapshot(fresh);
+          }
         }
         return true;
       }
