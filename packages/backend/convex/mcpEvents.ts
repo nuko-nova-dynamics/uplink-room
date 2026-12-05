@@ -112,7 +112,14 @@ async function taskHiddenFromConnector(
   const task = await ctx.db.get(taskId);
   if (!task || !task.directChannelId) return { hidden: false, channel: null };
   const channel = await ctx.db.get(task.directChannelId);
-  const canSee = channel !== null && (await memberCanSee(ctx, channel, approved.memberId));
+  const allowedByKey =
+    !approved.key.channelIds ||
+    (channel !== null && approved.key.channelIds.includes(channel._id));
+  const canSee =
+    channel !== null &&
+    channel.teamId === approved.teamId &&
+    allowedByKey &&
+    (await memberCanSee(ctx, channel, approved.memberId));
   return { hidden: !canSee, channel };
 }
 

@@ -555,6 +555,63 @@ describe("SEP-3415 room.task.changed on remote /mcp", () => {
       "Top secret board acquisition",
     );
 
+    // Key-aware redaction (ADR 0049 + ADR 0016): agent IS a member of secretChannelId, task is filed
+    // under allowed projectA, but key is narrowed to [projectA.channelId] (excluding secretChannelId).
+    // Both newly emitted events AND historical events emitted before narrowing MUST be redacted!
+    await admin.as.mutation(api.channels.addMembers, {
+      teamId,
+      channelId: secretChannelId,
+      memberIds: [approved.memberId],
+    });
+    const beforeKeyNarrowCursor = (
+      await mcp(t, "events/poll", { name: "room.task.changed", arguments: {}, cursor: null }, token)
+    ).body.result.cursor as string;
+    // Emit while key still allows all channels (unredacted at emit time)
+    await admin.as.mutation(api.tasks.update, {
+      teamId,
+      taskId: privateTaskId,
+      description: "Before narrowing key",
+    });
+    // Now narrow the key to ONLY projectA.channelId (excluding secretChannelId!)
+    await admin.as.mutation(api.agents.setKeyChannels, {
+      teamId,
+      keyId: approved.keyId,
+      channelIds: [projectA.channelId],
+    });
+    // Emit another update AFTER narrowing key (must be redacted at emit time too!)
+    await admin.as.mutation(api.tasks.update, {
+      teamId,
+      taskId: privateTaskId,
+      description: "After narrowing key",
+    });
+    const narrowedPoll = await mcp(
+      t,
+      "events/poll",
+      { name: "room.task.changed", arguments: { projectId: projectA.projectId }, cursor: beforeKeyNarrowCursor },
+      token,
+    );
+    expect(narrowedPoll.body.result.events).toHaveLength(2);
+    for (const ev of narrowedPoll.body.result.events as Array<{ data: Record<string, unknown> }>) {
+      expect(ev.data).toMatchObject({
+        taskId: privateTaskId,
+        private: true,
+        ready: false,
+        openNeedIds: [],
+      });
+      expect(String(ev.data.title)).not.toContain("Top secret board acquisition");
+    }
+    // Restore unrestricted key for remaining assertions
+    await admin.as.mutation(api.agents.setKeyChannels, {
+      teamId,
+      keyId: approved.keyId,
+      channelIds: null,
+    });
+    await admin.as.mutation(api.channels.removeMember, {
+      teamId,
+      channelId: secretChannelId,
+      memberId: approved.memberId,
+    });
+
     // Poll readyOnly: true -> privateTaskId MUST NOT appear!
     const readyPolled = await mcp(
       t,

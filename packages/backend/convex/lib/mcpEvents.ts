@@ -1152,9 +1152,17 @@ export async function emitRoomTaskChangedEvent(
     };
     if (await taskOutsideChannels(ctx, visActor, task)) continue;
 
+    const allowedByKey =
+      !visActor.channelIds ||
+      (directChannel !== null && visActor.channelIds.has(directChannel._id));
     const hidden =
       task.directChannelId !== undefined &&
-      !(directChannel !== null && (await memberCanSee(ctx, directChannel, member._id)));
+      !(
+        directChannel !== null &&
+        directChannel.teamId === task.teamId &&
+        allowedByKey &&
+        (await memberCanSee(ctx, directChannel, member._id))
+      );
     const title = hidden ? privateTitle(directChannel, "task") : shortPreview(task.title);
     const visibleOpenNeedIds: Id<"tasks">[] = [];
     if (!hidden) {
