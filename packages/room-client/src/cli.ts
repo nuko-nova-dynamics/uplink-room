@@ -102,6 +102,7 @@ import {
   type EventStreamSpec,
 } from "./multiStreamEvents.ts";
 import { bridgeBoardAndRoom } from "./boardSync.ts";
+import { addEventsCommands } from "./eventsCli.ts";
 import { signInFromCli } from "./signIn.ts";
 import { runWebhookReceiverCli } from "./webhookReceiverCli.ts";
 
@@ -183,6 +184,7 @@ const BUILTIN_COMMANDS = new Set([
   "wait",
   "tail",
   "listen",
+  "events",
   "bridge-board",
   "webhook-receiver",
   "guide",
@@ -2834,6 +2836,7 @@ export async function main(argv: string[], io: CliIo = {}): Promise<number> {
 
   const joinContext = { env, io: { ...io, stdin: io.stdin ?? readProcessStdin }, out, err, json, write: { out: writeOut, err: written(process.stderr, io.stderr) } };
   addJoinCommands(program, joinContext);
+  addEventsCommands(program, { env, ...(io.fetch ? { fetch: io.fetch } : {}), out, err, json, makeStopSignal });
 
   // One subcommand per Room API function. Needs the catalog, so skip it for
   // commands that don't, and for `--help` ignore a catalog we can't reach.
