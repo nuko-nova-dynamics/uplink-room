@@ -10,7 +10,7 @@
  * The server knows its session by CLAUDE_CODE_SESSION_ID, which Claude Code sets for stdio MCP
  * servers (code.claude.com/docs/en/env-vars), and acts with the joined run's token only.
  */
-import type { Server } from "@modelcontextprotocol/sdk/server/index.js";
+import type { Server } from "@modelcontextprotocol/server";
 import { RoomApiError, RoomClient } from "./client.ts";
 import type { Env } from "./config.ts";
 import { announceChannel, forgetChannel, readJoined, sessionKey, startedFromHarness, type JoinedSession } from "./joined.ts";

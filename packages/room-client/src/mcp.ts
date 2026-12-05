@@ -18,14 +18,9 @@ import { realpathSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { basename } from "node:path";
 import { fileURLToPath } from "node:url";
-import { Server } from "@modelcontextprotocol/sdk/server/index.js";
+import { Server, type CallToolResult, type Tool, type Transport } from "@modelcontextprotocol/server";
+import { serveStdio, type StdioServerHandle } from "@modelcontextprotocol/server/stdio";
 import { onClosedOutput } from "@uplink-room/protocol/closedOutput";
-import {
-  CallToolRequestSchema,
-  ListToolsRequestSchema,
-  type CallToolResult,
-  type Tool,
-} from "@modelcontextprotocol/sdk/types.js";
 import { isCliSignInToken, RoomApiError, RoomClient, runInTerminal, waitForRuns, waitForTerminal, type RoomFunction } from "./client.ts";
 import { BUILT_IN_URL, roomCredentials, type Env } from "./config.ts";
 import {
@@ -39,6 +34,7 @@ import {
   WAIT_TOOL,
 } from "@uplink-room/protocol/mcp";
 import { CHANNEL_INSTRUCTIONS, startChannel } from "./channel.ts";
+import { MCP_EVENTS_EXTENSION, registerLocalMcpEvents, type RoomWatchFn } from "./mcpEvents.ts";
 
 // The tool catalog and the instructions are shared with the remote connector (ADR 0031).
 export { INSTRUCTIONS, PERSON_INSTRUCTIONS, RUN_TOOL, RUNS_WAIT_TOOL, toolName, UPLOAD_TOOL, WAIT_TOOL };
@@ -80,7 +76,7 @@ export function toolFilter(spec: string | undefined): (fn: string) => boolean {
 }
 
 /** The teamId property of the tools that aren't Room API functions, worded as team functions word theirs. */
-function teamIdProperty(found: string): Record<string, unknown> {
+function teamIdProperty(found: string): { type: "string"; description: string } {
   return {
     type: "string",
     description: `The team. Optional with an agent key (the key's team is used) and with a CLI sign-in when you're in one team (people_me lists yours)${found}.`,
@@ -99,16 +95,29 @@ async function keyScopes(client: RoomClient): Promise<KeyScopes | undefined> {
   }
 }
 
-/** Builds an MCP server whose tools are the Room API functions `client` can reach. */
-export function createRoomMcpServer(client: RoomClient, options: { tools?: string; channel?: boolean } = {}): Server {
+export type RoomMcpOptions = {
+  tools?: string;
+  channel?: boolean;
+  /** Replaces `client.watch` for SEP-3415 `events/stream`, for tests. */
+  watch?: RoomWatchFn;
+  /** Minimum heartbeat interval in ms for `events/stream` (default 1000). */
+  minHeartbeatMs?: number;
+};
+
+/** Builds an MCP server whose tools are the Room API functions `client` can reach, plus SEP-3415 MCP Events. */
+export function createRoomMcpServer(client: RoomClient, options: RoomMcpOptions = {}): Server {
   const listed = toolFilter(options.tools);
   const asPerson = isCliSignInToken(client.key);
   const instructions = asPerson ? PERSON_INSTRUCTIONS : INSTRUCTIONS;
   const server = new Server(
     { name: "uplink-room", version: "0.1.0" },
     {
-      // A channel declares claude/channel (code.claude.com/docs/en/channels-reference).
-      capabilities: { tools: {}, ...(options.channel ? { experimental: { "claude/channel": {} } } : {}) },
+      // Declares SEP-3415 MCP Events (2026-07-28) and, with --channel, claude/channel.
+      capabilities: {
+        tools: {},
+        extensions: { [MCP_EVENTS_EXTENSION]: {} },
+        ...(options.channel ? { experimental: { "claude/channel": {} } } : {}),
+      },
       instructions: options.channel ? `${instructions}\n\n${CHANNEL_INSTRUCTIONS}` : instructions,
     },
   );
@@ -193,7 +202,7 @@ export function createRoomMcpServer(client: RoomClient, options: { tools?: strin
     return shown;
   }
 
-  server.setRequestHandler(ListToolsRequestSchema, async () => {
+  server.setRequestHandler("tools/list", async () => {
     const [functions, scopes] = await Promise.all([refresh(), keyScopes(client)]);
     // A tool this key can't use says so, so an agent knows before it calls (the room still checks).
     const tools = functions.map(
@@ -202,7 +211,7 @@ export function createRoomMcpServer(client: RoomClient, options: { tools?: strin
     return { tools: [...tools, uploadTool, runTool, waitTool, runsWaitTool] };
   });
 
-  server.setRequestHandler(CallToolRequestSchema, async (request, extra): Promise<CallToolResult> => {
+  server.setRequestHandler("tools/call", async (request, ctx): Promise<CallToolResult> => {
     const name = request.params.name;
     if (name === UPLOAD_TOOL) return uploadFile(client, request.params.arguments ?? {});
     try {
@@ -240,7 +249,7 @@ export function createRoomMcpServer(client: RoomClient, options: { tools?: strin
           ...(runIds ? { runIds } : {}),
           ...(typeof args.teamId === "string" && args.teamId ? { teamId: args.teamId } : {}),
           ...(typeof args.waitMs === "number" ? { waitMs: args.waitMs } : {}),
-          signal: extra.signal,
+          signal: ctx.mcpReq.signal,
         });
         return { content: [{ type: "text", text: JSON.stringify(result, null, 2) }] };
       }
@@ -257,7 +266,34 @@ export function createRoomMcpServer(client: RoomClient, options: { tools?: strin
     }
   });
 
+  registerLocalMcpEvents(server, client, {
+    ...(options.watch ? { watch: options.watch } : {}),
+    ...(options.minHeartbeatMs !== undefined ? { minHeartbeatMs: options.minHeartbeatMs } : {}),
+  });
+
   return server;
+}
+
+/**
+ * Serves `createRoomMcpServer` over stdio (or a custom `transport` such as `InMemoryTransport`),
+ * speaking both MCP 2026-07-28 (`server/discover` + SEP-3415 Events) and 2025-* (`initialize`).
+ */
+export function serveRoomMcp(
+  client: RoomClient,
+  options: RoomMcpOptions & { transport?: Transport; onServer?: (server: Server) => void } = {},
+): StdioServerHandle {
+  const { transport, onServer, ...mcpOptions } = options;
+  return serveStdio(
+    () => {
+      const server = createRoomMcpServer(client, mcpOptions);
+      onServer?.(server);
+      return server;
+    },
+    {
+      legacy: "serve",
+      ...(transport ? { transport } : {}),
+    },
+  );
 }
 
 /**
@@ -289,15 +325,21 @@ export async function runStdio(env: Env = process.env, argv: string[] = process.
     process.exitCode = 1;
     return;
   }
-  const { StdioServerTransport } = await import("@modelcontextprotocol/sdk/server/stdio.js");
   const channel = argv.includes("--channel") || env.UPLINK_MCP_CHANNEL === "1";
-  const server = createRoomMcpServer(new RoomClient({ url, key }), { tools: env.UPLINK_MCP_TOOLS, channel });
-  await server.connect(new StdioServerTransport());
-  if (channel) {
-    const stop = startChannel(server, env);
-    server.onclose = stop;
-    process.once("exit", stop);
-  }
+  const client = new RoomClient({ url, key });
+  serveRoomMcp(client, {
+    tools: env.UPLINK_MCP_TOOLS,
+    channel,
+    onServer: (server) => {
+      const stopChannel = channel ? startChannel(server, env) : undefined;
+      const cleanup = () => {
+        stopChannel?.();
+        void client.close().catch(() => {});
+      };
+      server.onclose = cleanup;
+      process.once("exit", cleanup);
+    },
+  });
 }
 
 function isEntryPoint(): boolean {
