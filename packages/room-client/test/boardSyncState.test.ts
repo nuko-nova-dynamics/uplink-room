@@ -121,10 +121,11 @@ function createRestartableFakeBoard() {
         });
       }
       const after = Number(url.searchParams.get("after") ?? "0");
+      const wait = Number(url.searchParams.get("wait") ?? "0");
       const matching = events.filter(
         (e) => Number(e.cursor) > after && (!e.message || e.message.channel === channel),
       );
-      if (matching.length === 0) {
+      if (matching.length === 0 && wait > 0) {
         await new Promise((r) => setTimeout(r, 20));
       }
       const fresh = events.filter(
@@ -237,8 +238,17 @@ describe("boardSyncState persistence", () => {
       boardCursor: "42",
       bridgeBoardActor: "board:bridge",
       knownExternalBoardActors: ["board:alice"],
+      roomBaselineAt: 1000,
+      roomHighWaterAt: 2000,
+      roomHighWaterId: "u3",
+      baselineUplinkIds: ["u0"],
       seenBoardIds: ["b0", "b1", "b2", "b3"],
       seenUplinkIds: ["u0", "u1", "u2", "u3"],
+      pendingBoardSelfEdits: [["b2|**Julio** (via Uplink Room): active 1", 1]],
+      ambiguousSelfEdits: [],
+      pendingBoardSelfReactions: [],
+      ambiguousSelfReactions: [],
+      pendingRoomCreates: [],
       records: [
         {
           boardMessageId: "b1",
@@ -288,12 +298,14 @@ describe("boardSyncState persistence", () => {
       updatedAt: "2026-12-05T10:00:00.000Z",
     };
 
-    // Pruning to maxRecords = 2 drops deleted b1 first while preserving active b2 and b3!
-    const pruned = pruneBoardSyncState(sample, { maxRecords: 2, maxSeenIds: 3 });
+    // Pruning to maxRecords = 2 drops deleted b1 first while preserving active b2, b3, and baselineUplinkIds!
+    const pruned = pruneBoardSyncState(sample, { maxRecords: 2, maxSeenIds: 2 });
     expect(pruned.records.map((r) => r.boardMessageId)).toEqual(["b2", "b3"]);
-    expect(pruned.seenBoardIds).toContain("b2");
-    expect(pruned.seenBoardIds).toContain("b3");
-    expect(pruned.seenBoardIds).toHaveLength(3);
+    expect(pruned.seenBoardIds).toEqual(["b2", "b3"]);
+    expect(pruned.seenUplinkIds).toEqual(["u2", "u3"]);
+    expect(pruned.baselineUplinkIds).toEqual(["u0"]);
+    expect(pruned.roomBaselineAt).toBe(1000);
+    expect(pruned.pendingBoardSelfEdits).toEqual([["b2|**Julio** (via Uplink Room): active 1", 1]]);
 
     await saveBoardSyncStateAtomic(statePath, sample);
     const loaded = await loadBoardSyncState(statePath, scope);
@@ -454,5 +466,408 @@ describe("boardSyncState persistence", () => {
 
     ac2.abort();
     await p2;
+  });
+
+  test("preserves outstanding self-edit echo tracking across restarts without double-attribution", async () => {
+    const dir = await tempDir("board-state-self-edit-");
+    const stateFile = join(dir, "self-edit-bridge.json");
+
+    const t = newBackend();
+    const { admin, teamId, key, generalId } = await newTeamWithAgent(t);
+    const fakeBoard = createRestartableFakeBoard();
+
+    const waitFor = async (pred: () => boolean, ms = 3000) => {
+      const deadline = Date.now() + ms;
+      while (!pred() && Date.now() < deadline) await new Promise((r) => setTimeout(r, 15));
+    };
+
+    // Gate Board /events long-poll so we can forward two Room edits and stop cleanly BEFORE their
+    // Board `message.edited` echoes are polled.
+    let blockEventsPoll = false;
+    let pollBlocked = false;
+    const gatedFetch: typeof fetch = async (input, init) => {
+      const req = new Request(input, init);
+      const url = new URL(req.url);
+      if (req.method === "GET" && url.pathname === "/events" && url.searchParams.has("after") && blockEventsPoll) {
+        pollBlocked = true;
+        await new Promise<void>((resolve) => {
+          const timer = setTimeout(resolve, 2500);
+          req.signal.addEventListener(
+            "abort",
+            () => {
+              clearTimeout(timer);
+              resolve();
+            },
+            { once: true },
+          );
+        });
+        if (req.signal.aborted) throw new DOMException("Aborted", "AbortError");
+      }
+      return fakeBoard.fetchImpl(input, init);
+    };
+
+    // === SESSION 1 ===
+    const hub1 = createWatchHub(t, key);
+    const synced1: BoardSyncEvent[] = [];
+    const ac1 = new AbortController();
+    let ready1 = false;
+    const p1 = bridgeBoardAndRoom(hub1.client, {
+      boardUrl: "http://board.local",
+      boardChannel: "dev",
+      uplinkChannelId: generalId,
+      stateFile,
+      boardFetch: gatedFetch,
+      watch: hub1.watch,
+      waitSec: 1,
+      signal: ac1.signal,
+      onReady: () => {
+        ready1 = true;
+      },
+      onSync: (ev) => synced1.push(ev),
+    });
+
+    await waitFor(() => ready1);
+
+    // Bridge identity itself posts the Room message (so Room messages.edit would succeed if the
+    // bridge mistakenly treated an older Board echo as an external edit!).
+    const u1 = (await hub1.client.call("messages.post", {
+      channelId: generalId,
+      body: "Original bridge-authored message",
+    })) as string;
+    await hub1.notify();
+    await waitFor(() => synced1.some((s) => s.uplinkMessageId === u1 && s.action === "posted"));
+
+    // Pause Board /events polling (waiting until the current poll enters the gate), then perform
+    // TWO Room edits before shutting down cleanly.
+    blockEventsPoll = true;
+    await waitFor(() => pollBlocked);
+    await hub1.client.call("messages.edit", { messageId: u1, body: "Edit v2" });
+    await hub1.notify();
+    await waitFor(() => synced1.some((s) => s.uplinkMessageId === u1 && s.action === "edited" && s.text === "Edit v2"));
+
+    await hub1.client.call("messages.edit", { messageId: u1, body: "Edit v3" });
+    await hub1.notify();
+    await waitFor(() => synced1.some((s) => s.uplinkMessageId === u1 && s.action === "edited" && s.text === "Edit v3"));
+
+    ac1.abort();
+    await p1;
+
+    // Confirm both pending self-edit counters were persisted to disk.
+    const saved = await loadBoardSyncState(stateFile, {
+      boardBase: "http://board.local",
+      boardChannel: "dev",
+      uplinkChannelId: generalId,
+    });
+    expect(saved?.pendingBoardSelfEdits.length).toBeGreaterThanOrEqual(2);
+
+    // === SESSION 2: unblock Board /events so both historical `message.edited` echoes replay ===
+    blockEventsPoll = false;
+    const sentinel = fakeBoard.post({ channel: "dev", text: "Post-restart sentinel" });
+    const hub2 = createWatchHub(t, key);
+    const synced2: BoardSyncEvent[] = [];
+    const errors2: Error[] = [];
+    const ac2 = new AbortController();
+    const p2 = bridgeBoardAndRoom(hub2.client, {
+      boardUrl: "http://board.local",
+      boardChannel: "dev",
+      uplinkChannelId: generalId,
+      stateFile,
+      boardFetch: fakeBoard.fetchImpl,
+      watch: hub2.watch,
+      waitSec: 1,
+      signal: ac2.signal,
+      onSync: (ev) => synced2.push(ev),
+      onError: (err) => errors2.push(err),
+    });
+
+    await waitFor(() => synced2.some((s) => s.boardMessageId === sentinel.id && s.action === "posted"), 3000);
+    ac2.abort();
+    await p2;
+
+    // The Room message MUST remain "Edit v3" with ZERO nested attribution or external edit events!
+    const roomMsg = await admin.query(api.messages.get, { teamId, messageId: u1 as never });
+    expect(roomMsg?.body).toBe("Edit v3");
+    expect(synced2.some((s) => s.direction === "board_to_room" && s.action === "edited")).toBe(false);
+    expect(errors2).toEqual([]);
+  });
+
+  test("paginates >50 offline Room messages (and their replies) in order on restart", async () => {
+    const dir = await tempDir("board-state-paginate-");
+    const stateFile = join(dir, "paginate-bridge.json");
+
+    const t = newBackend();
+    const { admin, teamId, key, generalId } = await newTeamWithAgent(t);
+    const fakeBoard = createRestartableFakeBoard();
+
+    const waitFor = async (pred: () => boolean, ms = 5000) => {
+      const deadline = Date.now() + ms;
+      while (!pred() && Date.now() < deadline) await new Promise((r) => setTimeout(r, 20));
+    };
+
+    // Historical message before Session 1 starts (must never be synced even across pagination).
+    await admin.mutation(api.messages.post, {
+      teamId,
+      channelId: generalId,
+      body: "Historical pre-bridge root",
+    });
+
+    // === SESSION 1: establish clean baseline and stop ===
+    const hub1 = createWatchHub(t, key);
+    const ac1 = new AbortController();
+    let ready1 = false;
+    const p1 = bridgeBoardAndRoom(hub1.client, {
+      boardUrl: "http://board.local",
+      boardChannel: "dev",
+      uplinkChannelId: generalId,
+      stateFile,
+      boardFetch: fakeBoard.fetchImpl,
+      watch: hub1.watch,
+      waitSec: 1,
+      signal: ac1.signal,
+      onReady: () => {
+        ready1 = true;
+      },
+    });
+    await waitFor(() => ready1);
+    ac1.abort();
+    await p1;
+
+    // === OFFLINE WINDOW: post 60 top-level Room messages + a reply under the OLDEST (#01) ===
+    const offlineIds: string[] = [];
+    for (let i = 1; i <= 60; i++) {
+      const id = await admin.mutation(api.messages.post, {
+        teamId,
+        channelId: generalId,
+        body: `Offline msg ${String(i).padStart(2, "0")}`,
+      });
+      offlineIds.push(id);
+    }
+    const oldestOfflineId = offlineIds[0]!;
+    await admin.mutation(api.messages.post, {
+      teamId,
+      channelId: generalId,
+      replyTo: oldestOfflineId as never,
+      body: "Reply under oldest offline msg",
+    });
+
+    // === SESSION 2: restarts and paginates all 60 offline messages + reply ===
+    const hub2 = createWatchHub(t, key);
+    const synced2: BoardSyncEvent[] = [];
+    const errors2: Error[] = [];
+    const ac2 = new AbortController();
+    const p2 = bridgeBoardAndRoom(hub2.client, {
+      boardUrl: "http://board.local",
+      boardChannel: "dev",
+      uplinkChannelId: generalId,
+      stateFile,
+      boardFetch: fakeBoard.fetchImpl,
+      watch: hub2.watch,
+      waitSec: 1,
+      signal: ac2.signal,
+      onSync: (ev) => synced2.push(ev),
+      onError: (err) => errors2.push(err),
+    });
+
+    await waitFor(
+      () =>
+        fakeBoard.messages.filter((m) => m.text.includes("Offline msg ")).length === 60 &&
+        fakeBoard.messages.some((m) => m.text.includes("Reply under oldest offline msg")),
+      6000,
+    );
+    ac2.abort();
+    await p2;
+
+    const topLevelSynced = fakeBoard.messages.filter((m) => !m.re);
+    expect(topLevelSynced).toHaveLength(60);
+    expect(topLevelSynced[0]?.text).toContain("Offline msg 01");
+    expect(topLevelSynced[59]?.text).toContain("Offline msg 60");
+    expect(fakeBoard.messages.some((m) => m.text.includes("Historical pre-bridge root"))).toBe(false);
+
+    const oldestBoardId = topLevelSynced[0]!.id;
+    const replyOnBoard = fakeBoard.messages.find((m) => m.text.includes("Reply under oldest offline msg"));
+    expect(replyOnBoard?.re).toBe(oldestBoardId);
+    expect(errors2).toEqual([]);
+  });
+
+  test("retains pre-bridge baseline suppression even after seenUplinkIds pruning evicts historical IDs", async () => {
+    const dir = await tempDir("board-state-baseline-");
+    const stateFile = join(dir, "baseline-bridge.json");
+
+    const t = newBackend();
+    const { admin, teamId, key, generalId } = await newTeamWithAgent(t);
+    const fakeBoard = createRestartableFakeBoard();
+
+    const waitFor = async (pred: () => boolean, ms = 3000) => {
+      const deadline = Date.now() + ms;
+      while (!pred() && Date.now() < deadline) await new Promise((r) => setTimeout(r, 15));
+    };
+
+    const preBridgeId = await admin.mutation(api.messages.post, {
+      teamId,
+      channelId: generalId,
+      body: "Ancient pre-bridge message",
+    });
+
+    // Session 1 saves baselineUplinkIds + roomBaselineAt
+    const hub1 = createWatchHub(t, key);
+    const ac1 = new AbortController();
+    let ready1 = false;
+    const p1 = bridgeBoardAndRoom(hub1.client, {
+      boardUrl: "http://board.local",
+      boardChannel: "dev",
+      uplinkChannelId: generalId,
+      stateFile,
+      boardFetch: fakeBoard.fetchImpl,
+      watch: hub1.watch,
+      waitSec: 1,
+      signal: ac1.signal,
+      onReady: () => {
+        ready1 = true;
+      },
+    });
+    await waitFor(() => ready1);
+    ac1.abort();
+    await p1;
+
+    // Simulate >5,000 bridged replies evicting preBridgeId from seenUplinkIds during pruning!
+    const scope = { boardBase: "http://board.local", boardChannel: "dev", uplinkChannelId: generalId };
+    const state = (await loadBoardSyncState(stateFile, scope))!;
+    state.seenUplinkIds = Array.from({ length: 5_100 }, (_, i) => `synthetic_reply_${i}`);
+    await saveBoardSyncStateAtomic(stateFile, state);
+    const pruned = (await loadBoardSyncState(stateFile, scope))!;
+    expect(pruned.seenUplinkIds).not.toContain(preBridgeId);
+    expect(pruned.baselineUplinkIds).toContain(preBridgeId);
+
+    // Post a new post-bridge message while offline, then restart Session 2!
+    const postBridgeId = await admin.mutation(api.messages.post, {
+      teamId,
+      channelId: generalId,
+      body: "Post-bridge fresh message",
+    });
+
+    const hub2 = createWatchHub(t, key);
+    const synced2: BoardSyncEvent[] = [];
+    const ac2 = new AbortController();
+    const p2 = bridgeBoardAndRoom(hub2.client, {
+      boardUrl: "http://board.local",
+      boardChannel: "dev",
+      uplinkChannelId: generalId,
+      stateFile,
+      boardFetch: fakeBoard.fetchImpl,
+      watch: hub2.watch,
+      waitSec: 1,
+      signal: ac2.signal,
+      onSync: (ev) => synced2.push(ev),
+    });
+
+    await waitFor(() => synced2.some((s) => s.uplinkMessageId === postBridgeId && s.action === "posted"));
+    ac2.abort();
+    await p2;
+
+    expect(fakeBoard.messages.some((m) => m.text.includes("Ancient pre-bridge message"))).toBe(false);
+    expect(fakeBoard.messages.some((m) => m.text.includes("Post-bridge fresh message"))).toBe(true);
+  });
+
+  test("recovers crash between Board POST /messages commit and state checkpoint without duplicate or echo", async () => {
+    const dir = await tempDir("board-state-wal-");
+    const stateFile = join(dir, "wal-bridge.json");
+
+    const t = newBackend();
+    const { admin, teamId, key, generalId } = await newTeamWithAgent(t);
+    const fakeBoard = createRestartableFakeBoard();
+
+    const waitFor = async (pred: () => boolean, ms = 3000) => {
+      const deadline = Date.now() + ms;
+      while (!pred() && Date.now() < deadline) await new Promise((r) => setTimeout(r, 15));
+    };
+
+    // === SESSION 1: simulate crash right after Board commits POST /messages, before response returns ===
+    const hub1 = createWatchHub(t, key);
+    const ac1 = new AbortController();
+    let ready1 = false;
+    let crashedOnce = false;
+    const crashOnPostFetch: typeof fetch = async (input, init) => {
+      const req = new Request(input, init);
+      const url = new URL(req.url);
+      if (req.method === "POST" && url.pathname === "/messages" && !crashedOnce) {
+        crashedOnce = true;
+        // Board commits the message, then the bridge process dies before reading the HTTP response!
+        await fakeBoard.fetchImpl(input, init);
+        ac1.abort();
+        throw new Error("Simulated abrupt disconnect after Board commit");
+      }
+      return fakeBoard.fetchImpl(input, init);
+    };
+
+    const p1 = bridgeBoardAndRoom(hub1.client, {
+      boardUrl: "http://board.local",
+      boardChannel: "dev",
+      uplinkChannelId: generalId,
+      stateFile,
+      boardFetch: crashOnPostFetch,
+      watch: hub1.watch,
+      waitSec: 1,
+      signal: ac1.signal,
+      onReady: () => {
+        ready1 = true;
+      },
+    });
+    await waitFor(() => ready1);
+
+    const crashMsgId = await admin.mutation(api.messages.post, {
+      teamId,
+      channelId: generalId,
+      body: "Crash-window message",
+    });
+    await hub1.notify();
+    await p1;
+
+    // Verify Board already committed 1 copy, while disk state holds the WAL entry (not yet in records).
+    expect(fakeBoard.messages.filter((m) => m.text.includes("Crash-window message"))).toHaveLength(1);
+    const scope = { boardBase: "http://board.local", boardChannel: "dev", uplinkChannelId: generalId };
+    const diskState = (await loadBoardSyncState(stateFile, scope))!;
+    expect(diskState.records).toHaveLength(0);
+    expect(diskState.pendingRoomCreates.map((p) => p.uplinkMessageId)).toEqual([crashMsgId]);
+
+    // === SESSION 2: restarts, reconciles WAL against Board /events, and adopts the committed copy ===
+    const sentinel = fakeBoard.post({ channel: "dev", text: "After-crash sentinel" });
+    const hub2 = createWatchHub(t, key);
+    const synced2: BoardSyncEvent[] = [];
+    const errors2: Error[] = [];
+    const ac2 = new AbortController();
+    const p2 = bridgeBoardAndRoom(hub2.client, {
+      boardUrl: "http://board.local",
+      boardChannel: "dev",
+      uplinkChannelId: generalId,
+      stateFile,
+      boardFetch: fakeBoard.fetchImpl,
+      watch: hub2.watch,
+      waitSec: 1,
+      signal: ac2.signal,
+      onSync: (ev) => synced2.push(ev),
+      onError: (err) => errors2.push(err),
+    });
+
+    // Wait for Board poll to advance past both the committed message and the sentinel.
+    await waitFor(() => synced2.some((s) => s.boardMessageId === sentinel.id && s.action === "posted"), 3000);
+
+    // Edit the adopted Room message to prove the reconciled mapping is fully live!
+    await admin.mutation(api.messages.edit, {
+      teamId,
+      messageId: crashMsgId,
+      body: "Crash-window message edited after recovery",
+    });
+    await hub2.notify();
+    await waitFor(() => synced2.some((s) => s.uplinkMessageId === crashMsgId && s.action === "edited"), 3000);
+
+    ac2.abort();
+    await p2;
+
+    // Zero duplicate Board posts AND zero echo back into Room!
+    expect(fakeBoard.messages.filter((m) => m.text.includes("Crash-window message"))).toHaveLength(1);
+    expect(fakeBoard.messages[0]?.text).toContain("Crash-window message edited after recovery");
+    const roomMsgs = listed(await admin.query(api.messages.list, { teamId, channelId: generalId }));
+    expect(roomMsgs.filter((m) => m.body.includes("Crash-window message"))).toHaveLength(1);
+    expect(errors2).toEqual([]);
   });
 });

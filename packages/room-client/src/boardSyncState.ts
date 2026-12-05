@@ -32,6 +32,17 @@ export type PersistedMessageRecord = {
   boardActorsByEmoji: Array<[emoji: string, actors: string[]]>;
 };
 
+export type PendingRoomCreate = {
+  uplinkMessageId: string;
+  uplinkParentId?: string;
+  boardParentId?: string;
+  author: string;
+  roomBody: string;
+  boardText: string;
+  postedAt?: number;
+  editedAt?: number;
+};
+
 export type PersistedBoardSyncState = {
   version: typeof BOARD_SYNC_STATE_VERSION;
   boardBase: string;
@@ -40,8 +51,17 @@ export type PersistedBoardSyncState = {
   boardCursor: string;
   bridgeBoardActor?: string;
   knownExternalBoardActors: string[];
+  roomBaselineAt?: number;
+  roomHighWaterAt?: number;
+  roomHighWaterId?: string;
+  baselineUplinkIds: string[];
   seenBoardIds: string[];
   seenUplinkIds: string[];
+  pendingBoardSelfEdits: Array<[key: string, count: number]>;
+  ambiguousSelfEdits: string[];
+  pendingBoardSelfReactions: Array<[key: string, count: number]>;
+  ambiguousSelfReactions: string[];
+  pendingRoomCreates: PendingRoomCreate[];
   records: PersistedMessageRecord[];
   updatedAt: string;
 };
@@ -54,6 +74,55 @@ export type BoardSyncStateScope = {
 
 function isStringArray(value: unknown): value is string[] {
   return Array.isArray(value) && value.every((v) => typeof v === "string");
+}
+
+function parseCounterEntries(raw: unknown): Array<[string, number]> | null {
+  if (raw === undefined) return [];
+  if (!Array.isArray(raw)) return null;
+  const out: Array<[string, number]> = [];
+  for (const pair of raw) {
+    if (
+      !Array.isArray(pair) ||
+      typeof pair[0] !== "string" ||
+      typeof pair[1] !== "number" ||
+      !Number.isInteger(pair[1]) ||
+      pair[1] < 1
+    ) {
+      return null;
+    }
+    out.push([pair[0], pair[1]]);
+  }
+  return out;
+}
+
+function parsePendingRoomCreates(raw: unknown): PendingRoomCreate[] | null {
+  if (raw === undefined) return [];
+  if (!Array.isArray(raw)) return null;
+  const out: PendingRoomCreate[] = [];
+  for (const item of raw) {
+    if (!item || typeof item !== "object" || Array.isArray(item)) return null;
+    const o = item as Record<string, unknown>;
+    if (
+      typeof o.uplinkMessageId !== "string" ||
+      !o.uplinkMessageId ||
+      typeof o.author !== "string" ||
+      typeof o.roomBody !== "string" ||
+      typeof o.boardText !== "string"
+    ) {
+      return null;
+    }
+    out.push({
+      uplinkMessageId: o.uplinkMessageId,
+      ...(typeof o.uplinkParentId === "string" ? { uplinkParentId: o.uplinkParentId } : {}),
+      ...(typeof o.boardParentId === "string" ? { boardParentId: o.boardParentId } : {}),
+      author: o.author,
+      roomBody: o.roomBody,
+      boardText: o.boardText,
+      ...(typeof o.postedAt === "number" && Number.isFinite(o.postedAt) ? { postedAt: o.postedAt } : {}),
+      ...(typeof o.editedAt === "number" && Number.isFinite(o.editedAt) ? { editedAt: o.editedAt } : {}),
+    });
+  }
+  return out;
 }
 
 function parseRecord(raw: unknown): PersistedMessageRecord | null {
@@ -169,6 +238,13 @@ export async function loadBoardSyncState(
     records.push(rec);
   }
 
+  const pendingBoardSelfEdits = parseCounterEntries(obj.pendingBoardSelfEdits);
+  const pendingBoardSelfReactions = parseCounterEntries(obj.pendingBoardSelfReactions);
+  const pendingRoomCreates = parsePendingRoomCreates(obj.pendingRoomCreates);
+  if (!pendingBoardSelfEdits || !pendingBoardSelfReactions || !pendingRoomCreates) {
+    throw new Error(`Invalid bridge state file ${filePath}: malformed pending sync metadata.`);
+  }
+
   return {
     version: BOARD_SYNC_STATE_VERSION,
     boardBase: obj.boardBase,
@@ -179,8 +255,23 @@ export async function loadBoardSyncState(
       ? { bridgeBoardActor: obj.bridgeBoardActor }
       : {}),
     knownExternalBoardActors: isStringArray(obj.knownExternalBoardActors) ? [...obj.knownExternalBoardActors] : [],
+    ...(typeof obj.roomBaselineAt === "number" && Number.isFinite(obj.roomBaselineAt)
+      ? { roomBaselineAt: obj.roomBaselineAt }
+      : {}),
+    ...(typeof obj.roomHighWaterAt === "number" && Number.isFinite(obj.roomHighWaterAt)
+      ? { roomHighWaterAt: obj.roomHighWaterAt }
+      : {}),
+    ...(typeof obj.roomHighWaterId === "string" && obj.roomHighWaterId
+      ? { roomHighWaterId: obj.roomHighWaterId }
+      : {}),
+    baselineUplinkIds: isStringArray(obj.baselineUplinkIds) ? [...obj.baselineUplinkIds] : [],
     seenBoardIds: isStringArray(obj.seenBoardIds) ? [...obj.seenBoardIds] : [],
     seenUplinkIds: isStringArray(obj.seenUplinkIds) ? [...obj.seenUplinkIds] : [],
+    pendingBoardSelfEdits,
+    ambiguousSelfEdits: isStringArray(obj.ambiguousSelfEdits) ? [...obj.ambiguousSelfEdits] : [],
+    pendingBoardSelfReactions,
+    ambiguousSelfReactions: isStringArray(obj.ambiguousSelfReactions) ? [...obj.ambiguousSelfReactions] : [],
+    pendingRoomCreates,
     records,
     updatedAt: typeof obj.updatedAt === "string" ? obj.updatedAt : new Date().toISOString(),
   };
