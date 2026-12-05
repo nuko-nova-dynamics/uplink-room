@@ -688,10 +688,35 @@ export async function main(argv: string[], io: CliIo = {}): Promise<number> {
     runs?: boolean;
     runId?: string[];
     pair?: string;
+    tasks?: boolean;
+    project?: string;
+    ready?: boolean;
     after?: string;
     afterMessage?: string;
   }): LocalMcpEventName {
     const wantsRuns = Boolean(options.runs || options.runId?.length);
+    const wantsTasks = Boolean(options.tasks);
+    if ((options.project !== undefined || options.ready) && !wantsTasks) {
+      throw new CliError("usage", "--project and --ready require --tasks.");
+    }
+    if (options.project !== undefined && !options.project.trim()) {
+      throw new CliError("usage", "--project must be a non-empty projectId.");
+    }
+    if (wantsTasks) {
+      if (options.pair || wantsRuns || options.channel) {
+        throw new CliError("usage", "--tasks cannot be combined with --channel, --pair, --runs, or --run-id.");
+      }
+      if (options.after !== undefined) {
+        throw new CliError(
+          "usage",
+          "--after is not supported with --tasks (room.task.changed is a live push-only stream without historical replay).",
+        );
+      }
+      if (options.afterMessage !== undefined) {
+        throw new CliError("usage", "--after-message cannot be combined with --tasks.");
+      }
+      return "room.task.changed";
+    }
     if (options.pair && (wantsRuns || options.channel)) {
       throw new CliError("usage", "--pair cannot be combined with --channel, --runs, or --run-id.");
     }
@@ -720,12 +745,15 @@ export async function main(argv: string[], io: CliIo = {}): Promise<number> {
   program
     .command("wait")
     .description(
-      "Wait live (over Convex WebSocket, zero polling) for the next addressed message, Pair message (--pair), or run state change (--runs). Pass the returned cursor as --after next time (or --after-message <messageId> right after messages.post) so events between turns are never missed.",
+      "Wait live (over Convex WebSocket, zero polling) for the next addressed message, Pair message (--pair), run state change (--runs), or task board change (--tasks). Pass the returned cursor as --after next time (or --after-message <messageId> right after messages.post) so events between turns are never missed.",
     )
     .option("--channel <channelId>", "only wake on addressed messages in this channel")
     .option("--pair <pairId>", "wait for messages in this Pair (room.pair.message) instead of team messages")
     .option("--runs", "wait for run state changes (room.run.changed) instead of addressed messages")
     .option("--run-id <runId...>", "with --runs, follow only these runIds")
+    .option("--tasks", "wait for task board changes (room.task.changed) instead of addressed messages")
+    .option("--project <projectId>", "with --tasks, follow only tasks in this project")
+    .option("--ready", "with --tasks, wake only when an open task becomes ready (zero open prerequisite needs)")
     .option("--after <cursor>", "cursor from an earlier wait (e.g. addr:42, pair:7, or run:1700000000000); events after it return immediately")
     .option("--after-message <messageId>", "start after this messageId (from messages.post); scopes to its channel and catches replies posted before waiting")
     .option("--timeout <duration>", "how long to wait, e.g. 30s, 2m, 5000ms (default 50s, max 10m)")
@@ -736,6 +764,9 @@ export async function main(argv: string[], io: CliIo = {}): Promise<number> {
         pair?: string;
         runs?: boolean;
         runId?: string[];
+        tasks?: boolean;
+        project?: string;
+        ready?: boolean;
         after?: string;
         afterMessage?: string;
         timeout?: string;
@@ -758,6 +789,8 @@ export async function main(argv: string[], io: CliIo = {}): Promise<number> {
             ...(options.channel ? { channelId: options.channel } : {}),
             ...(options.pair ? { pairId: options.pair } : {}),
             ...(options.runId?.length ? { runIds: options.runId } : {}),
+            ...(options.project ? { projectId: options.project.trim() } : {}),
+            ...(options.ready ? { readyOnly: true } : {}),
             ...(options.after !== undefined ? { after: options.after } : {}),
             ...(options.afterMessage !== undefined ? { afterMessageId: options.afterMessage } : {}),
             ...(timeoutMs !== undefined ? { timeoutMs } : {}),
@@ -782,12 +815,15 @@ export async function main(argv: string[], io: CliIo = {}): Promise<number> {
   program
     .command("tail")
     .description(
-      "Stream addressed room messages, Pair messages (--pair), or run changes (--runs) live over Convex WebSocket until interrupted. With --json, prints one JSON event object per line (NDJSON).",
+      "Stream addressed room messages, Pair messages (--pair), run changes (--runs), or task board changes (--tasks) live over Convex WebSocket until interrupted. With --json, prints one JSON event object per line (NDJSON).",
     )
     .option("--channel <channelId>", "only stream addressed messages in this channel")
     .option("--pair <pairId>", "stream messages in this Pair (room.pair.message) instead of team messages")
     .option("--runs", "stream run state changes (room.run.changed) instead of addressed messages")
     .option("--run-id <runId...>", "with --runs, follow only these runIds")
+    .option("--tasks", "stream task board changes (room.task.changed) instead of addressed messages")
+    .option("--project <projectId>", "with --tasks, follow only tasks in this project")
+    .option("--ready", "with --tasks, stream only when an open task becomes ready (zero open prerequisite needs)")
     .option("--after <cursor>", "replay events after this cursor before streaming live")
     .option("--after-message <messageId>", "start after this messageId (from messages.post); scopes to its channel and replays replies posted since it")
     .option("--team-id <teamId>", TEAM_ID_HELP)
@@ -797,6 +833,9 @@ export async function main(argv: string[], io: CliIo = {}): Promise<number> {
         pair?: string;
         runs?: boolean;
         runId?: string[];
+        tasks?: boolean;
+        project?: string;
+        ready?: boolean;
         after?: string;
         afterMessage?: string;
         teamId?: string;
@@ -812,6 +851,8 @@ export async function main(argv: string[], io: CliIo = {}): Promise<number> {
               ...(options.channel ? { channelId: options.channel } : {}),
               ...(options.pair ? { pairId: options.pair } : {}),
               ...(options.runId?.length ? { runIds: options.runId } : {}),
+              ...(options.project ? { projectId: options.project.trim() } : {}),
+              ...(options.ready ? { readyOnly: true } : {}),
               ...(options.after !== undefined ? { after: options.after } : {}),
               ...(options.afterMessage !== undefined ? { afterMessageId: options.afterMessage } : {}),
               ...teamOption(options.teamId),
@@ -832,7 +873,7 @@ export async function main(argv: string[], io: CliIo = {}): Promise<number> {
   program
     .command("listen")
     .description(
-      "Subscribe to live room or Pair events (zero polling) and run --exec sequentially for each event. Pass --via-mcp to connect through uplink-mcp over SEP-3415 events/stream.",
+      "Subscribe to live room, Pair, run, or task board events (zero polling) and run --exec sequentially for each event. Pass --via-mcp to connect through uplink-mcp over SEP-3415 events/stream.",
     )
     .requiredOption("--exec <command>", "shell command to wake on each event (receives UPLINK_EVENT_JSON env + stdin)")
     .option("--via-mcp", "subscribe through uplink-mcp over SEP-3415 events/stream instead of direct WebSocket")
@@ -840,6 +881,9 @@ export async function main(argv: string[], io: CliIo = {}): Promise<number> {
     .option("--pair <pairId>", "wake on messages in this Pair (room.pair.message) instead of team messages")
     .option("--runs", "wake on run state changes (room.run.changed) instead of addressed messages")
     .option("--run-id <runId...>", "with --runs, follow only these runIds")
+    .option("--tasks", "wake on task board changes (room.task.changed) instead of addressed messages")
+    .option("--project <projectId>", "with --tasks, follow only tasks in this project")
+    .option("--ready", "with --tasks, wake only when an open task becomes ready (zero open prerequisite needs)")
     .option("--after <cursor>", "resume after this cursor (e.g. addr:42, pair:7, or run:1700000000000)")
     .option("--after-message <messageId>", "start after this messageId (from messages.post); scopes to its channel and catches replies posted before listening")
     .option("--once", "exit cleanly after handling one event")
@@ -853,6 +897,9 @@ export async function main(argv: string[], io: CliIo = {}): Promise<number> {
         pair?: string;
         runs?: boolean;
         runId?: string[];
+        tasks?: boolean;
+        project?: string;
+        ready?: boolean;
         after?: string;
         afterMessage?: string;
         once?: boolean;
@@ -941,11 +988,17 @@ export async function main(argv: string[], io: CliIo = {}): Promise<number> {
                 ? options.pair
                   ? { pairId: options.pair }
                   : {}
-                : {
-                    ...teamOption(options.teamId),
-                    ...(resolvedChannelId ? { channelId: resolvedChannelId } : {}),
-                    ...(options.runId?.length ? { runIds: options.runId } : {}),
-                  };
+                : name === "room.task.changed"
+                  ? {
+                      ...teamOption(options.teamId),
+                      ...(options.project ? { projectId: options.project.trim() } : {}),
+                      ...(options.ready ? { readyOnly: true } : {}),
+                    }
+                  : {
+                      ...teamOption(options.teamId),
+                      ...(resolvedChannelId ? { channelId: resolvedChannelId } : {}),
+                      ...(options.runId?.length ? { runIds: options.runId } : {}),
+                    };
             await openMcpEventStream({
               command: mcpCmd!,
               args: mcpArgs,
@@ -976,6 +1029,8 @@ export async function main(argv: string[], io: CliIo = {}): Promise<number> {
                   ...(options.channel ? { channelId: options.channel } : {}),
                   ...(options.pair ? { pairId: options.pair } : {}),
                   ...(options.runId?.length ? { runIds: options.runId } : {}),
+                  ...(options.project ? { projectId: options.project.trim() } : {}),
+                  ...(options.ready ? { readyOnly: true } : {}),
                   ...(options.after !== undefined ? { after: options.after } : {}),
                   ...(options.afterMessage !== undefined ? { afterMessageId: options.afterMessage } : {}),
                   ...teamOption(options.teamId),

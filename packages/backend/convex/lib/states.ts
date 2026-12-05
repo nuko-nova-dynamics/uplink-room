@@ -164,6 +164,7 @@ export async function taskCard(ctx: QueryCtx, task: Doc<"tasks">, viewer: Actor)
   const column: Column = settled ? "done" : columnFor(state);
   const waiting = runs.filter((r) => r.state === "waiting");
   const hidden = await taskIsHidden(ctx, task, viewer);
+  const needsInfo = hidden ? { views: [], allClosed: false } : await needsView(ctx, task, viewer);
   return {
     taskId: task._id,
     projectId: task.projectId,
@@ -188,13 +189,18 @@ export async function taskCard(ctx: QueryCtx, task: Doc<"tasks">, viewer: Actor)
     ),
     keptRunId: task.keptRunId,
     closedAt: task.closedAt,
+    /**
+     * Authoritative readiness for visible tasks: true only when open and every prerequisite in
+     * `task.needs` (including any omitted for a channel-limited agent key) is closed.
+     */
+    ready: !hidden && task.closedAt === undefined && needsInfo.allClosed,
     runs: await Promise.all(runs.map((r) => runView(ctx, r, viewer))),
     /**
      * The tasks it waits for (ADR 0050), each with whether it is closed yet: only those you can see.
      * Left out, with its pull requests, for a task from a direct message or private channel you
      * aren't in.
      */
-    needs: hidden ? [] : await needsView(ctx, task, viewer),
+    needs: needsInfo.views,
     /** Its place in a machine's queue (ADR 0050): it starts there by itself once every task it needs is closed. */
     queued: await queuedView(ctx, task),
     /** Linked GitHub pull requests (ADR 0051), with their state, review decision and checks. */
@@ -211,17 +217,19 @@ export async function taskCard(ctx: QueryCtx, task: Doc<"tasks">, viewer: Actor)
 
 async function needsView(ctx: QueryCtx, task: Doc<"tasks">, viewer: Actor) {
   const views = [];
+  let allClosed = true;
   for (const id of task.needs ?? []) {
     const need = await ctx.db.get(id);
     if (!need) {
       views.push({ taskId: id, title: "A deleted task", closed: true });
       continue;
     }
+    if (need.closedAt === undefined) allClosed = false;
     // A task outside a channel-limited key's channels (ADR 0049) isn't there for it at all.
     if (await taskOutsideChannels(ctx, viewer, need)) continue;
     views.push({ taskId: id, title: await taskTitleFor(ctx, need, await taskIsHidden(ctx, need, viewer)), closed: need.closedAt !== undefined });
   }
-  return views;
+  return { views, allClosed };
 }
 
 async function queuedView(ctx: QueryCtx, task: Doc<"tasks">) {
