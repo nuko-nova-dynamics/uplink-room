@@ -38,6 +38,12 @@ export {
   type WaitForRoomEventsOptions,
   type WaitForRoomEventsResult,
 } from "./mcpEvents.ts";
+export {
+  openMcpEventStream,
+  runWakeExec,
+  type ExecWakeResult,
+  type OpenMcpEventStreamOptions,
+} from "./mcpEventClient.ts";
 
 export const API_VERSION = "v1";
 

@@ -63,9 +63,11 @@ import {
   parseDurationMs,
   tailRoomEvents,
   waitForRoomEvents,
+  type EventOccurrence,
   type LocalMcpEventName,
   type RoomWatchFn,
 } from "./mcpEvents.ts";
+import { openMcpEventStream, runWakeExec } from "./mcpEventClient.ts";
 import { signInFromCli } from "./signIn.ts";
 
 export { configPath } from "./config.ts";
@@ -145,6 +147,7 @@ const BUILTIN_COMMANDS = new Set([
   "wait-for-runs",
   "wait",
   "tail",
+  "listen",
   "guide",
   "help",
   // A session that joins the room by itself (ADR 0032; joinCommands.ts).
@@ -767,6 +770,144 @@ export async function main(argv: string[], io: CliIo = {}): Promise<number> {
         } finally {
           cleanup();
           await client.close();
+        }
+      },
+    );
+
+  program
+    .command("listen")
+    .description(
+      "Subscribe to live room events (zero polling) and run --exec sequentially for each event. Pass --via-mcp to connect through uplink-mcp over SEP-3415 events/stream.",
+    )
+    .requiredOption("--exec <command>", "shell command to wake on each event (receives UPLINK_EVENT_JSON env + stdin)")
+    .option("--via-mcp", "subscribe through uplink-mcp over SEP-3415 events/stream instead of direct WebSocket")
+    .option("--channel <channelId>", "only wake on addressed messages in this channel")
+    .option("--runs", "wake on run state changes (room.run.changed) instead of addressed messages")
+    .option("--run-id <runId...>", "with --runs, follow only these runIds")
+    .option("--after <cursor>", "resume after this cursor (e.g. addr:42 or run:1700000000000)")
+    .option("--once", "exit cleanly after handling one event")
+    .option("--max-events <n>", "exit cleanly after handling this many events")
+    .option("--team-id <teamId>", TEAM_ID_HELP)
+    .action(
+      async (options: {
+        exec: string;
+        viaMcp?: boolean;
+        channel?: string;
+        runs?: boolean;
+        runId?: string[];
+        after?: string;
+        once?: boolean;
+        maxEvents?: string;
+        teamId?: string;
+      }) => {
+        const maxEvents =
+          options.maxEvents !== undefined
+            ? Number(options.maxEvents)
+            : options.once
+              ? 1
+              : Number.POSITIVE_INFINITY;
+        if (options.maxEvents !== undefined && (!Number.isInteger(maxEvents) || maxEvents < 1)) {
+          throw new CliError("usage", "--max-events must be a positive integer.");
+        }
+        const name: LocalMcpEventName = options.runs || options.runId?.length ? "room.run.changed" : "room.message.addressed";
+        const { signal: outerSignal, cleanup } = makeStopSignal();
+        const ac = new AbortController();
+        const onOuterAbort = () => ac.abort();
+        if (outerSignal.aborted) ac.abort();
+        else outerSignal.addEventListener("abort", onOuterAbort, { once: true });
+
+        let handled = 0;
+        let execChain = Promise.resolve();
+
+        const handleEvent = (ev: EventOccurrence): Promise<void> => {
+          execChain = execChain.then(async () => {
+            if (handled >= maxEvents) return;
+            handled++;
+            if (json()) {
+              out(`${JSON.stringify({ type: "event", at: new Date().toISOString(), event: ev })}\n`);
+            } else {
+              out(`${formatEventLine(ev)}\n`);
+            }
+            const res = await runWakeExec(options.exec, ev, env);
+            if (json()) {
+              out(
+                `${JSON.stringify({
+                  type: "handled",
+                  at: new Date().toISOString(),
+                  event: ev,
+                  exitCode: res.exitCode,
+                  durationMs: res.durationMs,
+                  stdout: res.stdout,
+                  stderr: res.stderr,
+                })}\n`,
+              );
+            } else {
+              if (res.stdout) out(res.stdout);
+              if (res.stderr) err(res.stderr);
+            }
+            if (handled >= maxEvents) ac.abort();
+          });
+          return execChain;
+        };
+
+        try {
+          if (options.viaMcp) {
+            const creds = await roomCredentials(env);
+            if (!creds.url || !creds.key) {
+              throw new CliError("auth", "uplink listen --via-mcp needs UPLINK_URL and UPLINK_AGENT_KEY, or `uplink login`.");
+            }
+            const [mcpCmd, ...mcpArgs] = mcpProgram(env);
+            const streamArgs: Record<string, unknown> = {
+              ...teamOption(options.teamId),
+              ...(options.channel ? { channelId: options.channel } : {}),
+              ...(options.runId?.length ? { runIds: options.runId } : {}),
+            };
+            await openMcpEventStream({
+              command: mcpCmd!,
+              args: mcpArgs,
+              env: { ...env, UPLINK_URL: creds.url, UPLINK_AGENT_KEY: creds.key },
+              name,
+              arguments: streamArgs,
+              cursor: options.after ?? null,
+              signal: ac.signal,
+              onActive: ({ cursor }) => {
+                if (json()) {
+                  out(`${JSON.stringify({ type: "active", via: "mcp", at: new Date().toISOString(), cursor })}\n`);
+                }
+              },
+              onEvent: (ev) => handleEvent(ev),
+            });
+          } else {
+            const client = await makeClient();
+            try {
+              await tailRoomEvents(
+                client,
+                {
+                  name,
+                  ...(options.channel ? { channelId: options.channel } : {}),
+                  ...(options.runId?.length ? { runIds: options.runId } : {}),
+                  ...(options.after !== undefined ? { after: options.after } : {}),
+                  ...teamOption(options.teamId),
+                  ...(io.watchEvents ? { watch: io.watchEvents } : {}),
+                  signal: ac.signal,
+                  onActive: (cursor) => {
+                    if (json()) {
+                      out(`${JSON.stringify({ type: "active", via: "watch", at: new Date().toISOString(), cursor })}\n`);
+                    }
+                  },
+                },
+                (ev) => {
+                  void handleEvent(ev);
+                },
+              );
+            } finally {
+              await client.close();
+            }
+          }
+          await execChain;
+        } finally {
+          outerSignal.removeEventListener("abort", onOuterAbort);
+          cleanup();
         }
       },
     );
