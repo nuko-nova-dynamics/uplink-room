@@ -27,11 +27,12 @@ export const MCP_EVENTS_ERROR = {
   CALLBACK_ENDPOINT_ERROR: -32027,
 } as const;
 
-export type McpEventName = "room.message.addressed" | "room.task.assigned";
+export type McpEventName = "room.message.addressed" | "room.task.assigned" | "room.run.changed";
 
 export const MCP_EVENT_NAMES: readonly McpEventName[] = [
   "room.message.addressed",
   "room.task.assigned",
+  "room.run.changed",
 ];
 
 export const DEFAULT_POLL_MS = 15_000;
@@ -141,10 +142,45 @@ export const MCP_EVENT_DESCRIPTORS = [
       },
     },
   },
+  {
+    name: "room.run.changed" as const,
+    description:
+      "Fires when a run this connector drives or started changes state (working, waiting, done, failed, stopped). Fetch full details or reply with runs_get, terminals_read, and runs_reply.",
+    delivery: ["webhook", "poll"] as const,
+    inputSchema: {
+      type: "object",
+      additionalProperties: false,
+      properties: {
+        runId: {
+          type: "string",
+          description: "Optional runId to narrow events to one run you drive or started.",
+        },
+      },
+    },
+    payloadSchema: {
+      type: "object",
+      required: ["runId", "state", "harness", "stateChangedAt"],
+      properties: {
+        runId: { type: "string" },
+        state: { type: "string" },
+        previousState: { type: "string" },
+        harness: { type: "string" },
+        title: { type: "string" },
+        taskId: { type: "string" },
+        stateChangedAt: { type: "number" },
+        promptText: { type: "string" },
+        failReason: { type: "string" },
+      },
+    },
+  },
 ];
 
 export function isMcpEventName(value: unknown): value is McpEventName {
-  return value === "room.message.addressed" || value === "room.task.assigned";
+  return (
+    value === "room.message.addressed" ||
+    value === "room.task.assigned" ||
+    value === "room.run.changed"
+  );
 }
 
 /** Opaque SEP-3415 cursor encoding a monotonic non-negative event sequence. */
@@ -255,7 +291,7 @@ export function validateCallbackUrl(
 export function canonicalizeArguments(
   name: McpEventName,
   raw: unknown,
-): { ok: true; canonical: string; channelId?: string } | { ok: false; message: string } {
+): { ok: true; canonical: string; channelId?: string; runId?: string } | { ok: false; message: string } {
   if (raw === undefined) return { ok: true, canonical: "{}" };
   if (raw === null || typeof raw !== "object" || Array.isArray(raw)) {
     return { ok: false, message: "arguments must be an object." };
@@ -265,6 +301,20 @@ export function canonicalizeArguments(
   if (name === "room.task.assigned") {
     if (keys.length > 0)
       return { ok: false, message: `Unexpected argument for ${name}: ${keys[0]}.` };
+    return { ok: true, canonical: "{}" };
+  }
+  if (name === "room.run.changed") {
+    for (const key of keys) {
+      if (key !== "runId")
+        return { ok: false, message: `Unexpected argument for ${name}: ${key}.` };
+    }
+    if (obj.runId !== undefined) {
+      if (typeof obj.runId !== "string" || !obj.runId.trim()) {
+        return { ok: false, message: "arguments.runId must be a non-empty string." };
+      }
+      const runId = obj.runId.trim();
+      return { ok: true, canonical: JSON.stringify({ runId }), runId };
+    }
     return { ok: true, canonical: "{}" };
   }
   for (const key of keys) {
@@ -400,6 +450,7 @@ async function fanOutSubscriptions(
     eventId: string;
     name: McpEventName;
     channelId?: Id<"channels">;
+    runId?: Id<"runs">;
   },
 ): Promise<void> {
   const now = Date.now();
@@ -411,6 +462,7 @@ async function fanOutSubscriptions(
     if (!sub.active || sub.expiresAt <= now) continue;
     if (sub.name !== event.name) continue;
     if (sub.channelId !== undefined && sub.channelId !== event.channelId) continue;
+    if (sub.runId !== undefined && sub.runId !== event.runId) continue;
     const deliveryDocId = await ctx.db.insert("mcpEventDeliveries", {
       subscriptionDocId: sub._id,
       subscriptionId: sub.subscriptionId,
@@ -551,7 +603,72 @@ export async function emitRoomTaskEvent(
     seq,
     eventId,
     name: "room.task.assigned",
+    runId: args.run._id,
   });
+}
+
+/**
+ * Records a `room.run.changed` MCP Event for any approved remote connector agent that drives or
+ * started `run`, and fans out to matching active SEP-3415 webhook subscriptions.
+ */
+export async function emitRoomRunChangedEvent(
+  ctx: MutationCtx,
+  run: Doc<"runs">,
+  previousState?: Doc<"runs">["state"],
+): Promise<void> {
+  const followerIds = new Set<Id<"members">>();
+  if (run.driverId) followerIds.add(run.driverId);
+  if (run.startedBy) followerIds.add(run.startedBy);
+  if (followerIds.size === 0) return;
+
+  const now = Date.now();
+  const timestamp = new Date(now).toISOString();
+  const promptText =
+    run.prompt && "text" in run.prompt && typeof run.prompt.text === "string"
+      ? shortPreview(run.prompt.text)
+      : undefined;
+  const data = {
+    runId: run._id,
+    state: run.state,
+    ...(previousState !== undefined ? { previousState } : {}),
+    harness: run.harness,
+    ...(run.title ? { title: shortPreview(run.title) } : {}),
+    ...(run.taskId ? { taskId: run.taskId } : {}),
+    stateChangedAt: run.stateChangedAt,
+    ...(promptText ? { promptText } : {}),
+    ...(run.failReason ? { failReason: shortPreview(run.failReason) } : {}),
+  };
+
+  for (const memberId of followerIds) {
+    const member = await ctx.db.get(memberId);
+    if (!member || member.removedAt !== undefined || !member.agentId) continue;
+    const connector = await ctx.db
+      .query("connectors")
+      .withIndex("by_agent", (q) => q.eq("agentId", member.agentId))
+      .first();
+    if (!connector || !connector.agentKeyId) continue;
+    const seq = await nextSeqForAgent(ctx, member.agentId);
+    const eventId = makeEventId();
+    await ctx.db.insert("mcpEvents", {
+      teamId: run.teamId,
+      agentId: member.agentId,
+      memberId: member._id,
+      seq,
+      eventId,
+      name: "room.run.changed",
+      runId: run._id,
+      timestamp,
+      data,
+      createdAt: now,
+    });
+    await fanOutSubscriptions(ctx, {
+      agentId: member.agentId,
+      seq,
+      eventId,
+      name: "room.run.changed",
+      runId: run._id,
+    });
+  }
 }
 
 /**

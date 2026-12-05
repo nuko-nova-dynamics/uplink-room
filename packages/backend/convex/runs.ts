@@ -5,6 +5,7 @@ import { internal } from "./_generated/api";
 import { internalMutation, type MutationCtx, type QueryCtx } from "./_generated/server";
 import { actsFor, agentActorForKey, hasScope, memberStillActs, requireScope, type Actor } from "./lib/actor";
 import { roomError } from "./lib/errors";
+import { emitRoomRunChangedEvent } from "./lib/mcpEvents";
 import {
   commandFor,
   commandWithMode,
@@ -410,13 +411,15 @@ export const { person: stop, agent: stopAgent } = roomMutation({
       await requireMachineControl(ctx, actor, machine);
     }
     const now = Date.now();
-    await ctx.db.patch(run._id, {
-      state: "stopped",
-      stoppedBy: "room",
+    const patch = {
+      state: "stopped" as const,
+      stoppedBy: "room" as const,
       prompt: undefined,
       stateChangedAt: now,
       endedAt: now,
-    });
+    };
+    await ctx.db.patch(run._id, patch);
+    await emitRoomRunChangedEvent(ctx, { ...run, ...patch }, run.state);
     // A joined run's token stops working with it (ADR 0032).
     const joined = run.joinedSessionId ? await ctx.db.get(run.joinedSessionId) : null;
     if (joined) await endJoinedSession(ctx, joined, "stopped");

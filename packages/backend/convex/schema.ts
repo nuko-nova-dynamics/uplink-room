@@ -1402,7 +1402,11 @@ export default defineSchema({
     seq: v.number(),
     /** Header-safe eventId (`evt_<22-char-b64url>`) for deduplication across poll and webhook. */
     eventId: v.string(),
-    name: v.union(v.literal("room.message.addressed"), v.literal("room.task.assigned")),
+    name: v.union(
+      v.literal("room.message.addressed"),
+      v.literal("room.task.assigned"),
+      v.literal("room.run.changed"),
+    ),
     channelId: v.optional(v.id("channels")),
     messageId: v.optional(v.id("messages")),
     runId: v.optional(v.id("runs")),
@@ -1428,9 +1432,14 @@ export default defineSchema({
     teamId: v.id("teams"),
     agentId: v.id("agents"),
     memberId: v.id("members"),
-    name: v.union(v.literal("room.message.addressed"), v.literal("room.task.assigned")),
+    name: v.union(
+      v.literal("room.message.addressed"),
+      v.literal("room.task.assigned"),
+      v.literal("room.run.changed"),
+    ),
     argumentsJson: v.string(),
     channelId: v.optional(v.id("channels")),
+    runId: v.optional(v.id("runs")),
     url: v.string(),
     ciphertext: v.string(),
     iv: v.string(),
