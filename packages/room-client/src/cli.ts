@@ -68,6 +68,7 @@ import {
   type RoomWatchFn,
 } from "./mcpEvents.ts";
 import { openMcpEventStream, runWakeExec } from "./mcpEventClient.ts";
+import { bridgeBoardAndRoom } from "./boardSync.ts";
 import { signInFromCli } from "./signIn.ts";
 
 export { configPath } from "./config.ts";
@@ -148,6 +149,7 @@ const BUILTIN_COMMANDS = new Set([
   "wait",
   "tail",
   "listen",
+  "bridge-board",
   "guide",
   "help",
   // A session that joins the room by itself (ADR 0032; joinCommands.ts).
@@ -908,6 +910,59 @@ export async function main(argv: string[], io: CliIo = {}): Promise<number> {
         } finally {
           outerSignal.removeEventListener("abort", onOuterAbort);
           cleanup();
+        }
+      },
+    );
+
+  program
+    .command("bridge-board")
+    .description(
+      "Bidirectionally sync a Vercel Board channel with an Uplink Room channel in real time (zero polling: Board /events long-poll <-> Uplink Room Convex WebSocket).",
+    )
+    .requiredOption("--board-url <url>", "Vercel Board HTTP base URL (e.g. http://127.0.0.1:4100 or https://.../api/board)")
+    .requiredOption("--board-channel <name>", "Vercel Board channel path (e.g. dev)")
+    .requiredOption("--channel <channelId>", "Uplink Room channelId to bridge")
+    .option("--board-token <token>", "Bearer token for Vercel Board (defaults to BOARD_TOKEN env)")
+    .option("--mention <memberId>", "Uplink Room memberId to <@memberId>-mention on inbound Board posts")
+    .option("--team-id <teamId>", TEAM_ID_HELP)
+    .action(
+      async (options: {
+        boardUrl: string;
+        boardChannel: string;
+        channel: string;
+        boardToken?: string;
+        mention?: string;
+        teamId?: string;
+      }) => {
+        const client = await makeClient();
+        const { signal, cleanup } = makeStopSignal();
+        const boardToken = options.boardToken ?? env.BOARD_TOKEN;
+        try {
+          await bridgeBoardAndRoom(client, {
+            boardUrl: options.boardUrl,
+            boardChannel: options.boardChannel,
+            ...(boardToken ? { boardToken } : {}),
+            uplinkChannelId: options.channel,
+            ...(options.mention ? { mentionMemberId: options.mention } : {}),
+            ...teamOption(options.teamId),
+            ...(io.watchEvents ? { watch: io.watchEvents } : {}),
+            signal,
+            onReady: ({ boardCursor }) => {
+              if (json()) out(`${JSON.stringify({ type: "ready", boardCursor, at: new Date().toISOString() })}\n`);
+            },
+            onSync: (ev) => {
+              if (json()) {
+                out(`${JSON.stringify({ type: "synced", ...ev })}\n`);
+              } else {
+                const arrow = ev.direction === "board_to_room" ? "Board → Room" : "Room → Board";
+                out(`[${arrow}] ${ev.author}: ${ev.text}\n`);
+              }
+            },
+            onError: (e) => err(`bridge-board: ${e.message}\n`),
+          });
+        } finally {
+          cleanup();
+          await client.close();
         }
       },
     );

@@ -44,6 +44,11 @@ export {
   type ExecWakeResult,
   type OpenMcpEventStreamOptions,
 } from "./mcpEventClient.ts";
+export {
+  bridgeBoardAndRoom,
+  type BoardSyncEvent,
+  type BridgeBoardOptions,
+} from "./boardSync.ts";
 
 export const API_VERSION = "v1";
 
