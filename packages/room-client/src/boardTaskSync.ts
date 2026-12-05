@@ -10,7 +10,7 @@ import type { RoomWatchFn } from "./mcpEvents.ts";
 
 export type BoardTaskSyncEvent = {
   direction: "board_to_room" | "room_to_board";
-  action: "created" | "needs_changed" | "state_changed";
+  action: "created" | "needs_changed" | "state_changed" | "edited";
   boardTaskId: string;
   uplinkTaskId: string;
   title: string;
@@ -25,11 +25,12 @@ export type BoardTaskEventRow = {
   payload?: {
     id?: string;
     epoch?: number;
+    text?: string;
     needs?: string[];
     result?: string;
     reason?: string;
     kind?: string;
-    by?: { name?: string; handle?: string };
+    by?: { actor?: string; name?: string; handle?: string };
   };
   message?: {
     id: string;
@@ -44,7 +45,7 @@ export type BoardTaskEventRow = {
       blocked?: { kind?: string; reason?: string } | null;
     } | null;
   };
-  actor?: { name?: string; handle?: string };
+  actor?: { id?: string; name?: string; handle?: string };
 };
 
 type UplinkTaskCard = {
@@ -70,6 +71,8 @@ export type CreateBoardTaskBridgeOptions = {
   /** Shared bidirectional write barriers preventing Board <-> Room echo races. */
   inFlightBoardToRoom: Set<Promise<void>>;
   inFlightRoomToBoard: Set<Promise<void>>;
+  /** Returns the authenticated Vercel Board actor ID of this bridge when known (for self-edit echo checks). */
+  getBridgeBoardActor?: () => string | undefined;
   /** Base backoff delay (ms) for retrying failed/deferred Room -> Board writes (default 100). */
   retryBaseMs?: number;
   /** Previously persisted task-sync state loaded from `--state-file` on restart. */
@@ -317,9 +320,102 @@ export function upsertBoardStatusFooter(
   return trimmed ? `${trimmed}\n\n${marker}\n${statusLine}` : `${marker}\n${statusLine}`;
 }
 
-function formatUplinkTaskText(task: UplinkTaskCard): string {
-  const desc = task.description?.trim();
-  return desc ? `${task.title}\n\n${desc}` : task.title;
+/**
+ * Strips only the bridge-owned `[Vercel Board <origin> #<channel> task <id>]` provenance marker
+ * and its immediately following `Board status: ...` line from a Room task description.
+ */
+export function stripBoardStatusFooter(
+  description: string | undefined,
+  boardBase: string,
+  boardChannel: string,
+  boardTaskId: string,
+): string {
+  const current = description ?? "";
+  if (!current.trim()) return "";
+  const origin = normalizeBoardOrigin(boardBase);
+  const link = extractBoardTaskLink(current);
+  const effectiveChannel =
+    link && link.origin === origin && link.boardTaskId === boardTaskId ? link.channel : boardChannel;
+  const marker = `[Vercel Board ${origin} #${effectiveChannel} task ${boardTaskId}]`;
+  const blockRe = new RegExp(
+    `(?:\\r?\\n)*${escapeRegExp(marker)}(?:\\r?\\nBoard status:[^\\r\\n]*)?(?:\\r?\\n)*`,
+    "g",
+  );
+  return current.replace(blockRe, "\n\n").trim();
+}
+
+/**
+ * Replaces the user-authored body of a bridged Room task description with `newBoardText` while
+ * preserving the bridge-owned provenance marker and existing `Board status: ...` line (if present).
+ */
+export function replaceBoardTaskBodyPreservingFooter(
+  currentDescription: string | undefined,
+  newBoardText: string,
+  boardBase: string,
+  boardChannel: string,
+  boardTaskId: string,
+  fallbackState: string,
+): string {
+  const origin = normalizeBoardOrigin(boardBase);
+  const current = currentDescription ?? "";
+  const link = extractBoardTaskLink(current);
+  const effectiveChannel =
+    link && link.origin === origin && link.boardTaskId === boardTaskId ? link.channel : boardChannel;
+  const marker = `[Vercel Board ${origin} #${effectiveChannel} task ${boardTaskId}]`;
+  const existingMatch = new RegExp(
+    `${escapeRegExp(marker)}\\r?\\nBoard status:\\s*([^\\r\\n]*)`,
+  ).exec(current);
+  const preservedStatus = existingMatch?.[1]?.trim() || fallbackState;
+  return upsertBoardStatusFooter(
+    newBoardText,
+    boardBase,
+    effectiveChannel,
+    boardTaskId,
+    preservedStatus,
+  );
+}
+
+/**
+ * Formats an Uplink Room task's title and user-authored description (excluding bridge status footers)
+ * into the canonical text used for Vercel Board `POST /tasks` and `PATCH /messages/:id`.
+ */
+export function formatUplinkTaskTextForBoard(
+  task: Pick<UplinkTaskCard, "title" | "description">,
+  boardBase: string,
+  boardChannel: string,
+  boardTaskId?: string,
+): string {
+  const title = task.title.trim();
+  const userDesc = boardTaskId
+    ? stripBoardStatusFooter(task.description, boardBase, boardChannel, boardTaskId)
+    : (task.description?.trim() ?? "");
+  if (!userDesc || userDesc === title) return title;
+  if (userDesc.startsWith(`${title}\n`) || userDesc.startsWith(`${title}\r\n`)) {
+    return userDesc;
+  }
+  return `${title}\n\n${userDesc}`;
+}
+
+function formatRoomTaskEditFallbackNote(
+  task: Pick<UplinkTaskCard, "title" | "description">,
+  boardBase: string,
+  boardChannel: string,
+  boardTaskId: string,
+): string {
+  const title = task.title.trim();
+  const userDesc = stripBoardStatusFooter(task.description, boardBase, boardChannel, boardTaskId);
+  if (!userDesc || userDesc === title) {
+    return `Uplink Room task updated: **${title}**`;
+  }
+  let body = userDesc;
+  if (body.startsWith(`${title}\r\n`)) {
+    body = body.slice(title.length + 2).trim();
+  } else if (body.startsWith(`${title}\n`)) {
+    body = body.slice(title.length + 1).trim();
+  }
+  return body
+    ? `Uplink Room task updated: **${title}**\n\n${body}`
+    : `Uplink Room task updated: **${title}**`;
 }
 
 export function createBoardTaskBridge(
@@ -341,8 +437,28 @@ export function createBoardTaskBridge(
   const boardTaskTitle = new Map<string, string>();
   const lastSyncedUplink = new Map<
     string,
-    { column: string; closed: boolean; needsKey: string }
+    { column: string; closed: boolean; needsKey: string; textKey?: string }
   >();
+  // Tracks bridge-authored `PATCH /messages/:id` task edits (`${boardTaskId}|${text}`) so the
+  // companion `message.edited` event on Vercel Board never echoes back into Room.
+  const pendingSelfTaskEdits = new Map<string, number>();
+  const ambiguousSelfTaskEdits = new Set<string>();
+  const addPendingSelfTaskEdit = (key: string) => {
+    pendingSelfTaskEdits.set(key, (pendingSelfTaskEdits.get(key) ?? 0) + 1);
+    while (pendingSelfTaskEdits.size > 512) {
+      const oldest = pendingSelfTaskEdits.keys().next().value;
+      if (oldest === undefined) break;
+      pendingSelfTaskEdits.delete(oldest);
+      ambiguousSelfTaskEdits.delete(oldest);
+    }
+  };
+  const consumePendingSelfTaskEdit = (key: string): boolean => {
+    const count = pendingSelfTaskEdits.get(key) ?? 0;
+    if (count <= 0) return false;
+    if (count <= 1) pendingSelfTaskEdits.delete(key);
+    else pendingSelfTaskEdits.set(key, count - 1);
+    return true;
+  };
   // Adopted pre-flush tasks initialize `needsKey` from live Board state so offline Room edits
   // still publish; persist this marker across intermediate checkpoints until replay drains so
   // pending Board `task.needs_changed` events are applied to Room rather than suppressed.
@@ -375,10 +491,14 @@ export function createBoardTaskBridge(
         column: m.column,
         closed: m.closed,
         needsKey: m.needsKey,
+        ...(m.textKey !== undefined ? { textKey: m.textKey } : {}),
       });
       if (m.needsReconcile) {
         adoptedUnreconciledNeeds.add(m.uplinkTaskId);
       }
+    }
+    for (const [k, count] of opts.initialState.pendingSelfTaskEdits ?? []) {
+      if (count > 0) pendingSelfTaskEdits.set(k, count);
     }
     initialized = true;
   }
@@ -391,6 +511,7 @@ export function createBoardTaskBridge(
     title: string;
     column: string;
     boardNeeds: string[];
+    textKey: string;
   };
   const pendingBoardCreates = new Map<string, PendingBoardCreate>();
   // Tracks Board -> Room `tasks.create` writes whose HTTP response was lost so the Room watch
@@ -399,6 +520,7 @@ export function createBoardTaskBridge(
     boardTaskId: string;
     sourceChannel: string;
     title: string;
+    description: string;
     state: string;
     bridgedBoardNeeds: string[];
     uplinkNeeds: string[];
@@ -406,10 +528,11 @@ export function createBoardTaskBridge(
   };
   const pendingInboundCreates = new Map<string, PendingInboundCreate>();
   let activeReconcile: Promise<void> | null = null;
-  // Tracks inbound Board -> Room dependency writes so pre-write Room watch snapshots
-  // cannot clobber newly applied Board dependencies.
+  // Tracks inbound Board -> Room dependency and text writes so pre-write Room watch snapshots
+  // cannot clobber newly applied Board edits.
   let inboundNeedsVersion = 0;
   const pendingInboundNeeds = new Map<string, string>();
+  const pendingInboundText = new Map<string, string>();
   // Persisted 32-byte CSPRNG key (stored in the mode-0600 `--state-file` when enabled) for
   // deriving deterministic 43-char base64url `@vercel/board` claim tokens so retries between
   // POST /claim and POST /complete remain idempotent even across bridge crashes/restarts.
@@ -563,12 +686,20 @@ export function createBoardTaskBridge(
       completedBoardTaskIds.add(pending.boardTaskId);
     }
     const needsKey = canonicalNeedsKey(pending.bridgedBoardNeeds);
+    const textKey = formatUplinkTaskTextForBoard(
+      { title: pending.title, description: pending.description },
+      opts.boardBase,
+      pending.sourceChannel,
+      pending.boardTaskId,
+    );
     lastSyncedUplink.set(uplinkTaskId, {
       column: "not_started",
       closed: false,
       needsKey,
+      textKey,
     });
     pendingInboundNeeds.set(uplinkTaskId, needsKey);
+    pendingInboundText.set(uplinkTaskId, textKey);
     inboundNeedsVersion++;
     notifyStateChanged();
 
@@ -609,6 +740,7 @@ export function createBoardTaskBridge(
       column: pending.column,
       closed: false,
       needsKey: canonicalNeedsKey(effectiveBoardNeeds),
+      textKey: pending.textKey,
     });
     notifyStateChanged();
 
@@ -629,7 +761,7 @@ export function createBoardTaskBridge(
   const probePostedBoardTask = async (
     clientId: string,
   ): Promise<
-    | { found: true; boardTaskId: string; needs?: string[]; state?: string }
+    | { found: true; boardTaskId: string; needs?: string[]; state?: string; text?: string }
     | { found: false }
   > => {
     const res = await opts.boardFetch(
@@ -641,7 +773,7 @@ export function createBoardTaskBridge(
     );
     if (res.ok) {
       const data = (await res.json()) as {
-        message?: { id?: string; task?: { state?: string; needs?: string[] } | null };
+        message?: { id?: string; text?: string; task?: { state?: string; needs?: string[] } | null };
         id?: string;
       };
       const boardTaskId = String(data.message?.id ?? data.id ?? "");
@@ -651,6 +783,7 @@ export function createBoardTaskBridge(
           boardTaskId,
           ...(data.message?.task?.needs ? { needs: data.message.task.needs } : {}),
           ...(data.message?.task?.state ? { state: data.message.task.state } : {}),
+          ...(typeof data.message?.text === "string" ? { text: data.message.text } : {}),
         };
       }
       return { found: false };
@@ -967,6 +1100,7 @@ export function createBoardTaskBridge(
             column: task.column,
             closed: task.closedAt !== undefined,
             needsKey: baselineNeedsKey,
+            textKey: formatUplinkTaskTextForBoard(task, opts.boardBase, opts.boardChannel, boardLink.boardTaskId),
           });
           notifyStateChanged();
           return "ok";
@@ -994,6 +1128,10 @@ export function createBoardTaskBridge(
             title: task.title,
             column: task.column,
             boardNeeds: mapUplinkNeedsToBoard(task.needs),
+            textKey:
+              probed.text !== undefined
+                ? probed.text.trim()
+                : formatUplinkTaskTextForBoard(task, opts.boardBase, opts.boardChannel, probed.boardTaskId),
           },
           probed.boardTaskId,
           probed.needs,
@@ -1003,41 +1141,179 @@ export function createBoardTaskBridge(
       }
     }
 
-    // 1. Existing bridged task: propagate DAG needs changes and status transitions to Board.
+    // 1. Existing bridged task: propagate title/description edits, DAG needs changes, and status transitions to Board.
     const existingBoardId = uplinkToBoardTask.get(task.taskId);
     if (existingBoardId) {
       const prev = lastSyncedUplink.get(task.taskId);
-      let effectiveNeeds = task.needs;
+      let effectiveTask = task;
+      let effectiveNeeds = effectiveTask.needs;
       let boardNeeds = mapUplinkNeedsToBoard(effectiveNeeds);
       let nextNeedsKey = canonicalNeedsKey(boardNeeds);
+      let nextTextKey = formatUplinkTaskTextForBoard(
+        effectiveTask,
+        opts.boardBase,
+        opts.boardChannel,
+        existingBoardId,
+      );
 
-      // Clear pending marker if this snapshot already reflects the inbound Board write.
+      // Clear pending markers if this snapshot already reflects the inbound Board write.
       const pendingKey = pendingInboundNeeds.get(task.taskId);
       if (pendingKey !== undefined && pendingKey === nextNeedsKey) {
         pendingInboundNeeds.delete(task.taskId);
       }
+      const pendingText = pendingInboundText.get(task.taskId);
+      if (pendingText !== undefined && pendingText === nextTextKey) {
+        pendingInboundText.delete(task.taskId);
+      }
+      if (prev && prev.textKey === undefined) {
+        // Seed textKey lazily when restoring pre-edit-sync state files without spuriously editing Board.
+        prev.textKey = nextTextKey;
+      }
 
       const needsDiffers = prev !== undefined && prev.needsKey !== nextNeedsKey;
+      const textDiffers =
+        prev !== undefined && prev.textKey !== undefined && prev.textKey !== nextTextKey;
       const hasCompletedBoardNeeds = findCompletedBoardNeedsInRoom(effectiveNeeds).length > 0;
       const mayBeStaleSnapshot =
-        snapshotVersion < inboundNeedsVersion || pendingInboundNeeds.has(task.taskId);
-      if ((needsDiffers || hasCompletedBoardNeeds) && mayBeStaleSnapshot) {
+        snapshotVersion < inboundNeedsVersion ||
+        pendingInboundNeeds.has(task.taskId) ||
+        pendingInboundText.has(task.taskId);
+      if ((needsDiffers || textDiffers || hasCompletedBoardNeeds) && mayBeStaleSnapshot) {
         // Re-read live task state so a pre-write watch snapshot can never clobber a Board edit.
         const live = (await client.call(
           "tasks.get",
           { ...opts.teamArg, taskId: task.taskId },
           { signal: opts.signal },
         )) as UplinkTaskCard;
+        effectiveTask = live;
         effectiveNeeds = live.needs;
         boardNeeds = mapUplinkNeedsToBoard(effectiveNeeds);
         nextNeedsKey = canonicalNeedsKey(boardNeeds);
+        nextTextKey = formatUplinkTaskTextForBoard(
+          effectiveTask,
+          opts.boardBase,
+          opts.boardChannel,
+          existingBoardId,
+        );
         if (pendingInboundNeeds.get(task.taskId) === nextNeedsKey) {
           pendingInboundNeeds.delete(task.taskId);
         }
+        if (pendingInboundText.get(task.taskId) === nextTextKey) {
+          pendingInboundText.delete(task.taskId);
+        }
       }
 
-      if (task.closedAt === undefined) {
-        await releaseCompletedBoardNeedsOnRoomTask(task, effectiveNeeds);
+      if (effectiveTask.closedAt === undefined) {
+        await releaseCompletedBoardNeedsOnRoomTask(effectiveTask, effectiveNeeds);
+      }
+
+      if (
+        effectiveTask.closedAt === undefined &&
+        prev &&
+        prev.textKey !== undefined &&
+        prev.textKey !== nextTextKey
+      ) {
+        pendingInboundText.delete(task.taskId);
+        const editKey = `${existingBoardId}|${nextTextKey}`;
+        addPendingSelfTaskEdit(editKey);
+        notifyStateChanged();
+        await withBarrier(opts.inFlightRoomToBoard, async () => {
+          let res: Response;
+          try {
+            res = await opts.boardFetch(
+              `${opts.boardBase}/messages/${encodeURIComponent(existingBoardId)}`,
+              {
+                method: "PATCH",
+                headers: opts.boardHeaders(true),
+                body: JSON.stringify({ text: nextTextKey }),
+                signal: opts.signal,
+              },
+            );
+          } catch (netErr) {
+            ambiguousSelfTaskEdits.add(editKey);
+            throw netErr;
+          }
+          if (res.ok) {
+            ambiguousSelfTaskEdits.delete(editKey);
+            prev.textKey = nextTextKey;
+            boardTaskTitle.set(existingBoardId, effectiveTask.title);
+            notifyStateChanged();
+            opts.onTaskSync?.({
+              direction: "room_to_board",
+              action: "edited",
+              boardTaskId: existingBoardId,
+              uplinkTaskId: effectiveTask.taskId,
+              title: effectiveTask.title,
+              at: new Date().toISOString(),
+            });
+            return;
+          }
+          if (res.status === 403) {
+            // Board task was authored by another user (e.g. Board-origin task), so Vercel Board
+            // forbids non-author PATCH; post a concise thread update note instead.
+            consumePendingSelfTaskEdit(editKey);
+            ambiguousSelfTaskEdits.delete(editKey);
+            const fallbackRes = await opts.boardFetch(`${opts.boardBase}/messages`, {
+              method: "POST",
+              headers: opts.boardHeaders(true),
+              body: JSON.stringify({
+                re: existingBoardId,
+                text: formatRoomTaskEditFallbackNote(
+                  effectiveTask,
+                  opts.boardBase,
+                  opts.boardChannel,
+                  existingBoardId,
+                ),
+              }),
+              signal: opts.signal,
+            });
+            if (!fallbackRes.ok) {
+              const fallbackErr = new Error(
+                `Vercel Board POST /messages (task edit note) failed (HTTP ${fallbackRes.status}): ${await fallbackRes.text()}`,
+              );
+              if (isPermanentBoardHttpStatus(fallbackRes.status)) {
+                prev.textKey = nextTextKey;
+                notifyStateChanged();
+                opts.onError?.(fallbackErr);
+                return;
+              }
+              throw fallbackErr;
+            }
+            const created = (await fallbackRes.json()) as { message?: { id?: string }; id?: string };
+            const replyId = String(created.message?.id ?? created.id ?? "");
+            if (replyId) opts.seenBoardIds.add(replyId);
+            prev.textKey = nextTextKey;
+            boardTaskTitle.set(existingBoardId, effectiveTask.title);
+            notifyStateChanged();
+            opts.onTaskSync?.({
+              direction: "room_to_board",
+              action: "edited",
+              boardTaskId: existingBoardId,
+              uplinkTaskId: effectiveTask.taskId,
+              title: effectiveTask.title,
+              at: new Date().toISOString(),
+            });
+            return;
+          }
+          const err = new Error(
+            `Vercel Board PATCH /messages/${existingBoardId} (task edit) failed (HTTP ${res.status}): ${await res.text()}`,
+          );
+          if (isPermanentBoardHttpStatus(res.status)) {
+            consumePendingSelfTaskEdit(editKey);
+            ambiguousSelfTaskEdits.delete(editKey);
+            prev.textKey = nextTextKey;
+            notifyStateChanged();
+            opts.onError?.(err);
+            return;
+          }
+          if (res.status === 408 || res.status === 429) {
+            consumePendingSelfTaskEdit(editKey);
+            ambiguousSelfTaskEdits.delete(editKey);
+          } else {
+            ambiguousSelfTaskEdits.add(editKey);
+          }
+          throw err;
+        });
       }
 
       let outcome: "ok" | "deferred" | "blocked" = "ok";
@@ -1200,12 +1476,14 @@ export function createBoardTaskBridge(
           opts.projectId,
           task.taskId,
         );
+        const boardText = formatUplinkTaskTextForBoard(task, opts.boardBase, opts.boardChannel);
         const pending: PendingBoardCreate = {
           uplinkTaskId: task.taskId,
           clientId,
           title: task.title,
           column: task.column,
           boardNeeds,
+          textKey: boardText,
         };
         pendingBoardCreates.set(task.taskId, pending);
         const res = await opts.boardFetch(`${opts.boardBase}/tasks`, {
@@ -1213,7 +1491,7 @@ export function createBoardTaskBridge(
           headers: opts.boardHeaders(true),
           body: JSON.stringify({
             channel: opts.boardChannel,
-            text: formatUplinkTaskText(task),
+            text: boardText,
             id: clientId,
             ...(boardNeeds.length ? { needs: boardNeeds } : {}),
           }),
@@ -1328,7 +1606,7 @@ export function createBoardTaskBridge(
    */
   const probeLiveBoardTask = async (
     boardTaskId: string,
-  ): Promise<{ state: string | null; needs?: string[] } | null> => {
+  ): Promise<{ state: string | null; needs?: string[]; text?: string } | null> => {
     const res = await opts.boardFetch(
       `${opts.boardBase}/messages/${encodeURIComponent(boardTaskId)}?limit=1`,
       {
@@ -1352,6 +1630,7 @@ export function createBoardTaskBridge(
     return {
       state: view.message.task.state ?? null,
       ...(Array.isArray(view.message.task.needs) ? { needs: view.message.task.needs } : {}),
+      ...(typeof view.message.text === "string" ? { text: view.message.text } : {}),
     };
   };
 
@@ -1504,6 +1783,7 @@ export function createBoardTaskBridge(
           boardTaskId,
           sourceChannel,
           title,
+          description,
           state,
           bridgedBoardNeeds: resolved.bridgedBoardNeeds,
           uplinkNeeds: resolved.uplinkNeeds,
@@ -1811,6 +2091,12 @@ export function createBoardTaskBridge(
             column: "not_started",
             closed: false,
             needsKey: baselineNeedsKey,
+            textKey: formatUplinkTaskTextForBoard(
+              entry.task,
+              opts.boardBase,
+              opts.boardChannel,
+              entry.boardTaskId,
+            ),
           });
           adoptedUnreconciledNeeds.add(entry.task.taskId);
         }
@@ -1851,6 +2137,10 @@ export function createBoardTaskBridge(
               column: "not_started",
               closed: false,
               needsKey: baselineNeedsKey,
+              textKey:
+                probed.text !== undefined
+                  ? probed.text.trim()
+                  : formatUplinkTaskTextForBoard(t, opts.boardBase, opts.boardChannel, probed.boardTaskId),
             });
             adoptedUnreconciledNeeds.add(t.taskId);
             adopted = true;
@@ -2059,6 +2349,7 @@ export function createBoardTaskBridge(
         column: t.column,
         closed: t.closedAt !== undefined,
         needsKey: baselineNeedsKey,
+        textKey: formatUplinkTaskTextForBoard(t, opts.boardBase, opts.boardChannel, boardId),
       });
     }
     if (hasOfflineRoomNeedsEdits && !opts.signal.aborted) {
@@ -2124,12 +2415,16 @@ export function createBoardTaskBridge(
           column: synced?.column ?? "not_started",
           closed: synced?.closed ?? false,
           needsKey: synced?.needsKey ?? "",
+          ...(synced?.textKey !== undefined ? { textKey: synced.textKey } : {}),
           ...(adoptedUnreconciledNeeds.has(uplinkTaskId) ? { needsReconcile: true } : {}),
         });
       }
       return {
         ...(opts.projectId ? { projectId: opts.projectId } : {}),
         claimKey: serializedClaimKey,
+        ...(pendingSelfTaskEdits.size > 0
+          ? { pendingSelfTaskEdits: Array.from(pendingSelfTaskEdits.entries()) }
+          : {}),
         historicalUplinkTaskIds: Array.from(historicalUplinkTaskIds),
         permanentlyFailedUplinkTaskIds: Array.from(permanentlyFailedUplinkTaskIds),
         completedBoardTaskIds: Array.from(completedBoardTaskIds),
@@ -2142,12 +2437,118 @@ export function createBoardTaskBridge(
     reconcilePendingCreates,
 
     async handleBoardEvent(row: BoardTaskEventRow): Promise<boolean> {
-      if (!row.type.startsWith("task.")) return false;
+      if (!row.type.startsWith("task.") && row.type !== "message.edited") return false;
+      await waitForBarrier(opts.inFlightRoomToBoard);
       await reconcilePendingCreates();
-      if (opts.signal.aborted) return true;
+      if (opts.signal.aborted) return row.type.startsWith("task.");
 
       const boardTaskId = String(row.message?.id ?? row.payload?.id ?? "");
-      if (!boardTaskId) return true;
+      if (!boardTaskId) return row.type.startsWith("task.");
+
+      if (row.type === "message.edited") {
+        const uplinkTaskId = boardToUplinkTask.get(boardTaskId);
+        if (!uplinkTaskId) return false;
+        const nextText =
+          typeof row.payload?.text === "string"
+            ? row.payload.text
+            : typeof row.message?.text === "string"
+              ? row.message.text
+              : undefined;
+        if (nextText === undefined) return true;
+
+        const editKey = `${boardTaskId}|${nextText}`;
+        const editActor =
+          typeof row.payload?.by?.actor === "string"
+            ? row.payload.by.actor
+            : typeof row.actor?.id === "string"
+              ? row.actor.id
+              : "";
+        const bridgeActor = opts.getBridgeBoardActor?.();
+        const mayBeBridge = !bridgeActor || !editActor || editActor === bridgeActor;
+        if (mayBeBridge && consumePendingSelfTaskEdit(editKey)) {
+          if (ambiguousSelfTaskEdits.delete(editKey)) {
+            const prev = lastSyncedUplink.get(uplinkTaskId);
+            if (prev && prev.textKey !== nextText) {
+              prev.textKey = nextText;
+              const nextTitle = extractTaskTitle(nextText, boardTaskId);
+              boardTaskTitle.set(boardTaskId, nextTitle);
+              opts.onTaskSync?.({
+                direction: "room_to_board",
+                action: "edited",
+                boardTaskId,
+                uplinkTaskId,
+                title: nextTitle,
+                at: new Date().toISOString(),
+              });
+            }
+          }
+          notifyStateChanged();
+          return true;
+        }
+
+        await withBarrier(opts.inFlightBoardToRoom, async () => {
+          try {
+            inboundNeedsVersion++;
+            const current = (await client.call(
+              "tasks.get",
+              { ...opts.teamArg, taskId: uplinkTaskId },
+              { signal: opts.signal },
+            )) as UplinkTaskCard;
+            const nextTitle = extractTaskTitle(nextText, boardTaskId);
+            const nextDescription = replaceBoardTaskBodyPreservingFooter(
+              current.description,
+              nextText,
+              opts.boardBase,
+              opts.boardChannel,
+              boardTaskId,
+              row.message?.task?.state ?? "open",
+            );
+            const nextTextKey = formatUplinkTaskTextForBoard(
+              { title: nextTitle, description: nextDescription },
+              opts.boardBase,
+              opts.boardChannel,
+              boardTaskId,
+            );
+            const changed =
+              current.title !== nextTitle || (current.description ?? "") !== nextDescription;
+            if (changed) {
+              await client.call(
+                "tasks.update",
+                {
+                  ...opts.teamArg,
+                  taskId: uplinkTaskId,
+                  title: nextTitle,
+                  description: nextDescription,
+                },
+                { signal: opts.signal },
+              );
+            }
+            boardTaskTitle.set(boardTaskId, nextTitle);
+            const prev = lastSyncedUplink.get(uplinkTaskId);
+            if (prev) prev.textKey = nextTextKey;
+            pendingInboundText.set(uplinkTaskId, nextTextKey);
+            inboundNeedsVersion++;
+            notifyStateChanged();
+            if (changed) {
+              opts.onTaskSync?.({
+                direction: "board_to_room",
+                action: "edited",
+                boardTaskId,
+                uplinkTaskId,
+                title: nextTitle,
+                at: new Date().toISOString(),
+              });
+            }
+          } catch (err) {
+            if (isPermanentRoomError(err)) {
+              opts.onError?.(err as Error);
+              return;
+            }
+            throw err;
+          }
+        });
+        return true;
+      }
 
       if (row.type === "task.completed" && !boardToUplinkTask.has(boardTaskId)) {
         completedBoardTaskIds.add(boardTaskId);

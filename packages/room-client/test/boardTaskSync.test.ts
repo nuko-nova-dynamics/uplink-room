@@ -188,6 +188,25 @@ function createFakeTaskBoard() {
       );
     }
 
+    if (req.method === "PATCH" && getMsgMatch) {
+      const id = decodeURIComponent(getMsgMatch[1]!);
+      const msg = messages.find((m) => m.id === id);
+      if (!msg) return new Response("message_not_found", { status: 404 });
+      if (msg.author.handle !== "uplink-bridge") {
+        return new Response(JSON.stringify({ error: "only the author can edit a message" }), {
+          status: 403,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      const body = (await req.json()) as { text: string };
+      msg.text = body.text;
+      pushEvent("message.edited", msg, { id: msg.id, text: body.text, by: msg.author }, msg.author);
+      return new Response(JSON.stringify({ message: structuredClone(msg) }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    }
+
     const getPostMatch = /^\/posts\/([^/]+)$/.exec(url.pathname);
     if (req.method === "GET" && getPostMatch) {
       const clientId = decodeURIComponent(getPostMatch[1]!);
