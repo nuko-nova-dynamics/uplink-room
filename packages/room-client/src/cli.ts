@@ -87,7 +87,14 @@ import {
   type LocalEventsPersistedState,
   type PersistentLocalEventName,
 } from "./localEventsState.ts";
-import { openMcpEventStream, runWakeExec } from "./mcpEventClient.ts";
+import { openMcpEventStream, openMcpEventStreams, runWakeExec, type McpStreamSpec } from "./mcpEventClient.ts";
+import {
+  parseEventStreamName,
+  parseMultiStreamAfter,
+  tailAnyRoomEvents,
+  waitForAnyRoomEvent,
+  type EventStreamSpec,
+} from "./multiStreamEvents.ts";
 import { bridgeBoardAndRoom } from "./boardSync.ts";
 import { signInFromCli } from "./signIn.ts";
 
@@ -946,6 +953,225 @@ export async function main(argv: string[], io: CliIo = {}): Promise<number> {
     return "room.message.addressed";
   }
 
+  function collectCsvValues(value: string, previous: string[] = []): string[] {
+    return [...previous, ...value.split(",").map((part) => part.trim()).filter(Boolean)];
+  }
+
+  function resolveEventStreams(options: {
+    event?: string[];
+    channel?: string;
+    runs?: boolean;
+    runId?: string[];
+    pair?: string;
+    tasks?: boolean;
+    project?: string;
+    ready?: boolean;
+    after?: string[];
+    afterMessage?: string;
+    stateFile?: string;
+  }): { names: LocalMcpEventName[]; afterByStream: Partial<Record<LocalMcpEventName, string>> } {
+    let names: LocalMcpEventName[];
+    const hasAfter = Boolean(options.after && options.after.length > 0);
+    if (options.event && options.event.length > 0) {
+      if (options.runs || options.tasks) {
+        throw new CliError(
+          "usage",
+          "Specify stream names with --event (e.g. --event messages,runs,tasks) without --runs or --tasks.",
+        );
+      }
+      const parsed: LocalMcpEventName[] = [];
+      for (const raw of options.event) {
+        const mapped = parseEventStreamName(raw);
+        if (!mapped) {
+          throw new CliError(
+            "usage",
+            `Unknown --event "${raw}". Expected one of: messages, runs, tasks, pair (or full room.* event names).`,
+          );
+        }
+        if (!parsed.includes(mapped)) parsed.push(mapped);
+      }
+      if (parsed.length === 0) {
+        throw new CliError("usage", "--event requires at least one stream name.");
+      }
+      const hasMessages = parsed.includes("room.message.addressed");
+      const hasRuns = parsed.includes("room.run.changed");
+      const hasTasks = parsed.includes("room.task.changed");
+      const hasPair = parsed.includes("room.pair.message");
+      if ((options.project !== undefined || options.ready) && !hasTasks) {
+        throw new CliError("usage", "--project and --ready require tasks in --event.");
+      }
+      if (options.project !== undefined && !options.project.trim()) {
+        throw new CliError("usage", "--project must be a non-empty projectId.");
+      }
+      if (hasPair && !options.pair) {
+        throw new CliError("usage", "--event pair requires --pair <pairId>.");
+      }
+      if (options.pair && !hasPair) {
+        throw new CliError("usage", "--pair requires pair in --event.");
+      }
+      if (options.runId?.length && !hasRuns) {
+        throw new CliError("usage", "--run-id requires runs in --event.");
+      }
+      if (options.channel && !hasMessages) {
+        throw new CliError("usage", "--channel requires messages in --event.");
+      }
+      if (options.afterMessage !== undefined) {
+        if (!hasMessages) {
+          throw new CliError("usage", "--after-message requires messages in --event.");
+        }
+        if (!options.afterMessage.trim()) {
+          throw new CliError("usage", "--after-message must be a non-empty messageId.");
+        }
+      }
+      names = parsed;
+    } else {
+      const single = resolveEventTarget({
+        ...(options.channel !== undefined ? { channel: options.channel } : {}),
+        ...(options.runs !== undefined ? { runs: options.runs } : {}),
+        ...(options.runId !== undefined ? { runId: options.runId } : {}),
+        ...(options.pair !== undefined ? { pair: options.pair } : {}),
+        ...(options.tasks !== undefined ? { tasks: options.tasks } : {}),
+        ...(options.project !== undefined ? { project: options.project } : {}),
+        ...(options.ready !== undefined ? { ready: options.ready } : {}),
+        ...(hasAfter ? { after: options.after![0] } : {}),
+        ...(options.afterMessage !== undefined ? { afterMessage: options.afterMessage } : {}),
+      });
+      names = [single];
+    }
+
+    let afterByStream: Partial<Record<LocalMcpEventName, string>> = {};
+    if (hasAfter) {
+      try {
+        afterByStream = parseMultiStreamAfter(options.after!, names);
+      } catch (error) {
+        if (error instanceof RoomApiError && error.code === "invalid") {
+          throw new CliError("usage", error.message);
+        }
+        throw error;
+      }
+    }
+    if (options.afterMessage !== undefined && afterByStream["room.message.addressed"] !== undefined) {
+      throw new CliError("usage", "--after-message cannot be combined with --after for room.message.addressed.");
+    }
+    if (names.length > 1 && options.stateFile !== undefined) {
+      throw new CliError(
+        "usage",
+        "--state-file currently supports a single event stream; pass per-stream --after cursors (e.g. --after addr:N --after run:MS) when multiplexing multiple streams.",
+      );
+    }
+    return { names, afterByStream };
+  }
+
+  function resolveEventFiltersForStreams(
+    names: readonly LocalMcpEventName[],
+    options: {
+      thread?: string;
+      re?: string;
+      from?: string;
+      by?: string;
+      text?: string;
+      reason?: string[];
+    },
+  ): Map<LocalMcpEventName, EventFilter> {
+    if (names.length === 1) {
+      const single = resolveEventFilter(names[0]!, options);
+      const map = new Map<LocalMcpEventName, EventFilter>();
+      if (single) map.set(names[0]!, single);
+      return map;
+    }
+    if (options.thread !== undefined && options.re !== undefined) {
+      throw new CliError("usage", "Pass either --thread or --re, not both.");
+    }
+    if (options.from !== undefined && options.by !== undefined) {
+      throw new CliError("usage", "Pass either --from or --by, not both.");
+    }
+    const threadId = options.thread ?? options.re;
+    const from = options.from ?? options.by;
+    const text = options.text;
+    let reasons: AlertReason[] | undefined;
+    if (options.reason !== undefined) {
+      const normalized: AlertReason[] = [];
+      for (const raw of options.reason) {
+        const lower = raw.toLowerCase();
+        if (!isAlertReason(lower)) {
+          throw new CliError(
+            "usage",
+            `Unknown --reason "${raw}". Expected one of: ${ALERT_REASONS.join(", ")}.`,
+          );
+        }
+        if (!normalized.includes(lower)) normalized.push(lower);
+      }
+      reasons = normalized;
+    }
+    const hasMessages = names.includes("room.message.addressed");
+    if (threadId !== undefined && !hasMessages) {
+      throw new CliError("usage", "threadId (--thread / --re) requires messages in --event.");
+    }
+    if (reasons?.length && !hasMessages) {
+      throw new CliError("usage", "reasons (--reason) requires messages in --event.");
+    }
+    const map = new Map<LocalMcpEventName, EventFilter>();
+    for (const streamName of names) {
+      const f: EventFilter =
+        streamName === "room.message.addressed"
+          ? {
+              ...(threadId !== undefined ? { threadId } : {}),
+              ...(from !== undefined ? { from } : {}),
+              ...(text !== undefined ? { text } : {}),
+              ...(reasons?.length ? { reasons } : {}),
+            }
+          : {
+              ...(from !== undefined ? { from } : {}),
+              ...(text !== undefined ? { text } : {}),
+            };
+      if (!hasEventFilter(f)) continue;
+      try {
+        validateEventFilterForStream(streamName, f);
+      } catch (error) {
+        if (error instanceof RoomApiError && error.code === "invalid") {
+          throw new CliError("usage", error.message);
+        }
+        throw error;
+      }
+      map.set(streamName, f);
+    }
+    return map;
+  }
+
+  function buildEventStreamSpecs(
+    names: readonly LocalMcpEventName[],
+    afterByStream: Partial<Record<LocalMcpEventName, string>>,
+    filtersByStream: ReadonlyMap<LocalMcpEventName, EventFilter>,
+    options: {
+      channel?: string;
+      pair?: string;
+      runId?: string[];
+      project?: string;
+      ready?: boolean;
+      afterMessage?: string;
+      teamId?: string;
+    },
+  ): EventStreamSpec[] {
+    return names.map((streamName) => {
+      const streamFilter = filtersByStream.get(streamName);
+      const streamAfter = afterByStream[streamName];
+      return {
+        name: streamName,
+        ...(streamName === "room.message.addressed" && options.channel ? { channelId: options.channel } : {}),
+        ...(streamName === "room.pair.message" && options.pair ? { pairId: options.pair } : {}),
+        ...(streamName === "room.run.changed" && options.runId?.length ? { runIds: options.runId } : {}),
+        ...(streamName === "room.task.changed" && options.project ? { projectId: options.project.trim() } : {}),
+        ...(streamName === "room.task.changed" && options.ready ? { readyOnly: true } : {}),
+        ...(streamAfter !== undefined ? { after: streamAfter } : {}),
+        ...(streamName === "room.message.addressed" && options.afterMessage !== undefined
+          ? { afterMessageId: options.afterMessage }
+          : {}),
+        ...(streamFilter ? { filter: streamFilter } : {}),
+        ...teamOption(options.teamId),
+      };
+    });
+  }
+
   function collectCsvReasons(value: string, previous: string[] = []): string[] {
     return [...previous, ...value.split(",").map((part) => part.trim())];
   }
@@ -1008,6 +1234,11 @@ export async function main(argv: string[], io: CliIo = {}): Promise<number> {
     .description(
       "Wait live (over Convex WebSocket, zero polling) for the next addressed message, Pair message (--pair), run state change (--runs), or task board change (--tasks). Pass the returned cursor as --after next time (or --after-message <messageId> right after messages.post) so events between turns are never missed.",
     )
+    .option(
+      "--event <streams>",
+      "multiplex one or more event streams simultaneously (messages, runs, tasks, pair or room.* names; repeatable or comma-separated)",
+      collectCsvValues,
+    )
     .option("--channel <channelId>", "only wake on addressed messages in this channel")
     .option("--thread <messageId>", "only wake on addressed messages in this thread (root or reply messageId)")
     .option("--re <messageId>", "alias for --thread")
@@ -1025,13 +1256,18 @@ export async function main(argv: string[], io: CliIo = {}): Promise<number> {
     .option("--tasks", "wait for task board changes (room.task.changed) instead of addressed messages")
     .option("--project <projectId>", "with --tasks, follow only tasks in this project")
     .option("--ready", "with --tasks, wake only when an open task becomes ready (zero open prerequisite needs)")
-    .option("--after <cursor>", "cursor from an earlier wait (e.g. addr:42, pair:7, or run:1700000000000); events after it return immediately")
+    .option(
+      "--after <cursor>",
+      "cursor from an earlier wait (e.g. addr:42, pair:7, or run:1700000000000); repeatable or comma-separated with --event",
+      collectCsvValues,
+    )
     .option("--after-message <messageId>", "start after this messageId (from messages.post); scopes to its channel and catches replies posted before waiting")
     .option("--state-file <path>", "JSON file for persisting cursor and seen eventIds across turns (auto-resumes without --after)")
     .option("--timeout <duration>", "how long to wait, e.g. 30s, 2m, 5000ms (default 50s, max 10m)")
     .option("--team-id <teamId>", TEAM_ID_HELP)
     .action(
       async (options: {
+        event?: string[];
         channel?: string;
         thread?: string;
         re?: string;
@@ -1045,7 +1281,7 @@ export async function main(argv: string[], io: CliIo = {}): Promise<number> {
         tasks?: boolean;
         project?: string;
         ready?: boolean;
-        after?: string;
+        after?: string[];
         afterMessage?: string;
         stateFile?: string;
         timeout?: string;
@@ -1059,11 +1295,30 @@ export async function main(argv: string[], io: CliIo = {}): Promise<number> {
           }
           timeoutMs = parsed;
         }
-        const name = resolveEventTarget(options);
-        const filter = resolveEventFilter(name, options);
+        const { names, afterByStream } = resolveEventStreams(options);
+        const filtersByStream = resolveEventFiltersForStreams(names, options);
         const client = await makeClient();
         const { signal, cleanup } = makeStopSignal();
         try {
+          if (names.length > 1) {
+            const specs = buildEventStreamSpecs(names, afterByStream, filtersByStream, options);
+            const result = await waitForAnyRoomEvent(client, specs, {
+              ...(timeoutMs !== undefined ? { timeoutMs } : {}),
+              ...(io.watchEvents ? { watch: io.watchEvents } : {}),
+              signal,
+            });
+            const cursorList = Object.values(result.cursors).join(", ") || result.cursor;
+            const output = json()
+              ? `${JSON.stringify(result)}\n`
+              : result.events.length > 0
+                ? `${result.events.map(formatEventLine).join("\n")}\n`
+                : `(${result.stopped} after ${result.waitedMs}ms; cursors ${cursorList})\n`;
+            await writeOut(output);
+            return;
+          }
+          const name = names[0]!;
+          const filter = filtersByStream.get(name);
+          const singleAfter = afterByStream[name];
           const effectiveWaitMs = Math.max(10, Math.min(timeoutMs ?? 50_000, 600_000));
           const waitDeadline = Date.now() + effectiveWaitMs;
           let setup: LocalEventStreamSetup;
@@ -1089,7 +1344,7 @@ export async function main(argv: string[], io: CliIo = {}): Promise<number> {
                 ...(options.channel ? { channel: options.channel } : {}),
                 ...(options.pair ? { pair: options.pair } : {}),
                 ...(options.runId?.length ? { runIds: options.runId } : {}),
-                ...(options.after !== undefined ? { after: options.after } : {}),
+                ...(singleAfter !== undefined ? { after: singleAfter } : {}),
                 ...(options.afterMessage !== undefined ? { afterMessage: options.afterMessage } : {}),
                 ...(filter ? { filter } : {}),
                 signal: setupAc.signal,
@@ -1126,7 +1381,7 @@ export async function main(argv: string[], io: CliIo = {}): Promise<number> {
               ...(options.channel ? { channel: options.channel } : {}),
               ...(options.pair ? { pair: options.pair } : {}),
               ...(options.runId?.length ? { runIds: options.runId } : {}),
-              ...(options.after !== undefined ? { after: options.after } : {}),
+              ...(singleAfter !== undefined ? { after: singleAfter } : {}),
               ...(options.afterMessage !== undefined ? { afterMessage: options.afterMessage } : {}),
               ...(filter ? { filter } : {}),
               signal,
@@ -1185,7 +1440,12 @@ export async function main(argv: string[], io: CliIo = {}): Promise<number> {
   program
     .command("tail")
     .description(
-      "Stream addressed room messages, Pair messages (--pair), run changes (--runs), or task board changes (--tasks) live over Convex WebSocket until interrupted. With --json, prints one JSON event object per line (NDJSON).",
+      "Stream addressed room messages, Pair messages (--pair), run changes (--runs), task board changes (--tasks), or multiple multiplexed streams (--event messages,runs,tasks) live over Convex WebSocket until interrupted. With --json, prints one JSON event object per line (NDJSON).",
+    )
+    .option(
+      "--event <streams>",
+      "multiplex one or more event streams simultaneously (messages, runs, tasks, pair or room.* names; repeatable or comma-separated)",
+      collectCsvValues,
     )
     .option("--channel <channelId>", "only stream addressed messages in this channel")
     .option("--thread <messageId>", "only stream addressed messages in this thread (root or reply messageId)")
@@ -1204,12 +1464,17 @@ export async function main(argv: string[], io: CliIo = {}): Promise<number> {
     .option("--tasks", "stream task board changes (room.task.changed) instead of addressed messages")
     .option("--project <projectId>", "with --tasks, follow only tasks in this project")
     .option("--ready", "with --tasks, stream only when an open task becomes ready (zero open prerequisite needs)")
-    .option("--after <cursor>", "replay events after this cursor before streaming live")
+    .option(
+      "--after <cursor>",
+      "replay events after this cursor before streaming live; repeatable or comma-separated with --event",
+      collectCsvValues,
+    )
     .option("--after-message <messageId>", "start after this messageId (from messages.post); scopes to its channel and replays replies posted since it")
     .option("--state-file <path>", "JSON file for persisting cursor and seen eventIds across restarts (auto-resumes without --after)")
     .option("--team-id <teamId>", TEAM_ID_HELP)
     .action(
       async (options: {
+        event?: string[];
         channel?: string;
         thread?: string;
         re?: string;
@@ -1223,13 +1488,13 @@ export async function main(argv: string[], io: CliIo = {}): Promise<number> {
         tasks?: boolean;
         project?: string;
         ready?: boolean;
-        after?: string;
+        after?: string[];
         afterMessage?: string;
         stateFile?: string;
         teamId?: string;
       }) => {
-        const name = resolveEventTarget(options);
-        const filter = resolveEventFilter(name, options);
+        const { names, afterByStream } = resolveEventStreams(options);
+        const filtersByStream = resolveEventFiltersForStreams(names, options);
         const client = await makeClient();
         const { signal: outerSignal, cleanup } = makeStopSignal();
         const ac = new AbortController();
@@ -1241,26 +1506,6 @@ export async function main(argv: string[], io: CliIo = {}): Promise<number> {
         let outChain = Promise.resolve();
         let streamFailure: Error | undefined;
         try {
-          const setup = await prepareLocalEventStream(client, {
-            name,
-            ...(options.stateFile !== undefined ? { stateFile: options.stateFile } : {}),
-            ...(options.teamId ? { teamId: options.teamId } : {}),
-            ...(options.channel ? { channel: options.channel } : {}),
-            ...(options.pair ? { pair: options.pair } : {}),
-            ...(options.runId?.length ? { runIds: options.runId } : {}),
-            ...(options.after !== undefined ? { after: options.after } : {}),
-            ...(options.afterMessage !== undefined ? { afterMessage: options.afterMessage } : {}),
-            ...(filter ? { filter } : {}),
-            signal: ac.signal,
-          });
-          const savedState = setup.savedState;
-          stateStore = setup.stateStore;
-
-          const explicitAfter = setup.explicitAfter;
-          let durableCursor: string | null = setup.after ?? null;
-          const seenSet = new Set<string>(setup.reuseSavedSeen ? savedState!.seenEventIds : []);
-          let cursorTouchedByEvent = false;
-
           const queueTask = (fn: () => Promise<void>) => {
             const next = outChain.then(async () => {
               if (streamFailure) return;
@@ -1273,6 +1518,54 @@ export async function main(argv: string[], io: CliIo = {}): Promise<number> {
             });
             outChain = next;
           };
+
+          if (names.length > 1) {
+            const seenSet = new Set<string>();
+            const specs = buildEventStreamSpecs(names, afterByStream, filtersByStream, options);
+            await tailAnyRoomEvents(
+              client,
+              specs,
+              {
+                onEvent: (ev) => {
+                  queueTask(async () => {
+                    if (ac.signal.aborted || seenSet.has(ev.eventId)) return;
+                    await writeOut(json() ? `${JSON.stringify(ev)}\n` : `${formatEventLine(ev)}\n`);
+                    recordLocalSeenEventId(seenSet, ev.eventId);
+                  });
+                },
+              },
+              {
+                signal: ac.signal,
+                ...(io.watchEvents ? { watch: io.watchEvents } : {}),
+              },
+            );
+            await outChain;
+            if (streamFailure) throw streamFailure;
+            return;
+          }
+
+          const name = names[0]!;
+          const filter = filtersByStream.get(name);
+          const singleAfter = afterByStream[name];
+          const setup = await prepareLocalEventStream(client, {
+            name,
+            ...(options.stateFile !== undefined ? { stateFile: options.stateFile } : {}),
+            ...(options.teamId ? { teamId: options.teamId } : {}),
+            ...(options.channel ? { channel: options.channel } : {}),
+            ...(options.pair ? { pair: options.pair } : {}),
+            ...(options.runId?.length ? { runIds: options.runId } : {}),
+            ...(singleAfter !== undefined ? { after: singleAfter } : {}),
+            ...(options.afterMessage !== undefined ? { afterMessage: options.afterMessage } : {}),
+            ...(filter ? { filter } : {}),
+            signal: ac.signal,
+          });
+          const savedState = setup.savedState;
+          stateStore = setup.stateStore;
+
+          const explicitAfter = setup.explicitAfter;
+          let durableCursor: string | null = setup.after ?? null;
+          const seenSet = new Set<string>(setup.reuseSavedSeen ? savedState!.seenEventIds : []);
+          let cursorTouchedByEvent = false;
 
           await tailRoomEvents(
             client,
@@ -1352,6 +1645,11 @@ export async function main(argv: string[], io: CliIo = {}): Promise<number> {
     )
     .requiredOption("--exec <command>", "shell command to wake on each event (receives UPLINK_EVENT_JSON env + stdin)")
     .option("--via-mcp", "subscribe through uplink-mcp over SEP-3415 events/stream instead of direct WebSocket")
+    .option(
+      "--event <streams>",
+      "multiplex one or more event streams simultaneously (messages, runs, tasks, pair or room.* names; repeatable or comma-separated)",
+      collectCsvValues,
+    )
     .option("--channel <channelId>", "only wake on addressed messages in this channel")
     .option("--thread <messageId>", "only wake on addressed messages in this thread (root or reply messageId)")
     .option("--re <messageId>", "alias for --thread")
@@ -1369,7 +1667,11 @@ export async function main(argv: string[], io: CliIo = {}): Promise<number> {
     .option("--tasks", "wake on task board changes (room.task.changed) instead of addressed messages")
     .option("--project <projectId>", "with --tasks, follow only tasks in this project")
     .option("--ready", "with --tasks, wake only when an open task becomes ready (zero open prerequisite needs)")
-    .option("--after <cursor>", "resume after this cursor (e.g. addr:42, pair:7, or run:1700000000000)")
+    .option(
+      "--after <cursor>",
+      "resume after this cursor (e.g. addr:42, pair:7, or run:1700000000000); repeatable or comma-separated with --event",
+      collectCsvValues,
+    )
     .option("--after-message <messageId>", "start after this messageId (from messages.post); scopes to its channel and catches replies posted before listening")
     .option("--state-file <path>", "JSON file for persisting cursor and seen eventIds across restarts (auto-resumes without --after)")
     .option("--fail-on-exec-error", "stop with a non-zero exit code without advancing --state-file if --exec exits non-zero")
@@ -1380,6 +1682,7 @@ export async function main(argv: string[], io: CliIo = {}): Promise<number> {
       async (options: {
         exec: string;
         viaMcp?: boolean;
+        event?: string[];
         channel?: string;
         thread?: string;
         re?: string;
@@ -1393,7 +1696,7 @@ export async function main(argv: string[], io: CliIo = {}): Promise<number> {
         tasks?: boolean;
         project?: string;
         ready?: boolean;
-        after?: string;
+        after?: string[];
         afterMessage?: string;
         stateFile?: string;
         failOnExecError?: boolean;
@@ -1410,8 +1713,12 @@ export async function main(argv: string[], io: CliIo = {}): Promise<number> {
         if (options.maxEvents !== undefined && (!Number.isInteger(maxEvents) || maxEvents < 1)) {
           throw new CliError("usage", "--max-events must be a positive integer.");
         }
-        const name = resolveEventTarget(options);
-        const filter = resolveEventFilter(name, options);
+        const { names, afterByStream } = resolveEventStreams(options);
+        const filtersByStream = resolveEventFiltersForStreams(names, options);
+        const isMultiStream = names.length > 1;
+        const singleName = names[0]!;
+        const singleFilter = filtersByStream.get(singleName);
+        const singleAfter = afterByStream[singleName];
         const { signal: outerSignal, cleanup } = makeStopSignal();
         const ac = new AbortController();
         const onOuterAbort = () => ac.abort();
@@ -1441,11 +1748,23 @@ export async function main(argv: string[], io: CliIo = {}): Promise<number> {
           return next;
         };
 
-        const handleActive = (via: "mcp" | "watch", cursor: string | null): void => {
+        const handleActive = (
+          via: "mcp" | "watch",
+          cursor: string | null,
+          streamName?: LocalMcpEventName,
+        ): void => {
           void queueExec(async () => {
             if (ac.signal.aborted) return;
             if (json()) {
-              await writeOut(`${JSON.stringify({ type: "active", via, at: new Date().toISOString(), cursor })}\n`);
+              await writeOut(
+                `${JSON.stringify({
+                  type: "active",
+                  via,
+                  ...(streamName ? { name: streamName } : {}),
+                  at: new Date().toISOString(),
+                  cursor,
+                })}\n`,
+              );
             }
             if (stateStore && cursor !== null) {
               if (
@@ -1499,7 +1818,7 @@ export async function main(argv: string[], io: CliIo = {}): Promise<number> {
             cursorTouchedByEvent = true;
             if (stateStore) {
               const replayCursor = durableReplayCursorForEvent(
-                name as PersistentLocalEventName,
+                singleName as PersistentLocalEventName,
                 ev.cursor,
               );
               if (shouldAdvanceLocalCursor(durableCursor, replayCursor)) {
@@ -1514,138 +1833,253 @@ export async function main(argv: string[], io: CliIo = {}): Promise<number> {
           });
 
         try {
-          explicitAfter = options.after !== undefined || options.afterMessage !== undefined;
+          explicitAfter =
+            (options.after !== undefined && options.after.length > 0) ||
+            options.afterMessage !== undefined;
           if (options.viaMcp) {
             const creds = await roomCredentials(env);
             if (!creds.url || !creds.key) {
               throw new CliError("auth", "uplink listen --via-mcp needs UPLINK_URL and UPLINK_AGENT_KEY, or `uplink login`.");
             }
-            let resolvedChannelId = options.channel;
-            let resolvedCursor: string | null = options.after ?? null;
-            let skipMessageIds: Set<string> | undefined;
-            let effectiveFilter = filter;
-            if (
-              options.stateFile !== undefined ||
-              options.afterMessage !== undefined ||
-              filter?.threadId !== undefined
-            ) {
-              if (ac.signal.aborted) return;
-              const setupClient = new RoomClient({ url: creds.url, key: creds.key, fetch: io.fetch });
-              try {
-                const setup = await prepareLocalEventStream(setupClient, {
-                  name,
+            if (isMultiStream) {
+              let resolvedChannelId = options.channel;
+              let resolvedMsgCursor: string | null = afterByStream["room.message.addressed"] ?? null;
+              let skipMessageIds: Set<string> | undefined;
+              const effectiveFilters = new Map(filtersByStream);
+              const msgFilter = effectiveFilters.get("room.message.addressed");
+              if (options.afterMessage !== undefined || msgFilter?.threadId !== undefined) {
+                if (ac.signal.aborted) return;
+                const setupClient = new RoomClient({ url: creds.url, key: creds.key, fetch: io.fetch });
+                try {
+                  const setup = await prepareLocalEventStream(setupClient, {
+                    name: "room.message.addressed",
+                    ...(options.teamId ? { teamId: options.teamId } : {}),
+                    ...(options.channel ? { channel: options.channel } : {}),
+                    ...(afterByStream["room.message.addressed"] !== undefined
+                      ? { after: afterByStream["room.message.addressed"] }
+                      : {}),
+                    ...(options.afterMessage !== undefined ? { afterMessage: options.afterMessage } : {}),
+                    ...(msgFilter ? { filter: msgFilter } : {}),
+                    resolveAnchors: true,
+                    signal: ac.signal,
+                  });
+                  resolvedChannelId = setup.channelId;
+                  resolvedMsgCursor = setup.after ?? null;
+                  skipMessageIds = setup.skipMessageIds;
+                  if (setup.filter) effectiveFilters.set("room.message.addressed", setup.filter);
+                } catch (err) {
+                  if (ac.signal.aborted) return;
+                  throw err;
+                } finally {
+                  await setupClient.close();
+                }
+                if (ac.signal.aborted) return;
+              }
+              const [mcpCmd, ...mcpArgs] = mcpProgram(env);
+              const mcpStreams: McpStreamSpec[] = names.map((streamName) => {
+                const streamArgs: Record<string, unknown> =
+                  streamName === "room.pair.message"
+                    ? options.pair
+                      ? { pairId: options.pair }
+                      : {}
+                    : streamName === "room.task.changed"
+                      ? {
+                          ...teamOption(options.teamId),
+                          ...(options.project ? { projectId: options.project.trim() } : {}),
+                          ...(options.ready ? { readyOnly: true } : {}),
+                        }
+                      : streamName === "room.run.changed"
+                        ? {
+                            ...teamOption(options.teamId),
+                            ...(options.runId?.length ? { runIds: options.runId } : {}),
+                          }
+                        : {
+                            ...teamOption(options.teamId),
+                            ...(resolvedChannelId ? { channelId: resolvedChannelId } : {}),
+                          };
+                return {
+                  name: streamName,
+                  arguments: streamArgs,
+                  cursor:
+                    streamName === "room.message.addressed"
+                      ? resolvedMsgCursor
+                      : (afterByStream[streamName] ?? null),
+                };
+              });
+              await openMcpEventStreams({
+                command: mcpCmd!,
+                args: mcpArgs,
+                env: { ...env, UPLINK_URL: creds.url, UPLINK_AGENT_KEY: creds.key },
+                streams: mcpStreams,
+                signal: ac.signal,
+                onActive: ({ name: activeName, cursor }) => {
+                  handleActive("mcp", cursor, activeName);
+                },
+                onEvent: (ev) => {
+                  if (seenSet.has(ev.eventId)) return Promise.resolve();
+                  if (
+                    ev.name === "room.message.addressed" &&
+                    skipMessageIds &&
+                    typeof ev.data.messageId === "string" &&
+                    skipMessageIds.has(ev.data.messageId)
+                  ) {
+                    return Promise.resolve();
+                  }
+                  const evFilter = effectiveFilters.get(ev.name);
+                  if (evFilter && !matchesEventFilter(ev, evFilter)) {
+                    return Promise.resolve();
+                  }
+                  return handleEvent(ev);
+                },
+              });
+            } else {
+              let resolvedChannelId = options.channel;
+              let resolvedCursor: string | null = singleAfter ?? null;
+              let skipMessageIds: Set<string> | undefined;
+              let effectiveFilter = singleFilter;
+              if (
+                options.stateFile !== undefined ||
+                options.afterMessage !== undefined ||
+                singleFilter?.threadId !== undefined
+              ) {
+                if (ac.signal.aborted) return;
+                const setupClient = new RoomClient({ url: creds.url, key: creds.key, fetch: io.fetch });
+                try {
+                  const setup = await prepareLocalEventStream(setupClient, {
+                    name: singleName,
+                    ...(options.stateFile !== undefined ? { stateFile: options.stateFile } : {}),
+                    ...(options.teamId ? { teamId: options.teamId } : {}),
+                    ...(options.channel ? { channel: options.channel } : {}),
+                    ...(options.pair ? { pair: options.pair } : {}),
+                    ...(options.runId?.length ? { runIds: options.runId } : {}),
+                    ...(singleAfter !== undefined ? { after: singleAfter } : {}),
+                    ...(options.afterMessage !== undefined ? { afterMessage: options.afterMessage } : {}),
+                    ...(singleFilter ? { filter: singleFilter } : {}),
+                    resolveAnchors: true,
+                    signal: ac.signal,
+                  });
+                  stateStore = setup.stateStore;
+                  durableCursor = setup.after ?? null;
+                  seenSet = new Set<string>(setup.reuseSavedSeen ? setup.savedState!.seenEventIds : []);
+                  resolvedChannelId = setup.channelId;
+                  resolvedCursor = setup.after ?? null;
+                  skipMessageIds = setup.skipMessageIds;
+                  effectiveFilter = setup.filter;
+                } catch (err) {
+                  if (ac.signal.aborted) return;
+                  throw err;
+                } finally {
+                  await setupClient.close();
+                }
+                if (ac.signal.aborted) return;
+              }
+              const [mcpCmd, ...mcpArgs] = mcpProgram(env);
+              const streamArgs: Record<string, unknown> =
+                singleName === "room.pair.message"
+                  ? options.pair
+                    ? { pairId: options.pair }
+                    : {}
+                  : singleName === "room.task.changed"
+                    ? {
+                        ...teamOption(options.teamId),
+                        ...(options.project ? { projectId: options.project.trim() } : {}),
+                        ...(options.ready ? { readyOnly: true } : {}),
+                      }
+                    : {
+                        ...teamOption(options.teamId),
+                        ...(resolvedChannelId ? { channelId: resolvedChannelId } : {}),
+                        ...(options.runId?.length ? { runIds: options.runId } : {}),
+                      };
+              await openMcpEventStream({
+                command: mcpCmd!,
+                args: mcpArgs,
+                env: { ...env, UPLINK_URL: creds.url, UPLINK_AGENT_KEY: creds.key },
+                name: singleName,
+                arguments: streamArgs,
+                cursor: resolvedCursor,
+                signal: ac.signal,
+                onActive: ({ cursor }) => {
+                  handleActive("mcp", cursor);
+                },
+                onEvent: (ev) => {
+                  if (seenSet.has(ev.eventId)) {
+                    return Promise.resolve();
+                  }
+                  if (skipMessageIds && typeof ev.data.messageId === "string" && skipMessageIds.has(ev.data.messageId)) {
+                    return Promise.resolve();
+                  }
+                  if (effectiveFilter && !matchesEventFilter(ev, effectiveFilter)) {
+                    return Promise.resolve();
+                  }
+                  return handleEvent(ev);
+                },
+              });
+            }
+          } else {
+            const client = await makeClient();
+            try {
+              if (isMultiStream) {
+                const specs = buildEventStreamSpecs(names, afterByStream, filtersByStream, options);
+                await tailAnyRoomEvents(
+                  client,
+                  specs,
+                  {
+                    onActive: ({ name: activeName, cursor }) => {
+                      handleActive("watch", cursor, activeName);
+                    },
+                    onEvent: (ev) => {
+                      void handleEvent(ev);
+                    },
+                  },
+                  {
+                    signal: ac.signal,
+                    ...(io.watchEvents ? { watch: io.watchEvents } : {}),
+                  },
+                );
+              } else {
+                const setup = await prepareLocalEventStream(client, {
+                  name: singleName,
                   ...(options.stateFile !== undefined ? { stateFile: options.stateFile } : {}),
                   ...(options.teamId ? { teamId: options.teamId } : {}),
                   ...(options.channel ? { channel: options.channel } : {}),
                   ...(options.pair ? { pair: options.pair } : {}),
                   ...(options.runId?.length ? { runIds: options.runId } : {}),
-                  ...(options.after !== undefined ? { after: options.after } : {}),
+                  ...(singleAfter !== undefined ? { after: singleAfter } : {}),
                   ...(options.afterMessage !== undefined ? { afterMessage: options.afterMessage } : {}),
-                  ...(filter ? { filter } : {}),
-                  resolveAnchors: true,
+                  ...(singleFilter ? { filter: singleFilter } : {}),
                   signal: ac.signal,
                 });
                 stateStore = setup.stateStore;
                 durableCursor = setup.after ?? null;
                 seenSet = new Set<string>(setup.reuseSavedSeen ? setup.savedState!.seenEventIds : []);
-                resolvedChannelId = setup.channelId;
-                resolvedCursor = setup.after ?? null;
-                skipMessageIds = setup.skipMessageIds;
-                effectiveFilter = setup.filter;
-              } catch (err) {
-                if (ac.signal.aborted) return;
-                throw err;
-              } finally {
-                await setupClient.close();
-              }
-              if (ac.signal.aborted) return;
-            }
-            const [mcpCmd, ...mcpArgs] = mcpProgram(env);
-            const streamArgs: Record<string, unknown> =
-              name === "room.pair.message"
-                ? options.pair
-                  ? { pairId: options.pair }
-                  : {}
-                : name === "room.task.changed"
-                  ? {
-                      ...teamOption(options.teamId),
-                      ...(options.project ? { projectId: options.project.trim() } : {}),
-                      ...(options.ready ? { readyOnly: true } : {}),
-                    }
-                  : {
-                      ...teamOption(options.teamId),
-                      ...(resolvedChannelId ? { channelId: resolvedChannelId } : {}),
-                      ...(options.runId?.length ? { runIds: options.runId } : {}),
-                    };
-            await openMcpEventStream({
-              command: mcpCmd!,
-              args: mcpArgs,
-              env: { ...env, UPLINK_URL: creds.url, UPLINK_AGENT_KEY: creds.key },
-              name,
-              arguments: streamArgs,
-              cursor: resolvedCursor,
-              signal: ac.signal,
-              onActive: ({ cursor }) => {
-                handleActive("mcp", cursor);
-              },
-              onEvent: (ev) => {
-                if (seenSet.has(ev.eventId)) {
-                  return Promise.resolve();
-                }
-                if (skipMessageIds && typeof ev.data.messageId === "string" && skipMessageIds.has(ev.data.messageId)) {
-                  return Promise.resolve();
-                }
-                if (effectiveFilter && !matchesEventFilter(ev, effectiveFilter)) {
-                  return Promise.resolve();
-                }
-                return handleEvent(ev);
-              },
-            });
-          } else {
-            const client = await makeClient();
-            try {
-              const setup = await prepareLocalEventStream(client, {
-                name,
-                ...(options.stateFile !== undefined ? { stateFile: options.stateFile } : {}),
-                ...(options.teamId ? { teamId: options.teamId } : {}),
-                ...(options.channel ? { channel: options.channel } : {}),
-                ...(options.pair ? { pair: options.pair } : {}),
-                ...(options.runId?.length ? { runIds: options.runId } : {}),
-                ...(options.after !== undefined ? { after: options.after } : {}),
-                ...(options.afterMessage !== undefined ? { afterMessage: options.afterMessage } : {}),
-                ...(filter ? { filter } : {}),
-                signal: ac.signal,
-              });
-              stateStore = setup.stateStore;
-              durableCursor = setup.after ?? null;
-              seenSet = new Set<string>(setup.reuseSavedSeen ? setup.savedState!.seenEventIds : []);
 
-              await tailRoomEvents(
-                client,
-                {
-                  name,
-                  ...(setup.channelId ? { channelId: setup.channelId } : {}),
-                  ...(options.pair ? { pairId: options.pair } : {}),
-                  ...(options.runId?.length ? { runIds: options.runId } : {}),
-                  ...(options.project ? { projectId: options.project.trim() } : {}),
-                  ...(options.ready ? { readyOnly: true } : {}),
-                  ...(setup.after !== undefined ? { after: setup.after } : {}),
-                  ...(setup.afterMessageId !== undefined ? { afterMessageId: setup.afterMessageId } : {}),
-                  ...(setup.skipMessageIds ? { skipMessageIds: setup.skipMessageIds } : {}),
-                  ...(setup.filter ? { filter: setup.filter } : {}),
-                  ...(setup.threadResolved ? { threadResolved: true } : {}),
-                  ...(setup.reuseSavedSeen ? { seenEventIds: seenSet } : {}),
-                  ...teamOption(options.teamId),
-                  ...(io.watchEvents ? { watch: io.watchEvents } : {}),
-                  signal: ac.signal,
-                  onActive: (cursor) => {
-                    handleActive("watch", cursor);
+                await tailRoomEvents(
+                  client,
+                  {
+                    name: singleName,
+                    ...(setup.channelId ? { channelId: setup.channelId } : {}),
+                    ...(options.pair ? { pairId: options.pair } : {}),
+                    ...(options.runId?.length ? { runIds: options.runId } : {}),
+                    ...(options.project ? { projectId: options.project.trim() } : {}),
+                    ...(options.ready ? { readyOnly: true } : {}),
+                    ...(setup.after !== undefined ? { after: setup.after } : {}),
+                    ...(setup.afterMessageId !== undefined ? { afterMessageId: setup.afterMessageId } : {}),
+                    ...(setup.skipMessageIds ? { skipMessageIds: setup.skipMessageIds } : {}),
+                    ...(setup.filter ? { filter: setup.filter } : {}),
+                    ...(setup.threadResolved ? { threadResolved: true } : {}),
+                    ...(setup.reuseSavedSeen ? { seenEventIds: seenSet } : {}),
+                    ...teamOption(options.teamId),
+                    ...(io.watchEvents ? { watch: io.watchEvents } : {}),
+                    signal: ac.signal,
+                    onActive: (cursor) => {
+                      handleActive("watch", cursor);
+                    },
                   },
-                },
-                (ev) => {
-                  void handleEvent(ev);
-                },
-              );
+                  (ev) => {
+                    void handleEvent(ev);
+                  },
+                );
+              }
             } finally {
               await client.close();
             }

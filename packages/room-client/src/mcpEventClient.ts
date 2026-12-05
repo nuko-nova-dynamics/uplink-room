@@ -300,6 +300,281 @@ export async function openMcpEventStream(
   }
 }
 
+export type McpStreamSpec = {
+  name: LocalMcpEventName;
+  arguments?: Record<string, unknown>;
+  cursor?: string | null;
+  heartbeatMs?: number;
+};
+
+export type OpenMcpEventStreamsOptions = {
+  /** Existing transport (e.g. `InMemoryTransport` in tests) OR spawn a stdio MCP server via `command`. */
+  transport?: Transport;
+  command?: string;
+  args?: string[];
+  env?: Record<string, string | undefined>;
+  streams: readonly McpStreamSpec[];
+  signal: AbortSignal;
+  onActive?: (info: {
+    name: LocalMcpEventName;
+    cursor: string | null;
+    truncated: boolean;
+    heartbeatMs?: number;
+  }) => void;
+  onEvent: (event: EventOccurrence) => Promise<void> | void;
+  onError?: (error: {
+    name: LocalMcpEventName;
+    code: number;
+    message: string;
+    data?: Record<string, unknown>;
+  }) => void;
+};
+
+/**
+ * Connects to a single SEP-3415 stdio MCP server (such as `uplink-mcp`), opens 1..N concurrent
+ * `events/stream` subscriptions multiplexed over the shared JSON-RPC transport (correlated by
+ * `_meta["io.modelcontextprotocol/subscriptionId"]`), and dispatches all pushed events sequentially.
+ */
+export async function openMcpEventStreams(
+  options: OpenMcpEventStreamsOptions,
+): Promise<{ cursors: Partial<Record<LocalMcpEventName, string | null>> }> {
+  const cursors: Partial<Record<LocalMcpEventName, string | null>> = {};
+  for (const s of options.streams) {
+    cursors[s.name] = s.cursor ?? null;
+  }
+  if (options.signal.aborted || options.streams.length === 0) {
+    return { cursors };
+  }
+
+  const spawned =
+    options.transport === undefined
+      ? spawnStdioTransport(options.command ?? process.execPath, options.args ?? [], options.env)
+      : undefined;
+  const transport = options.transport ?? spawned!.transport;
+
+  let nextId = 1;
+  let eventChain = Promise.resolve();
+  const pending = new Map<
+    number,
+    { resolve: (msg: Record<string, unknown>) => void; reject: (err: Error) => void }
+  >();
+  const activeStreams = new Map<
+    number,
+    { name: LocalMcpEventName; queuedEvents: number; closed: boolean }
+  >();
+
+  let settled = false;
+  let finishAll!: () => void;
+  let failAll!: (err: Error) => void;
+  const allEnded = new Promise<void>((resolve, reject) => {
+    finishAll = () => {
+      if (settled) return;
+      settled = true;
+      resolve();
+    };
+    failAll = (err) => {
+      if (settled) return;
+      settled = true;
+      reject(err);
+    };
+  });
+
+  const cancelAllActive = () => {
+    for (const [id, entry] of activeStreams.entries()) {
+      if (entry.closed) continue;
+      entry.closed = true;
+      void transport
+        .send({
+          jsonrpc: "2.0",
+          method: "notifications/cancelled",
+          params: { requestId: id, reason: "client closed stream" },
+        } as JSONRPCMessage)
+        .catch(() => {});
+    }
+  };
+
+  transport.onmessage = (raw: JSONRPCMessage) => {
+    const msg = raw as Record<string, unknown>;
+    if ("id" in msg && typeof msg.id === "number" && ("result" in msg || "error" in msg)) {
+      const waiter = pending.get(msg.id);
+      if (waiter) {
+        pending.delete(msg.id);
+        waiter.resolve(msg);
+      }
+      const streamEntry = activeStreams.get(msg.id);
+      if (streamEntry) {
+        streamEntry.closed = true;
+        if (msg.error && !options.signal.aborted) {
+          const e = msg.error as { code?: number; message?: string };
+          cancelAllActive();
+          failAll(
+            new Error(
+              `events/stream (${streamEntry.name}) error (${e.code ?? "unknown"}): ${e.message ?? "failed"}`,
+            ),
+          );
+        } else if (Array.from(activeStreams.values()).every((s) => s.closed)) {
+          finishAll();
+        }
+      }
+      return;
+    }
+
+    if (typeof msg.method !== "string") return;
+    const params = (msg.params ?? {}) as Record<string, unknown>;
+    const meta = (params._meta ?? {}) as Record<string, unknown>;
+    const subId = meta[SUBSCRIPTION_ID_META_KEY];
+    if (typeof subId !== "number") return;
+    const streamEntry = activeStreams.get(subId);
+    if (!streamEntry) return;
+
+    if (msg.method === "notifications/events/active") {
+      const nextCursor =
+        typeof params.cursor === "string" || params.cursor === null
+          ? params.cursor
+          : (cursors[streamEntry.name] ?? null);
+      if (!options.signal.aborted && streamEntry.queuedEvents === 0) {
+        cursors[streamEntry.name] = nextCursor;
+      }
+      options.onActive?.({
+        name: streamEntry.name,
+        cursor: nextCursor,
+        truncated: Boolean(params.truncated),
+        ...(typeof params.heartbeatMs === "number" ? { heartbeatMs: params.heartbeatMs } : {}),
+      });
+    } else if (msg.method === "notifications/events/heartbeat") {
+      if (!options.signal.aborted && typeof params.cursor === "string" && streamEntry.queuedEvents === 0) {
+        cursors[streamEntry.name] = params.cursor;
+      }
+    } else if (msg.method === "notifications/events/event") {
+      const ev: EventOccurrence = {
+        eventId: String(params.eventId ?? ""),
+        name: (params.name as LocalMcpEventName | undefined) ?? streamEntry.name,
+        timestamp: String(params.timestamp ?? new Date().toISOString()),
+        data: (params.data ?? {}) as Record<string, unknown>,
+        cursor: String(params.cursor ?? ""),
+      };
+      streamEntry.queuedEvents++;
+      eventChain = eventChain
+        .then(async () => {
+          if (options.signal.aborted) return;
+          await options.onEvent(ev);
+          if (ev.cursor) cursors[streamEntry.name] = ev.cursor;
+        })
+        .catch((err) => {
+          cancelAllActive();
+          failAll(err instanceof Error ? err : new Error(String(err)));
+        })
+        .finally(() => {
+          streamEntry.queuedEvents = Math.max(0, streamEntry.queuedEvents - 1);
+        });
+    } else if (msg.method === "notifications/events/error") {
+      const err = (params.error ?? {}) as { code?: number; message?: string; data?: Record<string, unknown> };
+      options.onError?.({
+        name: streamEntry.name,
+        code: err.code ?? -32603,
+        message: err.message ?? "stream error",
+        ...(err.data ? { data: err.data } : {}),
+      });
+    } else if (msg.method === "notifications/events/terminated") {
+      const err = (params.error ?? {}) as { code?: number; message?: string };
+      cancelAllActive();
+      failAll(
+        new Error(
+          `Subscription (${streamEntry.name}) terminated (${err.code ?? -32024}): ${err.message ?? "Forbidden"}`,
+        ),
+      );
+    }
+  };
+
+  transport.onerror = (err) => {
+    if (!options.signal.aborted) failAll(err);
+  };
+  transport.onclose = () => {
+    for (const waiter of pending.values()) waiter.reject(new Error("MCP transport closed"));
+    pending.clear();
+    finishAll();
+  };
+
+  const sendRequest = (method: string, params: Record<string, unknown> = {}) => {
+    const id = nextId++;
+    const response = new Promise<Record<string, unknown>>((resolve, reject) => {
+      pending.set(id, { resolve, reject });
+    });
+    void transport
+      .send({
+        jsonrpc: "2.0",
+        id,
+        method,
+        params: { ...params, _meta: MODERN_META },
+      } as JSONRPCMessage)
+      .catch((err) => {
+        const waiter = pending.get(id);
+        pending.delete(id);
+        waiter?.reject(err instanceof Error ? err : new Error(String(err)));
+      });
+    return { id, response };
+  };
+
+  const abortedErr = new Error("Aborted");
+  const onAbort = () => {
+    for (const waiter of pending.values()) waiter.reject(abortedErr);
+    pending.clear();
+    cancelAllActive();
+    finishAll();
+  };
+  options.signal.addEventListener("abort", onAbort, { once: true });
+
+  try {
+    await transport.start();
+    if (options.signal.aborted) return { cursors };
+
+    let disc: Record<string, unknown>;
+    try {
+      disc = await sendRequest("server/discover").response;
+    } catch (err) {
+      if (options.signal.aborted || err === abortedErr) return { cursors };
+      throw err;
+    }
+    if (options.signal.aborted) return { cursors };
+    if (disc.error) {
+      const e = disc.error as { code?: number; message?: string };
+      throw new Error(`server/discover failed (${e.code}): ${e.message}`);
+    }
+    const caps = ((disc.result as Record<string, unknown> | undefined)?.capabilities ?? {}) as {
+      extensions?: Record<string, unknown>;
+    };
+    if (!caps.extensions || !(MCP_EVENTS_EXTENSION in caps.extensions)) {
+      throw new Error(`MCP server did not advertise ${MCP_EVENTS_EXTENSION}`);
+    }
+
+    for (const spec of options.streams) {
+      if (options.signal.aborted) break;
+      const id = nextId++;
+      activeStreams.set(id, { name: spec.name, queuedEvents: 0, closed: false });
+      await transport.send({
+        jsonrpc: "2.0",
+        id,
+        method: "events/stream",
+        params: {
+          name: spec.name,
+          arguments: spec.arguments ?? {},
+          cursor: spec.cursor ?? null,
+          ...(spec.heartbeatMs !== undefined ? { heartbeatMs: spec.heartbeatMs } : {}),
+          _meta: MODERN_META,
+        },
+      } as JSONRPCMessage);
+    }
+
+    await allEnded;
+    await eventChain;
+    return { cursors };
+  } finally {
+    options.signal.removeEventListener("abort", onAbort);
+    await transport.close().catch(() => {});
+    spawned?.kill();
+  }
+}
+
 export type ExecWakeResult = {
   exitCode: number;
   stdout: string;
@@ -325,6 +600,7 @@ export async function runWakeExec(
     ...(typeof event.data.channelId === "string" ? { UPLINK_CHANNEL_ID: event.data.channelId } : {}),
     ...(typeof event.data.runId === "string" ? { UPLINK_RUN_ID: event.data.runId } : {}),
     ...(typeof event.data.pairId === "string" ? { UPLINK_PAIR_ID: event.data.pairId } : {}),
+    ...(typeof event.data.taskId === "string" ? { UPLINK_TASK_ID: event.data.taskId } : {}),
   };
 
   return await new Promise<ExecWakeResult>((resolve, reject) => {
