@@ -339,27 +339,52 @@ export function pruneBoardSyncState(
   if (records.length > maxRecords) {
     const active = records.filter((r) => !r.deleted);
     const deleted = records.filter((r) => r.deleted);
-    if (active.length >= maxRecords) {
-      // Retain active root mappings ahead of replies so a busy thread never evicts its own
-      // root mapping (or exposes an already-bridged root in the latest-50 window for duplication).
-      const activeRoots = active.filter((r) => r.uplinkParentId === undefined);
-      const activeReplies = active.filter((r) => r.uplinkParentId !== undefined);
-      if (activeRoots.length >= maxRecords) {
-        records = activeRoots.slice(activeRoots.length - maxRecords);
-      } else {
-        const keepReplies = maxRecords - activeRoots.length;
-        records = [...activeRoots, ...activeReplies.slice(activeReplies.length - keepReplies)];
+    const activeRoots = active.filter((r) => r.uplinkParentId === undefined);
+    const activeReplies = active.filter((r) => r.uplinkParentId !== undefined);
+    const tombstonedRootById = new Map<string, PersistedMessageRecord>();
+    for (const r of deleted) {
+      if (!r.hardDeleted && r.uplinkParentId === undefined) {
+        tombstonedRootById.set(r.uplinkMessageId, r);
       }
-    } else {
-      const keepDeleted = maxRecords - active.length;
-      const deletedRoots = deleted.filter((r) => r.uplinkParentId === undefined);
-      const deletedReplies = deleted.filter((r) => r.uplinkParentId !== undefined);
-      const retainedDeleted =
-        deletedRoots.length >= keepDeleted
-          ? deletedRoots.slice(deletedRoots.length - keepDeleted)
-          : [...deletedRoots, ...deletedReplies.slice(deletedReplies.length - (keepDeleted - deletedRoots.length))];
-      records = [...retainedDeleted, ...active];
     }
+
+    // 1. Retain newest active roots first (up to maxRecords).
+    const keptRoots: PersistedMessageRecord[] =
+      activeRoots.length >= maxRecords ? activeRoots.slice(activeRoots.length - maxRecords) : [...activeRoots];
+    const keptIds = new Set(keptRoots.map((r) => r.uplinkMessageId));
+
+    // 2. Fill remaining capacity with newest active replies, reserving any tombstoned parent root
+    //    needed so restart re-attaches `messages.replies` watches for surviving threads.
+    const keptRepliesRev: PersistedMessageRecord[] = [];
+    for (let i = activeReplies.length - 1; i >= 0 && keptRoots.length + keptRepliesRev.length < maxRecords; i--) {
+      const reply = activeReplies[i]!;
+      const parentId = reply.uplinkParentId;
+      const tombParent = parentId && !keptIds.has(parentId) ? tombstonedRootById.get(parentId) : undefined;
+      if (tombParent) {
+        if (keptRoots.length + keptRepliesRev.length + 2 > maxRecords) continue;
+        keptRoots.push(tombParent);
+        keptIds.add(tombParent.uplinkMessageId);
+      }
+      keptRepliesRev.push(reply);
+      keptIds.add(reply.uplinkMessageId);
+    }
+    keptRepliesRev.reverse();
+
+    // 3. Fill any leftover slots with newest remaining deleted records.
+    const used = keptRoots.length + keptRepliesRev.length;
+    const keptDeleted: PersistedMessageRecord[] = [];
+    if (used < maxRecords) {
+      const remainingDeleted = deleted.filter((r) => !keptIds.has(r.uplinkMessageId));
+      const keepDel = maxRecords - used;
+      const deletedRoots = remainingDeleted.filter((r) => r.uplinkParentId === undefined);
+      const deletedReplies = remainingDeleted.filter((r) => r.uplinkParentId !== undefined);
+      const chosen =
+        deletedRoots.length >= keepDel
+          ? deletedRoots.slice(deletedRoots.length - keepDel)
+          : [...deletedRoots, ...deletedReplies.slice(deletedReplies.length - (keepDel - deletedRoots.length))];
+      keptDeleted.push(...chosen);
+    }
+    records = [...keptDeleted, ...keptRoots, ...keptRepliesRev];
 
     // Preserve exact ID suppression for EVERY evicted record (both roots AND thread replies)
     // without advancing roomBaselineAt, so evicted messages are never re-created on Board AND

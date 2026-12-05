@@ -1181,6 +1181,24 @@ describe("boardSyncState persistence", () => {
     expect(prunedRoots.records.map((r) => r.uplinkMessageId)).toEqual(["u3", "u4"]);
     expect(prunedRoots.roomBaselineAt).toBe(1000);
     expect(prunedRoots.evictedUplinkIds).toEqual(expect.arrayContaining(["u1", "u2"]));
+
+    // Case 3: Tombstoned (deleted, non-hardDeleted) root with surviving active replies MUST be
+    // retained ahead of replies so restart re-attaches messages.replies watch for the thread!
+    const tombstonedThread: PersistedBoardSyncState = {
+      ...busyThread,
+      records: [
+        { ...mkRec("b_tomb", "u_tomb", { postedAt: 2000 }), deleted: true },
+        mkRec("b_r1", "u_r1", { parent: "u_tomb", postedAt: 2001 }),
+        mkRec("b_r2", "u_r2", { parent: "u_tomb", postedAt: 2002 }),
+        mkRec("b_r3", "u_r3", { parent: "u_tomb", postedAt: 2003 }),
+        mkRec("b_r4", "u_r4", { parent: "u_tomb", postedAt: 2004 }),
+      ],
+      seenBoardIds: ["b_tomb", "b_r1", "b_r2", "b_r3", "b_r4"],
+      seenUplinkIds: ["u_tomb", "u_r1", "u_r2", "u_r3", "u_r4"],
+    };
+    const prunedTomb = pruneBoardSyncState(tombstonedThread, { maxRecords: 3, maxSeenIds: 3 });
+    expect(prunedTomb.records.map((r) => r.uplinkMessageId)).toEqual(["u_tomb", "u_r3", "u_r4"]);
+    expect(prunedTomb.evictedUplinkIds).toEqual(expect.arrayContaining(["u_r1", "u_r2"]));
   });
 
   test("suppresses evicted thread replies on restart while still delivering older undelivered roots", async () => {
