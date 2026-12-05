@@ -148,6 +148,17 @@ async function runWebhookExec(
     let settled = false;
     let forceKillTimer: ReturnType<typeof setTimeout> | undefined;
     let settleTimer: ReturnType<typeof setTimeout> | undefined;
+    let groupPollTimer: ReturnType<typeof setInterval> | undefined;
+
+    const isProcessGroupAlive = (): boolean => {
+      if (!useProcessGroup || child.pid === undefined) return false;
+      try {
+        process.kill(-child.pid, 0);
+        return true;
+      } catch (err) {
+        return (err as NodeJS.ErrnoException)?.code === "EPERM";
+      }
+    };
 
     const killChild = (sig: NodeJS.Signals) => {
       if (child.pid !== undefined) {
@@ -188,6 +199,7 @@ async function runWebhookExec(
       settled = true;
       if (forceKillTimer !== undefined) clearTimeout(forceKillTimer);
       if (settleTimer !== undefined) clearTimeout(settleTimer);
+      if (groupPollTimer !== undefined) clearInterval(groupPollTimer);
       signal.removeEventListener("abort", onAbort);
       cb();
     };
@@ -203,6 +215,7 @@ async function runWebhookExec(
         child.stderr.destroy();
       }, 200);
       settleTimer = setTimeout(() => {
+        if (useProcessGroup) killChild("SIGKILL");
         finish(() => reject(new Error("--exec aborted by shutdown signal")));
       }, 1000);
     };
@@ -222,6 +235,18 @@ async function runWebhookExec(
     });
     child.once("close", (code) => {
       if (aborted) {
+        // Keep process-group SIGKILL escalation active when the shell closes before redirected-stdio
+        // descendants have exited (e.g. a grandchild ignoring SIGTERM).
+        if (isProcessGroupAlive()) {
+          if (groupPollTimer === undefined) {
+            groupPollTimer = setInterval(() => {
+              if (!isProcessGroupAlive()) {
+                finish(() => reject(new Error("--exec aborted by shutdown signal")));
+              }
+            }, 25);
+          }
+          return;
+        }
         finish(() => reject(new Error("--exec aborted by shutdown signal")));
         return;
       }

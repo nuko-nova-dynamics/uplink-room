@@ -302,13 +302,26 @@ writeFileSync(${JSON.stringify(markerFile)}, JSON.stringify({
   test("cancels a hanging --exec subprocess promptly when the stop signal aborts", async () => {
     const dir = await tempDir("webhook-cli-cancel-");
     const startedFile = join(dir, "started.txt");
+    const grandchildPidFile = join(dir, "grandchild.txt");
     const stateFile = join(dir, "replay.json");
+    const grandchildScript = join(dir, "grandchild.mjs");
     const hangScript = join(dir, "hang.mjs");
-    // Ignore SIGTERM on purpose to exercise both SIGTERM and SIGKILL escalation!
+    // Spawn a redirected-stdio descendant that ignores SIGTERM while the parent exits promptly on
+    // SIGTERM — verifies process-group SIGKILL escalation still terminates surviving descendants!
     await writeFile(
-      hangScript,
+      grandchildScript,
       `import { writeFileSync } from "node:fs";
 process.on("SIGTERM", () => {});
+writeFileSync(${JSON.stringify(grandchildPidFile)}, String(process.pid), "utf8");
+setInterval(() => {}, 1000);
+`,
+      "utf8",
+    );
+    await writeFile(
+      hangScript,
+      `import { spawn } from "node:child_process";
+import { writeFileSync } from "node:fs";
+spawn(process.execPath, [${JSON.stringify(grandchildScript)}], { stdio: "ignore" });
 writeFileSync(${JSON.stringify(startedFile)}, String(process.pid), "utf8");
 setInterval(() => {}, 1000);
 `,
@@ -348,18 +361,31 @@ setInterval(() => {}, 1000);
       ),
     );
 
-    // Wait until the hanging child process has started and written its PID.
+    // Wait until BOTH the launcher and its redirected-stdio SIGTERM-ignoring grandchild have started.
     let childPid = 0;
+    let grandchildPid = 0;
     const startDeadline = Date.now() + 3000;
-    while (!childPid && Date.now() < startDeadline) {
+    while ((!childPid || !grandchildPid) && Date.now() < startDeadline) {
       try {
-        const text = await readFile(startedFile, "utf8");
-        if (text.trim()) childPid = Number(text.trim());
+        if (!childPid) {
+          const text = await readFile(startedFile, "utf8");
+          if (text.trim()) childPid = Number(text.trim());
+        }
       } catch {
-        await new Promise((r) => setTimeout(r, 15));
+        // Not written yet.
       }
+      try {
+        if (!grandchildPid) {
+          const text = await readFile(grandchildPidFile, "utf8");
+          if (text.trim()) grandchildPid = Number(text.trim());
+        }
+      } catch {
+        // Not written yet.
+      }
+      if (!childPid || !grandchildPid) await new Promise((r) => setTimeout(r, 15));
     }
     expect(childPid).toBeGreaterThan(0);
+    expect(grandchildPid).toBeGreaterThan(0);
 
     // Trigger stop signal (as SIGINT/SIGTERM does) and assert prompt teardown + HTTP 503!
     const stopStarted = Date.now();
@@ -371,18 +397,20 @@ setInterval(() => {}, 1000);
     expect(summary.handledEvents).toBe(0);
     expect(stopElapsedMs).toBeLessThan(3000);
 
-    // Confirm the hanging child process is no longer alive (and replay state was not committed).
-    let alive = true;
-    const deadDeadline = Date.now() + 1000;
-    while (alive && Date.now() < deadDeadline) {
-      try {
-        process.kill(childPid, 0);
-        await new Promise((r) => setTimeout(r, 20));
-      } catch {
-        alive = false;
+    // Confirm BOTH the launcher and its redirected-stdio grandchild are terminated!
+    for (const pid of [childPid, grandchildPid]) {
+      let alive = true;
+      const deadDeadline = Date.now() + 1000;
+      while (alive && Date.now() < deadDeadline) {
+        try {
+          process.kill(pid, 0);
+          await new Promise((r) => setTimeout(r, 20));
+        } catch {
+          alive = false;
+        }
       }
+      expect(alive).toBe(false);
     }
-    expect(alive).toBe(false);
     await expect(readFile(stateFile, "utf8")).rejects.toThrow(/ENOENT/);
   });
 });
