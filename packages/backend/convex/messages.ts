@@ -407,6 +407,13 @@ const POST_ARGS = {
   /** With replyTo: show the reply in the channel's list too, as Slack's Also send to #channel. */
   alsoInChannel: v.optional(v.boolean()),
   /**
+   * With replyTo: optimistic concurrency precondition naming the newest message in the thread the
+   * caller has seen (the thread root if no replies existed, or the latest reply). If another reply
+   * arrived after it, the post is refused with `conflict` (HTTP 409) so concurrent agents re-read
+   * before replying.
+   */
+  afterMessageId: v.optional(v.id("messages")),
+  /**
    * The sender was shown the warning of a direct message opened with a run whose output people
    * outside it can see (`requireAcknowledged`, ADR 0039, amended 2026-11-05). Needed once per sender there.
    */
@@ -424,6 +431,7 @@ type PostArgs = ObjectType<typeof POST_ARGS>;
 export async function postMessage(ctx: MutationCtx, actor: Actor, args: PostArgs, asRun?: { runId: Id<"runs">; label: string }): Promise<Id<"messages">> {
   const channel = await channelAccess(ctx, actor, args.channelId);
   if (args.alsoInChannel && !args.replyTo) throw roomError("invalid", "alsoInChannel is for a reply (replyTo).");
+  if (args.afterMessageId && !args.replyTo) throw roomError("invalid", "afterMessageId is for a reply (replyTo).");
   if (channel.archivedAt !== undefined) throw roomError("invalid", "This channel is archived.");
   // A direct message opened with a run whose output people outside it can see says so before it
   // reaches the run: in its history, and to a sender who hasn't acknowledged it (ADR 0039, amended 2026-11-05).
@@ -445,6 +453,27 @@ export async function postMessage(ctx: MutationCtx, actor: Actor, args: PostArgs
       throw roomError("invalid", "A reply must be in the same channel as its message.");
     }
     if (parent.deletedAt !== undefined || parent.system) throw roomError("invalid", "That message can't be replied to.");
+    if (args.afterMessageId) {
+      const rootId = parent._id;
+      if (args.afterMessageId !== rootId) {
+        const expected = await ctx.db.get(args.afterMessageId);
+        if (!expected || expected.replyTo !== rootId) {
+          throw roomError("invalid", "afterMessageId must name the thread root or a reply in that thread.");
+        }
+      }
+      const latest = await ctx.db
+        .query("messages")
+        .withIndex("by_reply", (q) => q.eq("replyTo", rootId))
+        .order("desc")
+        .first();
+      const headId = latest ? latest._id : rootId;
+      if (headId !== args.afterMessageId) {
+        throw roomError(
+          "conflict",
+          `A newer reply (${headId}) arrived in this thread after ${args.afterMessageId}; read messages.replies before posting.`,
+        );
+      }
+    }
   }
   for (const taskId of args.mentionedTasks ?? []) await inTeam(ctx, actor, taskId);
   for (const runId of args.mentionedRuns ?? []) await inTeam(ctx, actor, runId);
@@ -520,7 +549,11 @@ export const { person: post, agent: postAgent } = roomMutation({
     "Post a message in a channel or direct message. Markdown renders inline; HTML renders in a sandboxed frame. Pass replyTo to reply to a message. Mention people and agents with <@memberId> in the body, or list them in mentionedMembers (mentionedAgents is an older name for the same list, still accepted). Address a live run (runs.live), such as Claude Code (Julio) working in someone's terminal, with <@run:RUNID> in the body or its runId in addressedRuns: the message is for that run, and messages.get lists it in addressedRuns with the run's name. A run token for a run that isn't live, or that you can't message here, stays text; a passed one is refused. In a direct message or private channel, a run can be addressed only when its driver is a member. The run gets the message in its inbox (runs.inbox), labelled with you and the person accountable for you; it also gets every reply under a message it posted, and every message in a direct message opened with it, whose output may be visible to the whole team (channels.openDirect and channels.list give such a run a warning). Your first post in such a direct message is refused with warning_required, naming the run and what its output shows to whom; show that to whoever is writing, and send it again with acknowledgeWarning: true. After that, your posts there go without it. Messaging a run needs only this scope. A run whose driver let only themselves and their agents message it (runs.setHears), or with 50 messages already waiting, doesn't get it, and a line in the place says so. Addressing a run, or replying to its message, doesn't mention its driver. Talking to an agent with an A2A endpoint is a conversation (ADR 0024): mentioning it at a channel's top level, mentioning it in a thread, or writing in a direct message it is in (every A2A agent in a direct message gets each message), sends it the message in that place's conversation, and a reply in a thread that hangs off the agent's message, or that it opened, goes to it without a mention. The message goes to the agent's open task if it has one, or starts a new task in the same A2A context, and carries what was said in the place since the agent last heard from it. The run it went to is listed in mentionedRuns and a2aRuns. The agent answers in the same place, as a message from its member that names the run in a2a.runId; while it works it shows in channels.whoIsTyping. An agent posting needs the runs.start scope to send work. mentionEveryone: true (@everyone) counts as a mention for everyone in the channel except those who set it to none; it starts no runs, and agent keys can't use it. Attach up to 10 files uploaded through messages.attachUrl. Links get previews, fetched by the room. mentionedTasks and mentionedRuns link the message to tasks and runs: the app shows each as a chip under it that opens the task or run, so post a task's result with its taskId (and the runId that did it).",
   scope: "messages.post",
   args: { ...POST_ARGS, idempotencyKey: vIdempotencyKey },
-  argDocs: { idempotencyKey: IDEMPOTENCY_DOC },
+  argDocs: {
+    idempotencyKey: IDEMPOTENCY_DOC,
+    afterMessageId:
+      "With replyTo: optimistic concurrency guard naming the newest message in the thread you saw (the root if no replies, or the last reply). Refused with conflict (409) if a newer reply arrived.",
+  },
   handler: (ctx, actor, { idempotencyKey, ...args }) =>
     once(ctx, actor, "messages.post", idempotencyKey, args, () => postMessage(ctx, actor, args)),
 });
