@@ -35,6 +35,7 @@ type Msg = {
   replyTo?: string;
   postedAt: number;
   editedAt?: number;
+  revision?: number;
   deletedAt?: number;
   reactions: Reaction[];
   attachments: Attachment[];
@@ -866,6 +867,7 @@ export class ChatWorld {
       ...(m.pinned ? { pinned: { at: m.pinned.at, by: this.author(m.pinned.by) } } : {}),
       ...(m.system ? { system: m.system } : {}),
       ...(m.editedAt !== undefined ? { editedAt: m.editedAt } : {}),
+      revision: m.revision ?? 0,
       ...(deleted ? { deletedAt: m.deletedAt } : {}),
       postedAt: m.postedAt,
     };
@@ -1119,6 +1121,7 @@ export class ChatWorld {
         if (!m) return null;
         m.body = String(args["body"] ?? "");
         m.editedAt = Date.now();
+        m.revision = (m.revision ?? 0) + 1;
         this.changed();
         return null;
       case "messages:delete":

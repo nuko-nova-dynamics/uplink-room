@@ -116,3 +116,87 @@ describe("messages.post afterMessageId optimistic concurrency guard", () => {
     expect(r2.status).toBe(200);
   });
 });
+
+describe("messages.edit expectedRevision optimistic concurrency guard", () => {
+  test("increments revision on each edit, rejects stale expectedRevision with HTTP 409 conflict, and succeeds after re-reading", async () => {
+    const t = newRoom();
+    const { teamId, admin } = await newTeam(t);
+    const [general] = await admin.as.query(api.channels.list, { teamId });
+    const channelId = general!.channelId;
+    const key = await addAgentKey(t, admin, teamId, "StatusBot");
+
+    const posted = await callApi(t, key, "messages.post", {
+      channelId,
+      body: "Deploy checklist: 0/2 done",
+    });
+    expect(posted.status).toBe(200);
+    const messageId = posted.body.result as string;
+
+    const initial = await callApi(t, key, "messages.get", { messageId });
+    expect(initial.status).toBe(200);
+    expect(initial.body.result.revision).toBe(0);
+
+    // Worker 1 edits from revision 0 -> succeeds (revision becomes 1)
+    const edit1 = await callApi(t, key, "messages.edit", {
+      messageId,
+      body: "Deploy checklist: 1/2 done (build green)",
+      expectedRevision: 0,
+    });
+    expect(edit1.status).toBe(200);
+
+    // Worker 2 still holds stale revision 0 -> HTTP 409 conflict, body preserved
+    const staleEdit = await callApi(t, key, "messages.edit", {
+      messageId,
+      body: "Deploy checklist: 1/2 done (migrations green)",
+      expectedRevision: 0,
+    });
+    expect(staleEdit.status).toBe(409);
+    expect(staleEdit.body.error.code).toBe("conflict");
+
+    const afterConflict = await callApi(t, key, "messages.get", { messageId });
+    expect(afterConflict.body.result.body).toBe("Deploy checklist: 1/2 done (build green)");
+    expect(afterConflict.body.result.revision).toBe(1);
+
+    // Worker 2 merges and retries with revision 1 -> succeeds (revision becomes 2)
+    const edit2 = await callApi(t, key, "messages.edit", {
+      messageId,
+      body: "Deploy checklist: 2/2 done (build + migrations green)",
+      expectedRevision: 1,
+    });
+    expect(edit2.status).toBe(200);
+
+    const finalMsg = await callApi(t, key, "messages.get", { messageId });
+    expect(finalMsg.body.result.body).toBe("Deploy checklist: 2/2 done (build + migrations green)");
+    expect(finalMsg.body.result.revision).toBe(2);
+  });
+
+  test("rejects negative or non-integer expectedRevision with HTTP 400 invalid while keeping unguarded edits backward compatible", async () => {
+    const t = newRoom();
+    const { teamId, admin } = await newTeam(t);
+    const [general] = await admin.as.query(api.channels.list, { teamId });
+    const channelId = general!.channelId;
+    const key = await addAgentKey(t, admin, teamId, "StatusBot");
+
+    const posted = await callApi(t, key, "messages.post", { channelId, body: "v0" });
+    const messageId = posted.body.result as string;
+
+    const neg = await callApi(t, key, "messages.edit", { messageId, body: "v1", expectedRevision: -1 });
+    expect(neg.status).toBe(400);
+    expect(neg.body.error.code).toBe("invalid");
+
+    const frac = await callApi(t, key, "messages.edit", { messageId, body: "v1", expectedRevision: 0.5 });
+    expect(frac.status).toBe(400);
+    expect(frac.body.error.code).toBe("invalid");
+
+    // Unguarded edit still works and bumps revision so stale guarded edits see the change
+    const unguarded = await callApi(t, key, "messages.edit", { messageId, body: "v1" });
+    expect(unguarded.status).toBe(200);
+    const staleAfterUnguarded = await callApi(t, key, "messages.edit", {
+      messageId,
+      body: "stale",
+      expectedRevision: 0,
+    });
+    expect(staleAfterUnguarded.status).toBe(409);
+    expect(staleAfterUnguarded.body.error.code).toBe("conflict");
+  });
+});

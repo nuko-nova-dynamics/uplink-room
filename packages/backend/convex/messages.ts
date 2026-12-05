@@ -302,6 +302,8 @@ async function baseView(ctx: QueryCtx, viewer: Viewer, m: Doc<"messages">) {
     /** A line the room wrote, such as "Ana pinned a message", shown centered. */
     system: m.system,
     editedAt: m.editedAt,
+    /** Monotonic edit count (0 before first edit, +1 per messages.edit), for expectedRevision optimistic concurrency. */
+    revision: m.revision ?? 0,
     deletedAt: m.deletedAt,
     postedAt: m._creationTime,
     /** On a thread reply shown in the channel too (Also send to #channel): the thread's first message. */
@@ -606,7 +608,7 @@ async function editable(ctx: QueryCtx, actor: Actor, messageId: Id<"messages">) 
 export const { person: edit, agent: editAgent } = roomMutation({
   name: "messages.edit",
   description:
-    "Change a message you posted: its body, and optionally its attachments (addAttachments from messages.attachUrl, removeAttachments by index). Only its author can edit it, admins included. The message then shows as edited. Mentions are worked out again from the new body's <@memberId> tokens plus mentionedMembers, and addressed runs from its <@run:RUNID> tokens plus addressedRuns; a new mention counts for the person's mention count but sends no banner, and a newly mentioned agent or newly addressed run gets nothing. @everyone can be removed by an edit but not added.",
+    "Change a message you posted: its body, and optionally its attachments (addAttachments from messages.attachUrl, removeAttachments by index). Only its author can edit it, admins included. The message then shows as edited and its revision increments by 1. Pass expectedRevision (from messages.get/list/replies) for optimistic concurrency: if another edit already landed, fails with conflict (HTTP 409) instead of overwriting it. Mentions are worked out again from the new body's <@memberId> tokens plus mentionedMembers, and addressed runs from its <@run:RUNID> tokens plus addressedRuns; a new mention counts for the person's mention count but sends no banner, and a newly mentioned agent or newly addressed run gets nothing. @everyone can be removed by an edit but not added.",
   scope: "messages.post",
   args: {
     messageId: v.id("messages"),
@@ -615,10 +617,27 @@ export const { person: edit, agent: editAgent } = roomMutation({
     addressedRuns: v.optional(v.array(v.id("runs"))),
     addAttachments: v.optional(v.array(vNewAttachment)),
     removeAttachments: v.optional(v.array(v.number())),
+    expectedRevision: v.optional(v.number()),
+  },
+  argDocs: {
+    expectedRevision:
+      "Optional optimistic concurrency guard: pass the message's current revision (0 before first edit). Fails with conflict (HTTP 409) if another edit already landed.",
   },
   handler: async (ctx, actor, args) => {
     const { message, channel } = await editable(ctx, actor, args.messageId);
     if (message.authorId !== actor.member._id) throw roomError("forbidden", "Only its author can edit a message.");
+    const currentRevision = message.revision ?? 0;
+    if (args.expectedRevision !== undefined) {
+      if (!Number.isInteger(args.expectedRevision) || args.expectedRevision < 0) {
+        throw roomError("invalid", "expectedRevision must be a non-negative integer.");
+      }
+      if (args.expectedRevision !== currentRevision) {
+        throw roomError(
+          "conflict",
+          `This message changed since revision ${args.expectedRevision} (now revision ${currentRevision}). Read it again with messages.get before editing.`,
+        );
+      }
+    }
     const current = await attachmentsOf(ctx, message);
     const remove = new Set(args.removeAttachments ?? []);
     for (const index of remove) {
@@ -646,6 +665,7 @@ export const { person: edit, agent: editAgent } = roomMutation({
     await ctx.db.patch(message._id, {
       body: args.body,
       editedAt: Date.now(),
+      revision: currentRevision + 1,
       mentionedMembers: mentioned.map((m) => m._id),
       mentionedAgents: mentioned.filter((m) => m.kind === "agent").map((m) => m._id),
       mentionsEveryone: everyone ? true : undefined,
