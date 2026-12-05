@@ -1142,6 +1142,228 @@ export function registerLocalMcpEvents(
 
 // --- Vercel Board-inspired CLI helpers (`uplink wait` and `uplink tail`) ---
 
+type MessageAnchorView = {
+  messageId: string;
+  channelId: string;
+  seq?: number;
+  postedAt: number;
+};
+
+export type ResolveAfterMessageAnchorOptions = {
+  messageId: string;
+  channelId?: string;
+  teamId?: string;
+  signal?: AbortSignal;
+};
+
+export type ResolvedMessageAnchor = {
+  channelId: string;
+  cursor: string;
+  anchorMessageId: string;
+};
+
+/**
+ * Resolves a message ID (e.g. returned by `messages.post`) into the exact `room.message.addressed`
+ * channel filter and `addr:<seq>` cursor immediately following that message, so `uplink wait`,
+ * `uplink tail`, and `uplink listen` never miss replies posted before the live WebSocket connects
+ * and never re-deliver the anchor message itself (even within the same millisecond).
+ */
+export async function resolveAfterMessageAnchor(
+  client: RoomClient,
+  options: ResolveAfterMessageAnchorOptions,
+): Promise<ResolvedMessageAnchor> {
+  const messageId = options.messageId.trim();
+  if (!messageId) {
+    throw new RoomApiError("invalid", "afterMessageId must be a non-empty messageId.", 400);
+  }
+  const teamArg = options.teamId ? { teamId: options.teamId } : {};
+  const callOpts = options.signal ? { signal: options.signal } : {};
+
+  const anchor = (await client.call(
+    "messages.get",
+    { ...teamArg, messageId },
+    callOpts,
+  )) as MessageAnchorView | null;
+  if (!anchor || !anchor.channelId) {
+    throw new RoomApiError("not_found", `Message ${messageId} was not found or is not visible.`, 404);
+  }
+  if (options.channelId && options.channelId !== anchor.channelId) {
+    throw new RoomApiError(
+      "invalid",
+      `--channel ${options.channelId} does not match message ${messageId}'s channel (${anchor.channelId}).`,
+      400,
+    );
+  }
+
+  const isAnchorAlert = (alert: AddressedAlert) =>
+    alert.messageId === anchor.messageId || alert.messageId === messageId;
+
+  const isStrictlyAfterAnchor = async (alert: AddressedAlert): Promise<boolean> => {
+    if (alert.channelId !== anchor.channelId) return false;
+    if (isAnchorAlert(alert)) return false;
+    if (alert.at < anchor.postedAt) return false;
+    if (alert.at > anchor.postedAt) return true;
+    // Same-millisecond disambiguation via channel message seq when available.
+    if (anchor.seq !== undefined) {
+      const candidate = (await client.call(
+        "messages.get",
+        { ...teamArg, messageId: alert.messageId },
+        callOpts,
+      )) as MessageAnchorView | null;
+      if (!candidate) return false;
+      if (candidate.seq !== undefined) return candidate.seq > anchor.seq;
+    }
+    return true;
+  };
+
+  const recent = (await client.call(
+    "messages.addressed",
+    { ...teamArg, limit: 50 },
+    callOpts,
+  )) as AddressedAlert[];
+  if (recent.length === 0) {
+    return {
+      channelId: anchor.channelId,
+      cursor: formatCursor("room.message.addressed", 0),
+      anchorMessageId: anchor.messageId,
+    };
+  }
+
+  const headSeq = recent.reduce((max, a) => Math.max(max, a.seq), 0);
+  const exactRecent = recent.find(isAnchorAlert);
+  if (exactRecent) {
+    return {
+      channelId: anchor.channelId,
+      cursor: formatCursor("room.message.addressed", exactRecent.seq),
+      anchorMessageId: anchor.messageId,
+    };
+  }
+
+  const scanAscendingPage = async (page: readonly AddressedAlert[]): Promise<ResolvedMessageAnchor | null> => {
+    const exactInPage = page.find(isAnchorAlert);
+    if (exactInPage) {
+      return {
+        channelId: anchor.channelId,
+        cursor: formatCursor("room.message.addressed", exactInPage.seq),
+        anchorMessageId: anchor.messageId,
+      };
+    }
+    for (const alert of page) {
+      if (await isStrictlyAfterAnchor(alert)) {
+        return {
+          channelId: anchor.channelId,
+          cursor: formatCursor("room.message.addressed", Math.max(0, alert.seq - 1)),
+          anchorMessageId: anchor.messageId,
+        };
+      }
+    }
+    return null;
+  };
+
+  const oldestRecent = recent[recent.length - 1]!;
+  if (oldestRecent.seq > 1 && oldestRecent.at >= anchor.postedAt) {
+    // Busy member with >=50 alerts since anchor.postedAt: exponentially step backward from
+    // oldestRecent.seq to bracket anchor.postedAt, binary-search to the crossover page, then scan forward.
+    let hi = oldestRecent.seq;
+    let lo = 0;
+    let step = 50;
+    let startPage: AddressedAlert[] | null = null;
+
+    while (hi > 0) {
+      const probe = Math.max(0, hi - step);
+      const page = (await client.call(
+        "messages.addressed",
+        { ...teamArg, after: probe, limit: 50 },
+        callOpts,
+      )) as AddressedAlert[];
+      if (page.length === 0) {
+        if (probe === 0) {
+          lo = 0;
+          break;
+        }
+        hi = probe;
+        step *= 2;
+        continue;
+      }
+      if (page.some(isAnchorAlert)) {
+        const hit = await scanAscendingPage(page);
+        if (hit) return hit;
+      }
+      if (page[0]!.at < anchor.postedAt) {
+        if (page[page.length - 1]!.at >= anchor.postedAt) {
+          lo = probe;
+          startPage = page;
+        } else {
+          lo = page[page.length - 1]!.seq;
+        }
+        break;
+      }
+      hi = probe;
+      if (probe === 0) {
+        lo = 0;
+        startPage = page;
+        break;
+      }
+      step *= 2;
+    }
+
+    // Narrow [lo, hi] via binary search until the crossover page is found or the span is small.
+    while (!startPage && hi - lo > 100) {
+      const mid = Math.floor((lo + hi) / 2);
+      const page = (await client.call(
+        "messages.addressed",
+        { ...teamArg, after: mid, limit: 50 },
+        callOpts,
+      )) as AddressedAlert[];
+      if (page.length === 0 || page[0]!.at >= anchor.postedAt) {
+        hi = mid;
+        continue;
+      }
+      if (page.some(isAnchorAlert) || page[page.length - 1]!.at >= anchor.postedAt) {
+        startPage = page;
+        break;
+      }
+      const lastSeq = page[page.length - 1]!.seq;
+      if (lastSeq <= lo) break;
+      lo = lastSeq;
+    }
+
+    let scanAfter = lo;
+    let firstPage = startPage;
+    for (let pageIndex = 0; pageIndex < 200; pageIndex++) {
+      const page =
+        firstPage ??
+        ((await client.call(
+          "messages.addressed",
+          { ...teamArg, after: scanAfter, limit: 50 },
+          callOpts,
+        )) as AddressedAlert[]);
+      firstPage = null;
+      if (page.length === 0) break;
+      const hit = await scanAscendingPage(page);
+      if (hit) return hit;
+      const nextAfter = page[page.length - 1]!.seq;
+      if (nextAfter <= scanAfter || nextAfter >= headSeq) break;
+      scanAfter = nextAfter;
+    }
+    return {
+      channelId: anchor.channelId,
+      cursor: formatCursor("room.message.addressed", headSeq),
+      anchorMessageId: anchor.messageId,
+    };
+  }
+
+  const ascending = [...recent].sort((a, b) => a.seq - b.seq);
+  const hit = await scanAscendingPage(ascending);
+  if (hit) return hit;
+
+  return {
+    channelId: anchor.channelId,
+    cursor: formatCursor("room.message.addressed", headSeq),
+    anchorMessageId: anchor.messageId,
+  };
+}
+
 export type WaitForRoomEventsOptions = {
   name?: LocalMcpEventName;
   channelId?: string;
@@ -1149,6 +1371,7 @@ export type WaitForRoomEventsOptions = {
   pairId?: string;
   teamId?: string;
   after?: string | number;
+  afterMessageId?: string;
   timeoutMs?: number;
   signal?: AbortSignal;
   watch?: RoomWatchFn;
@@ -1163,13 +1386,21 @@ export type WaitForRoomEventsResult = {
 
 /**
  * Waits for the next matching room event (live WebSocket via `RoomClient.watch`), returning
- * immediately if events already arrived after `after`. Inspired by Vercel Board's `vb wait`.
+ * immediately if events already arrived after `after` (or `afterMessageId`). Inspired by Vercel Board's `vb wait`.
  */
 export async function waitForRoomEvents(
   client: RoomClient,
   options: WaitForRoomEventsOptions = {},
 ): Promise<WaitForRoomEventsResult> {
   const name: LocalMcpEventName = options.name ?? "room.message.addressed";
+  if (options.afterMessageId !== undefined) {
+    if (options.after !== undefined) {
+      throw new RoomApiError("invalid", "Cannot specify both after and afterMessageId.", 400);
+    }
+    if (name !== "room.message.addressed") {
+      throw new RoomApiError("invalid", "afterMessageId is only supported for room.message.addressed.", 400);
+    }
+  }
   const timeoutMs = Math.max(10, Math.min(options.timeoutMs ?? 50_000, 600_000));
   const started = Date.now();
   const ac = new AbortController();
@@ -1203,25 +1434,51 @@ export async function waitForRoomEvents(
   }, timeoutMs);
   timer.unref?.();
 
-  const args: Record<string, unknown> =
-    name === "room.pair.message"
-      ? options.pairId
-        ? { pairId: options.pairId }
-        : {}
-      : {
-          ...(options.teamId ? { teamId: options.teamId } : {}),
-          ...(options.channelId ? { channelId: options.channelId } : {}),
-          ...(options.runIds?.length ? { runIds: options.runIds } : {}),
-        };
-
   let finalCursor = formatCursor(name, 0);
   try {
+    let channelId = options.channelId;
+    let after: string | number | undefined = options.after;
+    if (options.afterMessageId !== undefined) {
+      try {
+        const resolved = await resolveAfterMessageAnchor(client, {
+          messageId: options.afterMessageId,
+          ...(options.channelId ? { channelId: options.channelId } : {}),
+          ...(options.teamId ? { teamId: options.teamId } : {}),
+          signal: ac.signal,
+        });
+        channelId = resolved.channelId;
+        after = resolved.cursor;
+        finalCursor = resolved.cursor;
+      } catch (err) {
+        if (ac.signal.aborted) {
+          return {
+            events: [],
+            cursor: finalCursor,
+            stopped: reason,
+            waitedMs: Date.now() - started,
+          };
+        }
+        throw err;
+      }
+    }
+
+    const args: Record<string, unknown> =
+      name === "room.pair.message"
+        ? options.pairId
+          ? { pairId: options.pairId }
+          : {}
+        : {
+            ...(options.teamId ? { teamId: options.teamId } : {}),
+            ...(channelId ? { channelId } : {}),
+            ...(options.runIds?.length ? { runIds: options.runIds } : {}),
+          };
+
     const res = await streamRoomEvents(
       client,
       {
         name,
         arguments: args,
-        ...(options.after !== undefined ? { cursor: options.after } : { cursor: null }),
+        ...(after !== undefined ? { cursor: after } : { cursor: null }),
         allowBareCursor: true,
         signal: ac.signal,
         ...(options.watch ? { watch: options.watch } : {}),
@@ -1263,6 +1520,7 @@ export type TailRoomEventsOptions = {
   pairId?: string;
   teamId?: string;
   after?: string | number;
+  afterMessageId?: string;
   signal: AbortSignal;
   watch?: RoomWatchFn;
   onActive?: (cursor: string) => void;
@@ -1275,6 +1533,33 @@ export async function tailRoomEvents(
   onEvent: (event: EventOccurrence) => void,
 ): Promise<{ cursor: string }> {
   const name: LocalMcpEventName = options.name ?? "room.message.addressed";
+  if (options.afterMessageId !== undefined) {
+    if (options.after !== undefined) {
+      throw new RoomApiError("invalid", "Cannot specify both after and afterMessageId.", 400);
+    }
+    if (name !== "room.message.addressed") {
+      throw new RoomApiError("invalid", "afterMessageId is only supported for room.message.addressed.", 400);
+    }
+  }
+  let channelId = options.channelId;
+  let after: string | number | undefined = options.after;
+  if (options.afterMessageId !== undefined) {
+    if (options.signal.aborted) return { cursor: formatCursor(name, 0) };
+    try {
+      const resolved = await resolveAfterMessageAnchor(client, {
+        messageId: options.afterMessageId,
+        ...(options.channelId ? { channelId: options.channelId } : {}),
+        ...(options.teamId ? { teamId: options.teamId } : {}),
+        signal: options.signal,
+      });
+      channelId = resolved.channelId;
+      after = resolved.cursor;
+    } catch (err) {
+      if (options.signal.aborted) return { cursor: formatCursor(name, 0) };
+      throw err;
+    }
+  }
+
   const args: Record<string, unknown> =
     name === "room.pair.message"
       ? options.pairId
@@ -1282,7 +1567,7 @@ export async function tailRoomEvents(
         : {}
       : {
           ...(options.teamId ? { teamId: options.teamId } : {}),
-          ...(options.channelId ? { channelId: options.channelId } : {}),
+          ...(channelId ? { channelId } : {}),
           ...(options.runIds?.length ? { runIds: options.runIds } : {}),
         };
   const res = await streamRoomEvents(
@@ -1290,7 +1575,7 @@ export async function tailRoomEvents(
     {
       name,
       arguments: args,
-      ...(options.after !== undefined ? { cursor: options.after } : { cursor: null }),
+      ...(after !== undefined ? { cursor: after } : { cursor: null }),
       allowBareCursor: true,
       signal: options.signal,
       ...(options.watch ? { watch: options.watch } : {}),

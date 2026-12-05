@@ -61,6 +61,7 @@ import { addInboxCommand, addJoinCommands, HookExit, type JoinIo } from "./joinC
 import {
   formatEventLine,
   parseDurationMs,
+  resolveAfterMessageAnchor,
   tailRoomEvents,
   waitForRoomEvents,
   type EventOccurrence,
@@ -687,6 +688,8 @@ export async function main(argv: string[], io: CliIo = {}): Promise<number> {
     runs?: boolean;
     runId?: string[];
     pair?: string;
+    after?: string;
+    afterMessage?: string;
   }): LocalMcpEventName {
     const wantsRuns = Boolean(options.runs || options.runId?.length);
     if (options.pair && (wantsRuns || options.channel)) {
@@ -694,6 +697,20 @@ export async function main(argv: string[], io: CliIo = {}): Promise<number> {
     }
     if (options.channel && wantsRuns) {
       throw new CliError("usage", "--channel cannot be combined with --runs or --run-id.");
+    }
+    if (options.afterMessage !== undefined) {
+      if (options.after !== undefined) {
+        throw new CliError("usage", "--after-message cannot be combined with --after.");
+      }
+      if (options.pair) {
+        throw new CliError("usage", "--after-message cannot be combined with --pair.");
+      }
+      if (wantsRuns) {
+        throw new CliError("usage", "--after-message cannot be combined with --runs or --run-id.");
+      }
+      if (!options.afterMessage.trim()) {
+        throw new CliError("usage", "--after-message must be a non-empty messageId.");
+      }
     }
     if (options.pair) return "room.pair.message";
     if (wantsRuns) return "room.run.changed";
@@ -703,13 +720,14 @@ export async function main(argv: string[], io: CliIo = {}): Promise<number> {
   program
     .command("wait")
     .description(
-      "Wait live (over Convex WebSocket, zero polling) for the next addressed message, Pair message (--pair), or run state change (--runs). Pass the returned cursor as --after next time so events between turns are never missed.",
+      "Wait live (over Convex WebSocket, zero polling) for the next addressed message, Pair message (--pair), or run state change (--runs). Pass the returned cursor as --after next time (or --after-message <messageId> right after messages.post) so events between turns are never missed.",
     )
     .option("--channel <channelId>", "only wake on addressed messages in this channel")
     .option("--pair <pairId>", "wait for messages in this Pair (room.pair.message) instead of team messages")
     .option("--runs", "wait for run state changes (room.run.changed) instead of addressed messages")
     .option("--run-id <runId...>", "with --runs, follow only these runIds")
     .option("--after <cursor>", "cursor from an earlier wait (e.g. addr:42, pair:7, or run:1700000000000); events after it return immediately")
+    .option("--after-message <messageId>", "start after this messageId (from messages.post); scopes to its channel and catches replies posted before waiting")
     .option("--timeout <duration>", "how long to wait, e.g. 30s, 2m, 5000ms (default 50s, max 10m)")
     .option("--team-id <teamId>", TEAM_ID_HELP)
     .action(
@@ -719,6 +737,7 @@ export async function main(argv: string[], io: CliIo = {}): Promise<number> {
         runs?: boolean;
         runId?: string[];
         after?: string;
+        afterMessage?: string;
         timeout?: string;
         teamId?: string;
       }) => {
@@ -740,6 +759,7 @@ export async function main(argv: string[], io: CliIo = {}): Promise<number> {
             ...(options.pair ? { pairId: options.pair } : {}),
             ...(options.runId?.length ? { runIds: options.runId } : {}),
             ...(options.after !== undefined ? { after: options.after } : {}),
+            ...(options.afterMessage !== undefined ? { afterMessageId: options.afterMessage } : {}),
             ...(timeoutMs !== undefined ? { timeoutMs } : {}),
             ...teamOption(options.teamId),
             ...(io.watchEvents ? { watch: io.watchEvents } : {}),
@@ -769,9 +789,18 @@ export async function main(argv: string[], io: CliIo = {}): Promise<number> {
     .option("--runs", "stream run state changes (room.run.changed) instead of addressed messages")
     .option("--run-id <runId...>", "with --runs, follow only these runIds")
     .option("--after <cursor>", "replay events after this cursor before streaming live")
+    .option("--after-message <messageId>", "start after this messageId (from messages.post); scopes to its channel and replays replies posted since it")
     .option("--team-id <teamId>", TEAM_ID_HELP)
     .action(
-      async (options: { channel?: string; pair?: string; runs?: boolean; runId?: string[]; after?: string; teamId?: string }) => {
+      async (options: {
+        channel?: string;
+        pair?: string;
+        runs?: boolean;
+        runId?: string[];
+        after?: string;
+        afterMessage?: string;
+        teamId?: string;
+      }) => {
         const name = resolveEventTarget(options);
         const client = await makeClient();
         const { signal, cleanup } = makeStopSignal();
@@ -784,6 +813,7 @@ export async function main(argv: string[], io: CliIo = {}): Promise<number> {
               ...(options.pair ? { pairId: options.pair } : {}),
               ...(options.runId?.length ? { runIds: options.runId } : {}),
               ...(options.after !== undefined ? { after: options.after } : {}),
+              ...(options.afterMessage !== undefined ? { afterMessageId: options.afterMessage } : {}),
               ...teamOption(options.teamId),
               ...(io.watchEvents ? { watch: io.watchEvents } : {}),
               signal,
@@ -811,6 +841,7 @@ export async function main(argv: string[], io: CliIo = {}): Promise<number> {
     .option("--runs", "wake on run state changes (room.run.changed) instead of addressed messages")
     .option("--run-id <runId...>", "with --runs, follow only these runIds")
     .option("--after <cursor>", "resume after this cursor (e.g. addr:42, pair:7, or run:1700000000000)")
+    .option("--after-message <messageId>", "start after this messageId (from messages.post); scopes to its channel and catches replies posted before listening")
     .option("--once", "exit cleanly after handling one event")
     .option("--max-events <n>", "exit cleanly after handling this many events")
     .option("--team-id <teamId>", TEAM_ID_HELP)
@@ -823,6 +854,7 @@ export async function main(argv: string[], io: CliIo = {}): Promise<number> {
         runs?: boolean;
         runId?: string[];
         after?: string;
+        afterMessage?: string;
         once?: boolean;
         maxEvents?: string;
         teamId?: string;
@@ -883,6 +915,24 @@ export async function main(argv: string[], io: CliIo = {}): Promise<number> {
             if (!creds.url || !creds.key) {
               throw new CliError("auth", "uplink listen --via-mcp needs UPLINK_URL and UPLINK_AGENT_KEY, or `uplink login`.");
             }
+            let resolvedChannelId = options.channel;
+            let resolvedCursor = options.after ?? null;
+            if (options.afterMessage !== undefined) {
+              const anchorClient = new RoomClient({ url: creds.url, key: creds.key, fetch: io.fetch });
+              try {
+                const resolved = await resolveAfterMessageAnchor(anchorClient, {
+                  messageId: options.afterMessage,
+                  ...(options.channel ? { channelId: options.channel } : {}),
+                  ...teamOption(options.teamId),
+                  signal: ac.signal,
+                });
+                resolvedChannelId = resolved.channelId;
+                resolvedCursor = resolved.cursor;
+              } finally {
+                await anchorClient.close();
+              }
+              if (ac.signal.aborted) return;
+            }
             const [mcpCmd, ...mcpArgs] = mcpProgram(env);
             const streamArgs: Record<string, unknown> =
               name === "room.pair.message"
@@ -891,7 +941,7 @@ export async function main(argv: string[], io: CliIo = {}): Promise<number> {
                   : {}
                 : {
                     ...teamOption(options.teamId),
-                    ...(options.channel ? { channelId: options.channel } : {}),
+                    ...(resolvedChannelId ? { channelId: resolvedChannelId } : {}),
                     ...(options.runId?.length ? { runIds: options.runId } : {}),
                   };
             await openMcpEventStream({
@@ -900,7 +950,7 @@ export async function main(argv: string[], io: CliIo = {}): Promise<number> {
               env: { ...env, UPLINK_URL: creds.url, UPLINK_AGENT_KEY: creds.key },
               name,
               arguments: streamArgs,
-              cursor: options.after ?? null,
+              cursor: resolvedCursor,
               signal: ac.signal,
               onActive: ({ cursor }) => {
                 if (json()) {
@@ -920,6 +970,7 @@ export async function main(argv: string[], io: CliIo = {}): Promise<number> {
                   ...(options.pair ? { pairId: options.pair } : {}),
                   ...(options.runId?.length ? { runIds: options.runId } : {}),
                   ...(options.after !== undefined ? { after: options.after } : {}),
+                  ...(options.afterMessage !== undefined ? { afterMessageId: options.afterMessage } : {}),
                   ...teamOption(options.teamId),
                   ...(io.watchEvents ? { watch: io.watchEvents } : {}),
                   signal: ac.signal,
