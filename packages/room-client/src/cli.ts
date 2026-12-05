@@ -926,6 +926,7 @@ export async function main(argv: string[], io: CliIo = {}): Promise<number> {
     .option("--mention <memberId>", "Uplink Room memberId to <@memberId>-mention on inbound Board posts")
     .option("--tasks", "also bidirectionally sync Vercel Board tasks with Uplink Room tasks (including DAG needs)")
     .option("--project <projectId>", "with --tasks, scope synced Uplink Room tasks to this projectId")
+    .option("--state-file <path>", "JSON file to persist Board cursor and bridged message state across restarts")
     .option("--team-id <teamId>", TEAM_ID_HELP)
     .action(
       async (options: {
@@ -936,6 +937,7 @@ export async function main(argv: string[], io: CliIo = {}): Promise<number> {
         mention?: string;
         tasks?: boolean;
         project?: string;
+        stateFile?: string;
         teamId?: string;
       }) => {
         if (options.project && !options.tasks) {
@@ -953,6 +955,7 @@ export async function main(argv: string[], io: CliIo = {}): Promise<number> {
             ...(options.mention ? { mentionMemberId: options.mention } : {}),
             ...(options.tasks ? { syncTasks: true } : {}),
             ...(options.project ? { projectId: options.project } : {}),
+            ...(options.stateFile ? { stateFile: options.stateFile } : {}),
             ...teamOption(options.teamId),
             ...(io.watchEvents ? { watch: io.watchEvents } : {}),
             signal,
