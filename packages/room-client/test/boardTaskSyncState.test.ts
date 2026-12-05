@@ -140,6 +140,15 @@ function createFakeTaskBoard() {
     return msg;
   };
 
+  const needsPostCalls: Array<{ id: string; needs: string[] }> = [];
+  const setNeeds = (id: string, needs: string[], actor = { name: "Worker", handle: "worker" }) => {
+    const msg = messages.find((m) => m.id === id);
+    if (!msg?.task) throw new Error(`Unknown task ${id}`);
+    msg.task.needs = [...needs];
+    pushEvent("task.needs_changed", msg, { id, needs: msg.task.needs }, actor);
+    return msg;
+  };
+
   const fetchImpl: typeof fetch = async (input, init) => {
     const req = new Request(input, init);
     const url = new URL(req.url);
@@ -176,6 +185,7 @@ function createFakeTaskBoard() {
       const msg = messages.find((m) => m.id === id);
       if (!msg?.task) return new Response("Not found", { status: 404 });
       msg.task.needs = [...body.needs];
+      needsPostCalls.push({ id, needs: [...body.needs] });
       pushEvent("task.needs_changed", msg, { id, needs: msg.task.needs }, { name: "bridge", handle: "bridge" });
       return new Response(JSON.stringify({ task: msg }), {
         status: 200,
@@ -253,7 +263,7 @@ function createFakeTaskBoard() {
     return new Response(`Unhandled ${req.method} ${url.pathname}`, { status: 404 });
   };
 
-  return { messages, events, createTask, transitionTask, postMessage, fetchImpl };
+  return { messages, events, needsPostCalls, createTask, transitionTask, setNeeds, postMessage, fetchImpl };
 }
 
 function createLiveWatchHub(t: ReturnType<typeof newBackend>, key: string) {
@@ -899,5 +909,95 @@ describe("durable --state-file persistence for bridge-board --tasks", () => {
     expect(
       board.messages.filter((m) => m.re === bOutMoved.id && m.text.includes("**working**")),
     ).toHaveLength(1);
+  });
+
+  test("applies pending offline Board task.needs_changed to adopted inbound and outbound tasks before startLive", async () => {
+    const t = newBackend();
+    const { teamId, admin, key, generalId } = await newTeamWithAgent(t, [
+      "room.read",
+      "messages.post",
+      "work.manage",
+    ]);
+    const hub = createLiveWatchHub(t, key);
+    const board = createFakeTaskBoard();
+    const stateFile = await makeTempStateFile();
+
+    // Run 1: map prerequisite task P1 and persist clean state file
+    const ac1 = new AbortController();
+    let ready1 = false;
+    const synced1: BoardTaskSyncEvent[] = [];
+    const run1 = bridgeBoardAndRoom(hub.client, {
+      boardUrl: "http://board.test",
+      boardChannel: "dev",
+      boardFetch: board.fetchImpl,
+      uplinkChannelId: generalId,
+      syncTasks: true,
+      stateFile,
+      watch: hub.watch,
+      signal: ac1.signal,
+      onReady: () => {
+        ready1 = true;
+      },
+      onTaskSync: (ev) => synced1.push(ev),
+    });
+    await waitUntil(() => ready1);
+
+    const uPrereq = await admin.mutation(api.tasks.create, { teamId, title: "Prereq P1" });
+    await hub.notify();
+    await waitUntil(() => synced1.some((e) => e.uplinkTaskId === uPrereq));
+    const bPrereqId = synced1.find((e) => e.uplinkTaskId === uPrereq)!.boardTaskId;
+
+    ac1.abort();
+    await run1;
+
+    // Simulate uncheckpointed crashes for BOTH inbound and outbound creates, followed by offline
+    // Board `task.needs_changed` adding `bPrereqId` while Room still has `needs: []`!
+    const bIn = board.createTask({ channel: "dev", text: "Inbound adopted task" });
+    const uIn = await admin.mutation(api.tasks.create, {
+      teamId,
+      title: "Inbound adopted task",
+      description: upsertBoardStatusFooter("", "http://board.test", "dev", bIn.id, "ready"),
+    });
+    board.setNeeds(bIn.id, [bPrereqId]);
+
+    const uOut = await admin.mutation(api.tasks.create, {
+      teamId,
+      title: "Outbound adopted task",
+    });
+    const bOut = board.createTask({
+      channel: "dev",
+      text: "Outbound adopted task",
+      id: uplinkTaskBoardClientId("http://board.test", "dev", undefined, uOut),
+    });
+    board.setNeeds(bOut.id, [bPrereqId]);
+
+    // Run 2: restart from pre-crash state file
+    const ac2 = new AbortController();
+    let ready2 = false;
+    const run2 = bridgeBoardAndRoom(hub.client, {
+      boardUrl: "http://board.test",
+      boardChannel: "dev",
+      boardFetch: board.fetchImpl,
+      uplinkChannelId: generalId,
+      syncTasks: true,
+      stateFile,
+      watch: hub.watch,
+      signal: ac2.signal,
+      onReady: () => {
+        ready2 = true;
+      },
+    });
+    await waitUntil(() => ready2);
+    ac2.abort();
+    await run2;
+
+    // Both adopted tasks received Board's offline dependency in Room without overwriting Board!
+    const uInAfter = await admin.query(api.tasks.get, { teamId, taskId: uIn as never });
+    const uOutAfter = await admin.query(api.tasks.get, { teamId, taskId: uOut as never });
+    expect((uInAfter.needs ?? []).map((n) => n.taskId)).toEqual([uPrereq]);
+    expect((uOutAfter.needs ?? []).map((n) => n.taskId)).toEqual([uPrereq]);
+    expect(board.messages.find((m) => m.id === bIn.id)?.task?.needs).toEqual([bPrereqId]);
+    expect(board.messages.find((m) => m.id === bOut.id)?.task?.needs).toEqual([bPrereqId]);
+    expect(board.needsPostCalls).toEqual([]);
   });
 });

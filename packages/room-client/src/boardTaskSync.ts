@@ -402,6 +402,10 @@ export function createBoardTaskBridge(
   // cannot clobber newly applied Board dependencies.
   let inboundNeedsVersion = 0;
   const pendingInboundNeeds = new Map<string, string>();
+  // Adopted pre-flush tasks initialize `needsKey` from live Board state so offline Room edits
+  // still publish; keep them marked until replay drains so pending Board `task.needs_changed`
+  // events are applied to Room rather than suppressed as already synchronized.
+  const adoptedUnreconciledNeeds = new Set<string>();
 
   let unwatchBoard: (() => void) | undefined;
   let retryTimer: ReturnType<typeof setTimeout> | undefined;
@@ -1619,6 +1623,7 @@ export function createBoardTaskBridge(
             closed: false,
             needsKey: baselineNeedsKey,
           });
+          adoptedUnreconciledNeeds.add(entry.task.taskId);
         }
       }
 
@@ -1658,6 +1663,7 @@ export function createBoardTaskBridge(
               closed: false,
               needsKey: baselineNeedsKey,
             });
+            adoptedUnreconciledNeeds.add(t.taskId);
             adopted = true;
           }
         }
@@ -1875,6 +1881,7 @@ export function createBoardTaskBridge(
 
   const startLive = async (): Promise<void> => {
     if (stopped || opts.signal.aborted) return;
+    adoptedUnreconciledNeeds.clear();
     liveStarted = true;
     if (opts.initialState) {
       // Catch up offline Room task creates, closures, column changes, and dependency edits now
@@ -1991,10 +1998,11 @@ export function createBoardTaskBridge(
       if (row.type === "task.needs_changed") {
         let boardNeeds = row.payload?.needs ?? row.message?.task?.needs ?? [];
         const prev = lastSyncedUplink.get(uplinkTaskId);
+        const needsAdoptedReconcile = adoptedUnreconciledNeeds.has(uplinkTaskId);
         const allKnown = boardNeeds.every(
           (id) => boardToUplinkTask.has(id) || completedBoardTaskIds.has(id),
         );
-        if (allKnown && prev) {
+        if (!needsAdoptedReconcile && allKnown && prev) {
           const activeBoardNeeds = boardNeeds.filter((id) => !completedBoardTaskIds.has(id));
           if (prev.needsKey === canonicalNeedsKey(activeBoardNeeds)) {
             return true;
@@ -2018,7 +2026,7 @@ export function createBoardTaskBridge(
         }
 
         const nextNeedsKey = canonicalNeedsKey(resolved.bridgedBoardNeeds);
-        if (prev && prev.needsKey === nextNeedsKey) return true;
+        if (!needsAdoptedReconcile && prev && prev.needsKey === nextNeedsKey) return true;
 
         const uplinkNeeds = resolved.uplinkNeeds;
         try {
@@ -2033,6 +2041,7 @@ export function createBoardTaskBridge(
               },
               { signal: opts.signal },
             );
+            adoptedUnreconciledNeeds.delete(uplinkTaskId);
             if (prev) {
               prev.needsKey = nextNeedsKey;
               notifyStateChanged();
