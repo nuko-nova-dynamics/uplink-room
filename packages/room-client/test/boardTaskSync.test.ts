@@ -198,6 +198,29 @@ function createFakeTaskBoard() {
       });
     }
 
+    if (req.method === "GET" && url.pathname === "/tasks") {
+      const ch = url.searchParams.get("channel");
+      const needFilter = url.searchParams.get("needs");
+      const stateFilter = url.searchParams.get("state") ?? "open";
+      const matched = messages.filter((m) => {
+        if (!m.task) return false;
+        if (ch && m.channel !== ch) return false;
+        if (needFilter && !m.task.needs.includes(needFilter)) return false;
+        if (stateFilter === "open") {
+          return m.task.state !== "completed" && m.task.state !== "failed" && m.task.state !== "canceled";
+        }
+        if (stateFilter !== "all") return m.task.state === stateFilter;
+        return true;
+      });
+      return new Response(
+        JSON.stringify({
+          tasks: matched.map((m) => ({ message: structuredClone(m), replies: 0, last: null })),
+          cursor: String(evSeq),
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    }
+
     if (req.method === "POST" && url.pathname === "/tasks") {
       postTasksCalls++;
       if (postTasksStatusOverride !== null) {
@@ -1251,7 +1274,8 @@ describe("Vercel Board <-> Uplink Room bidirectional task sync", () => {
     const boardCountAfterRun1 = board.messages.filter((m) => m.task !== undefined).length;
     expect(boardCountAfterRun1).toBe(2);
 
-    // --- Run 2 (bridge restart!): create a new Room task depending on BOTH uFromBoard and uOrig ---
+    // --- Run 2 (bridge restart!): verify BOTH immediate Board -> Room lifecycle sync on Room-origin
+    // task uOrig (with ZERO Room mutations!) AND reuse of original Board IDs for new dependents ---
     const reactive2 = createReactiveWatch(client);
     const ac2 = new AbortController();
     const synced2: BoardTaskSyncEvent[] = [];
@@ -1274,6 +1298,18 @@ describe("Vercel Board <-> Uplink Room bidirectional task sync", () => {
     });
     await waitForCondition(() => ready2);
 
+    // Without ANY Room update after restart, claiming Room-origin task bFromRoom on Board MUST sync to uOrig!
+    board.transitionTask(bFromRoom, "task.claimed", "claimed");
+    await waitForCondition(() =>
+      synced2.some(
+        (e) => e.boardTaskId === bFromRoom && e.uplinkTaskId === uOrig && e.state === "claimed",
+      ),
+    );
+    const uOrigAfterRestartClaim = (await admin.query(api.tasks.board, { teamId })).find(
+      (c) => c.taskId === uOrig,
+    )!;
+    expect(uOrigAfterRestartClaim.description).toContain("Board status: claimed by Worker");
+
     const uAfterRestart = await admin.mutation(api.tasks.create, {
       teamId,
       title: "Dependent created after restart",
@@ -1294,6 +1330,100 @@ describe("Vercel Board <-> Uplink Room bidirectional task sync", () => {
 
     ac2.abort();
     await run2;
+  });
+
+  test("clears completed cache and reconciles dependencies when a completed Board task reopens", async () => {
+    const t = newBackend();
+    const { teamId, admin, key, generalId } = await newTeamWithAgent(t, [
+      "room.read",
+      "messages.post",
+      "work.manage",
+    ]);
+    const client = new RoomClient({ url: SITE_URL, key, fetch: fetchTo(t) });
+    const board = createFakeTaskBoard();
+    const reactive = createReactiveWatch(client);
+    const ac = new AbortController();
+    const syncedTasks: BoardTaskSyncEvent[] = [];
+    const errors: Error[] = [];
+    let ready = false;
+
+    const run = bridgeBoardAndRoom(client, {
+      boardUrl: "http://board.local",
+      boardChannel: "work",
+      uplinkChannelId: generalId,
+      syncTasks: true,
+      waitSec: 1,
+      signal: ac.signal,
+      boardFetch: board.fetchImpl,
+      watch: reactive.watch,
+      onReady: () => {
+        ready = true;
+      },
+      onTaskSync: (ev) => syncedTasks.push(ev),
+      onError: (e) => errors.push(e),
+    });
+
+    await waitForCondition(() => ready);
+
+    const bA = board.createTask({ channel: "work", text: "Reopenable Prerequisite A" });
+    const bB = board.createTask({ channel: "work", text: "Dependent B", needs: [bA.id] });
+    await waitForCondition(
+      () =>
+        syncedTasks.some((e) => e.boardTaskId === bA.id && e.action === "created") &&
+        syncedTasks.some((e) => e.boardTaskId === bB.id && e.action === "created"),
+    );
+    const uA = syncedTasks.find((e) => e.boardTaskId === bA.id)!.uplinkTaskId;
+    const uB = syncedTasks.find((e) => e.boardTaskId === bB.id)!.uplinkTaskId;
+
+    // Complete A -> releases uB in Room
+    board.transitionTask(bA.id, "task.completed", "completed", { result: "Initial pass" });
+    await waitForCondition(() =>
+      syncedTasks.some((e) => e.uplinkTaskId === uB && e.action === "needs_changed"),
+    );
+    expect(
+      (await admin.query(api.tasks.board, { teamId })).find((c) => c.taskId === uB)!.needs ?? [],
+    ).toEqual([]);
+
+    // Reopen A on Board -> clears completed cache and restores uA in uB's Room needs!
+    board.transitionTask(bA.id, "task.reopened", "ready");
+    await waitForCondition(
+      () =>
+        syncedTasks.filter((e) => e.uplinkTaskId === uB && e.action === "needs_changed").length >= 2,
+    );
+    expect(
+      (await admin.query(api.tasks.board, { teamId })).find((c) => c.taskId === uB)!.needs?.map(
+        (n) => n.taskId,
+      ),
+    ).toEqual([uA]);
+
+    // New Board task C depending on reopened A MUST keep needs: [uA] in Room!
+    const bC = board.createTask({ channel: "work", text: "Board dependent after reopen", needs: [bA.id] });
+    await waitForCondition(() =>
+      syncedTasks.some((e) => e.boardTaskId === bC.id && e.action === "created"),
+    );
+    const uC = syncedTasks.find((e) => e.boardTaskId === bC.id)!.uplinkTaskId;
+    expect(
+      (await admin.query(api.tasks.board, { teamId })).find((c) => c.taskId === uC)!.needs?.map(
+        (n) => n.taskId,
+      ),
+    ).toEqual([uA]);
+
+    // New Room task D depending on reopened uA MUST publish with needs: [bA] on Board!
+    const uD = await admin.mutation(api.tasks.create, {
+      teamId,
+      title: "Room dependent after reopen",
+      needs: [uA as never],
+    });
+    await reactive.notifyAll();
+    await waitForCondition(() =>
+      syncedTasks.some((e) => e.uplinkTaskId === uD && e.action === "created"),
+    );
+    const bD = syncedTasks.find((e) => e.uplinkTaskId === uD)!.boardTaskId;
+    expect(board.messages.find((m) => m.id === bD)!.task?.needs).toEqual([bA.id]);
+    expect(errors).toEqual([]);
+
+    ac.abort();
+    await run;
   });
 
   test("suppresses Room watch echoes when an inbound Board -> Room tasks.create commits before its HTTP response drops", async () => {

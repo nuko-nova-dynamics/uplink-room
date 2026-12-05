@@ -1177,6 +1177,104 @@ export function createBoardTaskBridge(
     }
   };
 
+  /**
+   * When a previously completed Board task reopens, restore any open bridged Board dependents'
+   * Room dependencies and refresh outgoing Room -> Board dependencies if any open Room task
+   * still lists the reopened task.
+   */
+  const reconcileDependentsForReopenedBoardTask = async (
+    reopenedBoardTaskId: string,
+    reopenedUplinkTaskId: string,
+  ): Promise<void> => {
+    const qs = new URLSearchParams({
+      channel: opts.boardChannel,
+      needs: reopenedBoardTaskId,
+      state: "open",
+    });
+    const res = await opts.boardFetch(`${opts.boardBase}/tasks?${qs.toString()}`, {
+      headers: opts.boardHeaders(false),
+      signal: opts.signal,
+    });
+    if (res.ok) {
+      const page = (await res.json()) as {
+        tasks?: Array<{ message?: { id?: string; task?: { needs?: string[] } | null } }>;
+      };
+      for (const entry of Array.isArray(page.tasks) ? page.tasks : []) {
+        if (opts.signal.aborted) return;
+        const depBoardId = String(entry.message?.id ?? "");
+        if (!depBoardId) continue;
+        const depUplinkId = boardToUplinkTask.get(depBoardId);
+        if (!depUplinkId) continue;
+        try {
+          await withBarrier(opts.inFlightBoardToRoom, async () => {
+            const depCard = (await client.call(
+              "tasks.get",
+              { ...opts.teamArg, taskId: depUplinkId },
+              { signal: opts.signal },
+            )) as UplinkTaskCard;
+            if (depCard.closedAt !== undefined) return;
+            if (depCard.needs?.some((n) => n.taskId === reopenedUplinkTaskId)) return;
+            const nextCards = [
+              ...(depCard.needs ?? []),
+              { taskId: reopenedUplinkTaskId, title: "", closed: false },
+            ];
+            const nextIds = nextCards.map((n) => n.taskId);
+            const nextNeedsKey = canonicalNeedsKey(mapUplinkNeedsToBoard(nextCards));
+            inboundNeedsVersion++;
+            await client.call(
+              "tasks.update",
+              {
+                ...opts.teamArg,
+                taskId: depUplinkId,
+                needs: nextIds,
+              },
+              { signal: opts.signal },
+            );
+            const depPrev = lastSyncedUplink.get(depUplinkId);
+            if (depPrev) depPrev.needsKey = nextNeedsKey;
+            pendingInboundNeeds.set(depUplinkId, nextNeedsKey);
+            inboundNeedsVersion++;
+            opts.onTaskSync?.({
+              direction: "board_to_room",
+              action: "needs_changed",
+              boardTaskId: depBoardId,
+              uplinkTaskId: depUplinkId,
+              title: depCard.title,
+              needs: nextIds,
+              at: new Date().toISOString(),
+            });
+          });
+        } catch (err) {
+          if (isPermanentRoomError(err)) {
+            opts.onError?.(err as Error);
+            continue;
+          }
+          throw err;
+        }
+      }
+    } else if (res.status !== 404 && res.status !== 405 && res.status !== 501) {
+      const err = new Error(
+        `Vercel Board GET /tasks?needs=${reopenedBoardTaskId} failed (HTTP ${res.status}): ${await res.text()}`,
+      );
+      if (isPermanentBoardHttpStatus(res.status)) {
+        opts.onError?.(err);
+      } else {
+        throw err;
+      }
+    }
+
+    // Also reconcile any open Room task whose Room `needs` still include reopenedUplinkTaskId
+    // so outgoing Room -> Board dependencies include reopenedBoardTaskId again.
+    const fresh = (await client.call(
+      "tasks.board",
+      { ...opts.teamArg, ...projectArg, includeClosed: true },
+      { signal: opts.signal },
+    )) as UplinkTaskCard[];
+    if (!opts.signal.aborted && Array.isArray(fresh)) {
+      enqueueTasksSnapshot(fresh);
+    }
+  };
+
   return {
     async start() {
       const existing = (await client.call(
@@ -1186,8 +1284,10 @@ export function createBoardTaskBridge(
       )) as UplinkTaskCard[];
       if (opts.signal.aborted) return;
       const existingList = Array.isArray(existing) ? existing : [];
-      // Pass 1: restore Board <-> Room task mappings from `[Vercel Board #<channel> task <id>]`
-      // markers so bridge restarts reuse existing mappings instead of duplicating Board tasks.
+      // Pass 1: restore Board <-> Room task mappings for both Board-imported tasks (via provenance
+      // markers) and previously pushed open Room-origin tasks (via GET /posts/:clientId) so every
+      // bridge restart resumes bidirectional sync immediately without duplicates or missed events.
+      const roomOriginOpenCandidates: UplinkTaskCard[] = [];
       for (const t of existingList) {
         seenUplinkTaskIds.add(t.taskId);
         const link = extractBoardTaskLink(t.description);
@@ -1198,8 +1298,40 @@ export function createBoardTaskBridge(
           uplinkToBoardTask.set(t.taskId, link.boardTaskId);
           boardTaskTitle.set(link.boardTaskId, t.title);
           if (link.completed) completedBoardTaskIds.add(link.boardTaskId);
+        } else if (t.closedAt === undefined) {
+          roomOriginOpenCandidates.push(t);
         } else {
           historicalUplinkTaskIds.add(t.taskId);
+        }
+      }
+      // Probe open markerless Room tasks in bounded concurrent batches of 8.
+      const PROBE_BATCH_SIZE = 8;
+      for (let i = 0; i < roomOriginOpenCandidates.length; i += PROBE_BATCH_SIZE) {
+        if (opts.signal.aborted) return;
+        const batch = roomOriginOpenCandidates.slice(i, i + PROBE_BATCH_SIZE);
+        const results = await Promise.all(
+          batch.map(async (t) => {
+            const clientId = uplinkTaskBoardClientId(
+              opts.boardBase,
+              opts.boardChannel,
+              opts.projectId,
+              t.taskId,
+            );
+            const probed = await probePostedBoardTask(clientId);
+            return { task: t, probed };
+          }),
+        );
+        for (const { task: t, probed } of results) {
+          if (probed.found && !boardToUplinkTask.has(probed.boardTaskId)) {
+            seenBoardTaskIds.add(probed.boardTaskId);
+            opts.seenBoardIds.add(probed.boardTaskId);
+            boardToUplinkTask.set(probed.boardTaskId, t.taskId);
+            uplinkToBoardTask.set(t.taskId, probed.boardTaskId);
+            boardTaskTitle.set(probed.boardTaskId, t.title);
+            if (probed.state === "completed") completedBoardTaskIds.add(probed.boardTaskId);
+          } else {
+            historicalUplinkTaskIds.add(t.taskId);
+          }
         }
       }
       // Pass 2: snapshot baseline `needsKey` for all restored tasks once every mapping is loaded.
@@ -1237,6 +1369,8 @@ export function createBoardTaskBridge(
 
       if (row.type === "task.completed") {
         completedBoardTaskIds.add(boardTaskId);
+      } else if (TASK_STATE_EVENTS.has(row.type) && row.message?.task?.state !== "completed") {
+        completedBoardTaskIds.delete(boardTaskId);
       }
 
       if (row.type === "task.created") {
@@ -1340,7 +1474,12 @@ export function createBoardTaskBridge(
         const state = row.message?.task?.state ?? row.type.slice("task.".length);
         const stateLine = formatBoardStateLine(row, state);
         const isCompleted = row.type === "task.completed" || state === "completed";
-        if (isCompleted) completedBoardTaskIds.add(boardTaskId);
+        const isReopened = row.type === "task.reopened";
+        if (isCompleted) {
+          completedBoardTaskIds.add(boardTaskId);
+        } else {
+          completedBoardTaskIds.delete(boardTaskId);
+        }
         try {
           await withBarrier(opts.inFlightBoardToRoom, async () => {
             const current = (await client.call(
@@ -1382,6 +1521,8 @@ export function createBoardTaskBridge(
         }
         if (isCompleted) {
           await releaseRoomDependentsForCompletedBoardTask(boardTaskId, uplinkTaskId);
+        } else if (isReopened) {
+          await reconcileDependentsForReopenedBoardTask(boardTaskId, uplinkTaskId);
         }
         return true;
       }
