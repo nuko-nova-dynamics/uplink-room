@@ -20,9 +20,42 @@ const MODERN_META = {
   "io.modelcontextprotocol/clientCapabilities": {},
 } as const;
 
+const DEFAULT_HEARTBEAT_MISSED_LIMIT = 3;
+const DEFAULT_RETRY_BASE_MS = 250;
+const DEFAULT_MAX_RETRY_MS = 15_000;
+const MAX_SEEN_EVENT_IDS = 1_000;
+
+/**
+ * JSON-RPC & SEP-3415 error codes that represent permanent client/auth/protocol failures
+ * and must never trigger automatic reconnection.
+ */
+const TERMINAL_JSONRPC_ERROR_CODES = new Set<number>([
+  -32700, // Parse error
+  -32600, // Invalid Request
+  -32601, // Method not found
+  -32602, // Invalid params
+  -32023, // SEP-3415 Not found
+  -32024, // SEP-3415 Forbidden
+  -32026, // SEP-3415 Unsupported
+]);
+
+class StreamFailure extends Error {
+  readonly retryable: boolean;
+  readonly original: Error;
+
+  constructor(message: string, retryable: boolean, original?: unknown) {
+    super(message);
+    this.name = "StreamFailure";
+    this.retryable = retryable;
+    this.original = original instanceof Error ? original : this;
+  }
+}
+
 export type OpenMcpEventStreamOptions = {
-  /** Existing transport (e.g. `InMemoryTransport` in tests) OR spawn a stdio MCP server via `command`. */
+  /** Existing single-use transport (e.g. `InMemoryTransport` in tests). Cannot be combined with `reconnect: true`. */
   transport?: Transport;
+  /** Factory returning a fresh transport for each connection attempt (supports `reconnect: true`). */
+  connect?: (ctx: { attempt: number; signal: AbortSignal }) => Transport | Promise<Transport>;
   command?: string;
   args?: string[];
   env?: Record<string, string | undefined>;
@@ -30,6 +63,26 @@ export type OpenMcpEventStreamOptions = {
   arguments?: Record<string, unknown>;
   cursor?: string | null;
   heartbeatMs?: number;
+  /**
+   * Number of consecutive missed server heartbeats before treating the stream as stalled
+   * (default `3`, matching SEP-3415 guidance). Set to `0` or `Infinity` to disable.
+   */
+  heartbeatMissedLimit?: number;
+  /**
+   * Reconnect automatically with exponential backoff after unexpected disconnects,
+   * transport errors, or missed heartbeats, resuming from the last handled cursor.
+   * Requires `connect` or `command` (cannot be used with a single-use `transport`).
+   * Default: `false`.
+   */
+  reconnect?: boolean;
+  /** Initial reconnect backoff in ms (default `250`). */
+  retryBaseMs?: number;
+  /** Maximum reconnect backoff in ms (default `15_000`). */
+  maxRetryMs?: number;
+  /** Maximum consecutive failed reconnect attempts before rejecting (default `Infinity`). */
+  maxReconnectAttempts?: number;
+  /** Called before sleeping to reconnect after a transient disconnect or heartbeat stall. */
+  onReconnect?: (info: { attempt: number; delayMs: number; cursor: string | null; error: Error }) => void;
   signal: AbortSignal;
   onActive?: (info: { cursor: string | null; truncated: boolean; heartbeatMs?: number }) => void;
   onEvent: (event: EventOccurrence) => Promise<void> | void;
@@ -48,10 +101,38 @@ function spawnStdioTransport(
   });
   child.stdin.on("error", () => {});
   let buffer = "";
+  let started = false;
   let closed = false;
+  let earlyError: Error | undefined;
+  let earlyClosed = false;
+
+  const notifyClose = () => {
+    if (closed) return;
+    closed = true;
+    transport.onclose?.();
+  };
+
+  child.once("error", (err) => {
+    if (started) transport.onerror?.(err);
+    else earlyError = err;
+  });
+  child.once("close", () => {
+    if (started) notifyClose();
+    else earlyClosed = true;
+  });
 
   const transport: Transport = {
     async start() {
+      started = true;
+      if (earlyError) {
+        const err = earlyError;
+        earlyError = undefined;
+        transport.onerror?.(err);
+      }
+      if (earlyClosed) {
+        notifyClose();
+        return;
+      }
       child.stdout.setEncoding("utf8");
       child.stdout.on("data", (chunk: string) => {
         buffer += chunk;
@@ -67,13 +148,6 @@ function spawnStdioTransport(
             }
           }
           idx = buffer.indexOf("\n");
-        }
-      });
-      child.once("error", (err) => transport.onerror?.(err));
-      child.once("close", () => {
-        if (!closed) {
-          closed = true;
-          transport.onclose?.();
         }
       });
     },
@@ -95,24 +169,172 @@ function spawnStdioTransport(
   return { transport, kill: () => child.kill() };
 }
 
+function sleepWithSignal(ms: number, signal: AbortSignal): Promise<boolean> {
+  if (signal.aborted) return Promise.resolve(false);
+  if (ms <= 0) return Promise.resolve(true);
+  return new Promise<boolean>((resolve) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      resolve(false);
+    };
+    const timer = setTimeout(() => {
+      signal.removeEventListener("abort", onAbort);
+      resolve(true);
+    }, ms);
+    signal.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
+function isRetryableJsonRpcCode(code: unknown): boolean {
+  return typeof code !== "number" || !TERMINAL_JSONRPC_ERROR_CODES.has(code);
+}
+
 /**
  * Connects to a SEP-3415 stdio MCP server (such as `uplink-mcp`), verifies
  * `capabilities.extensions["io.modelcontextprotocol/events"]`, opens `events/stream`,
- * and dispatches pushed `notifications/events/event` notifications sequentially until `signal` aborts.
+ * monitors server heartbeats, and dispatches pushed `notifications/events/event`
+ * notifications sequentially until `signal` aborts.
+ *
+ * When `reconnect: true` (with `connect` or `command`), automatically reconnects with
+ * exponential backoff after unexpected disconnects, transport errors, or missed heartbeats,
+ * resuming from the last handled cursor and deduplicating overlapping `eventId`s while
+ * failing immediately on terminal protocol/auth/handler errors.
  */
 export async function openMcpEventStream(
   options: OpenMcpEventStreamOptions,
 ): Promise<{ cursor: string | null }> {
+  if (options.transport !== undefined && options.connect !== undefined) {
+    throw new Error("openMcpEventStream: pass either transport or connect, not both.");
+  }
+  const reconnect = Boolean(options.reconnect);
+  if (reconnect && options.transport !== undefined) {
+    throw new Error("openMcpEventStream: reconnect requires connect or command, not a single-use transport.");
+  }
+
+  const heartbeatMissedLimit = options.heartbeatMissedLimit ?? DEFAULT_HEARTBEAT_MISSED_LIMIT;
+  if (
+    heartbeatMissedLimit !== Number.POSITIVE_INFINITY &&
+    (!Number.isFinite(heartbeatMissedLimit) || heartbeatMissedLimit < 0)
+  ) {
+    throw new Error("openMcpEventStream: heartbeatMissedLimit must be a non-negative number or Infinity.");
+  }
+  const retryBaseMs = options.retryBaseMs ?? DEFAULT_RETRY_BASE_MS;
+  const maxRetryMs = options.maxRetryMs ?? DEFAULT_MAX_RETRY_MS;
+  const maxReconnectAttempts = options.maxReconnectAttempts ?? Number.POSITIVE_INFINITY;
+  if (!Number.isFinite(retryBaseMs) || retryBaseMs < 0) {
+    throw new Error("openMcpEventStream: retryBaseMs must be a non-negative finite number.");
+  }
+  if (!Number.isFinite(maxRetryMs) || maxRetryMs < retryBaseMs) {
+    throw new Error("openMcpEventStream: maxRetryMs must be a finite number >= retryBaseMs.");
+  }
+  if (
+    maxReconnectAttempts !== Number.POSITIVE_INFINITY &&
+    (!Number.isInteger(maxReconnectAttempts) || maxReconnectAttempts < 0)
+  ) {
+    throw new Error("openMcpEventStream: maxReconnectAttempts must be a non-negative integer or Infinity.");
+  }
+
   let handledCursor: string | null = options.cursor ?? null;
   if (options.signal.aborted) {
     return { cursor: handledCursor };
   }
 
-  const spawned =
-    options.transport === undefined
-      ? spawnStdioTransport(options.command ?? process.execPath, options.args ?? [], options.env)
-      : undefined;
-  const transport = options.transport ?? spawned!.transport;
+  const seenEventIds = new Set<string>();
+  const rememberEventId = (eventId: string) => {
+    if (!eventId || seenEventIds.has(eventId)) return;
+    if (seenEventIds.size >= MAX_SEEN_EVENT_IDS) {
+      const oldest = seenEventIds.values().next().value;
+      if (oldest !== undefined) seenEventIds.delete(oldest);
+    }
+    seenEventIds.add(eventId);
+  };
+
+  let consecutiveFailures = 0;
+  let totalAttempts = 0;
+
+  while (!options.signal.aborted) {
+    totalAttempts++;
+    const attemptResult = await runSingleStreamAttempt({
+      options,
+      attempt: totalAttempts,
+      reconnect,
+      heartbeatMissedLimit,
+      getCursor: () => handledCursor,
+      setCursor: (c) => {
+        handledCursor = c;
+      },
+      hasSeenEventId: (id) => Boolean(id) && seenEventIds.has(id),
+      rememberEventId,
+    });
+
+    if (options.signal.aborted || attemptResult.kind === "done") {
+      return { cursor: handledCursor };
+    }
+
+    const { failure, healthySession } = attemptResult;
+    if (!reconnect || !failure.retryable) {
+      throw failure.original;
+    }
+
+    if (healthySession) {
+      consecutiveFailures = 0;
+    }
+    consecutiveFailures++;
+    if (consecutiveFailures > maxReconnectAttempts) {
+      throw failure.original;
+    }
+
+    const delayMs = Math.min(maxRetryMs, retryBaseMs * 2 ** (consecutiveFailures - 1));
+    options.onReconnect?.({
+      attempt: consecutiveFailures,
+      delayMs,
+      cursor: handledCursor,
+      error: failure.original,
+    });
+
+    const continued = await sleepWithSignal(delayMs, options.signal);
+    if (!continued) {
+      return { cursor: handledCursor };
+    }
+  }
+
+  return { cursor: handledCursor };
+}
+
+type AttemptOutcome =
+  | { kind: "done" }
+  | { kind: "failed"; failure: StreamFailure; healthySession: boolean };
+
+async function runSingleStreamAttempt(ctx: {
+  options: OpenMcpEventStreamOptions;
+  attempt: number;
+  reconnect: boolean;
+  heartbeatMissedLimit: number;
+  getCursor: () => string | null;
+  setCursor: (cursor: string | null) => void;
+  hasSeenEventId: (eventId: string) => boolean;
+  rememberEventId: (eventId: string) => void;
+}): Promise<AttemptOutcome> {
+  const { options, reconnect, heartbeatMissedLimit } = ctx;
+  const abortedErr = new Error("Aborted");
+
+  let spawned: { transport: Transport; kill: () => void } | undefined;
+  let transport: Transport | undefined;
+  let attemptActive = true;
+  let activeAt: number | undefined;
+  let handledEventInAttempt = false;
+  let streamCompleted = false;
+  let streamFailure: StreamFailure | undefined;
+  let handlerFailure: StreamFailure | undefined;
+  let heartbeatTimer: ReturnType<typeof setTimeout> | undefined;
+  let watchdogTimeoutMs: number | undefined;
+
+  const clearHeartbeatWatchdog = () => {
+    if (heartbeatTimer !== undefined) {
+      clearTimeout(heartbeatTimer);
+      heartbeatTimer = undefined;
+    }
+  };
 
   let nextId = 1;
   let queuedEvents = 0;
@@ -123,122 +345,60 @@ export async function openMcpEventStream(
     { resolve: (msg: Record<string, unknown>) => void; reject: (err: Error) => void }
   >();
 
-  let finishStream!: () => void;
-  let failStream!: (err: Error) => void;
-  const streamEnded = new Promise<void>((resolve, reject) => {
-    finishStream = resolve;
-    failStream = reject;
+  let settled = false;
+  let resolveStreamEnded!: () => void;
+  const streamEnded = new Promise<void>((resolve) => {
+    resolveStreamEnded = resolve;
   });
 
-  transport.onmessage = (raw: JSONRPCMessage) => {
-    const msg = raw as Record<string, unknown>;
-    if ("id" in msg && typeof msg.id === "number" && ("result" in msg || "error" in msg)) {
-      const waiter = pending.get(msg.id);
-      if (waiter) {
-        pending.delete(msg.id);
-        waiter.resolve(msg);
-      }
-      if (msg.id === streamId) {
-        if (msg.error && !options.signal.aborted) {
-          const e = msg.error as { code?: number; message?: string };
-          failStream(new Error(`events/stream error (${e.code ?? "unknown"}): ${e.message ?? "failed"}`));
-        } else {
-          finishStream();
-        }
-      }
+  const endAttempt = (failure?: StreamFailure) => {
+    if (failure && !streamFailure) {
+      streamFailure = failure;
+    }
+    clearHeartbeatWatchdog();
+    if (!settled) {
+      settled = true;
+      resolveStreamEnded();
+    }
+  };
+
+  const armHeartbeatWatchdog = () => {
+    clearHeartbeatWatchdog();
+    if (
+      !attemptActive ||
+      settled ||
+      options.signal.aborted ||
+      watchdogTimeoutMs === undefined ||
+      watchdogTimeoutMs <= 0
+    ) {
       return;
     }
-
-    if (typeof msg.method !== "string") return;
-    const params = (msg.params ?? {}) as Record<string, unknown>;
-    const meta = (params._meta ?? {}) as Record<string, unknown>;
-    if (streamId === undefined || meta[SUBSCRIPTION_ID_META_KEY] !== streamId) return;
-
-    if (msg.method === "notifications/events/active") {
-      if (
-        !options.signal.aborted &&
-        (typeof params.cursor === "string" || params.cursor === null) &&
-        queuedEvents === 0
-      ) {
-        handledCursor = params.cursor;
+    const timeoutMs = watchdogTimeoutMs;
+    heartbeatTimer = setTimeout(() => {
+      if (!attemptActive || settled || options.signal.aborted) return;
+      if (streamId !== undefined && transport) {
+        void transport
+          .send({
+            jsonrpc: "2.0",
+            method: "notifications/cancelled",
+            params: { requestId: streamId, reason: "heartbeat timeout" },
+          } as JSONRPCMessage)
+          .catch(() => {});
       }
-      options.onActive?.({
-        cursor: typeof params.cursor === "string" || params.cursor === null ? params.cursor : handledCursor,
-        truncated: Boolean(params.truncated),
-        ...(typeof params.heartbeatMs === "number" ? { heartbeatMs: params.heartbeatMs } : {}),
-      });
-    } else if (msg.method === "notifications/events/heartbeat") {
-      if (!options.signal.aborted && typeof params.cursor === "string" && queuedEvents === 0) {
-        handledCursor = params.cursor;
-      }
-    } else if (msg.method === "notifications/events/event") {
-      const ev: EventOccurrence = {
-        eventId: String(params.eventId ?? ""),
-        name: params.name as LocalMcpEventName,
-        timestamp: String(params.timestamp ?? new Date().toISOString()),
-        data: (params.data ?? {}) as Record<string, unknown>,
-        cursor: String(params.cursor ?? ""),
-      };
-      queuedEvents++;
-      eventChain = eventChain
-        .then(async () => {
-          if (options.signal.aborted) return;
-          await options.onEvent(ev);
-          if (ev.cursor) handledCursor = ev.cursor;
-        })
-        .catch((err) => {
-          failStream(err instanceof Error ? err : new Error(String(err)));
-        })
-        .finally(() => {
-          queuedEvents = Math.max(0, queuedEvents - 1);
-        });
-    } else if (msg.method === "notifications/events/error") {
-      const err = (params.error ?? {}) as { code?: number; message?: string; data?: Record<string, unknown> };
-      options.onError?.({
-        code: err.code ?? -32603,
-        message: err.message ?? "stream error",
-        ...(err.data ? { data: err.data } : {}),
-      });
-    } else if (msg.method === "notifications/events/terminated") {
-      const err = (params.error ?? {}) as { code?: number; message?: string };
-      failStream(new Error(`Subscription terminated (${err.code ?? -32024}): ${err.message ?? "Forbidden"}`));
-    }
+      endAttempt(
+        new StreamFailure(
+          `MCP event stream stalled: missed ${heartbeatMissedLimit} heartbeats (${timeoutMs}ms)`,
+          true,
+        ),
+      );
+    }, timeoutMs);
   };
 
-  transport.onerror = (err) => {
-    if (!options.signal.aborted) failStream(err);
-  };
-  transport.onclose = () => {
-    for (const waiter of pending.values()) waiter.reject(new Error("MCP transport closed"));
-    pending.clear();
-    finishStream();
-  };
-
-  const sendRequest = (method: string, params: Record<string, unknown> = {}) => {
-    const id = nextId++;
-    const response = new Promise<Record<string, unknown>>((resolve, reject) => {
-      pending.set(id, { resolve, reject });
-    });
-    void transport
-      .send({
-        jsonrpc: "2.0",
-        id,
-        method,
-        params: { ...params, _meta: MODERN_META },
-      } as JSONRPCMessage)
-      .catch((err) => {
-        const waiter = pending.get(id);
-        pending.delete(id);
-        waiter?.reject(err instanceof Error ? err : new Error(String(err)));
-      });
-    return { id, response };
-  };
-
-  const abortedErr = new Error("Aborted");
   const onAbort = () => {
+    clearHeartbeatWatchdog();
     for (const waiter of pending.values()) waiter.reject(abortedErr);
     pending.clear();
-    if (streamId !== undefined) {
+    if (streamId !== undefined && transport) {
       void transport
         .send({
           jsonrpc: "2.0",
@@ -247,55 +407,326 @@ export async function openMcpEventStream(
         } as JSONRPCMessage)
         .catch(() => {});
     }
-    finishStream();
+    endAttempt();
   };
 
   options.signal.addEventListener("abort", onAbort, { once: true });
 
+  const healthySession = (): boolean => {
+    if (handledEventInAttempt) return true;
+    if (activeAt === undefined) return false;
+    const minStableMs = Math.max(options.retryBaseMs ?? DEFAULT_RETRY_BASE_MS, 1_000);
+    return Date.now() - activeAt >= minStableMs;
+  };
+
   try {
-    await transport.start();
-    if (options.signal.aborted) return { cursor: handledCursor };
+    if (options.connect) {
+      let connectAborted = false;
+      let onConnectAbort: (() => void) | undefined;
+      const connectAbortPromise = new Promise<never>((_, reject) => {
+        if (options.signal.aborted) {
+          connectAborted = true;
+          reject(abortedErr);
+          return;
+        }
+        onConnectAbort = () => {
+          connectAborted = true;
+          reject(abortedErr);
+        };
+        options.signal.addEventListener("abort", onConnectAbort, { once: true });
+      });
+      const connectPromise = Promise.resolve().then(() =>
+        options.connect!({ attempt: ctx.attempt, signal: options.signal }),
+      );
+      void connectPromise
+        .then((t) => {
+          if (connectAborted) {
+            void t.close().catch(() => {});
+          }
+        })
+        .catch(() => {});
+      try {
+        transport = await Promise.race([connectPromise, connectAbortPromise]);
+      } catch (err) {
+        if (options.signal.aborted || err === abortedErr) return { kind: "done" };
+        return {
+          kind: "failed",
+          failure: new StreamFailure(err instanceof Error ? err.message : String(err), true, err),
+          healthySession: false,
+        };
+      } finally {
+        if (onConnectAbort) options.signal.removeEventListener("abort", onConnectAbort);
+      }
+    } else if (options.transport !== undefined) {
+      transport = options.transport;
+    } else {
+      spawned = spawnStdioTransport(options.command ?? process.execPath, options.args ?? [], options.env);
+      transport = spawned.transport;
+    }
+
+    if (options.signal.aborted) return { kind: "done" };
+
+    transport.onmessage = (raw: JSONRPCMessage) => {
+      if (!attemptActive || settled) return;
+      const msg = raw as Record<string, unknown>;
+      if ("id" in msg && typeof msg.id === "number" && ("result" in msg || "error" in msg)) {
+        const waiter = pending.get(msg.id);
+        if (waiter) {
+          pending.delete(msg.id);
+          waiter.resolve(msg);
+        }
+        if (msg.id === streamId) {
+          if (msg.error && !options.signal.aborted) {
+            const e = msg.error as { code?: number; message?: string };
+            endAttempt(
+              new StreamFailure(
+                `events/stream error (${e.code ?? "unknown"}): ${e.message ?? "failed"}`,
+                isRetryableJsonRpcCode(e.code),
+              ),
+            );
+          } else {
+            streamCompleted = true;
+            endAttempt();
+          }
+        }
+        return;
+      }
+
+      if (typeof msg.method !== "string") return;
+      const params = (msg.params ?? {}) as Record<string, unknown>;
+      const meta = (params._meta ?? {}) as Record<string, unknown>;
+      if (streamId === undefined || meta[SUBSCRIPTION_ID_META_KEY] !== streamId) return;
+
+      if (msg.method === "notifications/events/active") {
+        activeAt = Date.now();
+        if (
+          !options.signal.aborted &&
+          !settled &&
+          !handlerFailure &&
+          queuedEvents === 0 &&
+          ((typeof params.cursor === "string" && params.cursor.length > 0) ||
+            (params.cursor === null && ctx.getCursor() === null))
+        ) {
+          ctx.setCursor(params.cursor);
+        }
+        if (
+          typeof params.heartbeatMs === "number" &&
+          Number.isFinite(params.heartbeatMs) &&
+          params.heartbeatMs > 0 &&
+          heartbeatMissedLimit > 0 &&
+          heartbeatMissedLimit !== Number.POSITIVE_INFINITY
+        ) {
+          watchdogTimeoutMs = Math.ceil(params.heartbeatMs * heartbeatMissedLimit);
+          armHeartbeatWatchdog();
+        }
+        try {
+          options.onActive?.({
+            cursor: typeof params.cursor === "string" || params.cursor === null ? params.cursor : ctx.getCursor(),
+            truncated: Boolean(params.truncated),
+            ...(typeof params.heartbeatMs === "number" ? { heartbeatMs: params.heartbeatMs } : {}),
+          });
+        } catch (err) {
+          endAttempt(new StreamFailure(err instanceof Error ? err.message : String(err), false, err));
+        }
+      } else if (msg.method === "notifications/events/heartbeat") {
+        armHeartbeatWatchdog();
+        if (
+          !options.signal.aborted &&
+          !settled &&
+          !handlerFailure &&
+          typeof params.cursor === "string" &&
+          params.cursor.length > 0 &&
+          queuedEvents === 0
+        ) {
+          ctx.setCursor(params.cursor);
+        }
+      } else if (msg.method === "notifications/events/event") {
+        armHeartbeatWatchdog();
+        const ev: EventOccurrence = {
+          eventId: String(params.eventId ?? ""),
+          name: params.name as LocalMcpEventName,
+          timestamp: String(params.timestamp ?? new Date().toISOString()),
+          data: (params.data ?? {}) as Record<string, unknown>,
+          cursor: String(params.cursor ?? ""),
+        };
+        queuedEvents++;
+        eventChain = eventChain
+          .then(async () => {
+            if (options.signal.aborted || handlerFailure !== undefined) return;
+            if (ctx.hasSeenEventId(ev.eventId)) return;
+            await options.onEvent(ev);
+            ctx.rememberEventId(ev.eventId);
+            if (ev.cursor) ctx.setCursor(ev.cursor);
+            handledEventInAttempt = true;
+          })
+          .catch((err) => {
+            const failure = new StreamFailure(err instanceof Error ? err.message : String(err), false, err);
+            if (!handlerFailure) handlerFailure = failure;
+            endAttempt(failure);
+          })
+          .finally(() => {
+            queuedEvents = Math.max(0, queuedEvents - 1);
+          });
+      } else if (msg.method === "notifications/events/error") {
+        armHeartbeatWatchdog();
+        const err = (params.error ?? {}) as { code?: number; message?: string; data?: Record<string, unknown> };
+        try {
+          options.onError?.({
+            code: err.code ?? -32603,
+            message: err.message ?? "stream error",
+            ...(err.data ? { data: err.data } : {}),
+          });
+        } catch (cbErr) {
+          endAttempt(new StreamFailure(cbErr instanceof Error ? cbErr.message : String(cbErr), false, cbErr));
+        }
+      } else if (msg.method === "notifications/events/terminated") {
+        const err = (params.error ?? {}) as { code?: number; message?: string };
+        endAttempt(
+          new StreamFailure(
+            `Subscription terminated (${err.code ?? -32024}): ${err.message ?? "Forbidden"}`,
+            false,
+          ),
+        );
+      }
+    };
+
+    transport.onerror = (err) => {
+      if (!attemptActive || settled) return;
+      if (!options.signal.aborted) {
+        endAttempt(new StreamFailure(err instanceof Error ? err.message : String(err), true, err));
+      }
+    };
+    transport.onclose = () => {
+      if (!attemptActive || settled) return;
+      for (const waiter of pending.values()) waiter.reject(new Error("MCP transport closed"));
+      pending.clear();
+      if (!options.signal.aborted && !streamCompleted && reconnect) {
+        endAttempt(new StreamFailure("MCP transport closed unexpectedly", true));
+      } else {
+        endAttempt();
+      }
+    };
+
+    const sendRequest = (method: string, params: Record<string, unknown> = {}) => {
+      const id = nextId++;
+      const response = new Promise<Record<string, unknown>>((resolve, reject) => {
+        pending.set(id, { resolve, reject });
+      });
+      void transport!
+        .send({
+          jsonrpc: "2.0",
+          id,
+          method,
+          params: { ...params, _meta: MODERN_META },
+        } as JSONRPCMessage)
+        .catch((err) => {
+          const waiter = pending.get(id);
+          pending.delete(id);
+          waiter?.reject(err instanceof Error ? err : new Error(String(err)));
+        });
+      return { id, response };
+    };
+
+    try {
+      await transport.start();
+    } catch (err) {
+      if (options.signal.aborted) return { kind: "done" };
+      return {
+        kind: "failed",
+        failure: streamFailure ?? new StreamFailure(err instanceof Error ? err.message : String(err), true, err),
+        healthySession: false,
+      };
+    }
+    if (options.signal.aborted) return { kind: "done" };
+    if (streamFailure) {
+      return { kind: "failed", failure: streamFailure, healthySession: false };
+    }
 
     let disc: Record<string, unknown>;
     try {
       disc = await sendRequest("server/discover").response;
     } catch (err) {
-      if (options.signal.aborted || err === abortedErr) return { cursor: handledCursor };
-      throw err;
+      if (options.signal.aborted || err === abortedErr) return { kind: "done" };
+      return {
+        kind: "failed",
+        failure: streamFailure ?? new StreamFailure(err instanceof Error ? err.message : String(err), true, err),
+        healthySession: false,
+      };
     }
-    if (options.signal.aborted) return { cursor: handledCursor };
+    if (options.signal.aborted) return { kind: "done" };
     if (disc.error) {
       const e = disc.error as { code?: number; message?: string };
-      throw new Error(`server/discover failed (${e.code}): ${e.message}`);
+      return {
+        kind: "failed",
+        failure: new StreamFailure(
+          `server/discover failed (${e.code}): ${e.message}`,
+          isRetryableJsonRpcCode(e.code),
+        ),
+        healthySession: false,
+      };
     }
     const caps = ((disc.result as Record<string, unknown> | undefined)?.capabilities ?? {}) as {
       extensions?: Record<string, unknown>;
     };
     if (!caps.extensions || !(MCP_EVENTS_EXTENSION in caps.extensions)) {
-      throw new Error(`MCP server did not advertise ${MCP_EVENTS_EXTENSION}`);
+      return {
+        kind: "failed",
+        failure: new StreamFailure(`MCP server did not advertise ${MCP_EVENTS_EXTENSION}`, false),
+        healthySession: false,
+      };
     }
 
     const id = nextId++;
     streamId = id;
-    await transport.send({
-      jsonrpc: "2.0",
-      id,
-      method: "events/stream",
-      params: {
-        name: options.name,
-        arguments: options.arguments ?? {},
-        cursor: options.cursor ?? null,
-        ...(options.heartbeatMs !== undefined ? { heartbeatMs: options.heartbeatMs } : {}),
-        _meta: MODERN_META,
-      },
-    } as JSONRPCMessage);
+    try {
+      await transport.send({
+        jsonrpc: "2.0",
+        id,
+        method: "events/stream",
+        params: {
+          name: options.name,
+          arguments: options.arguments ?? {},
+          cursor: ctx.getCursor(),
+          ...(options.heartbeatMs !== undefined ? { heartbeatMs: options.heartbeatMs } : {}),
+          _meta: MODERN_META,
+        },
+      } as JSONRPCMessage);
+    } catch (err) {
+      if (options.signal.aborted) return { kind: "done" };
+      await eventChain;
+      if (handlerFailure) {
+        return { kind: "failed", failure: handlerFailure, healthySession: healthySession() };
+      }
+      return {
+        kind: "failed",
+        failure: streamFailure ?? new StreamFailure(err instanceof Error ? err.message : String(err), true, err),
+        healthySession: healthySession(),
+      };
+    }
 
     await streamEnded;
     await eventChain;
-    return { cursor: handledCursor };
+
+    if (handlerFailure) {
+      return { kind: "failed", failure: handlerFailure, healthySession: healthySession() };
+    }
+    if (options.signal.aborted) {
+      return { kind: "done" };
+    }
+    if (streamFailure) {
+      return { kind: "failed", failure: streamFailure, healthySession: healthySession() };
+    }
+    return { kind: "done" };
   } finally {
+    attemptActive = false;
+    clearHeartbeatWatchdog();
     options.signal.removeEventListener("abort", onAbort);
-    await transport.close().catch(() => {});
+    if (transport) {
+      transport.onmessage = undefined;
+      transport.onerror = undefined;
+      transport.onclose = undefined;
+      await transport.close().catch(() => {});
+    }
     spawned?.kill();
   }
 }

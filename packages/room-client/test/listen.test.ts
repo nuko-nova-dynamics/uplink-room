@@ -235,4 +235,668 @@ describe("SEP-3415 stdio event client and uplink listen CLI", () => {
     expect(res.cursor).toBe("addr:1");
     await serverSide.close();
   });
+
+  test("openMcpEventStream rejects invalid transport/connect/reconnect combinations", async () => {
+    const [, clientSide] = InMemoryTransport.createLinkedPair();
+    const ac = new AbortController();
+    await expect(
+      openMcpEventStream({
+        transport: clientSide,
+        reconnect: true,
+        name: "room.message.addressed",
+        signal: ac.signal,
+        onEvent: () => {},
+      }),
+    ).rejects.toThrow(/reconnect requires connect or command/i);
+
+    await expect(
+      openMcpEventStream({
+        transport: clientSide,
+        connect: () => clientSide,
+        name: "room.message.addressed",
+        signal: ac.signal,
+        onEvent: () => {},
+      }),
+    ).rejects.toThrow(/either transport or connect/i);
+  });
+
+  test("openMcpEventStream reconnects after unexpected server disconnect, resumes from handled cursor, and delivers downtime events", async () => {
+    const t = newBackend();
+    const { admin, teamId, key, generalId } = await newTeamWithAgent(t);
+    const hub = createLiveWatchHub(t, key);
+    const me = (await hub.client.call("members.me")) as { memberId: string };
+
+    const servers: Array<ReturnType<typeof serveRoomMcp>> = [];
+    const reconnects: Array<{ attempt: number; cursor: string | null; delayMs: number }> = [];
+    const received: Array<{ eventId: string; cursor: string; messageId: string }> = [];
+    const ac = new AbortController();
+
+    let resolveFirst!: () => void;
+    let resolveSecond!: () => void;
+    const firstDone = new Promise<void>((r) => {
+      resolveFirst = r;
+    });
+    const secondDone = new Promise<void>((r) => {
+      resolveSecond = r;
+    });
+
+    let activeCount = 0;
+    let resolveFirstActive!: () => void;
+    const firstActive = new Promise<void>((r) => {
+      resolveFirstActive = r;
+    });
+
+    const streamPromise = openMcpEventStream({
+      connect: () => {
+        const [serverSide, clientSide] = InMemoryTransport.createLinkedPair();
+        servers.push(serveRoomMcp(hub.client, { transport: serverSide, watch: hub.watch }));
+        return clientSide;
+      },
+      reconnect: true,
+      retryBaseMs: 15,
+      maxRetryMs: 60,
+      name: "room.message.addressed",
+      signal: ac.signal,
+      onActive: () => {
+        activeCount++;
+        if (activeCount === 1) resolveFirstActive();
+      },
+      onReconnect: ({ attempt, cursor, delayMs }) => {
+        reconnects.push({ attempt, cursor, delayMs });
+      },
+      onEvent: (ev) => {
+        received.push({
+          eventId: ev.eventId,
+          cursor: ev.cursor,
+          messageId: String(ev.data.messageId),
+        });
+        if (received.length === 1) resolveFirst();
+        if (received.length === 2) resolveSecond();
+      },
+    });
+
+    await firstActive;
+    const msg1 = await admin.mutation(api.messages.post, {
+      teamId,
+      channelId: generalId,
+      body: `<@${me.memberId}> before disconnect`,
+    });
+    await hub.notify();
+    await firstDone;
+
+    // Simulate an unexpected server crash / stdio pipe drop, then post while offline.
+    await servers[0]!.close();
+    const msg2 = await admin.mutation(api.messages.post, {
+      teamId,
+      channelId: generalId,
+      body: `<@${me.memberId}> posted during downtime`,
+    });
+
+    await secondDone;
+    ac.abort();
+    const res = await streamPromise;
+
+    expect(servers).toHaveLength(2);
+    expect(reconnects).toHaveLength(1);
+    expect(reconnects[0]!.attempt).toBe(1);
+    expect(reconnects[0]!.cursor).toBe(received[0]!.cursor);
+    expect(received.map((r) => r.messageId)).toEqual([msg1, msg2]);
+    expect(res.cursor).toBe(received[1]!.cursor);
+
+    for (const s of servers) await s.close();
+  });
+
+  test("heartbeat watchdog rejects stalled stream when reconnect is false and stays alive while heartbeats arrive", async () => {
+    const [serverSide, clientSide] = InMemoryTransport.createLinkedPair();
+    let hbCount = 0;
+    let timer: ReturnType<typeof setInterval> | undefined;
+
+    serverSide.onmessage = (raw) => {
+      const msg = raw as { id?: number; method?: string };
+      if (msg.method === "server/discover" && msg.id !== undefined) {
+        void serverSide.send({
+          jsonrpc: "2.0",
+          id: msg.id,
+          result: { capabilities: { extensions: { "io.modelcontextprotocol/events": {} } } },
+        });
+      } else if (msg.method === "events/stream" && msg.id !== undefined) {
+        const meta = { "io.modelcontextprotocol/subscriptionId": msg.id };
+        void serverSide.send({
+          jsonrpc: "2.0",
+          method: "notifications/events/active",
+          params: { cursor: "addr:0", truncated: false, heartbeatMs: 25, _meta: meta },
+        });
+        // Emit 2 heartbeats (resetting the 50ms watchdog), then go silent to simulate a wedged peer.
+        timer = setInterval(() => {
+          hbCount++;
+          if (hbCount <= 2) {
+            void serverSide.send({
+              jsonrpc: "2.0",
+              method: "notifications/events/heartbeat",
+              params: { cursor: "addr:0", _meta: meta },
+            });
+          } else if (timer) {
+            clearInterval(timer);
+            timer = undefined;
+          }
+        }, 20);
+      }
+    };
+    await serverSide.start();
+
+    const ac = new AbortController();
+    try {
+      await expect(
+        openMcpEventStream({
+          transport: clientSide,
+          name: "room.message.addressed",
+          heartbeatMissedLimit: 2,
+          signal: ac.signal,
+          onEvent: () => {},
+        }),
+      ).rejects.toThrow(/stalled: missed 2 heartbeats/i);
+      expect(hbCount).toBeGreaterThanOrEqual(2);
+    } finally {
+      if (timer) clearInterval(timer);
+      await serverSide.close();
+    }
+  });
+
+  test("heartbeat watchdog triggers reconnect, resumes from cursor, and deduplicates overlapping eventIds", async () => {
+    const seenStreamCursors: Array<string | null> = [];
+    const reconnects: Array<{ attempt: number; cursor: string | null; message: string }> = [];
+    const handled: string[] = [];
+    const servers: InMemoryTransport[] = [];
+    const ac = new AbortController();
+
+    const res = await openMcpEventStream({
+      connect: ({ attempt }) => {
+        const [serverSide, clientSide] = InMemoryTransport.createLinkedPair();
+        servers.push(serverSide);
+        serverSide.onmessage = (raw) => {
+          const msg = raw as { id?: number; method?: string; params?: { cursor?: string | null } };
+          if (msg.method === "server/discover" && msg.id !== undefined) {
+            void serverSide.send({
+              jsonrpc: "2.0",
+              id: msg.id,
+              result: { capabilities: { extensions: { "io.modelcontextprotocol/events": {} } } },
+            });
+          } else if (msg.method === "events/stream" && msg.id !== undefined) {
+            const meta = { "io.modelcontextprotocol/subscriptionId": msg.id };
+            seenStreamCursors.push(msg.params?.cursor ?? null);
+            void serverSide.send({
+              jsonrpc: "2.0",
+              method: "notifications/events/active",
+              params: {
+                cursor: msg.params?.cursor ?? "addr:0",
+                truncated: false,
+                heartbeatMs: 25,
+                _meta: meta,
+              },
+            });
+            if (attempt === 1) {
+              // Deliver event 1, then never send heartbeats so watchdog fires after 50ms.
+              void serverSide.send({
+                jsonrpc: "2.0",
+                method: "notifications/events/event",
+                params: {
+                  eventId: "evt_boundary_1",
+                  name: "room.message.addressed",
+                  timestamp: new Date().toISOString(),
+                  data: { seq: 1 },
+                  cursor: "addr:1",
+                  _meta: meta,
+                },
+              });
+            } else {
+              // Simulate inclusive boundary replay of evt_boundary_1 followed by fresh evt_boundary_2.
+              void serverSide.send({
+                jsonrpc: "2.0",
+                method: "notifications/events/event",
+                params: {
+                  eventId: "evt_boundary_1",
+                  name: "room.message.addressed",
+                  timestamp: new Date().toISOString(),
+                  data: { seq: 1 },
+                  cursor: "addr:1",
+                  _meta: meta,
+                },
+              });
+              void serverSide.send({
+                jsonrpc: "2.0",
+                method: "notifications/events/event",
+                params: {
+                  eventId: "evt_boundary_2",
+                  name: "room.message.addressed",
+                  timestamp: new Date().toISOString(),
+                  data: { seq: 2 },
+                  cursor: "addr:2",
+                  _meta: meta,
+                },
+              });
+            }
+          }
+        };
+        void serverSide.start();
+        return clientSide;
+      },
+      reconnect: true,
+      heartbeatMissedLimit: 2,
+      retryBaseMs: 10,
+      maxRetryMs: 40,
+      name: "room.message.addressed",
+      signal: ac.signal,
+      onReconnect: ({ attempt, cursor, error }) => {
+        reconnects.push({ attempt, cursor, message: error.message });
+      },
+      onEvent: (ev) => {
+        handled.push(ev.eventId);
+        if (ev.eventId === "evt_boundary_2") ac.abort();
+      },
+    });
+
+    expect(seenStreamCursors).toEqual([null, "addr:1"]);
+    expect(reconnects).toHaveLength(1);
+    expect(reconnects[0]!.cursor).toBe("addr:1");
+    expect(reconnects[0]!.message).toMatch(/missed 2 heartbeats/i);
+    expect(handled).toEqual(["evt_boundary_1", "evt_boundary_2"]);
+    expect(res.cursor).toBe("addr:2");
+    for (const s of servers) await s.close();
+  });
+
+  test("terminal SEP-3415 errors and handler exceptions never trigger reconnect", async () => {
+    const cases: Array<{
+      label: string;
+      mode: "terminated" | "forbidden" | "not_found" | "unsupported" | "invalid_params" | "no_capability" | "handler";
+      match: RegExp;
+    }> = [
+      { label: "terminated notification", mode: "terminated", match: /Subscription terminated \(-32024\)/ },
+      { label: "events/stream -32024", mode: "forbidden", match: /events\/stream error \(-32024\)/ },
+      { label: "events/stream -32023", mode: "not_found", match: /events\/stream error \(-32023\)/ },
+      { label: "events/stream -32026", mode: "unsupported", match: /events\/stream error \(-32026\)/ },
+      { label: "events/stream -32602", mode: "invalid_params", match: /events\/stream error \(-32602\)/ },
+      { label: "missing capability", mode: "no_capability", match: /did not advertise/ },
+      { label: "onEvent exception", mode: "handler", match: /handler boom/ },
+    ];
+
+    for (const c of cases) {
+      let connectCalls = 0;
+      let reconnectCalls = 0;
+      const handled: string[] = [];
+      const ac = new AbortController();
+      const servers: InMemoryTransport[] = [];
+
+      await expect(
+        openMcpEventStream({
+          connect: () => {
+            connectCalls++;
+            const [serverSide, clientSide] = InMemoryTransport.createLinkedPair();
+            servers.push(serverSide);
+            serverSide.onmessage = (raw) => {
+              const msg = raw as { id?: number; method?: string };
+              if (msg.method === "server/discover" && msg.id !== undefined) {
+                void serverSide.send({
+                  jsonrpc: "2.0",
+                  id: msg.id,
+                  result: {
+                    capabilities:
+                      c.mode === "no_capability"
+                        ? {}
+                        : { extensions: { "io.modelcontextprotocol/events": {} } },
+                  },
+                });
+              } else if (msg.method === "events/stream" && msg.id !== undefined) {
+                const meta = { "io.modelcontextprotocol/subscriptionId": msg.id };
+                if (c.mode === "terminated") {
+                  void serverSide.send({
+                    jsonrpc: "2.0",
+                    method: "notifications/events/terminated",
+                    params: { error: { code: -32024, message: "Key revoked" }, _meta: meta },
+                  });
+                } else if (c.mode === "handler") {
+                  void serverSide.send({
+                    jsonrpc: "2.0",
+                    method: "notifications/events/active",
+                    params: { cursor: "addr:0", truncated: false, _meta: meta },
+                  });
+                  for (const seq of [1, 2]) {
+                    void serverSide.send({
+                      jsonrpc: "2.0",
+                      method: "notifications/events/event",
+                      params: {
+                        eventId: `evt_h_${seq}`,
+                        name: "room.message.addressed",
+                        timestamp: new Date().toISOString(),
+                        data: { seq },
+                        cursor: `addr:${seq}`,
+                        _meta: meta,
+                      },
+                    });
+                  }
+                } else if (c.mode !== "no_capability") {
+                  const codeMap = {
+                    forbidden: -32024,
+                    not_found: -32023,
+                    unsupported: -32026,
+                    invalid_params: -32602,
+                  } as const;
+                  void serverSide.send({
+                    jsonrpc: "2.0",
+                    id: msg.id,
+                    error: { code: codeMap[c.mode], message: c.label },
+                  });
+                }
+              }
+            };
+            void serverSide.start();
+            return clientSide;
+          },
+          reconnect: true,
+          retryBaseMs: 5,
+          maxRetryMs: 20,
+          name: "room.message.addressed",
+          signal: ac.signal,
+          onReconnect: () => {
+            reconnectCalls++;
+          },
+          onEvent: (ev) => {
+            handled.push(ev.eventId);
+            if (c.mode === "handler") throw new Error("handler boom");
+          },
+        }),
+      ).rejects.toThrow(c.match);
+
+      expect(connectCalls, c.label).toBe(1);
+      expect(reconnectCalls, c.label).toBe(0);
+      if (c.mode === "handler") {
+        // Second queued event must not execute after the first handler threw.
+        expect(handled).toEqual(["evt_h_1"]);
+      }
+      for (const s of servers) await s.close();
+    }
+  });
+
+  test("transient connect and -32603 errors use exponential backoff and respect maxReconnectAttempts", async () => {
+    const delays: number[] = [];
+    const ac = new AbortController();
+    const servers: InMemoryTransport[] = [];
+
+    const res = await openMcpEventStream({
+      connect: ({ attempt }) => {
+        if (attempt === 1) {
+          throw new Error("ECONNREFUSED temporary");
+        }
+        const [serverSide, clientSide] = InMemoryTransport.createLinkedPair();
+        servers.push(serverSide);
+        serverSide.onmessage = (raw) => {
+          const msg = raw as { id?: number; method?: string };
+          if (msg.method === "server/discover" && msg.id !== undefined) {
+            void serverSide.send({
+              jsonrpc: "2.0",
+              id: msg.id,
+              result: { capabilities: { extensions: { "io.modelcontextprotocol/events": {} } } },
+            });
+          } else if (msg.method === "events/stream" && msg.id !== undefined) {
+            if (attempt === 2) {
+              void serverSide.send({
+                jsonrpc: "2.0",
+                id: msg.id,
+                error: { code: -32603, message: "transient backend error" },
+              });
+              return;
+            }
+            const meta = { "io.modelcontextprotocol/subscriptionId": msg.id };
+            void serverSide.send({
+              jsonrpc: "2.0",
+              method: "notifications/events/active",
+              params: { cursor: "addr:0", truncated: false, _meta: meta },
+            });
+            void serverSide.send({
+              jsonrpc: "2.0",
+              method: "notifications/events/event",
+              params: {
+                eventId: "evt_recovered",
+                name: "room.message.addressed",
+                timestamp: new Date().toISOString(),
+                data: { ok: true },
+                cursor: "addr:7",
+                _meta: meta,
+              },
+            });
+          }
+        };
+        void serverSide.start();
+        return clientSide;
+      },
+      reconnect: true,
+      retryBaseMs: 10,
+      maxRetryMs: 40,
+      name: "room.message.addressed",
+      signal: ac.signal,
+      onReconnect: ({ delayMs }) => {
+        delays.push(delayMs);
+      },
+      onEvent: () => {
+        ac.abort();
+      },
+    });
+
+    expect(delays).toEqual([10, 20]);
+    expect(res.cursor).toBe("addr:7");
+    for (const s of servers) await s.close();
+
+    // Also verify maxReconnectAttempts bounds consecutive failures.
+    let attempts = 0;
+    const ac2 = new AbortController();
+    await expect(
+      openMcpEventStream({
+        connect: () => {
+          attempts++;
+          throw new Error("still down");
+        },
+        reconnect: true,
+        retryBaseMs: 5,
+        maxRetryMs: 10,
+        maxReconnectAttempts: 2,
+        name: "room.message.addressed",
+        signal: ac2.signal,
+        onEvent: () => {},
+      }),
+    ).rejects.toThrow("still down");
+    expect(attempts).toBe(3); // 1 initial attempt + 2 reconnect attempts
+  });
+
+  test("aborting during reconnect backoff exits immediately and preserves handledCursor", async () => {
+    const ac = new AbortController();
+    const servers: InMemoryTransport[] = [];
+    const started = Date.now();
+
+    const res = await openMcpEventStream({
+      connect: () => {
+        const [serverSide, clientSide] = InMemoryTransport.createLinkedPair();
+        servers.push(serverSide);
+        serverSide.onmessage = (raw) => {
+          const msg = raw as { id?: number; method?: string };
+          if (msg.method === "server/discover" && msg.id !== undefined) {
+            void serverSide.send({
+              jsonrpc: "2.0",
+              id: msg.id,
+              result: { capabilities: { extensions: { "io.modelcontextprotocol/events": {} } } },
+            });
+          } else if (msg.method === "events/stream" && msg.id !== undefined) {
+            const meta = { "io.modelcontextprotocol/subscriptionId": msg.id };
+            void serverSide.send({
+              jsonrpc: "2.0",
+              method: "notifications/events/active",
+              params: { cursor: "addr:0", truncated: false, _meta: meta },
+            });
+            void serverSide.send({
+              jsonrpc: "2.0",
+              method: "notifications/events/event",
+              params: {
+                eventId: "evt_before_sleep",
+                name: "room.message.addressed",
+                timestamp: new Date().toISOString(),
+                data: { seq: 1 },
+                cursor: "addr:9",
+                _meta: meta,
+              },
+            });
+            // Drop transport right after pushing the event.
+            setTimeout(() => {
+              void serverSide.close();
+            }, 15);
+          }
+        };
+        void serverSide.start();
+        return clientSide;
+      },
+      reconnect: true,
+      retryBaseMs: 60_000,
+      maxRetryMs: 60_000,
+      name: "room.message.addressed",
+      signal: ac.signal,
+      onReconnect: () => {
+        setTimeout(() => ac.abort(), 10);
+      },
+      onEvent: () => {},
+    });
+
+    expect(Date.now() - started).toBeLessThan(2_000);
+    expect(res.cursor).toBe("addr:9");
+    for (const s of servers) await s.close();
+  });
+
+  test("server that crashes immediately after notifications/events/active still backs off and respects maxReconnectAttempts", async () => {
+    const delays: number[] = [];
+    const servers: InMemoryTransport[] = [];
+    const ac = new AbortController();
+
+    await expect(
+      openMcpEventStream({
+        connect: () => {
+          const [serverSide, clientSide] = InMemoryTransport.createLinkedPair();
+          servers.push(serverSide);
+          serverSide.onmessage = (raw) => {
+            const msg = raw as { id?: number; method?: string };
+            if (msg.method === "server/discover" && msg.id !== undefined) {
+              void serverSide.send({
+                jsonrpc: "2.0",
+                id: msg.id,
+                result: { capabilities: { extensions: { "io.modelcontextprotocol/events": {} } } },
+              });
+            } else if (msg.method === "events/stream" && msg.id !== undefined) {
+              const meta = { "io.modelcontextprotocol/subscriptionId": msg.id };
+              void serverSide.send({
+                jsonrpc: "2.0",
+                method: "notifications/events/active",
+                params: { cursor: "addr:0", truncated: false, _meta: meta },
+              });
+              // Close immediately without delivering events to simulate a crash-looping server.
+              void serverSide.close();
+            }
+          };
+          void serverSide.start();
+          return clientSide;
+        },
+        reconnect: true,
+        retryBaseMs: 10,
+        maxRetryMs: 40,
+        maxReconnectAttempts: 2,
+        name: "room.message.addressed",
+        signal: ac.signal,
+        onReconnect: ({ delayMs }) => {
+          delays.push(delayMs);
+        },
+        onEvent: () => {},
+      }),
+    ).rejects.toThrow(/closed unexpectedly/i);
+
+    expect(delays).toEqual([10, 20]);
+    expect(servers).toHaveLength(3);
+    for (const s of servers) await s.close();
+  });
+
+  test("spawned stdio command auto-reconnects after subprocess crash and resumes from handled cursor", async () => {
+    // Tiny inline SEP-3415 stdio server: first spawn (cursor null) emits addr:1 and exits(1);
+    // second spawn (cursor addr:1) emits addr:2 and waits until cancelled.
+    const fakeStdioServer = `
+      const readline = require("node:readline");
+      const rl = readline.createInterface({ input: process.stdin });
+      rl.on("line", (line) => {
+        const msg = JSON.parse(line);
+        if (msg.method === "server/discover") {
+          process.stdout.write(JSON.stringify({
+            jsonrpc: "2.0",
+            id: msg.id,
+            result: { capabilities: { extensions: { "io.modelcontextprotocol/events": {} } } },
+          }) + "\\n");
+        } else if (msg.method === "events/stream") {
+          const meta = { "io.modelcontextprotocol/subscriptionId": msg.id };
+          const cursor = msg.params && msg.params.cursor;
+          process.stdout.write(JSON.stringify({
+            jsonrpc: "2.0",
+            method: "notifications/events/active",
+            params: { cursor: cursor || "addr:0", truncated: false, _meta: meta },
+          }) + "\\n");
+          if (!cursor) {
+            process.stdout.write(JSON.stringify({
+              jsonrpc: "2.0",
+              method: "notifications/events/event",
+              params: {
+                eventId: "evt_stdio_1",
+                name: "room.message.addressed",
+                timestamp: new Date().toISOString(),
+                data: { step: 1 },
+                cursor: "addr:1",
+                _meta: meta,
+              },
+            }) + "\\n");
+            setTimeout(() => process.exit(1), 20);
+          } else {
+            process.stdout.write(JSON.stringify({
+              jsonrpc: "2.0",
+              method: "notifications/events/event",
+              params: {
+                eventId: "evt_stdio_2",
+                name: "room.message.addressed",
+                timestamp: new Date().toISOString(),
+                data: { step: 2, resumedFrom: cursor },
+                cursor: "addr:2",
+                _meta: meta,
+              },
+            }) + "\\n");
+          }
+        }
+      });
+    `;
+
+    const ac = new AbortController();
+    const events: Array<{ eventId: string; cursor: string; resumedFrom?: unknown }> = [];
+    const reconnects: Array<{ attempt: number; cursor: string | null }> = [];
+
+    const res = await openMcpEventStream({
+      command: process.execPath,
+      args: ["-e", fakeStdioServer],
+      reconnect: true,
+      retryBaseMs: 15,
+      maxRetryMs: 60,
+      name: "room.message.addressed",
+      signal: ac.signal,
+      onReconnect: ({ attempt, cursor }) => {
+        reconnects.push({ attempt, cursor });
+      },
+      onEvent: (ev) => {
+        events.push({ eventId: ev.eventId, cursor: ev.cursor, resumedFrom: ev.data.resumedFrom });
+        if (events.length === 2) ac.abort();
+      },
+    });
+
+    expect(reconnects).toEqual([{ attempt: 1, cursor: "addr:1" }]);
+    expect(events).toEqual([
+      { eventId: "evt_stdio_1", cursor: "addr:1", resumedFrom: undefined },
+      { eventId: "evt_stdio_2", cursor: "addr:2", resumedFrom: "addr:1" },
+    ]);
+    expect(res.cursor).toBe("addr:2");
+  });
 });
