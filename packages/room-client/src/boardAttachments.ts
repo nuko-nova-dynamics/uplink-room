@@ -11,6 +11,10 @@ import { contentTypeFor, RoomApiError, type RoomClient, type UploadedAttachment 
 
 /** `@vercel/board` single-request `POST /attachments` limit (4 MB). */
 export const BOARD_ATTACHMENT_DIRECT_MAX_BYTES = 4 * 1024 * 1024;
+/** Uplink Room's fixed maximum size for inline images (PNG, JPEG, GIF, WebP: 20 MB). */
+export const ROOM_MAX_IMAGE_BYTES = 20 * 1024 * 1024;
+/** Uplink Room's fixed maximum size for PDFs and generic file downloads (50 MB). */
+export const ROOM_MAX_FILE_BYTES = 50 * 1024 * 1024;
 /** Default maximum per-attachment transfer size on `bridge-board` (20 MB). */
 export const DEFAULT_BRIDGE_MAX_ATTACHMENT_BYTES = 20 * 1024 * 1024;
 /** Both Uplink Room and `@vercel/board` allow at most 10 attachments per message. */
@@ -49,14 +53,31 @@ export class AttachmentSizeError extends Error {
   }
 }
 
-const STRICT_EXTENSION_MIME: Record<string, string> = {
+const STRICT_IMAGE_MIME: Record<string, string> = {
   png: "image/png",
   jpg: "image/jpeg",
   jpeg: "image/jpeg",
   gif: "image/gif",
   webp: "image/webp",
+};
+
+const STRICT_EXTENSION_MIME: Record<string, string> = {
+  ...STRICT_IMAGE_MIME,
   pdf: "application/pdf",
 };
+
+/**
+ * Returns Uplink Room's fixed per-kind byte limit for a resolved upload target:
+ * 20 MB for inline images (PNG/JPEG/GIF/WebP), 50 MB for PDFs and generic files.
+ */
+export function roomMaxBytesForAttachment(name: string, contentType: string): number {
+  const ext = extensionOf(name);
+  const expectedImage = STRICT_IMAGE_MIME[ext];
+  if (expectedImage && normalizeMimeType(contentType) === expectedImage) {
+    return ROOM_MAX_IMAGE_BYTES;
+  }
+  return ROOM_MAX_FILE_BYTES;
+}
 
 function extensionOf(name: string): string {
   return name.toLowerCase().match(/\.([a-z0-9]+)$/)?.[1] ?? "";
@@ -302,8 +323,12 @@ export async function transferBoardAttachmentsToRoom(params: {
       skipped.push({ name: cleanName, reason: "SVG images are refused by Uplink Room" });
       continue;
     }
-    if (typeof att.size === "number" && att.size > maxBytes) {
-      skipped.push({ name: cleanName, reason: `exceeds max attachment size (${formatByteLimit(maxBytes)})` });
+    const preDownloadLimit = Math.min(maxBytes, roomMaxBytesForAttachment(cleanName, declaredType));
+    if (typeof att.size === "number" && att.size > preDownloadLimit) {
+      skipped.push({
+        name: cleanName,
+        reason: `exceeds max attachment size (${formatByteLimit(preDownloadLimit)})`,
+      });
       continue;
     }
 
@@ -324,9 +349,18 @@ export async function transferBoardAttachmentsToRoom(params: {
       continue;
     }
 
+    const headerType = normalizeMimeType(res.headers.get("content-type"));
+    const effectiveType = headerType && headerType !== "application/octet-stream" ? headerType : declaredType || headerType;
+    if (isSvgAttachment(cleanName, effectiveType)) {
+      await res.body?.cancel().catch(() => {});
+      skipped.push({ name: cleanName, reason: "SVG images are refused by Uplink Room" });
+      continue;
+    }
+    const streamLimit = Math.min(maxBytes, roomMaxBytesForAttachment(cleanName, effectiveType));
+
     let bytes: Uint8Array;
     try {
-      bytes = await readResponseBytesCapped(res, maxBytes);
+      bytes = await readResponseBytesCapped(res, streamLimit);
     } catch (err) {
       if (err instanceof AttachmentSizeError) {
         skipped.push({ name: cleanName, reason: err.message });
@@ -335,11 +369,17 @@ export async function transferBoardAttachmentsToRoom(params: {
       throw err;
     }
 
-    const headerType = normalizeMimeType(res.headers.get("content-type"));
-    const effectiveType = headerType && headerType !== "application/octet-stream" ? headerType : declaredType || headerType;
     const target = resolveRoomUploadTarget(cleanName, effectiveType, bytes);
     if ("refused" in target) {
       skipped.push({ name: cleanName, reason: target.refused });
+      continue;
+    }
+    const targetLimit = Math.min(maxBytes, roomMaxBytesForAttachment(target.name, target.contentType));
+    if (bytes.byteLength > targetLimit) {
+      skipped.push({
+        name: cleanName,
+        reason: `exceeds max attachment size (${formatByteLimit(targetLimit)})`,
+      });
       continue;
     }
 

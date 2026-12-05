@@ -1,3 +1,6 @@
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { api } from "@uplink-room/backend/api";
 import { describe, expect, test } from "vitest";
 import {
@@ -8,13 +11,18 @@ import {
   normalizeMimeType,
   readResponseBytesCapped,
   resolveRoomUploadTarget,
+  ROOM_MAX_FILE_BYTES,
+  ROOM_MAX_IMAGE_BYTES,
+  roomMaxBytesForAttachment,
   sanitizeAttachmentName,
   sniffMagicMimeType,
+  transferBoardAttachmentsToRoom,
   transferRoomAttachmentsToBoard,
 } from "../src/boardAttachments.ts";
-import { bridgeBoardAndRoom, type BoardSyncEvent } from "../src/boardSync.ts";
+import { boardIdempotencyKey, bridgeBoardAndRoom, type BoardSyncEvent } from "../src/boardSync.ts";
+import { BOARD_SYNC_STATE_VERSION, createBoardSyncStateWriter, loadBoardSyncState } from "../src/boardSyncState.ts";
 import { main } from "../src/cli.ts";
-import { RoomClient } from "../src/client.ts";
+import { RoomApiError, RoomClient } from "../src/client.ts";
 import type { RoomWatchFn } from "../src/mcpEvents.ts";
 import { fetchTo, newBackend, newTeamWithAgent, SITE_URL } from "./support.ts";
 
@@ -56,6 +64,7 @@ class FakeBoardWithBlobs {
   nextAttId = 1;
   noBlobStore = false;
   failNextAttachmentDownloadStatus: number | null = null;
+  failNextMessagePostStatus: number | null = null;
   downloadAttempts = 0;
 
   storeBlob(name: string, type: string, bytes: Uint8Array): StoredBoardAttachment {
@@ -160,6 +169,11 @@ class FakeBoardWithBlobs {
     }
 
     if (method === "POST" && url.pathname === "/messages") {
+      if (this.failNextMessagePostStatus !== null) {
+        const status = this.failNextMessagePostStatus;
+        this.failNextMessagePostStatus = null;
+        return new Response("transient post error", { status });
+      }
       const body = JSON.parse(String(init?.body ?? "{}")) as {
         channel?: string;
         re?: string;
@@ -200,21 +214,39 @@ class FakeBoardWithBlobs {
 
 function createWatchHub(t: ReturnType<typeof newBackend>, key: string) {
   const client = new RoomClient({ url: SITE_URL, key, fetch: fetchTo(t) });
-  const subs = new Set<{ fn: string; args: Record<string, unknown>; onUpdate: (v: unknown) => void }>();
-  const watch: RoomWatchFn = (fn, args, onUpdate) => {
-    const entry = { fn, args, onUpdate };
+  const subs = new Set<{
+    fn: string;
+    args: Record<string, unknown>;
+    onUpdate: (v: unknown) => void;
+    onError?: (err: RoomApiError) => void;
+  }>();
+  const watch: RoomWatchFn = (fn, args, onUpdate, onError) => {
+    const entry = { fn, args, onUpdate, ...(onError ? { onError } : {}) };
     subs.add(entry);
-    void client.call(fn, args).then((v) => {
-      if (subs.has(entry)) onUpdate(v);
-    });
+    void client
+      .call(fn, args)
+      .then((v) => {
+        if (subs.has(entry)) onUpdate(v);
+      })
+      .catch((err: unknown) => {
+        if (subs.has(entry)) {
+          onError?.(err instanceof RoomApiError ? err : new RoomApiError("watch_failed", String(err), 0));
+        }
+      });
     return () => {
       subs.delete(entry);
     };
   };
   const notify = async () => {
     for (const entry of Array.from(subs)) {
-      const v = await client.call(entry.fn, entry.args);
-      if (subs.has(entry)) entry.onUpdate(v);
+      try {
+        const v = await client.call(entry.fn, entry.args);
+        if (subs.has(entry)) entry.onUpdate(v);
+      } catch (err) {
+        if (subs.has(entry)) {
+          entry.onError?.(err instanceof RoomApiError ? err : new RoomApiError("watch_failed", String(err), 0));
+        }
+      }
     }
   };
   return { client, watch, notify };
@@ -646,5 +678,208 @@ describe("boardAttachments helpers and bidirectional bridge-board attachment syn
     );
     expect(code).not.toBe(0);
     expect(stderr).toContain("--max-attachment-mb must be a number between 0 and 50");
+  });
+
+  test("enforces Uplink Room's fixed 20 MB image limit even when maxAttachmentBytes > 20 MB", async () => {
+    expect(roomMaxBytesForAttachment("big.png", "image/png")).toBe(ROOM_MAX_IMAGE_BYTES);
+    expect(roomMaxBytesForAttachment("doc.pdf", "application/pdf")).toBe(ROOM_MAX_FILE_BYTES);
+    expect(roomMaxBytesForAttachment("archive.zip", "application/zip")).toBe(ROOM_MAX_FILE_BYTES);
+
+    const t = newBackend();
+    const { key } = await newTeamWithAgent(t, ["room.read", "messages.post"]);
+    const client = new RoomClient({ url: SITE_URL, key, fetch: fetchTo(t) });
+    let downloadCalls = 0;
+    const res = await transferBoardAttachmentsToRoom({
+      client,
+      boardBase: "http://board.test",
+      boardHeaders: () => ({}),
+      boardFetch: async () => {
+        downloadCalls++;
+        return new Response(PNG_BYTES, { status: 200, headers: { "content-type": "image/png" } });
+      },
+      attachments: [
+        { id: "att_huge_img", name: "poster.png", type: "image/png", size: ROOM_MAX_IMAGE_BYTES + 1024 },
+        { id: "att_ok_img", name: "thumb.png", type: "image/png", size: PNG_BYTES.byteLength },
+      ],
+      maxBytes: 35 * 1024 * 1024,
+      signal: new AbortController().signal,
+    });
+
+    // Oversized >20 MB image was skipped pre-download without uploading; smaller image succeeded!
+    expect(downloadCalls).toBe(1);
+    expect(res.uploaded.map((u) => u.name)).toEqual(["thumb.png"]);
+    expect(res.skipped).toEqual([
+      { name: "poster.png", reason: "exceeds max attachment size (20 MB)" },
+    ]);
+  });
+
+  test("Room -> Board invalidates prepared upload cache when Room author edits body or removes an attachment before retry", async () => {
+    const t = newBackend();
+    const { key, generalId } = await newTeamWithAgent(t, ["room.read", "messages.post"]);
+    const hub = createWatchHub(t, key);
+    const board = new FakeBoardWithBlobs();
+    const synced: BoardSyncEvent[] = [];
+    const errors: Error[] = [];
+    const ac = new AbortController();
+    let ready = false;
+
+    const bridgePromise = bridgeBoardAndRoom(hub.client, {
+      boardUrl: "http://board.test",
+      boardChannel: "dev",
+      uplinkChannelId: generalId,
+      signal: ac.signal,
+      boardFetch: board.fetch,
+      watch: hub.watch,
+      onReady: () => {
+        ready = true;
+      },
+      onSync: (ev) => synced.push(ev),
+      onError: (err) => errors.push(err),
+    });
+
+    try {
+      await waitFor(() => ready, "bridge ready");
+
+      const upA = await hub.client.upload(PNG_BYTES, "keep.png", "image/png");
+      const upB = await hub.client.upload(TXT_BYTES, "drop.txt", "text/plain");
+      board.failNextMessagePostStatus = 503;
+
+      const msgId = (await hub.client.call("messages.post", {
+        channelId: generalId,
+        body: "Draft v1",
+        attachments: [upA, upB],
+      })) as string;
+      await hub.notify();
+
+      // Wait for first POST /messages attempt to fail with 503 (leaving preparedRoomUploads populated).
+      await waitFor(() => errors.some((e) => e.message.includes("HTTP 503")), "initial 503 failure");
+
+      // Before retry runs, author edits body to "Draft v2" AND removes attachment index 1 (`drop.txt`)!
+      await hub.client.call("messages.edit", {
+        messageId: msgId,
+        body: "Draft v2",
+        removeAttachments: [1],
+      });
+
+      // Retry should invalidate the stale cache and publish "Draft v2" with ONLY `keep.png`!
+      await waitFor(
+        () => synced.some((e) => e.direction === "room_to_board" && e.uplinkMessageId === msgId),
+        "edited Room message synced after 503 retry",
+      );
+      const ev = synced.find((e) => e.uplinkMessageId === msgId)!;
+      expect(ev.attachmentCount).toBe(1);
+      const posted = board.messages.get(ev.boardMessageId)!;
+      expect(posted.text).toContain("Draft v2");
+      expect(posted.text).not.toContain("Draft v1");
+      expect(posted.attachments.map((a) => a.name)).toEqual(["keep.png"]);
+    } finally {
+      ac.abort();
+      await bridgePromise;
+    }
+  });
+
+  test("Board -> Room persists prepared attachment args in PendingBoardCreate so crash recovery survives deletion of the committed Room message without 409 conflict", async () => {
+    const t = newBackend();
+    const { key, generalId } = await newTeamWithAgent(t, ["room.read", "messages.post"]);
+    const client = new RoomClient({ url: SITE_URL, key, fetch: fetchTo(t) });
+    const dir = await mkdtemp(join(tmpdir(), "uplink-board-att-wal-"));
+    const stateFile = join(dir, "state.json");
+
+    try {
+      const board = new FakeBoardWithBlobs();
+      const pngAtt = board.storeBlob("crash.png", "image/png", PNG_BYTES);
+      const bm = board.postExternal(
+        "dev",
+        "Crash with attachment",
+        { id: "alice", name: "Alice", handle: "alice" },
+        [pngAtt],
+      );
+
+      // Simulate Run 1: uploaded PNG, flushed PendingBoardCreate WITH attachments, committed
+      // messages.post with boardIdempotencyKey, crashed before recording completion, AND then
+      // someone deleted the committed Room message before Run 2 started!
+      const uploaded = await client.upload(PNG_BYTES, "crash.png", "image/png");
+      const roomBody = `**Alice** (via Vercel Board #dev): ${bm.text}`;
+      const idemKey = boardIdempotencyKey("http://board.test", "dev", generalId, bm.id);
+      const originalMsgId = (await client.call("messages.post", {
+        channelId: generalId,
+        body: roomBody,
+        attachments: [uploaded],
+        idempotencyKey: idemKey,
+      })) as string;
+      await client.call("messages.delete", { messageId: originalMsgId });
+
+      const scope = {
+        boardBase: "http://board.test",
+        boardChannel: "dev",
+        uplinkChannelId: generalId,
+      };
+      const writer = createBoardSyncStateWriter(stateFile, () => ({
+        version: BOARD_SYNC_STATE_VERSION,
+        ...scope,
+        boardCursor: "0",
+        knownExternalBoardActors: [],
+        baselineUplinkIds: [],
+        evictedUplinkIds: [],
+        seenBoardIds: [],
+        seenUplinkIds: [],
+        pendingBoardSelfEdits: [],
+        ambiguousSelfEdits: [],
+        pendingBoardSelfReactions: [],
+        ambiguousSelfReactions: [],
+        pendingRoomCreates: [],
+        pendingBoardCreates: [
+          {
+            boardMessageId: bm.id,
+            author: "Alice",
+            boardText: bm.text,
+            roomBody,
+            attachments: [uploaded],
+            cursor: "1",
+          },
+        ],
+        records: [],
+        updatedAt: new Date().toISOString(),
+      }));
+      await writer.flush();
+
+      // Run 2 restarts from stateFile: reconcilePendingBoardCreates won't find the deleted message,
+      // MUST preserve `attachments: [uploaded]` so replaying `bm.id` reuses the exact original
+      // fingerprint and succeeds via Convex's idempotency cache with ZERO 409 conflict & ZERO re-download!
+      const synced: BoardSyncEvent[] = [];
+      const errors: Error[] = [];
+      const ac = new AbortController();
+      const hub = createWatchHub(t, key);
+      const bridgePromise = bridgeBoardAndRoom(hub.client, {
+        boardUrl: "http://board.test",
+        boardChannel: "dev",
+        uplinkChannelId: generalId,
+        stateFile,
+        signal: ac.signal,
+        boardFetch: board.fetch,
+        watch: hub.watch,
+        onSync: (ev) => synced.push(ev),
+        onError: (err) => errors.push(err),
+      });
+
+      try {
+        await waitFor(
+          () => synced.some((e) => e.direction === "board_to_room" && e.boardMessageId === bm.id),
+          "WAL attachment replay succeeded without conflict",
+        );
+        expect(errors).toEqual([]);
+        expect(board.downloadAttempts).toBe(0);
+        expect(synced[0]!.uplinkMessageId).toBe(originalMsgId);
+      } finally {
+        ac.abort();
+        await bridgePromise;
+      }
+
+      const saved = await loadBoardSyncState(stateFile, scope);
+      expect(saved?.pendingBoardCreates).toEqual([]);
+      expect(saved?.boardCursor).toBe("1");
+    } finally {
+      await rm(dir, { recursive: true, force: true }).catch(() => {});
+    }
   });
 });

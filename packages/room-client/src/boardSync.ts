@@ -17,6 +17,7 @@ import {
   transferBoardAttachmentsToRoom,
   transferRoomAttachmentsToBoard,
   type BoardAttachmentView,
+  type SkippedAttachment,
   type UplinkAttachmentView,
 } from "./boardAttachments.ts";
 import { boardEmojiToUnicode, canonicalBoardEmoji, unicodeToBoardEmoji } from "./boardEmoji.ts";
@@ -261,14 +262,19 @@ export async function bridgeBoardAndRoom(
   const ambiguousSelfReactions = new Set<string>();
   const pendingRoomCreates = new Map<string, PendingRoomCreate>();
   const pendingBoardCreates = new Map<string, PendingBoardCreate>();
+  const reconciledUnmatchedPendingBoardIds = new Set<string>();
   const preparedBoardUploads = new Map<
     string,
     { attachments: UploadedAttachment[]; roomBody: string }
   >();
   const preparedRoomUploads = new Map<
     string,
-    { boardAttachmentIds: string[]; boardText: string }
+    { attachmentsKey: string; boardAttachmentIds: string[]; skipped: SkippedAttachment[] }
   >();
+  const roomAttachmentsKey = (attachments: readonly UplinkAttachmentView[] | undefined): string =>
+    JSON.stringify(
+      (attachments ?? []).map((a) => [a.index, a.name, a.contentType ?? "", a.size ?? -1]),
+    );
   const cacheBounded = <V>(map: Map<string, V>, key: string, value: V, cap = 200) => {
     if (map.has(key)) map.delete(key);
     map.set(key, value);
@@ -1132,33 +1138,42 @@ export async function bridgeBoardAndRoom(
       const author = msg.asRun?.label || msg.author?.name || "Uplink";
       const boardParentId = msg.replyTo ? uplinkToBoard.get(msg.replyTo) : undefined;
       let boardAttachmentIds: string[] = [];
-      let text = formatRoomToBoardText(author, msg.body);
+      let skippedRoomAttachments: SkippedAttachment[] = [];
+      const currentAttKey = roomAttachmentsKey(msg.attachments);
       const cachedRoomUpload = preparedRoomUploads.get(msg.messageId);
-      if (cachedRoomUpload) {
+      if (cachedRoomUpload && cachedRoomUpload.attachmentsKey === currentAttKey) {
         boardAttachmentIds = cachedRoomUpload.boardAttachmentIds;
-        text = cachedRoomUpload.boardText;
-      } else if (msg.attachments?.length && maxAttachmentBytes > 0) {
-        const transferred = await transferRoomAttachmentsToBoard({
-          client,
-          ...(options.teamId ? { teamId: options.teamId } : {}),
-          boardBase,
-          boardHeaders,
-          boardFetch,
-          messageId: msg.messageId,
-          attachments: msg.attachments,
-          maxBytes: maxAttachmentBytes,
-          signal: options.signal,
-        });
-        if (options.signal.aborted) {
-          confirmedNotCommitted = true;
-          return;
-        }
-        boardAttachmentIds = transferred.boardAttachmentIds;
-        text = `${formatRoomToBoardText(author, msg.body)}${formatSkippedAttachmentsNote(transferred.skipped)}`;
-        if (boardAttachmentIds.length > 0 || transferred.skipped.length > 0) {
-          cacheBounded(preparedRoomUploads, msg.messageId, { boardAttachmentIds, boardText: text });
+        skippedRoomAttachments = cachedRoomUpload.skipped;
+      } else {
+        if (cachedRoomUpload) preparedRoomUploads.delete(msg.messageId);
+        if (msg.attachments?.length && maxAttachmentBytes > 0) {
+          const transferred = await transferRoomAttachmentsToBoard({
+            client,
+            ...(options.teamId ? { teamId: options.teamId } : {}),
+            boardBase,
+            boardHeaders,
+            boardFetch,
+            messageId: msg.messageId,
+            attachments: msg.attachments,
+            maxBytes: maxAttachmentBytes,
+            signal: options.signal,
+          });
+          if (options.signal.aborted) {
+            confirmedNotCommitted = true;
+            return;
+          }
+          boardAttachmentIds = transferred.boardAttachmentIds;
+          skippedRoomAttachments = transferred.skipped;
+          if (boardAttachmentIds.length > 0 || skippedRoomAttachments.length > 0) {
+            cacheBounded(preparedRoomUploads, msg.messageId, {
+              attachmentsKey: currentAttKey,
+              boardAttachmentIds,
+              skipped: skippedRoomAttachments,
+            });
+          }
         }
       }
+      const text = `${formatRoomToBoardText(author, msg.body)}${formatSkippedAttachmentsNote(skippedRoomAttachments)}`;
       const payload = boardParentId
         ? {
             re: boardParentId,
@@ -2165,6 +2180,9 @@ export async function bridgeBoardAndRoom(
       }
       if (bm.deleted) {
         seenBoardIds.add(bm.id);
+        pendingBoardCreates.delete(bm.id);
+        reconciledUnmatchedPendingBoardIds.delete(bm.id);
+        preparedBoardUploads.delete(bm.id);
         if (row.cursor) boardCursor = row.cursor;
         continue;
       }
@@ -2185,7 +2203,7 @@ export async function bridgeBoardAndRoom(
 
       // If an earlier attempt timed out after writing pendingBoardCreates, reconcile against
       // live Room history first so retries never conflict or re-upload already-committed messages.
-      if (pendingBoardCreates.has(bm.id)) {
+      if (pendingBoardCreates.has(bm.id) && !reconciledUnmatchedPendingBoardIds.has(bm.id)) {
         try {
           await reconcilePendingBoardCreates();
         } catch (err) {
@@ -2196,6 +2214,7 @@ export async function bridgeBoardAndRoom(
         }
         if (seenBoardIds.has(bm.id)) {
           preparedBoardUploads.delete(bm.id);
+          reconciledUnmatchedPendingBoardIds.delete(bm.id);
           if (row.cursor) boardCursor = row.cursor;
           continue;
         }
@@ -2241,8 +2260,9 @@ export async function bridgeBoardAndRoom(
       let committed = false;
       let confirmedNotCommitted = false;
       try {
-        // Write-ahead pending inbound create flushed BEFORE messages.post so recovery works
-        // even after the backend's 24-hour idempotency key retention window expires.
+        // Write-ahead pending inbound create flushed BEFORE messages.post (including prepared
+        // attachment arguments) so crash recovery replays the exact original request & fingerprint
+        // even if the committed Room message was deleted before restart.
         pendingBoardCreates.set(bm.id, {
           boardMessageId: bm.id,
           ...(boardParentId ? { boardParentId } : {}),
@@ -2250,8 +2270,10 @@ export async function bridgeBoardAndRoom(
           author,
           boardText: bm.text,
           roomBody: body,
+          ...(uploadedAttachments.length ? { attachments: uploadedAttachments } : {}),
           ...(row.cursor ? { cursor: row.cursor } : {}),
         });
+        reconciledUnmatchedPendingBoardIds.delete(bm.id);
         if (stateWriter) {
           try {
             await stateWriter.flush();
@@ -2279,6 +2301,7 @@ export async function bridgeBoardAndRoom(
 
         committed = true;
         pendingBoardCreates.delete(bm.id);
+        reconciledUnmatchedPendingBoardIds.delete(bm.id);
         preparedBoardUploads.delete(bm.id);
         seenBoardIds.add(bm.id);
         seenUplinkIds.add(uplinkMessageId);
@@ -2330,6 +2353,7 @@ export async function bridgeBoardAndRoom(
       } finally {
         if (confirmedNotCommitted) {
           pendingBoardCreates.delete(bm.id);
+          reconciledUnmatchedPendingBoardIds.delete(bm.id);
           stateWriter?.schedule();
         } else if (!committed) {
           stateWriter?.schedule();
@@ -2466,6 +2490,7 @@ export async function bridgeBoardAndRoom(
       );
       if (match) {
         preparedBoardUploads.delete(pending.boardMessageId);
+        reconciledUnmatchedPendingBoardIds.delete(pending.boardMessageId);
         seenBoardIds.add(pending.boardMessageId);
         seenUplinkIds.add(match.messageId);
         registerRecord({
@@ -2485,9 +2510,21 @@ export async function bridgeBoardAndRoom(
           userOwnedRoomReactions: new Set(),
           boardActorsByEmoji: new Map(),
         });
+        pendingBoardCreates.delete(pending.boardMessageId);
+        changed = true;
+      } else if (pending.attachments && pending.attachments.length > 0) {
+        // Keep persisted prepared attachment arguments across intermediate restarts until Board
+        // replay retries the exact original messages.post fingerprint (so a committed-and-deleted
+        // Room message still hits the backend idempotency cache without a 409 conflict).
+        cacheBounded(preparedBoardUploads, pending.boardMessageId, {
+          attachments: pending.attachments,
+          roomBody: pending.roomBody,
+        });
+        reconciledUnmatchedPendingBoardIds.add(pending.boardMessageId);
+      } else {
+        pendingBoardCreates.delete(pending.boardMessageId);
+        changed = true;
       }
-      pendingBoardCreates.delete(pending.boardMessageId);
-      changed = true;
     }
     if (changed && stateWriter) {
       await stateWriter.flush();
