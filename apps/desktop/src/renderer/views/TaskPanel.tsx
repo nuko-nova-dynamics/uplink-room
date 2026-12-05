@@ -1167,6 +1167,8 @@ export function StartRunDialog({
                         </>
                       ) : agent.reach === "webhook" ? (
                         "Its routine gets the task. It reports back here."
+                      ) : agent.reach === "mcp_events" ? (
+                        "The room wakes it over MCP Events with the task. It reports back here."
                       ) : (
                         "It sees the task when it checks the room."
                       )}

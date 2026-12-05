@@ -22,7 +22,7 @@ import { Dialog } from "../../components/Dialog";
 import { CopyButton } from "../../components/Copy";
 import { HostedAssistants, ConnectorSection } from "./Connectors";
 import { WebhookSection } from "./Webhook";
-import { CHECKS_IN } from "../../lib/chat";
+import { CHECKS_IN, MCP_EVENTS_REACH } from "../../lib/chat";
 import { DEFAULT_SCOPES, SCOPES, ScopePicker } from "./scopes";
 import {
   A2AEndpoint,
@@ -151,6 +151,11 @@ function AgentPanel({ agent }: { agent: MemberRow }) {
               <div className="muted">
                 {CHECKS_IN}: it reads and posts through its connector when it runs, so messages to
                 it wait until it next checks.
+              </div>
+            ) : agent.reach === "mcp_events" ? (
+              <div className="muted">
+                {MCP_EVENTS_REACH}: its connector holds an active MCP Events subscription, so the
+                room wakes it automatically when messages or tasks arrive.
               </div>
             ) : null}
           </div>

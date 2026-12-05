@@ -15,7 +15,7 @@ import { useCall, useLiveCalls, type LiveCall } from "../lib/call";
 import { presenceLabel, usePresence, type Presence } from "../lib/presence";
 import { useAct, useRoomQuery, useSession, useSoftRoomQuery } from "../lib/session";
 import { STATE_META, type AnyState } from "../lib/states";
-import { CHECKS_IN } from "../lib/chat";
+import { CHECKS_IN, MCP_EVENTS_REACH } from "../lib/chat";
 import { useNow } from "./useNow";
 import { Face, MemberFace } from "./Faces";
 import { Icon } from "./Icon";
@@ -36,7 +36,14 @@ export type Person = {
   /** The call they're in, as a channel name ("#general", or a direct message's name). */
   inCall: { channelId: Id<"channels">; where: string } | undefined;
   /** For an agent: the state of its most urgent run, and what it's on. */
-  agent: { state: AnyState | "idle"; line: string | undefined; checksIn: boolean } | undefined;
+  agent:
+    | {
+        state: AnyState | "idle";
+        line: string | undefined;
+        checksIn: boolean;
+        mcpEvents?: boolean;
+      }
+    | undefined;
 };
 
 /** Where People puts someone: here now, an agent, or away from the app. */
@@ -59,7 +66,13 @@ export function doingOf(person: Person): string {
   if (person.member.status) parts.push(person.member.status);
   if (parts.length) return parts.join(" · ");
   if (person.agent) {
-    if (person.agent.state === "idle") return person.agent.checksIn ? CHECKS_IN : "Idle";
+    if (person.agent.state === "idle") {
+      return person.agent.mcpEvents
+        ? MCP_EVENTS_REACH
+        : person.agent.checksIn
+          ? CHECKS_IN
+          : "Idle";
+    }
     const label = STATE_META[person.agent.state].label;
     return person.agent.line ? `${label}: ${person.agent.line}` : label;
   }
@@ -122,6 +135,7 @@ export function usePeople(channel: ChannelRow | undefined): Person[] {
               state: entry?.state ?? "idle",
               line: entry?.line ?? undefined,
               checksIn: member.reach === "checks_in",
+              mcpEvents: member.reach === "mcp_events",
             }
           : undefined,
     };

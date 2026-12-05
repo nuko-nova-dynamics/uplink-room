@@ -617,9 +617,10 @@ test("a search result shows its first match with what comes before it, cut with 
   expect(start[2]).toEqual({ text: "checked", hit: true });
 });
 
-test("an agent that checks in on its own schedule says so in the @ list", () => {
+test("an agent that checks in on its own schedule says so in the @ list, while webhook and mcp_events agents wake immediately", () => {
   const team = [
     { memberId: "mduet0000001", name: "Claude Duet", kind: "agent" as const, reach: "checks_in" },
+    { memberId: "mdot00000001", name: "ChatGPT Dot", kind: "agent" as const, reach: "mcp_events" },
     { memberId: "mgrok0000001", name: "Grok Bot", kind: "agent" as const, reach: "webhook" },
     { memberId: "mana00000001", name: "Ana", kind: "person" as const },
   ];
@@ -627,6 +628,7 @@ test("an agent that checks in on its own schedule says so in the @ list", () => 
   const options = mentionOptions("", members, { everyone: false });
   expect(options).toEqual([
     { kind: "member", memberId: "mana00000001", name: "Ana", agent: false },
+    { kind: "member", memberId: "mdot00000001", name: "ChatGPT Dot", agent: true },
     { kind: "member", memberId: "mduet0000001", name: "Claude Duet", agent: true, detail: CHECKS_IN },
     { kind: "member", memberId: "mgrok0000001", name: "Grok Bot", agent: true },
   ]);

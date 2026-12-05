@@ -41,11 +41,17 @@ test("what someone is doing: their call first, then their status, then whether t
   expect(doingOf(person({ presence: "offline", presenceText: "Offline" }))).toBe("");
 });
 
-test("an agent says its run state and what it's on, or Idle", () => {
-  const agent = (state: "working" | "idle", line?: string) =>
-    person({ kind: "agent", name: "Hermes", agent: { state, line, checksIn: false } });
+test("an agent says its run state and what it's on, or Idle / reach mode", () => {
+  const agent = (state: "working" | "idle", line?: string, extra?: { checksIn?: boolean; mcpEvents?: boolean }) =>
+    person({
+      kind: "agent",
+      name: "Hermes",
+      agent: { state, line, checksIn: extra?.checksIn ?? false, mcpEvents: extra?.mcpEvents ?? false },
+    });
   expect(doingOf(agent("working", "Fix the flaky test"))).toBe("Working: Fix the flaky test");
   expect(doingOf(agent("idle"))).toBe("Idle");
+  expect(doingOf(agent("idle", undefined, { checksIn: true }))).toBe("Checks in on its own schedule");
+  expect(doingOf(agent("idle", undefined, { mcpEvents: true }))).toBe("Wakes via MCP Events");
   expect(groupOf(agent("idle"))).toBe("agents");
 });
 
