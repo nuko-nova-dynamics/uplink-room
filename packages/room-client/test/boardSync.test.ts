@@ -1302,4 +1302,163 @@ describe("Vercel Board <-> Uplink Room bidirectional live sync", () => {
     ac.abort();
     await bridgePromise;
   });
+
+  test("preserves Board copies when removed from a private channel, transfers reaction ownership when Room identity withdraws, and cancels retries for replies deleted before first delivery", async () => {
+    const t = newBackend();
+    const { admin, teamId, key, generalId } = await newTeamWithAgent(t);
+
+    // Part A: Reaction ownership transfer & canceled retry for deleted-before-create reply (in #general)
+    const hub = createLiveWatchHub(t, key);
+    const fakeBoard = createFakeBoard();
+    let failNextReplyPost = false;
+    const flakyBoardFetch: typeof fetch = async (input, init) => {
+      const req = new Request(input, init);
+      const url = new URL(req.url);
+      if (failNextReplyPost && req.method === "POST" && url.pathname === "/messages") {
+        const parsed = JSON.parse(await req.clone().text()) as { re?: string };
+        if (parsed.re) {
+          failNextReplyPost = false;
+          return new Response("Temporary 503", { status: 503 });
+        }
+      }
+      return fakeBoard.fetchImpl(req);
+    };
+
+    const synced: BoardSyncEvent[] = [];
+    const ac = new AbortController();
+    const bridgePromise = bridgeBoardAndRoom(hub.client, {
+      boardUrl: "http://board.local",
+      boardChannel: "dev",
+      uplinkChannelId: generalId,
+      boardFetch: flakyBoardFetch,
+      watch: hub.watch,
+      waitSec: 1,
+      signal: ac.signal,
+      onSync: (ev) => synced.push(ev),
+    });
+
+    const waitFor = async (pred: () => boolean, ms = 3000) => {
+      const deadline = Date.now() + ms;
+      while (!pred() && Date.now() < deadline) await new Promise((r) => setTimeout(r, 15));
+    };
+
+    await new Promise((r) => setTimeout(r, 30));
+
+    // 1. Reaction ownership transfer: bridge's Room identity reacts 👍 first, then external Board user Bob
+    //    reacts thumbs_up, then Room identity removes 👍 -> Room MUST retain 👍 for Bob!
+    const rootMsg = await admin.mutation(api.messages.post, {
+      teamId,
+      channelId: generalId,
+      body: "Reaction transfer root",
+    });
+    await hub.notify();
+    await waitFor(() => synced.some((s) => s.uplinkMessageId === rootMsg && s.action === "posted"));
+    const rootBoardId = synced.find((s) => s.uplinkMessageId === rootMsg)!.boardMessageId;
+
+    await hub.client.call("messages.react", { messageId: rootMsg, emoji: "👍" });
+    await hub.notify();
+    await waitFor(() =>
+      synced.some((s) => s.uplinkMessageId === rootMsg && s.direction === "room_to_board" && s.action === "reaction_added"),
+    );
+
+    const bob = { id: "board:bob", name: "Bob", handle: "bob" };
+    fakeBoard.react(rootBoardId, "thumbs_up", { author: bob });
+    await new Promise((r) => setTimeout(r, 100));
+
+    // Room identity withdraws its 👍 -> bridge removes its Board copy AND re-applies 👍 in Room for Bob!
+    await hub.client.call("messages.unreact", { messageId: rootMsg, emoji: "👍" });
+    await hub.notify();
+    await waitFor(() =>
+      synced.some((s) => s.uplinkMessageId === rootMsg && s.direction === "room_to_board" && s.action === "reaction_removed"),
+    );
+    await hub.notify();
+    const afterWithdraw = await admin.query(api.messages.get, { teamId, messageId: rootMsg as never });
+    expect(afterWithdraw?.reactions?.map((r) => r.emoji)).toEqual(["👍"]);
+
+    // When Bob later removes thumbs_up on Board, Room cleanly removes 👍!
+    fakeBoard.react(rootBoardId, "thumbs_up", { remove: true, author: bob });
+    await waitFor(() =>
+      synced.some((s) => s.uplinkMessageId === rootMsg && s.direction === "board_to_room" && s.action === "reaction_removed"),
+    );
+    const afterBobRemove = await admin.query(api.messages.get, { teamId, messageId: rootMsg as never });
+    expect(afterBobRemove?.reactions ?? []).toEqual([]);
+
+    // 2. Reply deleted BEFORE its failed initial Board POST retries MUST NOT resurrect on Board!
+    failNextReplyPost = true;
+    const ephemeralReply = await admin.mutation(api.messages.post, {
+      teamId,
+      channelId: generalId,
+      replyTo: rootMsg,
+      body: "Deleted before initial Board POST succeeds",
+    });
+    await hub.notify();
+    await new Promise((r) => setTimeout(r, 40));
+    await admin.mutation(api.messages.delete, { teamId, messageId: ephemeralReply });
+    await hub.notify();
+    // Wait past the 120ms backoff retry window to confirm it is never posted to Board!
+    await new Promise((r) => setTimeout(r, 300));
+    expect(fakeBoard.messages.some((m) => m.text.includes("Deleted before initial Board POST succeeds"))).toBe(false);
+
+    ac.abort();
+    await bridgePromise;
+
+    // Part B (P1): Removing the bridge member from a private channel MUST stop syncing without deleting Board copies!
+    const members = await admin.query(api.teams.members, { teamId });
+    const botMember = members.find((m) => m.kind === "agent")!;
+    const privateChannelId = await admin.mutation(api.channels.createPrivate, {
+      teamId,
+      name: "secret-ops",
+      memberIds: [botMember.memberId],
+    });
+
+    const privHub = createLiveWatchHub(t, key);
+    const privBoard = createFakeBoard();
+    const privSynced: BoardSyncEvent[] = [];
+    const privErrors: Error[] = [];
+    const privAc = new AbortController();
+
+    const privBridge = bridgeBoardAndRoom(privHub.client, {
+      boardUrl: "http://board.local",
+      boardChannel: "dev",
+      uplinkChannelId: privateChannelId,
+      boardFetch: privBoard.fetchImpl,
+      watch: privHub.watch,
+      waitSec: 1,
+      signal: privAc.signal,
+      onSync: (ev) => privSynced.push(ev),
+      onError: (err) => privErrors.push(err),
+    });
+
+    await new Promise((r) => setTimeout(r, 30));
+    const privRoot = await admin.mutation(api.messages.post, {
+      teamId,
+      channelId: privateChannelId,
+      body: "Confidential root",
+    });
+    await privHub.notify();
+    await waitFor(() => privSynced.some((s) => s.uplinkMessageId === privRoot && s.action === "posted"));
+    const privReply = await admin.mutation(api.messages.post, {
+      teamId,
+      channelId: privateChannelId,
+      replyTo: privRoot,
+      body: "Confidential reply",
+    });
+    await privHub.notify();
+    await waitFor(() => privSynced.some((s) => s.uplinkMessageId === privReply && s.action === "posted"));
+
+    // Remove the bridge's agent from the private channel -> watches fail with not_found & messages.get returns null!
+    await admin.mutation(api.channels.removeMember, {
+      teamId,
+      channelId: privateChannelId,
+      memberId: botMember.memberId,
+    });
+    await privHub.notify();
+
+    // Bridge stops cleanly on channel access loss and MUST NOT delete the Board copies!
+    await privBridge;
+    expect(privErrors.length).toBeGreaterThanOrEqual(1);
+    expect(privBoard.messages.filter((m) => m.deleted)).toEqual([]);
+    expect(privBoard.messages.some((m) => m.text.includes("Confidential root") && !m.deleted)).toBe(true);
+    expect(privBoard.messages.some((m) => m.text.includes("Confidential reply") && !m.deleted)).toBe(true);
+  });
 });
