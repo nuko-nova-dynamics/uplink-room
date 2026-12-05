@@ -156,6 +156,57 @@ describe("messages.feed", () => {
     expect(allTail.hasMore).toBe(false);
   });
 
+  test("forward scan iterates lazily so large-body channels page cleanly without overfetching", async () => {
+    const t = newRoom();
+    const { admin, teamId } = await newTeam(t);
+    const [general] = await admin.as.query(api.channels.list, { teamId });
+    const channelId = general!.channelId;
+    const members = await admin.as.query(api.teams.members, { teamId });
+    const authorId = members[0]!.memberId;
+
+    // Insert 120 large messages (~90 KiB each, ~10.8 MiB total) so an eager 200-row take or
+    // unbounded 200-row scan would exceed the 8 MiB per-page byte budget.
+    const bigBody = "x".repeat(90 * 1024);
+    await t.run(async (ctx) => {
+      for (let i = 1; i <= 120; i++) {
+        await ctx.db.insert("messages", {
+          teamId,
+          channelId,
+          authorId,
+          body: `${i}:${bigBody}`,
+          format: "markdown",
+          mentionedTasks: [],
+          mentionedRuns: [],
+          seq: i,
+        });
+      }
+      await ctx.db.patch(channelId, { lastSeq: 120 });
+    });
+
+    // Small forward page reads lazily (stops right after limit + 1 lookahead)
+    const p1 = await admin.as.query(api.messages.feed, { teamId, channelId, afterSeq: 0, limit: 1 });
+    expect(p1.messages.map((m) => m.seq)).toEqual([1]);
+    expect(p1.hasMore).toBe(true);
+    expect(p1.nextSeq).toBe(1);
+
+    // Large forward page splits cleanly at the byte budget and resumes losslessly with nextSeq
+    const big1 = await admin.as.query(api.messages.feed, { teamId, channelId, afterSeq: 0, limit: 200 });
+    expect(big1.hasMore).toBe(true);
+    expect(big1.messages.length).toBeGreaterThan(0);
+    expect(big1.messages.length).toBeLessThan(120);
+    expect(big1.nextSeq).toBe(big1.messages[big1.messages.length - 1]!.seq);
+
+    const big2 = await admin.as.query(api.messages.feed, {
+      teamId,
+      channelId,
+      afterSeq: big1.nextSeq,
+      limit: 200,
+    });
+    expect(big2.hasMore).toBe(false);
+    expect(big1.messages.length + big2.messages.length).toBe(120);
+    expect(big2.nextSeq).toBe(120);
+  });
+
   test("enforces private channel membership, key channel restrictions, live.query watch, and arg validation", async () => {
     const t = newRoom();
     const { admin, teamId } = await newTeam(t);

@@ -1186,6 +1186,8 @@ export const { person: search, agent: searchAgent } = roomQuery({
 
 /** Maximum messages returned by one `messages.feed` page. */
 const FEED_PAGE_MAX = 200;
+/** Per-call body-size budget for `messages.feed` so large message bodies stay well under Convex's 16 MiB read limit. */
+const FEED_SCAN_BYTE_BUDGET = 8 * 1024 * 1024;
 
 export const { person: feed, agent: feedAgent } = roomQuery({
   name: "messages.feed",
@@ -1211,7 +1213,7 @@ export const { person: feed, agent: feedAgent } = roomQuery({
       throw roomError("invalid", "limit must be a positive number.");
     }
     const limit = Math.min(Math.max(1, Math.floor(args.limit ?? 50)), FEED_PAGE_MAX);
-    const scanSize = Math.max(limit * 4, FEED_PAGE_MAX);
+    const scanCap = Math.max(limit * 4, FEED_PAGE_MAX);
     const headSeq = channel.lastSeq ?? 0;
 
     const picked: Doc<"messages">[] = [];
@@ -1220,30 +1222,38 @@ export const { person: feed, agent: feedAgent } = roomQuery({
 
     if (args.afterSeq !== undefined) {
       const startSeq = args.afterSeq;
-      const rows = await ctx.db
+      let lastScannedSeq = startSeq;
+      let scanned = 0;
+      let scannedBytes = 0;
+      for await (const row of ctx.db
         .query("messages")
         .withIndex("by_channel_seq", (q) => q.eq("channelId", channel._id).gt("seq", startSeq))
-        .order("asc")
-        .take(scanSize);
-      let lastScannedSeq = startSeq;
-      for (const row of rows) {
+        .order("asc")) {
+        scanned++;
+        scannedBytes += row.body.length;
         if (row.seq === undefined) continue;
         if (row.deletedAt !== undefined || row.system !== undefined || row.echoOf !== undefined) {
           lastScannedSeq = row.seq;
+          if (scanned >= scanCap) {
+            if (lastScannedSeq < headSeq) hasMore = true;
+            break;
+          }
           continue;
         }
-        if (picked.length >= limit) {
+        if (picked.length >= limit || (picked.length > 0 && scannedBytes > FEED_SCAN_BYTE_BUDGET)) {
           hasMore = true;
           break;
         }
         picked.push(row);
         lastScannedSeq = row.seq;
-      }
-      if (!hasMore && rows.length === scanSize && lastScannedSeq < headSeq) {
-        hasMore = true;
+        if (scanned >= scanCap) {
+          if (lastScannedSeq < headSeq) hasMore = true;
+          break;
+        }
       }
       nextSeq = hasMore ? lastScannedSeq : Math.max(startSeq <= headSeq ? lastScannedSeq : headSeq, headSeq);
     } else {
+      let scannedBytes = 0;
       for await (const row of ctx.db
         .query("messages")
         .withIndex("by_channel_seq", (q) => q.eq("channelId", channel._id).gt("seq", 0))
@@ -1251,7 +1261,8 @@ export const { person: feed, agent: feedAgent } = roomQuery({
         if (row.seq === undefined || row.deletedAt !== undefined || row.system !== undefined || row.echoOf !== undefined) {
           continue;
         }
-        if (picked.length >= limit) {
+        scannedBytes += row.body.length;
+        if (picked.length >= limit || (picked.length > 0 && scannedBytes > FEED_SCAN_BYTE_BUDGET)) {
           hasMore = true;
           break;
         }
