@@ -25,6 +25,7 @@ export const LOCAL_MCP_EVENT_NAMES = [
   "room.message.addressed",
   "room.run.changed",
   "room.pair.message",
+  "room.channel.message",
 ] as const;
 export type LocalMcpEventName = (typeof LOCAL_MCP_EVENT_NAMES)[number];
 
@@ -139,6 +140,44 @@ export const LOCAL_MCP_EVENT_DESCRIPTORS: readonly LocalMcpEventDescriptor[] = [
       required: ["pairId", "messageId", "seq", "body", "at", "from"],
     },
   },
+  {
+    name: "room.channel.message",
+    description:
+      "Every new message posted in a specific channel you can see (opt-in channel watch, no @mention required; includes thread replies). Backed by live messages.feed with ch1:<seq> cursors.",
+    delivery: ["push", "poll"],
+    inputSchema: {
+      type: "object",
+      properties: {
+        channelId: { type: "string", description: "Required channelId from channels.list." },
+        teamId: { type: "string", description: "Optional teamId (required only for CLI sign-ins in multiple teams)." },
+      },
+      required: ["channelId"],
+      additionalProperties: false,
+    },
+    payloadSchema: {
+      type: "object",
+      properties: {
+        messageId: { type: "string" },
+        channelId: { type: "string" },
+        channel: {
+          type: "object",
+          properties: {
+            kind: { type: "string" },
+            label: { type: "string" },
+          },
+          required: ["kind", "label"],
+        },
+        author: { type: "object" },
+        asRun: { type: "object" },
+        preview: { type: "string" },
+        replyTo: { type: "string" },
+        attachmentCount: { type: "number" },
+        seq: { type: "number" },
+        at: { type: "number" },
+      },
+      required: ["messageId", "channelId", "channel", "preview", "seq", "at"],
+    },
+  },
 ];
 
 export type EventOccurrence = {
@@ -191,6 +230,50 @@ type PairMessagesResult = {
   messages: PairMessageView[];
 };
 
+type ChannelFeedMessage = {
+  messageId: string;
+  channelId: string;
+  seq: number;
+  author?: { memberId?: string; name?: string; [key: string]: unknown };
+  asRun?: Record<string, unknown>;
+  body?: string;
+  preview: string;
+  replyTo?: string;
+  attachmentCount?: number;
+  at: number;
+};
+
+type ChannelFeedResult = {
+  channelId: string;
+  channel: { kind: string; label: string };
+  lastSeq: number;
+  nextSeq: number;
+  hasMore: boolean;
+  messages: ChannelFeedMessage[];
+};
+
+const myMemberIdCache = new WeakMap<RoomClient, Map<string, string>>();
+
+async function resolveMyMemberId(client: RoomClient, teamId?: string): Promise<string> {
+  let byTeam = myMemberIdCache.get(client);
+  if (!byTeam) {
+    byTeam = new Map<string, string>();
+    myMemberIdCache.set(client, byTeam);
+  }
+  const cacheKey = teamId ?? "";
+  const cached = byTeam.get(cacheKey);
+  if (cached !== undefined) return cached;
+  const me = (await client.call("members.me", teamId ? { teamId } : {})) as { memberId?: string };
+  const memberId = typeof me?.memberId === "string" ? me.memberId : "";
+  if (memberId) byTeam.set(cacheKey, memberId);
+  return memberId;
+}
+
+function isSelfChannelMessage(msg: ChannelFeedMessage, myMemberId: string): boolean {
+  // ADR 0029 D2: a live run's message is stored under its driver, but can still wake the driver.
+  return Boolean(myMemberId) && msg.author?.memberId === myMemberId && msg.asRun === undefined;
+}
+
 export function isLocalMcpEventName(name: string): name is LocalMcpEventName {
   return (LOCAL_MCP_EVENT_NAMES as readonly string[]).includes(name);
 }
@@ -204,6 +287,7 @@ export function makeEventId(seed: string): string {
 function cursorPrefix(name: LocalMcpEventName): string {
   if (name === "room.message.addressed") return "addr";
   if (name === "room.pair.message") return "pair";
+  if (name === "room.channel.message") return "ch1";
   return "run";
 }
 
@@ -253,7 +337,9 @@ export function parseDurationMs(raw: string): number | null {
 
 function isTerminalAuthError(error: unknown, name?: LocalMcpEventName): boolean {
   if (!(error instanceof RoomApiError)) return false;
-  if (name === "room.pair.message" && error.code === "not_found") return true;
+  if ((name === "room.pair.message" || name === "room.channel.message") && error.code === "not_found") {
+    return true;
+  }
   return (
     error.code === "unauthorized" ||
     error.code === "forbidden" ||
@@ -287,6 +373,9 @@ function parseArguments(
     if (name === "room.pair.message") {
       throw new ProtocolError(MCP_EVENTS_ERROR.INVALID_PARAMS, "arguments.pairId must be a non-empty string.");
     }
+    if (name === "room.channel.message") {
+      throw new ProtocolError(MCP_EVENTS_ERROR.INVALID_PARAMS, "arguments.channelId must be a non-empty string.");
+    }
     return {};
   }
   if (typeof raw !== "object" || Array.isArray(raw)) {
@@ -306,6 +395,18 @@ function parseArguments(
       throw new ProtocolError(MCP_EVENTS_ERROR.INVALID_PARAMS, "arguments.teamId must be a non-empty string.");
     }
     out.teamId = obj.teamId;
+  }
+  if (name === "room.channel.message") {
+    for (const key of Object.keys(obj)) {
+      if (obj[key] !== undefined && key !== "channelId" && key !== "teamId") {
+        throw new ProtocolError(MCP_EVENTS_ERROR.INVALID_PARAMS, `Unexpected argument for ${name}: ${key}.`);
+      }
+    }
+    if (typeof obj.channelId !== "string" || !obj.channelId.trim()) {
+      throw new ProtocolError(MCP_EVENTS_ERROR.INVALID_PARAMS, "arguments.channelId must be a non-empty string.");
+    }
+    out.channelId = obj.channelId.trim();
+    return out;
   }
   if (name === "room.message.addressed") {
     if (obj.channelId !== undefined) {
@@ -373,6 +474,31 @@ function pairMessageToOccurrence(pairId: string, msg: PairMessageView): EventOcc
       ...(msg.attachments?.length ? { attachments: msg.attachments } : {}),
     },
     cursor: formatCursor("room.pair.message", msg.seq),
+  };
+}
+
+function channelMessageToOccurrence(
+  channelId: string,
+  channel: { kind: string; label: string },
+  msg: ChannelFeedMessage,
+): EventOccurrence {
+  return {
+    eventId: makeEventId(`room.channel.message:${channelId}:${msg.messageId}`),
+    name: "room.channel.message",
+    timestamp: new Date(msg.at).toISOString(),
+    data: {
+      messageId: msg.messageId,
+      channelId: msg.channelId ?? channelId,
+      channel,
+      ...(msg.author ? { author: msg.author } : {}),
+      ...(msg.asRun ? { asRun: msg.asRun } : {}),
+      preview: msg.preview,
+      ...(msg.replyTo ? { replyTo: msg.replyTo } : {}),
+      ...(msg.attachmentCount ? { attachmentCount: msg.attachmentCount } : {}),
+      seq: msg.seq,
+      at: msg.at,
+    },
+    cursor: formatCursor("room.channel.message", msg.seq),
   };
 }
 
@@ -514,6 +640,68 @@ export async function pollRoomEvents(
       };
     }
 
+    if (options.name === "room.channel.message") {
+      const channelId = args.channelId!;
+      const myMemberId = await resolveMyMemberId(client, args.teamId);
+      if (parsedCursor === null) {
+        if (options.maxAgeMs !== undefined && options.maxAgeMs > 0) {
+          const since = Date.now() - options.maxAgeMs;
+          const lookbackLimit = 200;
+          const recent = (await client.call("messages.feed", {
+            ...teamArg,
+            channelId,
+            limit: lookbackLimit,
+          })) as ChannelFeedResult;
+          const oldest = recent.messages[0];
+          const truncated = recent.hasMore && oldest !== undefined && oldest.at >= since;
+          const matching = recent.messages.filter(
+            (m) => m.at >= since && !isSelfChannelMessage(m, myMemberId),
+          );
+          const sliced = matching.slice(0, maxEvents);
+          const hasMore = sliced.length < matching.length;
+          const cursorSeq = hasMore ? sliced[sliced.length - 1]!.seq : recent.nextSeq;
+          return {
+            resultType: "complete",
+            events: sliced.map((m) => channelMessageToOccurrence(channelId, recent.channel, m)),
+            cursor: formatCursor("room.channel.message", cursorSeq),
+            hasMore,
+            truncated,
+            nextPollMs: hasMore ? 1_000 : 5_000,
+          };
+        }
+        const baseline = (await client.call("messages.feed", {
+          ...teamArg,
+          channelId,
+          limit: 1,
+        })) as ChannelFeedResult;
+        return {
+          resultType: "complete",
+          events: [],
+          cursor: formatCursor("room.channel.message", baseline.nextSeq),
+          hasMore: false,
+          truncated: false,
+          nextPollMs: 5_000,
+        };
+      }
+
+      const pageSize = Math.min(maxEvents, 100);
+      const page = (await client.call("messages.feed", {
+        ...teamArg,
+        channelId,
+        afterSeq: parsedCursor,
+        limit: pageSize,
+      })) as ChannelFeedResult;
+      const matching = page.messages.filter((m) => !isSelfChannelMessage(m, myMemberId));
+      return {
+        resultType: "complete",
+        events: matching.map((m) => channelMessageToOccurrence(channelId, page.channel, m)),
+        cursor: formatCursor("room.channel.message", page.nextSeq),
+        hasMore: page.hasMore,
+        truncated: false,
+        nextPollMs: page.hasMore ? 1_000 : 5_000,
+      };
+    }
+
     // room.run.changed
     const runBase = { ...teamArg, ...(args.runIds ? { runIds: args.runIds } : {}) };
     if (parsedCursor === null) {
@@ -610,7 +798,10 @@ export async function streamRoomEvents(
       initialEvents.length === 0
         ? fetchedCursorNum
         : Math.max(0, (parseCursor(options.name, initialEvents[0]!.cursor) ?? 1) - 1);
-    if (options.name === "room.pair.message" && initial.hasMore) {
+    if (
+      (options.name === "room.pair.message" || options.name === "room.channel.message") &&
+      initial.hasMore
+    ) {
       while (!options.signal.aborted) {
         const page = await pollRoomEvents(client, {
           name: options.name,
@@ -631,13 +822,14 @@ export async function streamRoomEvents(
     fetchedCursorNum = startCursorNum;
     deliveredCursorNum = startCursorNum;
     // Drain backlog before opening live stream so fast events between turns are never missed.
-    const maxPages = options.name === "room.pair.message" ? Number.POSITIVE_INFINITY : 10;
+    const unbounded = options.name === "room.pair.message" || options.name === "room.channel.message";
+    const maxPages = unbounded ? Number.POSITIVE_INFINITY : 10;
     for (let pages = 0; pages < maxPages && !options.signal.aborted; pages++) {
       const page = await pollRoomEvents(client, {
         name: options.name,
         arguments: options.arguments,
         cursor: formatCursor(options.name, fetchedCursorNum),
-        ...(options.name === "room.pair.message" ? { maxEvents: 100 } : {}),
+        ...(unbounded ? { maxEvents: 100 } : {}),
       });
       initialEvents.push(...page.events);
       const nextNum = parseCursor(options.name, page.cursor)!;
@@ -649,6 +841,18 @@ export async function streamRoomEvents(
     }
   }
 
+  if (options.signal.aborted) {
+    return { cursor: formatCursor(options.name, deliveredCursorNum), terminated: false };
+  }
+
+  let myChannelMemberId = "";
+  if (options.name === "room.channel.message") {
+    try {
+      myChannelMemberId = await resolveMyMemberId(client, args.teamId);
+    } catch (error) {
+      throw mapRoomError(error);
+    }
+  }
   if (options.signal.aborted) {
     return { cursor: formatCursor(options.name, deliveredCursorNum), terminated: false };
   }
@@ -885,6 +1089,126 @@ export async function streamRoomEvents(
               }
             })
             .catch(handlePairDrainError);
+        },
+        handleError,
+      );
+      return;
+    }
+
+    if (options.name === "room.channel.message") {
+      const channelId = args.channelId!;
+      let channelRetryAttempt = 0;
+
+      const drainChannelGap = async (): Promise<void> => {
+        clearPairRetry();
+        let cursor = lastCursorNum;
+        while (!settled && !options.signal.aborted) {
+          const page = await pollRoomEvents(client, {
+            name: "room.channel.message",
+            arguments: options.arguments,
+            cursor: formatCursor("room.channel.message", cursor),
+            maxEvents: 100,
+          });
+          channelRetryAttempt = 0;
+          const nextNum = parseCursor("room.channel.message", page.cursor)!;
+          for (const ev of page.events) {
+            if (settled || options.signal.aborted) return;
+            const evSeq = parseCursor("room.channel.message", ev.cursor);
+            if (evSeq !== null) lastCursorNum = Math.max(lastCursorNum, evSeq);
+            await emitUnique(ev);
+          }
+          const advanced = Math.max(cursor, nextNum);
+          lastCursorNum = Math.max(lastCursorNum, advanced);
+          deliveredCursorNum = Math.max(deliveredCursorNum, advanced);
+          if (!page.hasMore || advanced <= cursor) break;
+          cursor = advanced;
+        }
+      };
+
+      const scheduleChannelDrainRetry = () => {
+        if (settled || options.signal.aborted || pairRetryTimer !== undefined) return;
+        const delayMs = Math.min(100 * 2 ** channelRetryAttempt, 5_000);
+        channelRetryAttempt = Math.min(channelRetryAttempt + 1, 6);
+        pairRetryTimer = setTimeout(() => {
+          pairRetryTimer = undefined;
+          if (settled || options.signal.aborted) return;
+          chain = chain.then(drainChannelGap).catch(handleChannelDrainError);
+        }, delayMs);
+        pairRetryTimer.unref?.();
+      };
+
+      const handleChannelDrainError = (err: unknown) => {
+        if (settled || options.signal.aborted) return;
+        if (
+          err instanceof ProtocolError &&
+          (err.code === MCP_EVENTS_ERROR.FORBIDDEN || err.code === MCP_EVENTS_ERROR.NOT_FOUND)
+        ) {
+          chain = chain.then(async () => {
+            if (settled || options.signal.aborted) return;
+            await callbacks.onTerminated?.(err);
+            finish(true, err);
+          });
+          return;
+        }
+        const roomErr =
+          err instanceof RoomApiError
+            ? err
+            : new RoomApiError("watch_failed", err instanceof Error ? err.message : String(err), 0);
+        handleError(roomErr);
+        if (!isTerminalAuthError(roomErr, "room.channel.message")) {
+          scheduleChannelDrainRetry();
+        }
+      };
+
+      // Watch newest 50 channel messages continuously via messages.feed; drain >50 bursts cleanly.
+      unwatch = watchFn(
+        "messages.feed",
+        { ...teamArg, channelId, limit: 50 },
+        (raw) => {
+          if (settled || options.signal.aborted) return;
+          const result = raw as ChannelFeedResult | null;
+          const snapshot = Array.isArray(result?.messages) ? result.messages : [];
+          chain = chain
+            .then(async () => {
+              if (settled || options.signal.aborted) return;
+              const newer = snapshot
+                .filter((m) => m.seq > lastCursorNum)
+                .sort((a, b) => a.seq - b.seq);
+              if (newer.length === 0) {
+                if (typeof result?.nextSeq === "number" && result.nextSeq > lastCursorNum) {
+                  lastCursorNum = result.nextSeq;
+                  deliveredCursorNum = Math.max(deliveredCursorNum, result.nextSeq);
+                }
+                return;
+              }
+
+              const mayHaveGap = snapshot.length >= 50 && newer[0]!.seq > lastCursorNum + 1;
+              if (mayHaveGap) {
+                await drainChannelGap();
+                return;
+              }
+
+              const channelInfo = result?.channel ?? { kind: "channel", label: channelId };
+              for (const msg of newer) {
+                if (settled || options.signal.aborted) return;
+                lastCursorNum = Math.max(lastCursorNum, msg.seq);
+                if (isSelfChannelMessage(msg, myChannelMemberId)) {
+                  deliveredCursorNum = Math.max(deliveredCursorNum, msg.seq);
+                  continue;
+                }
+                await emitUnique(channelMessageToOccurrence(channelId, channelInfo, msg));
+              }
+              if (
+                !settled &&
+                !options.signal.aborted &&
+                typeof result?.nextSeq === "number" &&
+                result.nextSeq > lastCursorNum
+              ) {
+                lastCursorNum = result.nextSeq;
+                deliveredCursorNum = Math.max(deliveredCursorNum, result.nextSeq);
+              }
+            })
+            .catch(handleChannelDrainError);
         },
         handleError,
       );
@@ -1318,6 +1642,12 @@ export function formatEventLine(ev: EventOccurrence): string {
     const from = (ev.data.from as { name?: string } | undefined)?.name ?? "Someone";
     const body = String(ev.data.body ?? "").replace(/\s+/g, " ").trim();
     return `[${ev.cursor}] pair ${pairId} · ${from}: ${body}`;
+  }
+  if (ev.name === "room.channel.message") {
+    const channel = (ev.data.channel as { label?: string } | undefined)?.label ?? String(ev.data.channelId ?? "");
+    const author = (ev.data.author as { name?: string } | undefined)?.name ?? "Someone";
+    const preview = String(ev.data.preview ?? "").replace(/\s+/g, " ").trim();
+    return `[${ev.cursor}] ${channel} · ${author}: ${preview}`;
   }
   const runId = String(ev.data.runId ?? "");
   const state = String(ev.data.state ?? "");
