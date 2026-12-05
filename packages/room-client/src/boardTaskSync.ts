@@ -77,6 +77,12 @@ export type CreateBoardTaskBridgeOptions = {
 export type BoardTaskBridge = {
   start: () => Promise<void>;
   handleBoardEvent: (row: BoardTaskEventRow) => Promise<boolean>;
+  /**
+   * Reconciles any Room -> Board `POST /tasks` writes whose response was lost (e.g. connection drop
+   * or 5xx/timeout after Board may have committed) via `GET /posts/:id` so neither `message.posted`
+   * nor `task.created` echoes back as a duplicate Room item. No-op when nothing is pending.
+   */
+  reconcilePendingCreates: () => Promise<void>;
   drain: () => Promise<void>;
   stop: () => void;
 };
@@ -109,6 +115,23 @@ export function boardTaskIdempotencyKey(
     .digest("base64url")
     .slice(0, 32);
   return `boardtask:${digest}`;
+}
+
+/**
+ * Collision-free client creation ID (<= 200 chars, scoped by Board URL, channel, Uplink project,
+ * and Uplink task ID) for idempotent `POST /tasks` (`id`) and `GET /posts/:id` reconciliation.
+ */
+export function uplinkTaskBoardClientId(
+  boardBase: string,
+  boardChannel: string,
+  projectId: string | undefined,
+  uplinkTaskId: string,
+): string {
+  const digest = createHash("sha256")
+    .update(JSON.stringify([boardBase, boardChannel, projectId ?? "", uplinkTaskId]))
+    .digest("base64url")
+    .slice(0, 32);
+  return `uplinktask:${digest}`;
 }
 
 function createDeferred(): { promise: Promise<void>; resolve: () => void } {
@@ -167,6 +190,11 @@ function isPermanentRoomError(err: unknown): boolean {
       err.code === "not_found" ||
       err.code === "conflict")
   );
+}
+
+/** 4xx Board responses that will not succeed on retry (excludes 408 Request Timeout and 429 Too Many Requests). */
+function isPermanentBoardHttpStatus(status: number): boolean {
+  return status >= 400 && status < 500 && status !== 408 && status !== 429;
 }
 
 /** Order tasks so prerequisites within the same snapshot are forwarded before dependents. */
@@ -249,6 +277,18 @@ export function createBoardTaskBridge(
     string,
     { column: string; closed: boolean; needsKey: string }
   >();
+  // Tracks Room -> Board `POST /tasks` writes whose outcome is ambiguous (connection drop,
+  // timeout, or retryable error) so we reconcile via `GET /posts/:id` before retrying or
+  // importing matching Board events.
+  type PendingBoardCreate = {
+    uplinkTaskId: string;
+    clientId: string;
+    title: string;
+    column: string;
+    boardNeeds: string[];
+  };
+  const pendingBoardCreates = new Map<string, PendingBoardCreate>();
+  let activeReconcile: Promise<void> | null = null;
   // Tracks inbound Board -> Room dependency writes so pre-write Room watch snapshots
   // cannot clobber newly applied Board dependencies.
   let inboundNeedsVersion = 0;
@@ -278,24 +318,108 @@ export function createBoardTaskBridge(
     }
   };
 
-  const mapBoardNeedsToUplink = (boardNeeds: readonly string[] | undefined): string[] => {
+  const mapUplinkNeedsToBoard = (
+    needs: ReadonlyArray<{ taskId: string; closed: boolean }> | undefined,
+  ): string[] => {
     const out: string[] = [];
-    for (const id of boardNeeds ?? []) {
-      const mapped = boardToUplinkTask.get(id);
+    for (const n of needs ?? []) {
+      if (n.closed) continue;
+      const mapped = uplinkToBoardTask.get(n.taskId);
       if (mapped && !out.includes(mapped)) out.push(mapped);
     }
     return out;
   };
 
-  const mapUplinkNeedsToBoard = (
-    needs: ReadonlyArray<{ taskId: string }> | undefined,
-  ): string[] => {
-    const out: string[] = [];
-    for (const n of needs ?? []) {
-      const mapped = uplinkToBoardTask.get(n.taskId);
-      if (mapped && !out.includes(mapped)) out.push(mapped);
+  const registerCreatedBoardTask = (
+    pending: PendingBoardCreate,
+    boardTaskId: string,
+    landedNeeds?: readonly string[],
+  ) => {
+    pendingBoardCreates.delete(pending.uplinkTaskId);
+    if (uplinkToBoardTask.has(pending.uplinkTaskId)) return;
+    const effectiveBoardNeeds = landedNeeds ? [...landedNeeds] : pending.boardNeeds;
+    seenUplinkTaskIds.add(pending.uplinkTaskId);
+    seenBoardTaskIds.add(boardTaskId);
+    // Suppress the companion `message.posted` root event for this Board task.
+    opts.seenBoardIds.add(boardTaskId);
+    boardToUplinkTask.set(boardTaskId, pending.uplinkTaskId);
+    uplinkToBoardTask.set(pending.uplinkTaskId, boardTaskId);
+    boardTaskTitle.set(boardTaskId, pending.title);
+    lastSyncedUplink.set(pending.uplinkTaskId, {
+      column: pending.column,
+      closed: false,
+      needsKey: canonicalNeedsKey(effectiveBoardNeeds),
+    });
+
+    opts.onTaskSync?.({
+      direction: "room_to_board",
+      action: "created",
+      boardTaskId,
+      uplinkTaskId: pending.uplinkTaskId,
+      title: pending.title,
+      state: effectiveBoardNeeds.length ? "waiting" : "ready",
+      ...(effectiveBoardNeeds.length ? { needs: effectiveBoardNeeds } : {}),
+      at: new Date().toISOString(),
+    });
+  };
+
+  const reconcilePendingCreate = async (uplinkTaskId: string): Promise<void> => {
+    const pending = pendingBoardCreates.get(uplinkTaskId);
+    if (!pending) return;
+    const res = await opts.boardFetch(
+      `${opts.boardBase}/posts/${encodeURIComponent(pending.clientId)}`,
+      {
+        headers: opts.boardHeaders(false),
+        signal: opts.signal,
+      },
+    );
+    if (res.ok) {
+      const data = (await res.json()) as {
+        message?: { id?: string; task?: { needs?: string[] } | null };
+        id?: string;
+      };
+      const boardTaskId = String(data.message?.id ?? data.id ?? "");
+      if (boardTaskId) {
+        registerCreatedBoardTask(pending, boardTaskId, data.message?.task?.needs);
+      } else {
+        pendingBoardCreates.delete(uplinkTaskId);
+      }
+      return;
     }
-    return out;
+    if (res.status === 404) {
+      // Board confirms this client ID did not land; safe to retry idempotently.
+      pendingBoardCreates.delete(uplinkTaskId);
+      return;
+    }
+    if (res.status === 405 || res.status === 501) {
+      // Server does not expose GET /posts/:id; rely on idempotent POST /tasks with `id`.
+      pendingBoardCreates.delete(uplinkTaskId);
+      return;
+    }
+    throw new Error(
+      `Vercel Board GET /posts/${pending.clientId} failed (HTTP ${res.status}): ${await res.text()}`,
+    );
+  };
+
+  const reconcilePendingCreates = async (): Promise<void> => {
+    await waitForBarrier(opts.inFlightRoomToBoard);
+    if (pendingBoardCreates.size === 0 || opts.signal.aborted) return;
+    if (activeReconcile) {
+      await activeReconcile;
+      return;
+    }
+    const work = (async () => {
+      for (const uplinkTaskId of Array.from(pendingBoardCreates.keys())) {
+        if (opts.signal.aborted) return;
+        await reconcilePendingCreate(uplinkTaskId);
+      }
+    })();
+    activeReconcile = work;
+    try {
+      await work;
+    } finally {
+      activeReconcile = null;
+    }
   };
 
   /**
@@ -400,6 +524,12 @@ export function createBoardTaskBridge(
     await waitForBarrier(opts.inFlightBoardToRoom);
     if (opts.signal.aborted) return "ok";
 
+    // Reconcile any prior ambiguous creation for this task before checking existingBoardId or re-POSTing.
+    if (pendingBoardCreates.has(task.taskId)) {
+      await reconcilePendingCreates();
+      if (opts.signal.aborted) return "ok";
+    }
+
     // 1. Existing bridged task: propagate DAG needs changes and status transitions to Board.
     const existingBoardId = uplinkToBoardTask.get(task.taskId);
     if (existingBoardId) {
@@ -433,7 +563,7 @@ export function createBoardTaskBridge(
       }
 
       let outcome: "ok" | "deferred" | "blocked" = "ok";
-      if (prev && prev.needsKey !== nextNeedsKey) {
+      if (task.closedAt === undefined && prev && prev.needsKey !== nextNeedsKey) {
         const prereqState = classifyUnmappedPrerequisites(effectiveNeeds, currentBoardTaskIds);
         if (prereqState === "retryable") {
           outcome = "deferred";
@@ -466,8 +596,9 @@ export function createBoardTaskBridge(
               const err = new Error(
                 `Vercel Board POST /tasks/${existingBoardId}/needs failed (HTTP ${res.status}): ${await res.text()}`,
               );
-              // Do not loop forever on permanent 4xx rejections (e.g. task already claimed/finished).
-              if (res.status >= 400 && res.status < 500) {
+              // Do not loop forever on permanent 4xx rejections (e.g. task already claimed/finished);
+              // retry transient 408/429/5xx with backoff.
+              if (isPermanentBoardHttpStatus(res.status)) {
                 prev.needsKey = nextNeedsKey;
                 opts.onError?.(err);
                 return;
@@ -495,7 +626,7 @@ export function createBoardTaskBridge(
             const err = new Error(
               `Vercel Board POST /messages (task status) failed (HTTP ${res.status}): ${await res.text()}`,
             );
-            if (res.status >= 400 && res.status < 500) {
+            if (isPermanentBoardHttpStatus(res.status)) {
               prev.column = task.column;
               prev.closed = closed;
               opts.onError?.(err);
@@ -537,12 +668,27 @@ export function createBoardTaskBridge(
     try {
       await withBarrier(opts.inFlightRoomToBoard, async () => {
         const boardNeeds = mapUplinkNeedsToBoard(task.needs);
+        const clientId = uplinkTaskBoardClientId(
+          opts.boardBase,
+          opts.boardChannel,
+          opts.projectId,
+          task.taskId,
+        );
+        const pending: PendingBoardCreate = {
+          uplinkTaskId: task.taskId,
+          clientId,
+          title: task.title,
+          column: task.column,
+          boardNeeds,
+        };
+        pendingBoardCreates.set(task.taskId, pending);
         const res = await opts.boardFetch(`${opts.boardBase}/tasks`, {
           method: "POST",
           headers: opts.boardHeaders(true),
           body: JSON.stringify({
             channel: opts.boardChannel,
             text: formatUplinkTaskText(task),
+            id: clientId,
             ...(boardNeeds.length ? { needs: boardNeeds } : {}),
           }),
           signal: opts.signal,
@@ -551,42 +697,30 @@ export function createBoardTaskBridge(
           const err = new Error(
             `Vercel Board POST /tasks failed (HTTP ${res.status}): ${await res.text()}`,
           );
-          // Permanent 4xx rejection (e.g. 400/403): do not retry indefinitely in a timer loop.
-          if (res.status >= 400 && res.status < 500) {
+          // Permanent 4xx rejection (e.g. 400/403): do not retry indefinitely in a timer loop;
+          // retry transient 408/429/5xx with backoff (keeping pendingBoardCreates for ambiguous outcomes).
+          if (isPermanentBoardHttpStatus(res.status)) {
+            pendingBoardCreates.delete(task.taskId);
             seenUplinkTaskIds.add(task.taskId);
             permanentlyFailedUplinkTaskIds.add(task.taskId);
             opts.onError?.(err);
             return;
           }
+          if (res.status === 429) {
+            pendingBoardCreates.delete(task.taskId);
+          }
           throw err;
         }
-        const created = (await res.json()) as { task?: { id?: string }; id?: string };
+        const created = (await res.json()) as {
+          task?: { id?: string; task?: { needs?: string[] } };
+          id?: string;
+        };
         const boardTaskId = String(created.task?.id ?? created.id ?? "");
-        if (!boardTaskId) return;
-
-        seenUplinkTaskIds.add(task.taskId);
-        seenBoardTaskIds.add(boardTaskId);
-        // Suppress the companion `message.posted` root event for this Board task.
-        opts.seenBoardIds.add(boardTaskId);
-        boardToUplinkTask.set(boardTaskId, task.taskId);
-        uplinkToBoardTask.set(task.taskId, boardTaskId);
-        boardTaskTitle.set(boardTaskId, task.title);
-        lastSyncedUplink.set(task.taskId, {
-          column: task.column,
-          closed: false,
-          needsKey: canonicalNeedsKey(boardNeeds),
-        });
-
-        opts.onTaskSync?.({
-          direction: "room_to_board",
-          action: "created",
-          boardTaskId,
-          uplinkTaskId: task.taskId,
-          title: task.title,
-          state: boardNeeds.length ? "waiting" : "ready",
-          ...(boardNeeds.length ? { needs: boardNeeds } : {}),
-          at: new Date().toISOString(),
-        });
+        if (!boardTaskId) {
+          pendingBoardCreates.delete(task.taskId);
+          return;
+        }
+        registerCreatedBoardTask(pending, boardTaskId, created.task?.task?.needs);
       });
     } finally {
       inFlightUplinkTaskIds.delete(task.taskId);
@@ -624,6 +758,173 @@ export function createBoardTaskBridge(
     taskChain = taskChain.then(() => processTasksSnapshot(list, snapshotVersion));
   };
 
+  /**
+   * Resolves Board prerequisite IDs to Uplink Room task IDs, fetching and importing any unfinished
+   * pre-bridge Board prerequisites on demand via `GET /messages/:id?limit=1` so dependents are never
+   * imported into Uplink Room with a weaker DAG.
+   *
+   * - Completed Board prerequisites are already satisfied and omitted cleanly.
+   * - Permanent read/import failures (404/403/cycle/permanent Room error) return `{ ok: false }`
+   *   so the caller skips importing/weakening the dependent.
+   * - Transient HTTP/network/Room failures throw so `boardCursor` does not advance and retries cleanly.
+   */
+  const resolveBoardNeedsToUplink = async (
+    boardNeeds: readonly string[],
+    visiting: Set<string>,
+  ): Promise<
+    { ok: true; uplinkNeeds: string[]; bridgedBoardNeeds: string[] } | { ok: false }
+  > => {
+    const uplinkNeeds: string[] = [];
+    const bridgedBoardNeeds: string[] = [];
+    const seen = new Set<string>();
+    for (const needId of boardNeeds) {
+      if (!needId || seen.has(needId)) continue;
+      seen.add(needId);
+
+      const existing = boardToUplinkTask.get(needId);
+      if (existing) {
+        if (!uplinkNeeds.includes(existing)) uplinkNeeds.push(existing);
+        bridgedBoardNeeds.push(needId);
+        continue;
+      }
+
+      if (visiting.has(needId)) {
+        opts.onError?.(
+          new Error(`Vercel Board task dependency cycle detected involving #${needId}`),
+        );
+        return { ok: false };
+      }
+
+      const res = await opts.boardFetch(
+        `${opts.boardBase}/messages/${encodeURIComponent(needId)}?limit=1`,
+        {
+          headers: opts.boardHeaders(false),
+          signal: opts.signal,
+        },
+      );
+      if (!res.ok) {
+        const err = new Error(
+          `Vercel Board GET /messages/${needId} failed (HTTP ${res.status}): ${await res.text()}`,
+        );
+        if (isPermanentBoardHttpStatus(res.status)) {
+          opts.onError?.(err);
+          return { ok: false };
+        }
+        throw err;
+      }
+      const view = (await res.json()) as { message?: BoardTaskEventRow["message"] };
+      const prereqMsg = view.message;
+      if (!prereqMsg?.task) {
+        opts.onError?.(
+          new Error(`Vercel Board prerequisite #${needId} is missing task metadata`),
+        );
+        return { ok: false };
+      }
+      // A prerequisite that already completed on Board is satisfied; no need to import it.
+      if (prereqMsg.task.state === "completed") continue;
+
+      const importedId = await importBoardTask(
+        needId,
+        prereqMsg,
+        prereqMsg.task.needs,
+        visiting,
+      );
+      if (!importedId) return { ok: false };
+      if (!uplinkNeeds.includes(importedId)) uplinkNeeds.push(importedId);
+      bridgedBoardNeeds.push(needId);
+    }
+    return { ok: true, uplinkNeeds, bridgedBoardNeeds };
+  };
+
+  const importBoardTask = async (
+    boardTaskId: string,
+    msg: NonNullable<BoardTaskEventRow["message"]>,
+    explicitNeeds: readonly string[] | undefined,
+    visiting: Set<string>,
+  ): Promise<string | null> => {
+    const existing = boardToUplinkTask.get(boardTaskId);
+    if (existing) return existing;
+    if (seenBoardTaskIds.has(boardTaskId)) return null;
+    if (visiting.has(boardTaskId)) {
+      opts.onError?.(
+        new Error(`Vercel Board task dependency cycle detected involving #${boardTaskId}`),
+      );
+      return null;
+    }
+
+    visiting.add(boardTaskId);
+    try {
+      const boardNeeds = explicitNeeds ?? msg.task?.needs ?? [];
+      const resolved = await resolveBoardNeedsToUplink(boardNeeds, visiting);
+      if (!resolved.ok) return null;
+
+      const rawText = msg.text ?? "";
+      const title = extractTaskTitle(rawText, boardTaskId);
+      const state = msg.task?.state ?? (boardNeeds.length > 0 ? "waiting" : "ready");
+      const sourceChannel = msg.channel ?? opts.boardChannel;
+      const description = upsertBoardStatusFooter(rawText, sourceChannel, boardTaskId, state);
+      const idempotencyKey = boardTaskIdempotencyKey(
+        opts.boardBase,
+        sourceChannel,
+        opts.projectId,
+        boardTaskId,
+      );
+
+      let createdUplinkTaskId = "";
+      await withBarrier(opts.inFlightBoardToRoom, async () => {
+        inboundNeedsVersion++;
+        const uplinkTaskId = (await client.call(
+          "tasks.create",
+          {
+            ...opts.teamArg,
+            title,
+            description,
+            ...projectArg,
+            ...(resolved.uplinkNeeds.length ? { needs: resolved.uplinkNeeds } : {}),
+            idempotencyKey,
+          },
+          { signal: opts.signal },
+        )) as string;
+        createdUplinkTaskId = uplinkTaskId;
+
+        seenBoardTaskIds.add(boardTaskId);
+        seenUplinkTaskIds.add(uplinkTaskId);
+        opts.seenBoardIds.add(boardTaskId);
+        boardToUplinkTask.set(boardTaskId, uplinkTaskId);
+        uplinkToBoardTask.set(uplinkTaskId, boardTaskId);
+        boardTaskTitle.set(boardTaskId, title);
+        const needsKey = canonicalNeedsKey(resolved.bridgedBoardNeeds);
+        lastSyncedUplink.set(uplinkTaskId, {
+          column: "not_started",
+          closed: false,
+          needsKey,
+        });
+        pendingInboundNeeds.set(uplinkTaskId, needsKey);
+        inboundNeedsVersion++;
+
+        opts.onTaskSync?.({
+          direction: "board_to_room",
+          action: "created",
+          boardTaskId,
+          uplinkTaskId,
+          title,
+          state,
+          ...(resolved.uplinkNeeds.length ? { needs: resolved.uplinkNeeds } : {}),
+          at: new Date().toISOString(),
+        });
+      });
+      return createdUplinkTaskId || null;
+    } catch (err) {
+      if (isPermanentRoomError(err)) {
+        opts.onError?.(err as Error);
+        return null;
+      }
+      throw err;
+    } finally {
+      visiting.delete(boardTaskId);
+    }
+  };
+
   return {
     async start() {
       const existing = (await client.call(
@@ -650,9 +951,11 @@ export function createBoardTaskBridge(
       );
     },
 
+    reconcilePendingCreates,
+
     async handleBoardEvent(row: BoardTaskEventRow): Promise<boolean> {
       if (!row.type.startsWith("task.")) return false;
-      await waitForBarrier(opts.inFlightRoomToBoard);
+      await reconcilePendingCreates();
       if (opts.signal.aborted) return true;
 
       const boardTaskId = String(row.message?.id ?? row.payload?.id ?? "");
@@ -661,68 +964,13 @@ export function createBoardTaskBridge(
       if (row.type === "task.created") {
         if (seenBoardTaskIds.has(boardTaskId)) return true;
 
-        const rawText = row.message?.text ?? "";
-        const title = extractTaskTitle(rawText, boardTaskId);
+        const msg = row.message ?? {
+          id: boardTaskId,
+          channel: opts.boardChannel,
+          task: { needs: row.payload?.needs },
+        };
         const boardNeeds = row.payload?.needs ?? row.message?.task?.needs ?? [];
-        const uplinkNeeds = mapBoardNeedsToUplink(boardNeeds);
-        const state = row.message?.task?.state ?? (boardNeeds.length > 0 ? "waiting" : "ready");
-        const description = upsertBoardStatusFooter(rawText, opts.boardChannel, boardTaskId, state);
-        const idempotencyKey = boardTaskIdempotencyKey(
-          opts.boardBase,
-          opts.boardChannel,
-          opts.projectId,
-          boardTaskId,
-        );
-
-        try {
-          await withBarrier(opts.inFlightBoardToRoom, async () => {
-            inboundNeedsVersion++;
-            const uplinkTaskId = (await client.call(
-              "tasks.create",
-              {
-                ...opts.teamArg,
-                title,
-                description,
-                ...projectArg,
-                ...(uplinkNeeds.length ? { needs: uplinkNeeds } : {}),
-                idempotencyKey,
-              },
-              { signal: opts.signal },
-            )) as string;
-
-            seenBoardTaskIds.add(boardTaskId);
-            seenUplinkTaskIds.add(uplinkTaskId);
-            boardToUplinkTask.set(boardTaskId, uplinkTaskId);
-            uplinkToBoardTask.set(uplinkTaskId, boardTaskId);
-            boardTaskTitle.set(boardTaskId, title);
-            const bridgedBoardNeeds = boardNeeds.filter((id) => boardToUplinkTask.has(id));
-            const needsKey = canonicalNeedsKey(bridgedBoardNeeds);
-            lastSyncedUplink.set(uplinkTaskId, {
-              column: "not_started",
-              closed: false,
-              needsKey,
-            });
-            pendingInboundNeeds.set(uplinkTaskId, needsKey);
-            inboundNeedsVersion++;
-
-            opts.onTaskSync?.({
-              direction: "board_to_room",
-              action: "created",
-              boardTaskId,
-              uplinkTaskId,
-              title,
-              state,
-              ...(uplinkNeeds.length ? { needs: uplinkNeeds } : {}),
-              at: new Date().toISOString(),
-            });
-          });
-        } catch (err) {
-          if (isPermanentRoomError(err)) {
-            opts.onError?.(err as Error);
-            return true;
-          }
-          throw err;
-        }
+        await importBoardTask(boardTaskId, msg, boardNeeds, new Set());
         return true;
       }
 
@@ -731,12 +979,19 @@ export function createBoardTaskBridge(
 
       if (row.type === "task.needs_changed") {
         const boardNeeds = row.payload?.needs ?? row.message?.task?.needs ?? [];
-        const bridgedBoardNeeds = boardNeeds.filter((id) => boardToUplinkTask.has(id));
-        const nextNeedsKey = canonicalNeedsKey(bridgedBoardNeeds);
         const prev = lastSyncedUplink.get(uplinkTaskId);
+        const allMapped = boardNeeds.every((id) => boardToUplinkTask.has(id));
+        if (allMapped && prev && prev.needsKey === canonicalNeedsKey(boardNeeds)) {
+          return true;
+        }
+
+        const resolved = await resolveBoardNeedsToUplink(boardNeeds, new Set([boardTaskId]));
+        if (!resolved.ok) return true;
+
+        const nextNeedsKey = canonicalNeedsKey(resolved.bridgedBoardNeeds);
         if (prev && prev.needsKey === nextNeedsKey) return true;
 
-        const uplinkNeeds = mapBoardNeedsToUplink(boardNeeds);
+        const uplinkNeeds = resolved.uplinkNeeds;
         try {
           await withBarrier(opts.inFlightBoardToRoom, async () => {
             inboundNeedsVersion++;

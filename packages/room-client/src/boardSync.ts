@@ -12,13 +12,14 @@ import { createHash } from "node:crypto";
 import {
   boardTaskIdempotencyKey,
   createBoardTaskBridge,
+  uplinkTaskBoardClientId,
   type BoardTaskEventRow,
   type BoardTaskSyncEvent,
 } from "./boardTaskSync.ts";
 import type { RoomClient } from "./client.ts";
 import type { RoomWatchFn } from "./mcpEvents.ts";
 
-export { boardTaskIdempotencyKey, type BoardTaskSyncEvent };
+export { boardTaskIdempotencyKey, uplinkTaskBoardClientId, type BoardTaskSyncEvent };
 
 export type BoardSyncEvent = {
   direction: "board_to_room" | "room_to_board";
@@ -392,6 +393,16 @@ export async function bridgeBoardAndRoom(
         }
         await waitForBarrier(inFlightRoomToBoard);
         if (options.signal.aborted) break;
+        if (taskBridge) {
+          try {
+            await taskBridge.reconcilePendingCreates();
+          } catch (err) {
+            if (options.signal.aborted) break;
+            options.onError?.(err instanceof Error ? err : new Error(String(err)));
+            failedRow = true;
+            break;
+          }
+        }
         const bm = row.message;
         if (seenBoardIds.has(bm.id)) {
           if (row.cursor) boardCursor = row.cursor;
