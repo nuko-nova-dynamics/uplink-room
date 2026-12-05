@@ -14,6 +14,7 @@ TLC needs Java 11 or later (`JAVA_HOME`, or `java` on PATH). `scripts/specs.mjs`
 | `BridgeQuit.tla` | The app and its bridge as the app quits or dies, with the pipe the bridge logs to | UPLINK-ROOM-BRIDGE-3: the app's bridge crashed on a log line during its shutdown, after the app had gone |
 | `MachineOnline.tla` | `markSeen` and `checkOnline`, which mark a machine offline after 90 s with no word from its bridge, with Convex rerunning a run that failed | UPLINK-ROOM-BACKEND-H: 93 of Convex's internal errors in `checkOnline` in 6 seconds |
 | `TaskQueue.tla` | `dispatchQueue` and `startQueued`, which start a machine's queued tasks one at a time when what they need is closed and a slot is free (ADR 0050) | The Board lessons' first review: a start that threw, inside a dispatch that started tasks itself, rolled back every dispatch and blocked the machine's queue |
+| `McpEventsDelivery.tla` | SEP-3415 webhook delivery watermarks (`cursorSeq`) and `gap` notification scheduling across out-of-order settlements, HTTP 413 immediate gaps, and deferred access checks (ADR 0052) | Webhook gap review: out-of-order acks, 413 immediate gaps blocked behind filtered deliveries, and deferred `claimGap` runs that must release `pendingGapNotifiedSeq` |
 
 ## Configs
 
@@ -31,6 +32,10 @@ Each `<Model><Variant>.cfg` sets the model's constants and the rules to check, a
 | `MachineOnlineGivesUp` | `CheckComing` broken | A `checkOnline` that fails for good (a bug in it) leaves an online machine with no check coming, so it would show online until its bridge spoke again. |
 | `TaskQueue` | ok | A start that throws is marked stuck and the tasks behind it still start, never past the slots, never twice, and never before what they need is closed. |
 | `TaskQueueInline` | `Progress` broken (temporal) | The first design: `dispatchQueue` started tasks itself, so a start that threw rolled the whole dispatch back, every minute, and the tasks behind it never started. |
+| `McpEventsDelivery` | ok | Contiguous delivery watermarks never pass a pending delivery, deferred `claimGap` runs release `pendingGapNotifiedSeq` via `recordGapResult`, and HTTP 413 immediate gaps persist across `filtered` settlements and always deliver once earlier deliveries settle. |
+| `McpEventsDeliveryWatermarkBug` | `WatermarkNeverPassesPending` broken | Naive `Max(cursorSeq, seq)` advances the watermark past an earlier still-pending delivery when deliveries finish out of order. |
+| `McpEventsDeliveryDeferBug` | `NoStuckGapLock` broken | Returning skip on a temporary access deferral without clearing `pendingGapNotifiedSeq` leaves the lock stuck forever. |
+| `McpEventsDeliveryGapLostBug` | `ImmediateGapProgress` broken (temporal) | Dropping the 413 immediate-gap flag when blocked behind an earlier delivery that later settles as `filtered` strands the gap with no follow-up `acked` delivery. |
 
 ## When to add one
 
