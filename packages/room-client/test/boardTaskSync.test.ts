@@ -43,6 +43,8 @@ function createFakeTaskBoard() {
   const events: Ev[] = [];
   const waiters: Array<() => void> = [];
   let failNextPostTasks = 0;
+  let postTasksStatusOverride: number | null = null;
+  let postTasksCalls = 0;
   let needsStatusOverride: number | null = null;
   let needsPostCalls = 0;
 
@@ -151,6 +153,10 @@ function createFakeTaskBoard() {
     }
 
     if (req.method === "POST" && url.pathname === "/tasks") {
+      postTasksCalls++;
+      if (postTasksStatusOverride !== null) {
+        return new Response("bad_request", { status: postTasksStatusOverride });
+      }
       if (failNextPostTasks > 0) {
         failNextPostTasks--;
         return new Response("temporary outage", { status: 503 });
@@ -231,6 +237,10 @@ function createFakeTaskBoard() {
     setFailNextPostTasks: (n: number) => {
       failNextPostTasks = n;
     },
+    setPostTasksStatusOverride: (status: number | null) => {
+      postTasksStatusOverride = status;
+    },
+    getPostTasksCalls: () => postTasksCalls,
     setNeedsStatusOverride: (status: number | null) => {
       needsStatusOverride = status;
     },
@@ -559,13 +569,17 @@ describe("Vercel Board <-> Uplink Room bidirectional task sync", () => {
       description: `${beforeEdit.description}\n\nInvestigation note: root cause in parser.ts:42`,
     });
     board.transitionTask(bA.id, "task.claimed", "claimed");
-    board.transitionTask(bA.id, "task.completed", "completed", { result: "Patched parser" });
+    board.transitionTask(bA.id, "task.completed", "completed", {
+      result: "Patched parser ($& and $1 preserved literally)",
+    });
     await waitForCondition(() =>
       syncedTasks.some((e) => e.boardTaskId === bA.id && e.state === "completed"),
     );
     const afterStatus = (await admin.query(api.tasks.board, { teamId })).find((c) => c.taskId === uA)!;
     expect(afterStatus.description).toContain("Investigation note: root cause in parser.ts:42");
-    expect(afterStatus.description).toContain("Board status: completed by Worker — Patched parser");
+    expect(afterStatus.description).toContain(
+      "Board status: completed by Worker — Patched parser ($& and $1 preserved literally)",
+    );
     expect(afterStatus.description?.match(/Board status:/g)?.length).toBe(1);
 
     // 2. Capture stale Room tasks.board snapshot where Task B still has needs=[]
@@ -588,6 +602,77 @@ describe("Vercel Board <-> Uplink Room bidirectional task sync", () => {
     const liveB = (await admin.query(api.tasks.board, { teamId })).find((c) => c.taskId === uB)!;
     expect(liveB.needs?.map((n) => n.taskId)).toEqual([uA]);
     expect(errors).toEqual([]);
+
+    ac.abort();
+    await run;
+  });
+
+  test("promotes unfinished historical prerequisites on demand and stops retrying permanent 400 POST /tasks rejections", async () => {
+    const t = newBackend();
+    const { teamId, admin, key, generalId } = await newTeamWithAgent(t, [
+      "room.read",
+      "messages.post",
+      "work.manage",
+    ]);
+    // Unfinished historical task present BEFORE the bridge starts
+    const historicalId = await admin.mutation(api.tasks.create, {
+      teamId,
+      title: "Historical unfinished prerequisite",
+    });
+
+    const client = new RoomClient({ url: SITE_URL, key, fetch: fetchTo(t) });
+    const board = createFakeTaskBoard();
+    const reactive = createReactiveWatch(client);
+    const ac = new AbortController();
+    const syncedTasks: BoardTaskSyncEvent[] = [];
+    const errors: Error[] = [];
+    let ready = false;
+
+    const run = bridgeBoardAndRoom(client, {
+      boardUrl: "http://board.local",
+      boardChannel: "work",
+      uplinkChannelId: generalId,
+      syncTasks: true,
+      waitSec: 1,
+      signal: ac.signal,
+      boardFetch: board.fetchImpl,
+      watch: reactive.watch,
+      onReady: () => {
+        ready = true;
+      },
+      onTaskSync: (ev) => syncedTasks.push(ev),
+      onError: (e) => errors.push(e),
+    });
+
+    await waitForCondition(() => ready);
+    // Historical task is NOT synced on its own
+    expect(board.messages.filter((m) => m.task !== undefined)).toHaveLength(0);
+
+    // Creating a new task that depends on the unfinished historical task promotes the historical
+    // prerequisite first so the dependent is published with its full DAG `needs`.
+    const dependentId = await admin.mutation(api.tasks.create, {
+      teamId,
+      title: "Depends on historical",
+      needs: [historicalId],
+    });
+    await reactive.notifyAll();
+    await waitForCondition(
+      () =>
+        syncedTasks.some((e) => e.uplinkTaskId === historicalId && e.action === "created") &&
+        syncedTasks.some((e) => e.uplinkTaskId === dependentId && e.action === "created"),
+    );
+    const boardHist = syncedTasks.find((e) => e.uplinkTaskId === historicalId)!.boardTaskId;
+    const boardDep = syncedTasks.find((e) => e.uplinkTaskId === dependentId)!.boardTaskId;
+    expect(board.messages.find((m) => m.id === boardDep)!.task?.needs).toEqual([boardHist]);
+
+    // Permanent 400 on POST /tasks is reported once and NOT retried automatically
+    const callsBefore = board.getPostTasksCalls();
+    board.setPostTasksStatusOverride(400);
+    await admin.mutation(api.tasks.create, { teamId, title: "Rejected by Board 400" });
+    await reactive.notifyAll();
+    await waitForCondition(() => errors.some((e) => e.message.includes("HTTP 400")));
+    await new Promise((r) => setTimeout(r, 250));
+    expect(board.getPostTasksCalls()).toBe(callsBefore + 1);
 
     ac.abort();
     await run;

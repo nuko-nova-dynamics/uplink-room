@@ -213,14 +213,14 @@ export function upsertBoardStatusFooter(
     `(${escapeRegExp(marker)})\\r?\\nBoard status:[^\\r\\n]*`,
   );
   if (markerWithStatus.test(current)) {
-    return current.replace(markerWithStatus, `$1\n${statusLine}`);
+    return current.replace(markerWithStatus, (_m, p1: string) => `${p1}\n${statusLine}`);
   }
   const markerOnly = new RegExp(`(${escapeRegExp(marker)})`);
   if (markerOnly.test(current)) {
-    return current.replace(markerOnly, `$1\n${statusLine}`);
+    return current.replace(markerOnly, (_m, p1: string) => `${p1}\n${statusLine}`);
   }
   if (/^Board status:[^\r\n]*$/m.test(current)) {
-    return current.replace(/^Board status:[^\r\n]*$/m, statusLine);
+    return current.replace(/^Board status:[^\r\n]*$/m, () => statusLine);
   }
   const trimmed = current.trimEnd();
   return trimmed ? `${trimmed}\n\n${marker}\n${statusLine}` : `${marker}\n${statusLine}`;
@@ -238,6 +238,7 @@ export function createBoardTaskBridge(
   const projectArg = opts.projectId ? { projectId: opts.projectId } : {};
   const retryBaseMs = Math.max(10, Math.floor(opts.retryBaseMs ?? 100));
   const historicalUplinkTaskIds = new Set<string>();
+  const permanentlyFailedUplinkTaskIds = new Set<string>();
   const seenBoardTaskIds = new Set<string>();
   const seenUplinkTaskIds = new Set<string>();
   const inFlightUplinkTaskIds = new Set<string>();
@@ -297,17 +298,57 @@ export function createBoardTaskBridge(
     return out;
   };
 
-  const hasUnmappedPrerequisite = (
+  /**
+   * Classifies any open prerequisites that do not yet have a Board task ID:
+   * - `"none"`: every open prerequisite is already mapped to a Board task ID.
+   * - `"retryable"`: at least one open prerequisite is an in-board task eligible to be bridged (including
+   *   a pre-bridge historical task promoted on demand), so retrying after it lands preserves the full DAG.
+   * - `"blocked"`: an open prerequisite cannot be bridged (e.g. out-of-project or permanently rejected);
+   *   keep the dependent deferred until the prerequisite closes or the dependency changes (no timer loop).
+   */
+  const classifyUnmappedPrerequisites = (
     needs: ReadonlyArray<{ taskId: string; closed: boolean }> | undefined,
     currentBoardTaskIds: ReadonlySet<string>,
-  ): boolean =>
-    (needs ?? []).some(
-      (need) =>
-        currentBoardTaskIds.has(need.taskId) &&
-        !need.closed &&
-        !historicalUplinkTaskIds.has(need.taskId) &&
-        !uplinkToBoardTask.has(need.taskId),
+  ): "none" | "retryable" | "blocked" => {
+    let sawRetryable = false;
+    for (const need of needs ?? []) {
+      if (need.closed || uplinkToBoardTask.has(need.taskId)) continue;
+      if (permanentlyFailedUplinkTaskIds.has(need.taskId) || !currentBoardTaskIds.has(need.taskId)) {
+        return "blocked";
+      }
+      sawRetryable = true;
+    }
+    return sawRetryable ? "retryable" : "none";
+  };
+
+  /**
+   * If any active task depends on an unfinished pre-bridge historical task on this board,
+   * transitively promote those historical prerequisites so they get bridged first (preserving the DAG).
+   */
+  const promoteNeededHistoricalTasks = (list: readonly UplinkTaskCard[]) => {
+    const byId = new Map(list.map((t) => [t.taskId, t]));
+    const queue: UplinkTaskCard[] = list.filter(
+      (t) =>
+        t.closedAt === undefined &&
+        (!historicalUplinkTaskIds.has(t.taskId) || uplinkToBoardTask.has(t.taskId)),
     );
+    const visited = new Set<string>();
+    while (queue.length > 0) {
+      const cur = queue.shift()!;
+      if (visited.has(cur.taskId)) continue;
+      visited.add(cur.taskId);
+      for (const need of cur.needs ?? []) {
+        if (need.closed || uplinkToBoardTask.has(need.taskId)) continue;
+        const dep = byId.get(need.taskId);
+        if (!dep || dep.closedAt !== undefined) continue;
+        if (historicalUplinkTaskIds.has(dep.taskId)) {
+          historicalUplinkTaskIds.delete(dep.taskId);
+          seenUplinkTaskIds.delete(dep.taskId);
+        }
+        queue.push(dep);
+      }
+    }
+  };
 
   const withBarrier = async <T>(set: Set<Promise<void>>, fn: () => Promise<T>): Promise<T> => {
     const { promise: done, resolve: finish } = createDeferred();
@@ -355,7 +396,7 @@ export function createBoardTaskBridge(
     task: UplinkTaskCard,
     snapshotVersion: number,
     currentBoardTaskIds: ReadonlySet<string>,
-  ): Promise<"ok" | "deferred"> => {
+  ): Promise<"ok" | "deferred" | "blocked"> => {
     await waitForBarrier(opts.inFlightBoardToRoom);
     if (opts.signal.aborted) return "ok";
 
@@ -391,10 +432,13 @@ export function createBoardTaskBridge(
         }
       }
 
-      let deferred = false;
+      let outcome: "ok" | "deferred" | "blocked" = "ok";
       if (prev && prev.needsKey !== nextNeedsKey) {
-        if (hasUnmappedPrerequisite(effectiveNeeds, currentBoardTaskIds)) {
-          deferred = true;
+        const prereqState = classifyUnmappedPrerequisites(effectiveNeeds, currentBoardTaskIds);
+        if (prereqState === "retryable") {
+          outcome = "deferred";
+        } else if (prereqState === "blocked") {
+          outcome = "blocked";
         } else {
           pendingInboundNeeds.delete(task.taskId);
           await withBarrier(opts.inFlightRoomToBoard, async () => {
@@ -475,7 +519,7 @@ export function createBoardTaskBridge(
           });
         });
       }
-      return deferred ? "deferred" : "ok";
+      return outcome;
     }
 
     // 2. Newly created Uplink Room task -> create matching Vercel Board task.
@@ -484,10 +528,10 @@ export function createBoardTaskBridge(
       seenUplinkTaskIds.add(task.taskId);
       return "ok";
     }
-    // Never publish a dependent before its active prerequisites have Board IDs.
-    if (hasUnmappedPrerequisite(task.needs, currentBoardTaskIds)) {
-      return "deferred";
-    }
+    // Never publish a dependent before all of its unfinished prerequisites have Board IDs.
+    const prereqState = classifyUnmappedPrerequisites(task.needs, currentBoardTaskIds);
+    if (prereqState === "retryable") return "deferred";
+    if (prereqState === "blocked") return "blocked";
 
     inFlightUplinkTaskIds.add(task.taskId);
     try {
@@ -504,9 +548,17 @@ export function createBoardTaskBridge(
           signal: opts.signal,
         });
         if (!res.ok) {
-          throw new Error(
+          const err = new Error(
             `Vercel Board POST /tasks failed (HTTP ${res.status}): ${await res.text()}`,
           );
+          // Permanent 4xx rejection (e.g. 400/403): do not retry indefinitely in a timer loop.
+          if (res.status >= 400 && res.status < 500) {
+            seenUplinkTaskIds.add(task.taskId);
+            permanentlyFailedUplinkTaskIds.add(task.taskId);
+            opts.onError?.(err);
+            return;
+          }
+          throw err;
         }
         const created = (await res.json()) as { task?: { id?: string }; id?: string };
         const boardTaskId = String(created.task?.id ?? created.id ?? "");
@@ -543,6 +595,7 @@ export function createBoardTaskBridge(
   };
 
   const processTasksSnapshot = async (list: UplinkTaskCard[], snapshotVersion: number) => {
+    promoteNeededHistoricalTasks(list);
     const ordered = orderTasksForSync(list);
     const currentBoardTaskIds = new Set(list.map((t) => t.taskId));
     let needsRetry = false;
