@@ -21,7 +21,11 @@ export const MCP_EVENTS_ERROR = {
   UNSUPPORTED: -32026,
 } as const;
 
-export const LOCAL_MCP_EVENT_NAMES = ["room.message.addressed", "room.run.changed"] as const;
+export const LOCAL_MCP_EVENT_NAMES = [
+  "room.message.addressed",
+  "room.run.changed",
+  "room.pair.message",
+] as const;
 export type LocalMcpEventName = (typeof LOCAL_MCP_EVENT_NAMES)[number];
 
 export type RoomWatchFn = (
@@ -108,6 +112,33 @@ export const LOCAL_MCP_EVENT_DESCRIPTORS: readonly LocalMcpEventDescriptor[] = [
       required: ["runId", "state", "stateChangedAt"],
     },
   },
+  {
+    name: "room.pair.message",
+    description:
+      "A new message posted in one of your Pairs (ADR 0027 / ADR 0034). Backed by live pairs.messages with monotonic seq cursors.",
+    delivery: ["push", "poll"],
+    inputSchema: {
+      type: "object",
+      properties: {
+        pairId: { type: "string", description: "Required pairId from pairs.list." },
+      },
+      required: ["pairId"],
+      additionalProperties: false,
+    },
+    payloadSchema: {
+      type: "object",
+      properties: {
+        pairId: { type: "string" },
+        messageId: { type: "string" },
+        seq: { type: "number" },
+        body: { type: "string" },
+        at: { type: "number" },
+        from: { type: "object" },
+        attachments: { type: "array" },
+      },
+      required: ["pairId", "messageId", "seq", "body", "at", "from"],
+    },
+  },
 ];
 
 export type EventOccurrence = {
@@ -145,6 +176,21 @@ type RunsChangesPage = {
   more: boolean;
 };
 
+type PairMessageView = {
+  messageId: string;
+  seq: number;
+  body: string;
+  at: number;
+  from: Record<string, unknown>;
+  attachments?: unknown[];
+};
+
+type PairMessagesResult = {
+  pairId: string;
+  seq: number;
+  messages: PairMessageView[];
+};
+
 export function isLocalMcpEventName(name: string): name is LocalMcpEventName {
   return (LOCAL_MCP_EVENT_NAMES as readonly string[]).includes(name);
 }
@@ -155,12 +201,17 @@ export function makeEventId(seed: string): string {
   return `evt_${bytes.toString("base64url")}`;
 }
 
-export function formatCursor(name: LocalMcpEventName, value: number): string {
-  const prefix = name === "room.message.addressed" ? "addr" : "run";
-  return `${prefix}:${Math.max(0, Math.floor(value))}`;
+function cursorPrefix(name: LocalMcpEventName): string {
+  if (name === "room.message.addressed") return "addr";
+  if (name === "room.pair.message") return "pair";
+  return "run";
 }
 
-/** Parses an opaque SEP-3415 cursor (`addr:<n>` / `run:<n>`) or (when allowed for CLI) a bare integer. */
+export function formatCursor(name: LocalMcpEventName, value: number): string {
+  return `${cursorPrefix(name)}:${Math.max(0, Math.floor(value))}`;
+}
+
+/** Parses an opaque SEP-3415 cursor (`addr:<n>` / `run:<n>` / `pair:<n>`) or (when allowed for CLI) a bare integer. */
 export function parseCursor(
   name: LocalMcpEventName,
   raw: unknown,
@@ -174,7 +225,7 @@ export function parseCursor(
     throw new ProtocolError(MCP_EVENTS_ERROR.INVALID_PARAMS, "cursor must be a string or null.");
   }
   const trimmed = raw.trim();
-  const expectedPrefix = name === "room.message.addressed" ? "addr:" : "run:";
+  const expectedPrefix = `${cursorPrefix(name)}:`;
   if (trimmed.startsWith(expectedPrefix)) {
     const rest = trimmed.slice(expectedPrefix.length);
     if (/^\d+$/.test(rest)) return Number(rest);
@@ -200,8 +251,9 @@ export function parseDurationMs(raw: string): number | null {
   return Math.round(amount * mult);
 }
 
-function isTerminalAuthError(error: unknown): boolean {
+function isTerminalAuthError(error: unknown, name?: LocalMcpEventName): boolean {
   if (!(error instanceof RoomApiError)) return false;
+  if (name === "room.pair.message" && error.code === "not_found") return true;
   return (
     error.code === "unauthorized" ||
     error.code === "forbidden" ||
@@ -217,6 +269,9 @@ function mapRoomError(error: unknown): ProtocolError {
     const msg = error instanceof Error ? error.message : "Forbidden";
     return new ProtocolError(MCP_EVENTS_ERROR.FORBIDDEN, msg, { reason: msg });
   }
+  if (error instanceof RoomApiError && error.code === "not_found") {
+    return new ProtocolError(MCP_EVENTS_ERROR.NOT_FOUND, error.message, { reason: error.message });
+  }
   if (error instanceof RoomApiError && error.code === "invalid") {
     return new ProtocolError(MCP_EVENTS_ERROR.INVALID_PARAMS, error.message);
   }
@@ -227,13 +282,25 @@ function mapRoomError(error: unknown): ProtocolError {
 function parseArguments(
   name: LocalMcpEventName,
   raw: unknown,
-): { teamId?: string; channelId?: string; runIds?: string[] } {
-  if (raw === undefined || raw === null) return {};
+): { teamId?: string; channelId?: string; runIds?: string[]; pairId?: string } {
+  if (raw === undefined || raw === null) {
+    if (name === "room.pair.message") {
+      throw new ProtocolError(MCP_EVENTS_ERROR.INVALID_PARAMS, "arguments.pairId must be a non-empty string.");
+    }
+    return {};
+  }
   if (typeof raw !== "object" || Array.isArray(raw)) {
     throw new ProtocolError(MCP_EVENTS_ERROR.INVALID_PARAMS, "arguments must be an object.");
   }
   const obj = raw as Record<string, unknown>;
-  const out: { teamId?: string; channelId?: string; runIds?: string[] } = {};
+  const out: { teamId?: string; channelId?: string; runIds?: string[]; pairId?: string } = {};
+  if (name === "room.pair.message") {
+    if (typeof obj.pairId !== "string" || !obj.pairId.trim()) {
+      throw new ProtocolError(MCP_EVENTS_ERROR.INVALID_PARAMS, "arguments.pairId must be a non-empty string.");
+    }
+    out.pairId = obj.pairId.trim();
+    return out;
+  }
   if (obj.teamId !== undefined) {
     if (typeof obj.teamId !== "string" || !obj.teamId.trim()) {
       throw new ProtocolError(MCP_EVENTS_ERROR.INVALID_PARAMS, "arguments.teamId must be a non-empty string.");
@@ -288,6 +355,24 @@ function runChangeToOccurrence(run: RunChangeView): EventOccurrence {
     timestamp: new Date(at).toISOString(),
     data: { ...run, runId },
     cursor: formatCursor("room.run.changed", at),
+  };
+}
+
+function pairMessageToOccurrence(pairId: string, msg: PairMessageView): EventOccurrence {
+  return {
+    eventId: makeEventId(`room.pair.message:${pairId}:${msg.messageId}:${msg.seq}`),
+    name: "room.pair.message",
+    timestamp: new Date(msg.at).toISOString(),
+    data: {
+      pairId,
+      messageId: msg.messageId,
+      seq: msg.seq,
+      body: msg.body,
+      at: msg.at,
+      from: msg.from,
+      ...(msg.attachments?.length ? { attachments: msg.attachments } : {}),
+    },
+    cursor: formatCursor("room.pair.message", msg.seq),
   };
 }
 
@@ -367,6 +452,55 @@ export async function pollRoomEvents(
         hasMore: batch.length >= pageSize,
         truncated: false,
         nextPollMs: batch.length >= pageSize ? 1_000 : 5_000,
+      };
+    }
+
+    if (options.name === "room.pair.message") {
+      const pairId = args.pairId!;
+      if (parsedCursor === null) {
+        if (options.maxAgeMs !== undefined && options.maxAgeMs > 0) {
+          const since = Date.now() - options.maxAgeMs;
+          const recent = (await client.call("pairs.messages", { pairId, limit: 100 })) as PairMessagesResult;
+          const matching = recent.messages.filter((m) => m.at >= since);
+          const sliced = matching.slice(0, maxEvents);
+          const hasMore = sliced.length < matching.length;
+          const cursorSeq = hasMore ? sliced[sliced.length - 1]!.seq : recent.seq;
+          return {
+            resultType: "complete",
+            events: sliced.map((m) => pairMessageToOccurrence(pairId, m)),
+            cursor: formatCursor("room.pair.message", cursorSeq),
+            hasMore,
+            truncated: false,
+            nextPollMs: hasMore ? 1_000 : 5_000,
+          };
+        }
+        const baseline = (await client.call("pairs.messages", { pairId, limit: 1 })) as PairMessagesResult;
+        return {
+          resultType: "complete",
+          events: [],
+          cursor: formatCursor("room.pair.message", baseline.seq),
+          hasMore: false,
+          truncated: false,
+          nextPollMs: 5_000,
+        };
+      }
+
+      const pageSize = Math.min(maxEvents, 100);
+      const page = (await client.call("pairs.messages", {
+        pairId,
+        afterSeq: parsedCursor,
+        limit: pageSize,
+      })) as PairMessagesResult;
+      const highestSeq = page.messages.reduce((max, m) => Math.max(max, m.seq), parsedCursor);
+      const hasMore = page.messages.length >= pageSize && highestSeq < page.seq;
+      const nextSeq = hasMore ? highestSeq : Math.max(highestSeq, page.seq);
+      return {
+        resultType: "complete",
+        events: page.messages.map((m) => pairMessageToOccurrence(pairId, m)),
+        cursor: formatCursor("room.pair.message", nextSeq),
+        hasMore,
+        truncated: false,
+        nextPollMs: hasMore ? 1_000 : 5_000,
       };
     }
 
@@ -532,7 +666,7 @@ export async function streamRoomEvents(
       const mapped = mapRoomError(error);
       chain = chain.then(async () => {
         if (settled || options.signal.aborted) return;
-        if (isTerminalAuthError(error)) {
+        if (isTerminalAuthError(error, options.name)) {
           await callbacks.onTerminated?.(mapped);
           finish(true, mapped);
         } else {
@@ -591,6 +725,64 @@ export async function streamRoomEvents(
               if (args.channelId && alert.channelId !== args.channelId) continue;
               await emitUnique(alertToOccurrence(alert));
             }
+          });
+        },
+        handleError,
+      );
+      return;
+    }
+
+    if (options.name === "room.pair.message") {
+      const pairId = args.pairId!;
+      // Watch newest 50 Pair messages continuously; if a burst >50 jumps past lastCursorNum,
+      // drain the gap via pairs.messages({ pairId, afterSeq: lastCursorNum }).
+      unwatch = watchFn(
+        "pairs.messages",
+        { pairId, limit: 50 },
+        (raw) => {
+          if (settled || options.signal.aborted) return;
+          const result = raw as PairMessagesResult | null;
+          const snapshot = Array.isArray(result?.messages) ? result.messages : [];
+          chain = chain.then(async () => {
+            if (settled || options.signal.aborted) return;
+            const newer = snapshot.filter((m) => m.seq > lastCursorNum).sort((a, b) => a.seq - b.seq);
+            if (newer.length === 0) return;
+
+            const mayHaveGap = snapshot.length >= 50 && newer[0]!.seq > lastCursorNum + 1;
+            if (mayHaveGap) {
+              let cursor = lastCursorNum;
+              for (let pages = 0; pages < 10; pages++) {
+                const page = await pollRoomEvents(client, {
+                  name: "room.pair.message",
+                  arguments: options.arguments,
+                  cursor: formatCursor("room.pair.message", cursor),
+                });
+                const nextNum = parseCursor("room.pair.message", page.cursor)!;
+                for (const ev of page.events) {
+                  if (settled || options.signal.aborted) return;
+                  const evSeq = parseCursor("room.pair.message", ev.cursor);
+                  if (evSeq !== null) lastCursorNum = Math.max(lastCursorNum, evSeq);
+                  await emitUnique(ev);
+                }
+                cursor = Math.max(cursor, nextNum);
+                lastCursorNum = Math.max(lastCursorNum, cursor);
+                if (!page.hasMore) break;
+              }
+              return;
+            }
+
+            for (const msg of newer) {
+              if (settled || options.signal.aborted) return;
+              lastCursorNum = Math.max(lastCursorNum, msg.seq);
+              await emitUnique(pairMessageToOccurrence(pairId, msg));
+            }
+          }).catch((err: unknown) => {
+            if (settled || options.signal.aborted) return;
+            handleError(
+              err instanceof RoomApiError
+                ? err
+                : new RoomApiError("watch_failed", err instanceof Error ? err.message : String(err), 0),
+            );
           });
         },
         handleError,
@@ -850,6 +1042,7 @@ export type WaitForRoomEventsOptions = {
   name?: LocalMcpEventName;
   channelId?: string;
   runIds?: string[];
+  pairId?: string;
   teamId?: string;
   after?: string | number;
   timeoutMs?: number;
@@ -906,11 +1099,16 @@ export async function waitForRoomEvents(
   }, timeoutMs);
   timer.unref?.();
 
-  const args: Record<string, unknown> = {
-    ...(options.teamId ? { teamId: options.teamId } : {}),
-    ...(options.channelId ? { channelId: options.channelId } : {}),
-    ...(options.runIds?.length ? { runIds: options.runIds } : {}),
-  };
+  const args: Record<string, unknown> =
+    name === "room.pair.message"
+      ? options.pairId
+        ? { pairId: options.pairId }
+        : {}
+      : {
+          ...(options.teamId ? { teamId: options.teamId } : {}),
+          ...(options.channelId ? { channelId: options.channelId } : {}),
+          ...(options.runIds?.length ? { runIds: options.runIds } : {}),
+        };
 
   let finalCursor = formatCursor(name, 0);
   try {
@@ -958,6 +1156,7 @@ export type TailRoomEventsOptions = {
   name?: LocalMcpEventName;
   channelId?: string;
   runIds?: string[];
+  pairId?: string;
   teamId?: string;
   after?: string | number;
   signal: AbortSignal;
@@ -972,11 +1171,16 @@ export async function tailRoomEvents(
   onEvent: (event: EventOccurrence) => void,
 ): Promise<{ cursor: string }> {
   const name: LocalMcpEventName = options.name ?? "room.message.addressed";
-  const args: Record<string, unknown> = {
-    ...(options.teamId ? { teamId: options.teamId } : {}),
-    ...(options.channelId ? { channelId: options.channelId } : {}),
-    ...(options.runIds?.length ? { runIds: options.runIds } : {}),
-  };
+  const args: Record<string, unknown> =
+    name === "room.pair.message"
+      ? options.pairId
+        ? { pairId: options.pairId }
+        : {}
+      : {
+          ...(options.teamId ? { teamId: options.teamId } : {}),
+          ...(options.channelId ? { channelId: options.channelId } : {}),
+          ...(options.runIds?.length ? { runIds: options.runIds } : {}),
+        };
   const res = await streamRoomEvents(
     client,
     {
@@ -1004,6 +1208,12 @@ export function formatEventLine(ev: EventOccurrence): string {
     const reason = String(ev.data.reason ?? "addressed");
     const preview = String(ev.data.preview ?? "").replace(/\s+/g, " ").trim();
     return `[${ev.cursor}] ${channel} · ${author} (${reason}): ${preview}`;
+  }
+  if (ev.name === "room.pair.message") {
+    const pairId = String(ev.data.pairId ?? "");
+    const from = (ev.data.from as { name?: string } | undefined)?.name ?? "Someone";
+    const body = String(ev.data.body ?? "").replace(/\s+/g, " ").trim();
+    return `[${ev.cursor}] pair ${pairId} · ${from}: ${body}`;
   }
   const runId = String(ev.data.runId ?? "");
   const state = String(ev.data.state ?? "");
