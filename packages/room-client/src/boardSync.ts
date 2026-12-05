@@ -9,8 +9,17 @@
  *   identity (`asRun.label`) with in-flight barrier-coordinated echo suppression.
  */
 import { createHash } from "node:crypto";
+import {
+  boardTaskIdempotencyKey,
+  createBoardTaskBridge,
+  uplinkTaskBoardClientId,
+  type BoardTaskEventRow,
+  type BoardTaskSyncEvent,
+} from "./boardTaskSync.ts";
 import type { RoomClient } from "./client.ts";
 import type { RoomWatchFn } from "./mcpEvents.ts";
+
+export { boardTaskIdempotencyKey, uplinkTaskBoardClientId, type BoardTaskSyncEvent };
 
 export type BoardSyncEvent = {
   direction: "board_to_room" | "room_to_board";
@@ -36,6 +45,10 @@ export type BridgeBoardOptions = {
   teamId?: string;
   /** Optional Uplink Room memberId to `<@memberId>`-mention on messages arriving from Board (wakes agents via MCP Events). */
   mentionMemberId?: string;
+  /** Also bidirectionally sync Vercel Board tasks with Uplink Room `tasks` (including DAG `needs`). */
+  syncTasks?: boolean;
+  /** With `syncTasks`, optional Uplink Room projectId to scope synced tasks to. */
+  projectId?: string;
   /** Long-poll wait duration in seconds for Board `GET /events` (default 20, max 300). */
   waitSec?: number;
   /** AbortSignal to stop the bridge cleanly. */
@@ -48,6 +61,8 @@ export type BridgeBoardOptions = {
   onReady?: (info: { boardCursor: string }) => void;
   /** Called on every synced message in either direction. */
   onSync?: (event: BoardSyncEvent) => void;
+  /** Called on every synced task event in either direction (when `syncTasks` is enabled). */
+  onTaskSync?: (event: BoardTaskSyncEvent) => void;
   /** Called on recoverable sync errors. */
   onError?: (error: Error) => void;
 };
@@ -62,10 +77,10 @@ type BoardMessageView = {
   author?: { name?: string; handle?: string };
 };
 
-type BoardEventRow = {
+type BoardEventRow = BoardTaskEventRow & {
   cursor: string;
   type: string;
-  message?: BoardMessageView;
+  message?: BoardMessageView & BoardTaskEventRow["message"];
 };
 
 type UplinkMessageView = {
@@ -283,7 +298,37 @@ export async function bridgeBoardAndRoom(
     replyUnwatches.set(rootUplinkId, unwatch);
   };
 
-  // 3. Watch Uplink Room channel live via Convex WebSocket.
+  // 3. Watch Uplink Room channel (and optionally tasks board) live via Convex WebSocket.
+  const taskBridge = options.syncTasks
+    ? createBoardTaskBridge(client, {
+        boardBase,
+        boardChannel: options.boardChannel,
+        boardHeaders,
+        boardFetch,
+        watchFn,
+        teamArg,
+        ...(options.projectId ? { projectId: options.projectId } : {}),
+        signal: options.signal,
+        seenBoardIds,
+        inFlightBoardToRoom,
+        inFlightRoomToBoard,
+        ...(options.onTaskSync ? { onTaskSync: options.onTaskSync } : {}),
+        ...(options.onError ? { onError: options.onError } : {}),
+      })
+    : null;
+  if (taskBridge) {
+    try {
+      await taskBridge.start();
+    } catch (err) {
+      if (options.signal.aborted) return { syncedCount: 0 };
+      throw err;
+    }
+  }
+  if (options.signal.aborted) {
+    taskBridge?.stop();
+    return { syncedCount: 0 };
+  }
+
   const unwatchChannel = watchFn(
     "messages.list",
     { ...teamArg, channelId: options.uplinkChannelId, limit: 50 },
@@ -330,12 +375,34 @@ export async function bridgeBoardAndRoom(
 
       for (const row of page.events ?? []) {
         if (options.signal.aborted) break;
+        if (taskBridge && row.type.startsWith("task.")) {
+          try {
+            await taskBridge.handleBoardEvent(row);
+            if (row.cursor) boardCursor = row.cursor;
+          } catch (err) {
+            if (options.signal.aborted) break;
+            options.onError?.(err instanceof Error ? err : new Error(String(err)));
+            failedRow = true;
+            break;
+          }
+          continue;
+        }
         if (row.type !== "message.posted" || !row.message?.id) {
           if (row.cursor) boardCursor = row.cursor;
           continue;
         }
         await waitForBarrier(inFlightRoomToBoard);
         if (options.signal.aborted) break;
+        if (taskBridge) {
+          try {
+            await taskBridge.reconcilePendingCreates();
+          } catch (err) {
+            if (options.signal.aborted) break;
+            options.onError?.(err instanceof Error ? err : new Error(String(err)));
+            failedRow = true;
+            break;
+          }
+        }
         const bm = row.message;
         if (seenBoardIds.has(bm.id)) {
           if (row.cursor) boardCursor = row.cursor;
@@ -407,8 +474,10 @@ export async function bridgeBoardAndRoom(
       }
     }
     await roomChain;
+    await taskBridge?.drain();
   } finally {
     unwatchChannel();
+    taskBridge?.stop();
     for (const stop of replyUnwatches.values()) stop();
     replyUnwatches.clear();
   }
