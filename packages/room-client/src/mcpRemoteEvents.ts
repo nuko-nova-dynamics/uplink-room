@@ -16,6 +16,7 @@ import {
   generateWhsecSecret,
   startMcpWebhookReceiver,
   type McpWebhookReceiverHandle,
+  type ReplayGuardState,
   type WebhookEventOccurrence,
   type WebhookTerminatedError,
 } from "./mcpWebhookReceiver.ts";
@@ -519,6 +520,15 @@ export class McpRemoteEventsClient {
   }
 }
 
+export type RemoteMcpSubscriptionState = {
+  /** Latest known durable SEP-3415 cursor. */
+  cursor: string | null;
+  /** Bounded list of already-handled eventIds in insertion order (oldest -> newest). */
+  seenEventIds: string[];
+  /** Snapshot of the Standard Webhooks replay guard state. */
+  replay: ReplayGuardState;
+};
+
 export type SubscribeRemoteMcpWebhookOptions = {
   /** SEP-3415 event type name (e.g. `"room.message.addressed"`, `"room.task.changed"`). */
   name: string;
@@ -544,6 +554,14 @@ export type SubscribeRemoteMcpWebhookOptions = {
   wellKnown?: boolean;
   /** Custom replay guard (defaults to a fresh in-memory `McpWebhookReplayGuard`). */
   replay?: McpWebhookReplayGuard;
+  /** Pre-populated `eventId` entries for cross-restart deduplication across webhook + poll recovery. */
+  initialSeenEventIds?: Iterable<string>;
+  /**
+   * Called to durably persist updated cursor, seen `eventId`s, and replay state after initial
+   * subscribe, inside webhook `onAccepted` (before HTTP 200; throwing rolls back replay commit
+   * and returns HTTP 503 for retry), after each `gap_poll` event, and when renewals advance cursor.
+   */
+  onStatePersist?: (getState: () => RemoteMcpSubscriptionState) => Promise<void> | void;
   /** Rotate to a fresh 32-byte `whsec_` signing secret on each renewal (default `true`). */
   rotateSecretOnRenew?: boolean;
   /** Lead time before `refreshBefore` to trigger automatic renewal (default `60_000` ms). */
@@ -589,6 +607,8 @@ export type RemoteMcpWebhookSubscription = {
   readonly refreshBefore: string | undefined;
   /** Latest known event cursor. */
   readonly cursor: string | null;
+  /** Exports a defensive snapshot of cursor, seen eventIds, and replay guard state for persistence. */
+  exportState: () => RemoteMcpSubscriptionState;
   /** Underlying webhook receiver handle. */
   readonly receiver: McpWebhookReceiverHandle;
   /** Manually renews the subscription (rotating the signing secret when `rotateSecretOnRenew` is true). */
@@ -600,6 +620,33 @@ export type RemoteMcpWebhookSubscription = {
 const DEFAULT_RENEW_LEAD_MS = 60_000;
 const DEFAULT_ROTATION_GRACE_MS = 300_000;
 const DEFAULT_MAX_DEDUP_IDS = 4_096;
+
+function parseEv1Seq(cursor: string | null): number | null {
+  if (typeof cursor !== "string") return null;
+  const match = /^ev1:(\d+)$/.exec(cursor);
+  if (!match) return null;
+  const seq = Number(match[1]);
+  return Number.isSafeInteger(seq) ? seq : null;
+}
+
+/**
+ * Determines whether `candidate` should replace `current`.
+ * For Uplink Room `ev1:<seq>` cursors, strictly prevents regressions across out-of-order deliveries.
+ * For opaque third-party SEP-3415 cursors, advances only when `allowOpaque` is true.
+ */
+export function shouldAdvanceEventCursor(
+  current: string | null,
+  candidate: string,
+  allowOpaque = true,
+): boolean {
+  if (current === null) return true;
+  const curSeq = parseEv1Seq(current);
+  const candSeq = parseEv1Seq(candidate);
+  if (curSeq !== null && candSeq !== null) {
+    return candSeq > curSeq;
+  }
+  return allowOpaque && candidate !== current;
+}
 
 /**
  * Starts (or attaches to) a Standard Webhooks HTTP receiver, registers a SEP-3415 webhook
@@ -647,6 +694,7 @@ export async function subscribeRemoteMcpWebhook(
   let currentId = "";
   let currentRefreshBefore: string | undefined;
   let currentCursor: string | null = options.cursor ?? null;
+  let cursorTouchedByEvent = false;
   let terminated = false;
   let closed = false;
   let renewTimer: ReturnType<typeof setTimeout> | undefined;
@@ -654,10 +702,18 @@ export async function subscribeRemoteMcpWebhook(
   let gapChain = Promise.resolve();
   let renewRetryAttempt = 0;
 
+  const advanceCursor = (candidate: string | null | undefined, allowOpaque: boolean): boolean => {
+    if (typeof candidate !== "string") return false;
+    if (!shouldAdvanceEventCursor(currentCursor, candidate, allowOpaque)) return false;
+    currentCursor = candidate;
+    return true;
+  };
+
   const seenEventIds = new Set<string>();
   const inFlightEventIds = new Map<string, Promise<void>>();
   const recordSeenEventId = (eventId: string) => {
     if (!dedupEventIds) return;
+    if (seenEventIds.has(eventId)) seenEventIds.delete(eventId);
     seenEventIds.add(eventId);
     while (seenEventIds.size > maxDedupIds) {
       const oldest = seenEventIds.values().next().value;
@@ -665,6 +721,22 @@ export async function subscribeRemoteMcpWebhook(
       seenEventIds.delete(oldest);
     }
   };
+  if (options.initialSeenEventIds) {
+    for (const id of options.initialSeenEventIds) {
+      if (typeof id === "string" && id.length > 0) {
+        recordSeenEventId(id);
+      }
+    }
+  }
+
+  const exportState = (): RemoteMcpSubscriptionState => ({
+    cursor: currentCursor,
+    seenEventIds: Array.from(seenEventIds),
+    replay: {
+      ...(replay.state.floorSec !== undefined ? { floorSec: replay.state.floorSec } : {}),
+      recent: replay.state.recent.map(([id, ts]): [string, number] => [id, ts]),
+    },
+  });
 
   const clearTimers = () => {
     if (renewTimer !== undefined) {
@@ -686,7 +758,14 @@ export async function subscribeRemoteMcpWebhook(
       while (inFlightEventIds.has(event.eventId)) {
         await inFlightEventIds.get(event.eventId);
       }
-      if (seenEventIds.has(event.eventId)) return;
+      if (seenEventIds.has(event.eventId)) {
+        // Still allow strictly monotonic watermark advancement (e.g., an event originally received
+        // out of order with an earlier watermark replayed on restart with a newer cursor).
+        if (advanceCursor(event.cursor, false)) {
+          cursorTouchedByEvent = true;
+        }
+        return;
+      }
     }
     let release!: () => void;
     const gate = new Promise<void>((resolve) => {
@@ -696,8 +775,8 @@ export async function subscribeRemoteMcpWebhook(
     try {
       await options.onEvent(event, { source, ...(subscriptionId ? { subscriptionId } : {}) });
       recordSeenEventId(event.eventId);
-      if (typeof event.cursor === "string") {
-        currentCursor = event.cursor;
+      if (advanceCursor(event.cursor, true)) {
+        cursorTouchedByEvent = true;
       }
     } finally {
       if (dedupEventIds) inFlightEventIds.delete(event.eventId);
@@ -723,6 +802,13 @@ export async function subscribeRemoteMcpWebhook(
         return activeSecretsList();
       },
       replay,
+      ...(options.onStatePersist
+        ? {
+            onAccepted: async () => {
+              await options.onStatePersist?.(exportState);
+            },
+          }
+        : {}),
       onEvent: async (event, subscriptionId) => {
         await runInWebhookContext(async () => {
           await dispatchEvent(event, "webhook", subscriptionId);
@@ -746,16 +832,24 @@ export async function subscribeRemoteMcpWebhook(
               truncated = drained.truncated;
               for (const ev of drained.events) {
                 if (closed) return;
-                if (dedupEventIds && seenEventIds.has(ev.eventId)) continue;
+                if (dedupEventIds && seenEventIds.has(ev.eventId)) {
+                  if (advanceCursor(ev.cursor, false)) {
+                    cursorTouchedByEvent = true;
+                  }
+                  continue;
+                }
                 await dispatchEvent(ev, "gap_poll", subscriptionId);
                 recovered++;
+                await options.onStatePersist?.(exportState);
               }
               if (closed) return;
               if (drained.hasMore) {
                 throw new Error("Incomplete gap recovery: server reported remaining events without advancing cursor.");
               }
               if (drained.cursor !== null) {
-                currentCursor = drained.cursor;
+                if (advanceCursor(drained.cursor, true)) {
+                  cursorTouchedByEvent = true;
+                }
               }
             }
             if (!closed) {
@@ -841,6 +935,7 @@ export async function subscribeRemoteMcpWebhook(
         pendingSecret = nextSecret;
       }
       try {
+        const cursorBeforeRenew = currentCursor;
         const res = await client.subscribeWebhook({
           name: options.name,
           ...(options.arguments !== undefined ? { arguments: options.arguments } : {}),
@@ -852,7 +947,10 @@ export async function subscribeRemoteMcpWebhook(
         });
         currentId = res.id;
         currentRefreshBefore = res.refreshBefore;
-        if (res.cursor !== undefined) currentCursor = res.cursor;
+        const cursorChanged =
+          res.cursor !== undefined &&
+          res.cursor !== null &&
+          advanceCursor(res.cursor, currentCursor === cursorBeforeRenew);
         renewRetryAttempt = 0;
 
         if (shouldRotate) {
@@ -866,6 +964,15 @@ export async function subscribeRemoteMcpWebhook(
             }, rotationGraceMs);
             timer.unref?.();
             retireTimers.add(timer);
+          }
+        }
+        if (cursorChanged && options.onStatePersist) {
+          try {
+            await options.onStatePersist(exportState);
+          } catch (persistErr) {
+            options.onError?.(
+              persistErr instanceof Error ? persistErr : new Error(String(persistErr)),
+            );
           }
         }
         if (!closed) {
@@ -894,6 +1001,7 @@ export async function subscribeRemoteMcpWebhook(
   };
 
   // Perform initial subscription + live Standard Webhooks verification challenge; tear down on error!
+  let subscribedOnServer = false;
   try {
     const initial = await client.subscribeWebhook(
       {
@@ -907,12 +1015,29 @@ export async function subscribeRemoteMcpWebhook(
       },
       ...(options.signal ? [{ signal: options.signal }] : []),
     );
+    subscribedOnServer = true;
     currentId = initial.id;
     currentRefreshBefore = initial.refreshBefore;
-    if (initial.cursor !== undefined) currentCursor = initial.cursor;
+    if (typeof initial.cursor === "string") {
+      if (!cursorTouchedByEvent) {
+        currentCursor = initial.cursor;
+      } else {
+        advanceCursor(initial.cursor, false);
+      }
+    }
+    await options.onStatePersist?.(exportState);
     scheduleRenewal();
   } catch (err) {
     clearTimers();
+    if (subscribedOnServer) {
+      await client
+        .unsubscribe({
+          name: options.name,
+          ...(options.arguments !== undefined ? { arguments: options.arguments } : {}),
+          url: callbackUrl,
+        })
+        .catch(() => {});
+    }
     receiver.remove(hook.path);
     if (ownedReceiver) await ownedReceiver.close().catch(() => {});
     throw err;
@@ -979,6 +1104,7 @@ export async function subscribeRemoteMcpWebhook(
     get cursor() {
       return currentCursor;
     },
+    exportState,
     receiver,
     renew,
     close,

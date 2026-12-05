@@ -9,11 +9,23 @@ import { requireSecureUrl } from "./client.ts";
 import { CliError, readSavedConfig } from "./config.ts";
 import { parseDurationMs } from "./mcpEvents.ts";
 import {
+  buildRemoteEventsScope,
+  loadRemoteEventsState,
+  normalizeSeenEventIds,
+  RemoteEventsStateStore,
+  type RemoteEventsPersistedState,
+} from "./eventsState.ts";
+import {
   McpRemoteEventsClient,
+  shouldAdvanceEventCursor,
   subscribeRemoteMcpWebhook,
   type RemoteMcpWebhookSubscription,
 } from "./mcpRemoteEvents.ts";
-import type { WebhookEventOccurrence, WebhookTerminatedError } from "./mcpWebhookReceiver.ts";
+import {
+  McpWebhookReplayGuard,
+  type WebhookEventOccurrence,
+  type WebhookTerminatedError,
+} from "./mcpWebhookReceiver.ts";
 
 export type EventsCliContext = {
   env: Record<string, string | undefined>;
@@ -401,7 +413,11 @@ export function addEventsCommands(program: Command, ctx: EventsCliContext): void
     .option("--url <mcpUrl>", "remote MCP endpoint URL (defaults to UPLINK_MCP_URL or <UPLINK_URL>/mcp)")
     .option("--token <token>", "Bearer token for the remote MCP endpoint (defaults to UPLINK_MCP_TOKEN)")
     .option("--args <json>", "event arguments as a JSON object")
-    .option("--cursor <cursor>", "resume cursor from a previous poll (omit to start from null)")
+    .option("--cursor <cursor>", "resume cursor from a previous poll (overrides saved cursor when combined with --state-file)")
+    .option(
+      "--state-file <path>",
+      "JSON file for persisting cursor and deduplication state across polls (and sharing with events subscribe)",
+    )
     .option("--max-age <duration>", "replay lookback window when starting without a cursor (e.g. 5m, 1h)")
     .option("--max-events <n>", "maximum events per poll page")
     .option("--all", "drain paginated pages while hasMore is true")
@@ -414,6 +430,7 @@ export function addEventsCommands(program: Command, ctx: EventsCliContext): void
           token?: string;
           args?: string;
           cursor?: string;
+          stateFile?: string;
           maxAge?: string;
           maxEvents?: string;
           all?: boolean;
@@ -427,12 +444,35 @@ export function addEventsCommands(program: Command, ctx: EventsCliContext): void
         if (options.maxPages !== undefined && !options.all) {
           throw new CliError("usage", "--max-pages requires --all.");
         }
-        const { client } = await resolveRemoteMcpClient(ctx, options);
-        const res = options.all
+        const stateFile = options.stateFile !== undefined ? options.stateFile.trim() : undefined;
+        if (options.stateFile !== undefined && !stateFile) {
+          throw new CliError("usage", "--state-file must be a non-empty file path.");
+        }
+        const { client, url } = await resolveRemoteMcpClient(ctx, options);
+
+        let savedState: RemoteEventsPersistedState | undefined;
+        let stateStore: RemoteEventsStateStore | undefined;
+        if (stateFile) {
+          const scope = buildRemoteEventsScope(url, eventName, args);
+          try {
+            savedState = await loadRemoteEventsState(stateFile, scope);
+          } catch (err) {
+            throw new CliError("usage", err instanceof Error ? err.message : String(err));
+          }
+          stateStore = new RemoteEventsStateStore(stateFile, scope);
+        }
+
+        const explicitCursor = options.cursor !== undefined;
+        const startCursor = explicitCursor ? options.cursor! : (savedState?.cursor ?? null);
+        const reuseSavedSeen = Boolean(
+          savedState && (!explicitCursor || options.cursor === savedState.cursor),
+        );
+
+        const rawRes = options.all
           ? await client.pollAll({
               name: eventName,
               ...(args ? { arguments: args } : {}),
-              cursor: options.cursor ?? null,
+              cursor: startCursor,
               ...(maxAgeMs !== undefined ? { maxAgeMs } : {}),
               ...(maxEvents !== undefined ? { maxEvents } : {}),
               ...(maxPages !== undefined ? { maxPages } : {}),
@@ -440,10 +480,38 @@ export function addEventsCommands(program: Command, ctx: EventsCliContext): void
           : await client.poll({
               name: eventName,
               ...(args ? { arguments: args } : {}),
-              cursor: options.cursor ?? null,
+              cursor: startCursor,
               ...(maxAgeMs !== undefined ? { maxAgeMs } : {}),
               ...(maxEvents !== undefined ? { maxEvents } : {}),
             });
+
+        const savedSeenSet = reuseSavedSeen ? new Set(savedState!.seenEventIds) : undefined;
+        const events = savedSeenSet
+          ? rawRes.events.filter((ev) => !savedSeenSet.has(ev.eventId))
+          : rawRes.events;
+        const res = { ...rawRes, events };
+
+        if (stateStore) {
+          let persistedCursor = startCursor;
+          if (rawRes.cursor !== null) {
+            if (explicitCursor && rawRes.cursor !== savedState?.cursor) {
+              persistedCursor = rawRes.cursor;
+            } else if (shouldAdvanceEventCursor(persistedCursor, rawRes.cursor, true)) {
+              persistedCursor = rawRes.cursor;
+            }
+          }
+          const nextSeen = normalizeSeenEventIds([
+            ...(reuseSavedSeen ? savedState!.seenEventIds : []),
+            ...rawRes.events.map((ev) => ev.eventId),
+          ]);
+          const preservedReplay = savedState?.replay ?? { recent: [] };
+          await stateStore.save(() => ({
+            cursor: persistedCursor,
+            seenEventIds: nextSeen,
+            replay: preservedReplay,
+          }));
+        }
+
         if (ctx.json()) {
           ctx.out(`${JSON.stringify(res)}\n`);
           return;
@@ -465,7 +533,11 @@ export function addEventsCommands(program: Command, ctx: EventsCliContext): void
     .option("--url <mcpUrl>", "remote MCP endpoint URL (defaults to UPLINK_MCP_URL or <UPLINK_URL>/mcp)")
     .option("--token <token>", "Bearer token for the remote MCP endpoint (defaults to UPLINK_MCP_TOKEN)")
     .option("--args <json>", "event arguments as a JSON object")
-    .option("--cursor <cursor>", "initial cursor to resume from")
+    .option("--cursor <cursor>", "initial cursor to resume from (overrides saved cursor when combined with --state-file)")
+    .option(
+      "--state-file <path>",
+      "JSON file for persisting cursor, seen eventIds, and Standard Webhooks replay protection across restarts",
+    )
     .option("--ttl <duration>", "requested subscription TTL (e.g. 1h, 30m)")
     .option("--max-age <duration>", "replay lookback window (e.g. 5m)")
     .option("--host <host>", "local HTTP bind host (default 127.0.0.1)", "127.0.0.1")
@@ -490,6 +562,7 @@ export function addEventsCommands(program: Command, ctx: EventsCliContext): void
           token?: string;
           args?: string;
           cursor?: string;
+          stateFile?: string;
           ttl?: string;
           maxAge?: string;
           host: string;
@@ -532,8 +605,32 @@ export function addEventsCommands(program: Command, ctx: EventsCliContext): void
             : options.once
               ? 1
               : Number.POSITIVE_INFINITY;
+        const stateFile = options.stateFile !== undefined ? options.stateFile.trim() : undefined;
+        if (options.stateFile !== undefined && !stateFile) {
+          throw new CliError("usage", "--state-file must be a non-empty file path.");
+        }
 
         const { client, url } = await resolveRemoteMcpClient(ctx, options);
+
+        let savedState: RemoteEventsPersistedState | undefined;
+        let stateStore: RemoteEventsStateStore | undefined;
+        if (stateFile) {
+          const scope = buildRemoteEventsScope(url, eventName, args);
+          try {
+            savedState = await loadRemoteEventsState(stateFile, scope);
+          } catch (err) {
+            throw new CliError("usage", err instanceof Error ? err.message : String(err));
+          }
+          stateStore = new RemoteEventsStateStore(stateFile, scope);
+        }
+
+        const explicitCursor = options.cursor !== undefined;
+        const startCursor = explicitCursor ? options.cursor! : (savedState?.cursor ?? null);
+        const reuseSavedSeen = Boolean(
+          savedState && (!explicitCursor || options.cursor === savedState.cursor),
+        );
+        const replay = savedState ? new McpWebhookReplayGuard(savedState.replay) : undefined;
+
         const { signal: outerSignal, cleanup } = ctx.makeStopSignal();
         const stopAc = new AbortController();
         const onOuterAbort = () => stopAc.abort();
@@ -560,12 +657,13 @@ export function addEventsCommands(program: Command, ctx: EventsCliContext): void
         else stopAc.signal.addEventListener("abort", onStopAbort, { once: true });
 
         let sub: RemoteMcpWebhookSubscription | undefined;
+        let lastPersistError: Error | undefined;
         try {
           if (stopAc.signal.aborted) return;
           sub = await subscribeRemoteMcpWebhook(client, {
             name: eventName,
             ...(args ? { arguments: args } : {}),
-            ...(options.cursor !== undefined ? { cursor: options.cursor } : {}),
+            ...(startCursor !== null ? { cursor: startCursor } : {}),
             ...(ttlMs !== undefined ? { ttlMs } : {}),
             ...(maxAgeMs !== undefined ? { maxAgeMs } : {}),
             host: options.host,
@@ -573,6 +671,21 @@ export function addEventsCommands(program: Command, ctx: EventsCliContext): void
             ...(options.path ? { path: options.path } : {}),
             ...(options.publicUrl ? { publicBaseUrl: options.publicUrl } : {}),
             ...(options.wellKnown ? { wellKnown: true } : {}),
+            ...(replay ? { replay } : {}),
+            ...(reuseSavedSeen ? { initialSeenEventIds: savedState!.seenEventIds } : {}),
+            ...(stateStore
+              ? {
+                  onStatePersist: async (getState) => {
+                    try {
+                      await stateStore.save(getState);
+                      lastPersistError = undefined;
+                    } catch (err) {
+                      lastPersistError = err instanceof Error ? err : new Error(String(err));
+                      throw err;
+                    }
+                  },
+                }
+              : {}),
             pollOnGap: options.pollOnGap,
             rotateSecretOnRenew: options.rotateSecret,
             onEvent: async (ev, meta) => {
@@ -702,6 +815,21 @@ export function addEventsCommands(program: Command, ctx: EventsCliContext): void
           if (sub) {
             await sub.close().catch(() => {});
           }
+          if (stateStore) {
+            await stateStore.drain().catch(() => {});
+            if (lastPersistError && sub) {
+              try {
+                await stateStore.save(() => sub!.exportState());
+                lastPersistError = undefined;
+              } catch (err) {
+                lastPersistError = err instanceof Error ? err : new Error(String(err));
+              }
+            }
+          }
+        }
+
+        if (lastPersistError) {
+          throw lastPersistError;
         }
 
         if (terminationError) {
