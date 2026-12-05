@@ -924,6 +924,8 @@ export async function main(argv: string[], io: CliIo = {}): Promise<number> {
     .requiredOption("--channel <channelId>", "Uplink Room channelId to bridge")
     .option("--board-token <token>", "Bearer token for Vercel Board (defaults to BOARD_TOKEN env)")
     .option("--mention <memberId>", "Uplink Room memberId to <@memberId>-mention on inbound Board posts")
+    .option("--tasks", "also bidirectionally sync Vercel Board tasks with Uplink Room tasks (including DAG needs)")
+    .option("--project <projectId>", "with --tasks, scope synced Uplink Room tasks to this projectId")
     .option("--team-id <teamId>", TEAM_ID_HELP)
     .action(
       async (options: {
@@ -932,8 +934,13 @@ export async function main(argv: string[], io: CliIo = {}): Promise<number> {
         channel: string;
         boardToken?: string;
         mention?: string;
+        tasks?: boolean;
+        project?: string;
         teamId?: string;
       }) => {
+        if (options.project && !options.tasks) {
+          throw new CliError("usage", "--project requires --tasks.");
+        }
         const client = await makeClient();
         const { signal, cleanup } = makeStopSignal();
         const boardToken = options.boardToken ?? env.BOARD_TOKEN;
@@ -944,6 +951,8 @@ export async function main(argv: string[], io: CliIo = {}): Promise<number> {
             ...(boardToken ? { boardToken } : {}),
             uplinkChannelId: options.channel,
             ...(options.mention ? { mentionMemberId: options.mention } : {}),
+            ...(options.tasks ? { syncTasks: true } : {}),
+            ...(options.project ? { projectId: options.project } : {}),
             ...teamOption(options.teamId),
             ...(io.watchEvents ? { watch: io.watchEvents } : {}),
             signal,
@@ -956,6 +965,15 @@ export async function main(argv: string[], io: CliIo = {}): Promise<number> {
               } else {
                 const arrow = ev.direction === "board_to_room" ? "Board → Room" : "Room → Board";
                 out(`[${arrow}] ${ev.author}: ${ev.text}\n`);
+              }
+            },
+            onTaskSync: (ev) => {
+              if (json()) {
+                out(`${JSON.stringify({ type: "task_synced", ...ev })}\n`);
+              } else {
+                const arrow = ev.direction === "board_to_room" ? "Board → Room" : "Room → Board";
+                const suffix = ev.state ? ` (${ev.state})` : "";
+                out(`[${arrow} task:${ev.action}] ${ev.title}${suffix}\n`);
               }
             },
             onError: (e) => err(`bridge-board: ${e.message}\n`),
