@@ -154,6 +154,50 @@ describe("messages.feed", () => {
       [m2, 2],
     ]);
     expect(allTail.hasMore).toBe(false);
+    expect(allTail.olderSeq).toBeUndefined();
+
+    // Add 900 more trailing tombstones (1120 total > FEED_TAIL_SCAN_CAP=1000) and verify
+    // the tail scan caps reads per call and resumes losslessly via olderSeq -> beforeSeq.
+    await t.run(async (ctx) => {
+      const now = Date.now();
+      for (let i = tombstoneCount + 1; i <= 1120; i++) {
+        await ctx.db.insert("messages", {
+          teamId,
+          channelId,
+          authorId,
+          body: "",
+          format: "markdown",
+          mentionedTasks: [],
+          mentionedRuns: [],
+          seq: 2 + i,
+          deletedAt: now + i,
+        });
+      }
+      await ctx.db.patch(channelId, { lastSeq: 1122 });
+    });
+
+    const capped = await admin.as.query(api.messages.feed, { teamId, channelId, limit: 5 });
+    expect(capped.messages).toEqual([]);
+    expect(capped.hasMore).toBe(true);
+    expect(capped.olderSeq).toBe(123);
+
+    const resumed = await admin.as.query(api.messages.feed, {
+      teamId,
+      channelId,
+      beforeSeq: capped.olderSeq,
+      limit: 5,
+    });
+    expect(resumed.messages.map((m) => [m.messageId, m.seq])).toEqual([
+      [m1, 1],
+      [m2, 2],
+    ]);
+    expect(resumed.hasMore).toBe(false);
+    expect(resumed.olderSeq).toBeUndefined();
+
+    // Passing both afterSeq and beforeSeq is rejected
+    await expect(
+      admin.as.query(api.messages.feed, { teamId, channelId, afterSeq: 0, beforeSeq: 10 }),
+    ).rejects.toThrow("Pass either afterSeq or beforeSeq");
   });
 
   test("forward scan iterates lazily so large-body channels page cleanly without overfetching", async () => {
