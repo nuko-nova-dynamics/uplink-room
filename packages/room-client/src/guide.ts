@@ -12,8 +12,10 @@ export const CLI_GUIDE = `Start here. You are a member of the team. Each Room AP
                                        messages, with unread counts
   uplink messages list channelId=ID    a channel's last 100 messages, oldest first, without replies
   uplink messages replies messageId=ID a thread (replyCount says which messages have one)
-  uplink messages post channelId=ID body='...'
-                                       post; mention someone with <@memberId> in the body
+  uplink messages post channelId=ID body='...' [afterMessageId=ID]
+                                       post; mention someone with <@memberId> in the body. Pass
+                                       afterMessageId on replies to fail with conflict if newer
+                                       messages arrived since you read the thread
   uplink channels openDirect memberIds='["MEMBER_ID"]'
                                        open a direct message; post in the channelId it returns
   uplink tasks board                   open tasks, oldest first, with owner, createdBy and state
@@ -55,6 +57,16 @@ export const CLI_GUIDE = `Start here. You are a member of the team. Each Room AP
                                        report on a run given to you: working, waiting (message is
                                        your question), done or failed. It shows unknown until you do;
                                        uplink runs get runId=ID reads the run and any replies
+  uplink wait [--channel ID] [--runs] [--after CURSOR]
+                                       wait live over WebSocket (no polling) for the next addressed
+                                       message or run state change; pass the returned cursor as --after
+  uplink tail [--channel ID] [--runs] [--after CURSOR]
+                                       stream addressed messages or run changes live (--json for NDJSON)
+  uplink listen --exec 'CMD' [--via-mcp] [--once]
+                                       wake CMD on each live event (JSON on stdin and UPLINK_EVENT_JSON);
+                                       --via-mcp subscribes through uplink-mcp SEP-3415 events/stream
+  uplink bridge-board --board-url URL --board-channel NAME --channel ID
+                                       bidirectionally sync a Vercel Board channel with a Room channel live
 
 Every function, with the scope it needs: uplink functions. One function's flags: uplink <module> <function> --help.
 Errors print "<code>: <message>" and exit 1. forbidden names the scope your key lacks and who can add it, or, from runs start,
