@@ -3,12 +3,15 @@
  * Uplink Room channel (`RoomClient.watch` Convex WebSocket <-> Vercel Board `GET /events` long-poll).
  *
  * - Board -> Room: `GET /events?channel=<ch>&after=<cursor>&wait=<sec>` -> `messages.post` with
- *   a scoped `idempotencyKey` and optional `<@memberId>` mention to wake agents.
+ *   a scoped `idempotencyKey` and optional `<@memberId>` mention to wake agents, plus live sync
+ *   of `message.edited`, `message.deleted`, `reaction.added`, and `reaction.removed`.
  * - Room -> Board: live `RoomClient.watch` on `messages.list` + bridged thread `messages.replies`
- *   -> `POST /messages` preserving root/reply threading (`re` <-> `replyTo`) and speaking run
- *   identity (`asRun.label`) with in-flight barrier-coordinated echo suppression.
+ *   -> `POST /messages`, `/messages/:id/edit`, `/messages/:id/delete`, and `/messages/:id/reactions`,
+ *   preserving root/reply threading (`re` <-> `replyTo`) and speaking run identity (`asRun.label`)
+ *   with in-flight barrier-coordinated echo suppression.
  */
 import { createHash } from "node:crypto";
+import { boardEmojiToUnicode, canonicalBoardEmoji, unicodeToBoardEmoji } from "./boardEmoji.ts";
 import {
   boardTaskIdempotencyKey,
   createBoardTaskBridge,
@@ -16,19 +19,35 @@ import {
   type BoardTaskEventRow,
   type BoardTaskSyncEvent,
 } from "./boardTaskSync.ts";
-import type { RoomClient } from "./client.ts";
+import { RoomApiError, type RoomClient } from "./client.ts";
 import type { RoomWatchFn } from "./mcpEvents.ts";
 
-export { boardTaskIdempotencyKey, uplinkTaskBoardClientId, type BoardTaskSyncEvent };
+export {
+  boardEmojiToUnicode,
+  boardTaskIdempotencyKey,
+  canonicalBoardEmoji,
+  unicodeToBoardEmoji,
+  uplinkTaskBoardClientId,
+  type BoardTaskSyncEvent,
+};
+
+export type BoardSyncAction =
+  | "posted"
+  | "edited"
+  | "deleted"
+  | "reaction_added"
+  | "reaction_removed";
 
 export type BoardSyncEvent = {
   direction: "board_to_room" | "room_to_board";
+  action?: BoardSyncAction;
   boardMessageId: string;
   uplinkMessageId: string;
   boardParentId?: string;
   uplinkParentId?: string;
   author: string;
   text: string;
+  emoji?: string;
   at: string;
 };
 
@@ -74,22 +93,59 @@ type BoardMessageView = {
   re?: string | null;
   replyTo?: string | null;
   createdAt?: string;
-  author?: { name?: string; handle?: string };
+  deleted?: boolean;
+  by?: { actor?: string };
+  author?: { id?: string; name?: string; handle?: string };
+  reactions?: Record<string, string[]>;
 };
 
 type BoardEventRow = BoardTaskEventRow & {
   cursor: string;
   type: string;
+  actor?: { id?: string; name?: string; handle?: string };
+  payload?: {
+    id?: string;
+    text?: string;
+    emoji?: string;
+    by?: { actor?: string };
+  };
   message?: BoardMessageView & BoardTaskEventRow["message"];
+};
+
+type UplinkReactionView = {
+  emoji: string;
+  count: number;
+  mine?: boolean;
 };
 
 type UplinkMessageView = {
   messageId: string;
   body: string;
   replyTo?: string;
+  postedAt?: number;
+  editedAt?: number;
   deletedAt?: number;
+  reactions?: UplinkReactionView[];
   author?: { name?: string };
   asRun?: { runId?: string; label?: string } | null;
+};
+
+type SyncedMessageRecord = {
+  boardMessageId: string;
+  uplinkMessageId: string;
+  uplinkParentId?: string;
+  postedAt?: number;
+  hasEditedInRoom: boolean;
+  lastObservedRoomEditedAt?: number;
+  origin: "board" | "room";
+  author: string;
+  lastRoomBody: string;
+  lastBoardText: string;
+  deleted: boolean;
+  boardToRoomReactions: Set<string>;
+  roomToBoardReactions: Set<string>;
+  userOwnedRoomReactions: Set<string>;
+  boardActorsByEmoji: Map<string, Set<string>>;
 };
 
 /**
@@ -144,6 +200,11 @@ export async function bridgeBoardAndRoom(
     options.watch ?? ((fn, args, onUpdate, onError) => client.watch(fn, args, onUpdate, onError));
   const teamArg = options.teamId ? { teamId: options.teamId } : {};
   const waitSec = Math.max(1, Math.min(Math.floor(options.waitSec ?? 20), 300));
+  const loopAc = new AbortController();
+  const onCallerAbort = () => loopAc.abort();
+  options.signal.addEventListener("abort", onCallerAbort, { once: true });
+  let channelAccessLost = false;
+  const isStopped = () => options.signal.aborted || channelAccessLost;
 
   const boardHeaders = (hasBody: boolean): Record<string, string> => ({
     ...(options.boardToken ? { authorization: `Bearer ${options.boardToken}` } : {}),
@@ -155,12 +216,151 @@ export async function bridgeBoardAndRoom(
   const inFlightUplinkIds = new Set<string>();
   const boardToUplink = new Map<string, string>();
   const uplinkToBoard = new Map<string, string>();
+  const byBoardId = new Map<string, SyncedMessageRecord>();
+  const byUplinkId = new Map<string, SyncedMessageRecord>();
+  const pendingBoardSelfEdits = new Map<string, number>();
+  const ambiguousSelfEdits = new Set<string>();
+  const pendingBoardSelfReactions = new Map<string, number>();
+  const ambiguousSelfReactions = new Set<string>();
+  const knownExternalBoardActors = new Set<string>();
+  let bridgeBoardActor: string | undefined;
+  let meEndpointMissing = false;
+
+  const ensureBridgeBoardActor = async () => {
+    if (bridgeBoardActor !== undefined || meEndpointMissing || options.signal.aborted) return;
+    try {
+      const meResp = await boardFetch(`${boardBase}/me`, {
+        headers: boardHeaders(false),
+        signal: options.signal,
+      });
+      if (meResp.ok) {
+        const meBody = (await meResp.json()) as { actor?: string; id?: string };
+        const actor = meBody.actor ?? meBody.id;
+        if (typeof actor === "string" && actor) bridgeBoardActor = actor;
+      } else if (meResp.status === 404 || meResp.status === 405) {
+        meEndpointMissing = true;
+      }
+    } catch {
+      // Transient error or unsupported /me; keep retrying lazily if needed.
+    }
+  };
   const replyUnwatches = new Map<string, () => void>();
+  const scrolledRootUnwatches = new Map<string, () => void>();
+  const latestRoomSnapshots = new Map<string, UplinkMessageView>();
+  const pendingDeletionCheckIds = new Map<string, boolean>();
+  const failedRoomIds = new Set<string>();
+  let roomRetryTimer: ReturnType<typeof setTimeout> | undefined;
+  let roomRetryAttempt = 0;
   // Bidirectional in-flight write barriers prevent echo loops when a live watch or Board event
-  // delivers a bridge-created message before the originating POST response registers its ID.
+  // delivers a bridge-created message or mutation before the originating response registers it.
   const inFlightBoardToRoom = new Set<Promise<void>>();
   const inFlightRoomToBoard = new Set<Promise<void>>();
   let syncedCount = 0;
+
+  const clearRoomRetryTimer = () => {
+    if (roomRetryTimer !== undefined) {
+      clearTimeout(roomRetryTimer);
+      roomRetryTimer = undefined;
+    }
+  };
+  options.signal.addEventListener("abort", clearRoomRetryTimer, { once: true });
+
+  const stopAllRoomWatchesForAccessLoss = (err: Error) => {
+    if (channelAccessLost) return;
+    channelAccessLost = true;
+    clearRoomRetryTimer();
+    failedRoomIds.clear();
+    pendingDeletionCheckIds.clear();
+    for (const stop of replyUnwatches.values()) stop();
+    replyUnwatches.clear();
+    for (const stop of scrolledRootUnwatches.values()) stop();
+    scrolledRootUnwatches.clear();
+    loopAc.abort();
+    options.onError?.(err);
+  };
+
+  /**
+   * Confirms the bridge still has access to `uplinkChannelId` before interpreting `messages.get === null`
+   * or `not_found` as a hard deletion (Uplink Room also returns `null` / `not_found` when a member is
+   * removed from a private channel).
+   */
+  const confirmChannelAccess = async (): Promise<boolean> => {
+    if (isStopped()) return false;
+    try {
+      await client.call(
+        "messages.list",
+        { ...teamArg, channelId: options.uplinkChannelId, limit: 1 },
+        { signal: loopAc.signal },
+      );
+      return true;
+    } catch (err) {
+      if (isStopped()) return false;
+      if (
+        err instanceof RoomApiError &&
+        (err.code === "not_found" || err.code === "forbidden" || err.code === "unauthenticated")
+      ) {
+        stopAllRoomWatchesForAccessLoss(err);
+        return false;
+      }
+      throw err;
+    }
+  };
+
+  const formatBoardToRoomBody = (author: string, text: string): string => {
+    const mention = options.mentionMemberId ? `<@${options.mentionMemberId}> ` : "";
+    return `${mention}**${author}** (via Vercel Board #${options.boardChannel}): ${text}`;
+  };
+
+  const formatRoomToBoardText = (author: string, body: string): string =>
+    `**${author}** (via Uplink Room): ${body}`;
+
+  const bumpCounter = (map: Map<string, number>, key: string, delta: number) => {
+    const next = (map.get(key) ?? 0) + delta;
+    if (next <= 0) map.delete(key);
+    else map.set(key, next);
+  };
+
+  const bumpPendingSelfReaction = (key: string, delta: number) =>
+    bumpCounter(pendingBoardSelfReactions, key, delta);
+
+  const bumpPendingSelfEdit = (key: string, delta: number) =>
+    bumpCounter(pendingBoardSelfEdits, key, delta);
+
+  const stopReplyWatch = (rootUplinkId: string) => {
+    const stop = replyUnwatches.get(rootUplinkId);
+    if (stop) {
+      replyUnwatches.delete(rootUplinkId);
+      stop();
+    }
+  };
+
+  const stopScrolledRootWatch = (rootUplinkId: string) => {
+    const stop = scrolledRootUnwatches.get(rootUplinkId);
+    if (stop) {
+      scrolledRootUnwatches.delete(rootUplinkId);
+      stop();
+    }
+  };
+
+  const markRecordDeleted = (record: SyncedMessageRecord, hardDeleted = false) => {
+    record.deleted = true;
+    failedRoomIds.delete(record.uplinkMessageId);
+    pendingDeletionCheckIds.delete(record.uplinkMessageId);
+    latestRoomSnapshots.delete(record.uplinkMessageId);
+    stopScrolledRootWatch(record.uplinkMessageId);
+    // Keep reply watches alive when a root is merely tombstoned (surviving replies still exist);
+    // stop the reply watch once the root is confirmed hard-deleted (or on `not_found`).
+    if (hardDeleted) {
+      stopReplyWatch(record.uplinkMessageId);
+    }
+  };
+
+  const registerRecord = (record: SyncedMessageRecord) => {
+    boardToUplink.set(record.boardMessageId, record.uplinkMessageId);
+    uplinkToBoard.set(record.uplinkMessageId, record.boardMessageId);
+    byBoardId.set(record.boardMessageId, record);
+    byUplinkId.set(record.uplinkMessageId, record);
+  };
 
   const waitForBarrier = async (set: Set<Promise<void>>) => {
     while (set.size > 0 && !options.signal.aborted) {
@@ -189,7 +389,10 @@ export async function bridgeBoardAndRoom(
     seenUplinkIds.add(m.messageId);
   }
 
-  // 2. Establish baseline Vercel Board cursor.
+  // 2. Establish baseline Vercel Board cursor and (when supported) bridge Board actor identity.
+  await ensureBridgeBoardActor();
+  if (options.signal.aborted) return { syncedCount: 0 };
+
   let baseResp: Response;
   try {
     baseResp = await boardFetch(
@@ -212,19 +415,303 @@ export async function bridgeBoardAndRoom(
 
   let roomChain = Promise.resolve();
 
+  const syncRoomReactionsToBoard = async (record: SyncedMessageRecord, msg: UplinkMessageView) => {
+    if (options.signal.aborted || record.deleted) return;
+    const desiredBoardEmojis = new Set<string>();
+    const observedAllMine = new Set<string>();
+    const observedUserOwned = new Set<string>();
+    for (const r of msg.reactions ?? []) {
+      const canonical = unicodeToBoardEmoji(r.emoji);
+      if (!canonical) continue;
+      if (r.mine) observedAllMine.add(canonical);
+      // Only exclude `mine` when the bridge itself mirrored that emoji from Board -> Room;
+      // when running under a person's CLI sign-in, their own desktop reactions also have `mine: true`.
+      const bridgeMirrored = r.mine && record.boardToRoomReactions.has(canonical);
+      if (r.mine && !bridgeMirrored) {
+        observedUserOwned.add(canonical);
+      }
+      const roomOriginCount = r.count - (bridgeMirrored ? 1 : 0);
+      if (roomOriginCount <= 0) continue;
+      desiredBoardEmojis.add(canonical);
+    }
+    // Invalidate cached bridge ownership if the Room identity removed a bridge-created reaction.
+    for (const canonical of Array.from(record.boardToRoomReactions)) {
+      if (!observedAllMine.has(canonical)) {
+        record.boardToRoomReactions.delete(canonical);
+      }
+    }
+    record.userOwnedRoomReactions.clear();
+    for (const canonical of observedUserOwned) {
+      record.userOwnedRoomReactions.add(canonical);
+    }
+
+    // If the bridge's own Room identity withdrew a reaction that external Board actors still hold,
+    // transfer ownership to the bridge in Room so both sides remain convergent.
+    for (const [canonical, actors] of record.boardActorsByEmoji.entries()) {
+      if (actors.size === 0) continue;
+      if (observedUserOwned.has(canonical) || record.boardToRoomReactions.has(canonical)) continue;
+      const unicode = boardEmojiToUnicode(canonical);
+      if (!unicode) continue;
+      const { promise: done, resolve: finish } = createDeferred();
+      inFlightBoardToRoom.add(done);
+      try {
+        await client.call(
+          "messages.react",
+          { ...teamArg, messageId: record.uplinkMessageId, emoji: unicode },
+          { signal: loopAc.signal },
+        );
+        record.boardToRoomReactions.add(canonical);
+      } catch (err) {
+        if (isStopped()) return;
+        if (err instanceof RoomApiError && err.code === "not_found") {
+          if (await confirmChannelAccess()) markRecordDeleted(record, true);
+          return;
+        }
+        if (!(err instanceof RoomApiError && (err.code === "invalid" || err.code === "forbidden"))) {
+          throw err;
+        }
+      } finally {
+        inFlightBoardToRoom.delete(done);
+        finish();
+      }
+    }
+
+    const toAdd = Array.from(desiredBoardEmojis).filter((e) => !record.roomToBoardReactions.has(e));
+    const toRemove = Array.from(record.roomToBoardReactions).filter((e) => !desiredBoardEmojis.has(e));
+    if (toAdd.length === 0 && toRemove.length === 0) return;
+
+    const sendReaction = async (canonical: string, remove: boolean) => {
+      if (options.signal.aborted || record.deleted) return;
+      await ensureBridgeBoardActor();
+      if (options.signal.aborted || record.deleted) return;
+      const selfKey = `${record.boardMessageId}|${canonical}|${remove ? "removed" : "added"}`;
+      const { promise: done, resolve: finish } = createDeferred();
+      inFlightRoomToBoard.add(done);
+      if (!ambiguousSelfReactions.delete(selfKey)) {
+        bumpPendingSelfReaction(selfKey, 1);
+      }
+      let committed = false;
+      let confirmedNotCommitted = false;
+      try {
+        const res = await boardFetch(
+          `${boardBase}/messages/${encodeURIComponent(record.boardMessageId)}/reactions`,
+          {
+            method: "POST",
+            headers: boardHeaders(true),
+            body: JSON.stringify(remove ? { emoji: canonical, remove: true } : { emoji: canonical }),
+            signal: options.signal,
+          },
+        );
+        if (res.ok) {
+          committed = true;
+          if (remove) record.roomToBoardReactions.delete(canonical);
+          else record.roomToBoardReactions.add(canonical);
+          syncedCount++;
+          options.onSync?.({
+            direction: "room_to_board",
+            action: remove ? "reaction_removed" : "reaction_added",
+            boardMessageId: record.boardMessageId,
+            uplinkMessageId: record.uplinkMessageId,
+            author: record.author,
+            text: "",
+            emoji: boardEmojiToUnicode(canonical) ?? canonical,
+            at: new Date().toISOString(),
+          });
+          return;
+        }
+        confirmedNotCommitted = true;
+        const errText = await res.text();
+        if (res.status === 404 || (res.status === 400 && errText.includes("message_deleted"))) {
+          markRecordDeleted(record);
+          return;
+        }
+        if (res.status === 403 || res.status === 400) {
+          if (remove) record.roomToBoardReactions.delete(canonical);
+          return;
+        }
+        throw new Error(
+          `Vercel Board POST /messages/${record.boardMessageId}/reactions failed (HTTP ${res.status}): ${errText}`,
+        );
+      } finally {
+        if (confirmedNotCommitted) {
+          bumpPendingSelfReaction(selfKey, -1);
+        } else if (!committed) {
+          // Ambiguous outcome (network/timeout before HTTP response): preserve echo tracking.
+          ambiguousSelfReactions.add(selfKey);
+        }
+        inFlightRoomToBoard.delete(done);
+        finish();
+      }
+    };
+
+    for (const canonical of toAdd) await sendReaction(canonical, false);
+    for (const canonical of toRemove) await sendReaction(canonical, true);
+  };
+
+  const deleteBoardMessageForRecord = async (record: SyncedMessageRecord, hardDeleted = false) => {
+    if (options.signal.aborted || record.deleted) return;
+    const { promise: done, resolve: finish } = createDeferred();
+    inFlightRoomToBoard.add(done);
+    inFlightUplinkIds.add(record.uplinkMessageId);
+    try {
+      const res = await boardFetch(
+        `${boardBase}/messages/${encodeURIComponent(record.boardMessageId)}/delete`,
+        {
+          method: "POST",
+          headers: boardHeaders(true),
+          body: JSON.stringify({}),
+          signal: options.signal,
+        },
+      );
+      if (res.ok) {
+        markRecordDeleted(record, hardDeleted);
+        syncedCount++;
+        options.onSync?.({
+          direction: "room_to_board",
+          action: "deleted",
+          boardMessageId: record.boardMessageId,
+          uplinkMessageId: record.uplinkMessageId,
+          author: record.author,
+          text: "",
+          at: new Date().toISOString(),
+        });
+        return;
+      }
+      if (res.status === 403 || res.status === 404) {
+        markRecordDeleted(record, hardDeleted);
+        return;
+      }
+      throw new Error(
+        `Vercel Board POST /messages/${record.boardMessageId}/delete failed (HTTP ${res.status}): ${await res.text()}`,
+      );
+    } finally {
+      inFlightUplinkIds.delete(record.uplinkMessageId);
+      inFlightRoomToBoard.delete(done);
+      finish();
+    }
+  };
+
+  const reconcileExistingRoomMessage = async (msg: UplinkMessageView) => {
+    const record = byUplinkId.get(msg.messageId);
+    if (!record || record.deleted) return;
+    if (msg.postedAt !== undefined && record.postedAt === undefined) {
+      record.postedAt = msg.postedAt;
+    }
+
+    // 1. Tombstone delete sync (Room -> Board, for messages with surviving replies)
+    if (msg.deletedAt !== undefined) {
+      await deleteBoardMessageForRecord(record, false);
+      return;
+    }
+
+    // Ignore stale pre-edit snapshots using authoritative Room editedAt version ordering.
+    if (
+      (record.hasEditedInRoom && msg.editedAt === undefined) ||
+      (msg.editedAt !== undefined &&
+        record.lastObservedRoomEditedAt !== undefined &&
+        msg.editedAt < record.lastObservedRoomEditedAt)
+    ) {
+      return;
+    }
+
+    if (msg.body === record.lastRoomBody) {
+      if (msg.editedAt !== undefined) {
+        record.lastObservedRoomEditedAt = Math.max(record.lastObservedRoomEditedAt ?? 0, msg.editedAt);
+      }
+    } else {
+      // 2. Edit sync (Room -> Board)
+      const nextBoardText = formatRoomToBoardText(record.author, msg.body);
+      const editKey = `${record.boardMessageId}|${nextBoardText}`;
+      const { promise: done, resolve: finish } = createDeferred();
+      inFlightRoomToBoard.add(done);
+      inFlightUplinkIds.add(msg.messageId);
+      if (!ambiguousSelfEdits.delete(editKey)) {
+        bumpPendingSelfEdit(editKey, 1);
+      }
+      let committed = false;
+      let confirmedNotCommitted = false;
+      try {
+        const res = await boardFetch(
+          `${boardBase}/messages/${encodeURIComponent(record.boardMessageId)}/edit`,
+          {
+            method: "POST",
+            headers: boardHeaders(true),
+            body: JSON.stringify({ text: nextBoardText }),
+            signal: options.signal,
+          },
+        );
+        if (res.ok) {
+          committed = true;
+          record.lastRoomBody = msg.body;
+          record.lastBoardText = nextBoardText;
+          if (msg.editedAt !== undefined) {
+            record.lastObservedRoomEditedAt = Math.max(record.lastObservedRoomEditedAt ?? 0, msg.editedAt);
+          }
+          syncedCount++;
+          options.onSync?.({
+            direction: "room_to_board",
+            action: "edited",
+            boardMessageId: record.boardMessageId,
+            uplinkMessageId: msg.messageId,
+            author: record.author,
+            text: msg.body,
+            at: new Date().toISOString(),
+          });
+        } else {
+          confirmedNotCommitted = true;
+          const errText = await res.text();
+          if (res.status === 404 || (res.status === 400 && errText.includes("message_deleted"))) {
+            markRecordDeleted(record, false);
+            return;
+          }
+          if (res.status === 403) {
+            // Board copy is not owned by the bridge; stop retrying this edit.
+            record.lastRoomBody = msg.body;
+            if (msg.editedAt !== undefined) {
+              record.lastObservedRoomEditedAt = Math.max(record.lastObservedRoomEditedAt ?? 0, msg.editedAt);
+            }
+          } else {
+            throw new Error(
+              `Vercel Board POST /messages/${record.boardMessageId}/edit failed (HTTP ${res.status}): ${errText}`,
+            );
+          }
+        }
+      } finally {
+        if (confirmedNotCommitted) {
+          bumpPendingSelfEdit(editKey, -1);
+        } else if (!committed) {
+          // Ambiguous outcome (network error/timeout after Board may have committed): keep pending
+          // self-edit entry so the resulting Board `message.edited` event is recognized as our echo.
+          ambiguousSelfEdits.add(editKey);
+        }
+        inFlightUplinkIds.delete(msg.messageId);
+        inFlightRoomToBoard.delete(done);
+        finish();
+      }
+    }
+
+    // 3. Reaction sync (Room -> Board)
+    await syncRoomReactionsToBoard(record, msg);
+  };
+
   const forwardRoomMessage = async (msg: UplinkMessageView) => {
     await waitForBarrier(inFlightBoardToRoom);
     if (options.signal.aborted) return;
+    if (inFlightUplinkIds.has(msg.messageId)) return;
+    if (seenUplinkIds.has(msg.messageId)) {
+      await reconcileExistingRoomMessage(msg);
+      return;
+    }
     if (msg.deletedAt !== undefined) return;
-    if (seenUplinkIds.has(msg.messageId) || inFlightUplinkIds.has(msg.messageId)) return;
 
     const { promise: done, resolve: finish } = createDeferred();
     inFlightRoomToBoard.add(done);
     inFlightUplinkIds.add(msg.messageId);
+    let createdRecord: SyncedMessageRecord | undefined;
     try {
       const author = msg.asRun?.label || msg.author?.name || "Uplink";
       const boardParentId = msg.replyTo ? uplinkToBoard.get(msg.replyTo) : undefined;
-      const text = `**${author}** (via Uplink Room): ${msg.body}`;
+      const text = formatRoomToBoardText(author, msg.body);
       const payload = boardParentId
         ? { re: boardParentId, text }
         : { channel: options.boardChannel, text };
@@ -238,20 +725,44 @@ export async function bridgeBoardAndRoom(
       if (!res.ok) {
         throw new Error(`Vercel Board POST /messages failed (HTTP ${res.status}): ${await res.text()}`);
       }
-      const created = (await res.json()) as { message?: { id?: string }; id?: string };
+      const created = (await res.json()) as {
+        message?: { id?: string; by?: { actor?: string }; author?: { id?: string } };
+        id?: string;
+      };
       const boardMessageId = String(created.message?.id ?? created.id ?? "");
       if (!boardMessageId) return;
+      const createdActor = created.message?.by?.actor ?? created.message?.author?.id;
+      if (typeof createdActor === "string" && createdActor) {
+        bridgeBoardActor = createdActor;
+      }
 
       // Mark complete only after the Board POST succeeded so transient errors remain retryable.
       seenUplinkIds.add(msg.messageId);
       seenBoardIds.add(boardMessageId);
-      boardToUplink.set(boardMessageId, msg.messageId);
-      uplinkToBoard.set(msg.messageId, boardMessageId);
+      createdRecord = {
+        boardMessageId,
+        uplinkMessageId: msg.messageId,
+        ...(msg.replyTo ? { uplinkParentId: msg.replyTo } : {}),
+        ...(msg.postedAt !== undefined ? { postedAt: msg.postedAt } : {}),
+        hasEditedInRoom: false,
+        ...(msg.editedAt !== undefined ? { lastObservedRoomEditedAt: msg.editedAt } : {}),
+        origin: "room",
+        author,
+        lastRoomBody: msg.body,
+        lastBoardText: text,
+        deleted: false,
+        boardToRoomReactions: new Set(),
+        roomToBoardReactions: new Set(),
+        userOwnedRoomReactions: new Set(),
+        boardActorsByEmoji: new Map(),
+      };
+      registerRecord(createdRecord);
       if (!msg.replyTo) watchRepliesFor(msg.messageId);
 
       syncedCount++;
       options.onSync?.({
         direction: "room_to_board",
+        action: "posted",
         boardMessageId,
         uplinkMessageId: msg.messageId,
         ...(boardParentId ? { boardParentId } : {}),
@@ -265,34 +776,381 @@ export async function bridgeBoardAndRoom(
       inFlightRoomToBoard.delete(done);
       finish();
     }
+
+    if (createdRecord && msg.reactions?.length) {
+      await syncRoomReactionsToBoard(createdRecord, msg);
+    }
   };
 
-  const enqueueRoomSnapshot = (list: UplinkMessageView[]) => {
-    roomChain = roomChain.then(async () => {
-      for (const item of list) {
-        if (options.signal.aborted) break;
+  const confirmRoomDeletionOrRefresh = async (
+    record: SyncedMessageRecord,
+    allowScrolledWatch: boolean,
+  ): Promise<void> => {
+    if (isStopped() || record.deleted) {
+      pendingDeletionCheckIds.delete(record.uplinkMessageId);
+      failedRoomIds.delete(record.uplinkMessageId);
+      return;
+    }
+    try {
+      const fetched = (await client.call(
+        "messages.get",
+        { ...teamArg, messageId: record.uplinkMessageId },
+        { signal: loopAc.signal },
+      )) as UplinkMessageView | null;
+      if (fetched === null) {
+        if (!(await confirmChannelAccess())) return;
+        pendingDeletionCheckIds.delete(record.uplinkMessageId);
+        latestRoomSnapshots.delete(record.uplinkMessageId);
+        await deleteBoardMessageForRecord(record, true);
+        failedRoomIds.delete(record.uplinkMessageId);
+      } else if (typeof fetched === "object" && !Array.isArray(fetched)) {
+        pendingDeletionCheckIds.delete(record.uplinkMessageId);
+        latestRoomSnapshots.set(record.uplinkMessageId, fetched);
+        if (fetched.deletedAt !== undefined) {
+          await deleteBoardMessageForRecord(record, false);
+          failedRoomIds.delete(record.uplinkMessageId);
+        } else {
+          if (allowScrolledWatch) {
+            // Root scrolled past the 50-message channel window: attach a live messages.get watch
+            // so future edits, reactions, and deletions still sync immediately.
+            watchScrolledRoot(record);
+          }
+          await reconcileExistingRoomMessage(fetched);
+          failedRoomIds.delete(record.uplinkMessageId);
+        }
+      }
+    } catch (err) {
+      if (isStopped()) return;
+      if (err instanceof RoomApiError && err.code === "not_found") {
         try {
-          await forwardRoomMessage(item);
-        } catch (err) {
-          if (!options.signal.aborted) {
-            options.onError?.(err instanceof Error ? err : new Error(String(err)));
+          if (!(await confirmChannelAccess())) return;
+          pendingDeletionCheckIds.delete(record.uplinkMessageId);
+          latestRoomSnapshots.delete(record.uplinkMessageId);
+          await deleteBoardMessageForRecord(record, true);
+          failedRoomIds.delete(record.uplinkMessageId);
+        } catch (delErr) {
+          if (!isStopped()) {
+            failedRoomIds.add(record.uplinkMessageId);
+            options.onError?.(delErr instanceof Error ? delErr : new Error(String(delErr)));
+            scheduleRoomRetry();
           }
         }
+      } else {
+        failedRoomIds.add(record.uplinkMessageId);
+        options.onError?.(err instanceof Error ? err : new Error(String(err)));
+        scheduleRoomRetry();
+      }
+    }
+  };
+
+  const scheduleRoomRetry = () => {
+    if (isStopped() || failedRoomIds.size === 0 || roomRetryTimer !== undefined) return;
+    const delayMs = Math.min(5_000, 120 * 2 ** roomRetryAttempt);
+    roomRetryAttempt++;
+    roomRetryTimer = setTimeout(() => {
+      roomRetryTimer = undefined;
+      if (isStopped() || failedRoomIds.size === 0) return;
+      roomChain = roomChain.then(async () => {
+        for (const messageId of Array.from(failedRoomIds)) {
+          if (isStopped()) break;
+          const record = byUplinkId.get(messageId);
+          const snap = latestRoomSnapshots.get(messageId);
+          try {
+            if (record && !record.deleted && pendingDeletionCheckIds.has(messageId)) {
+              const allowScrolledWatch = pendingDeletionCheckIds.get(messageId) ?? false;
+              await confirmRoomDeletionOrRefresh(record, allowScrolledWatch);
+            } else if (record && !record.deleted && !snap) {
+              if (!(await confirmChannelAccess())) break;
+              await deleteBoardMessageForRecord(record, true);
+              failedRoomIds.delete(messageId);
+            } else if (!record && snap) {
+              // Revalidate uncreated Room messages/replies before retrying POST so items deleted
+              // before their first Board delivery are canceled rather than resurrected on Board.
+              const latest = (await client.call(
+                "messages.get",
+                { ...teamArg, messageId },
+                { signal: loopAc.signal },
+              )) as UplinkMessageView | null;
+              if (latest === null) {
+                if (!(await confirmChannelAccess())) break;
+                latestRoomSnapshots.delete(messageId);
+                pendingDeletionCheckIds.delete(messageId);
+                failedRoomIds.delete(messageId);
+              } else if (latest.deletedAt !== undefined) {
+                latestRoomSnapshots.delete(messageId);
+                pendingDeletionCheckIds.delete(messageId);
+                failedRoomIds.delete(messageId);
+              } else {
+                latestRoomSnapshots.set(messageId, latest);
+                await forwardRoomMessage(latest);
+                failedRoomIds.delete(messageId);
+              }
+            } else if (snap) {
+              await forwardRoomMessage(snap);
+              failedRoomIds.delete(messageId);
+            } else {
+              pendingDeletionCheckIds.delete(messageId);
+              failedRoomIds.delete(messageId);
+            }
+          } catch (err) {
+            if (!isStopped()) {
+              if (err instanceof RoomApiError && err.code === "not_found" && !record) {
+                try {
+                  if (await confirmChannelAccess()) {
+                    latestRoomSnapshots.delete(messageId);
+                    pendingDeletionCheckIds.delete(messageId);
+                    failedRoomIds.delete(messageId);
+                  }
+                } catch (accErr) {
+                  if (!isStopped()) {
+                    options.onError?.(accErr instanceof Error ? accErr : new Error(String(accErr)));
+                  }
+                }
+              } else {
+                options.onError?.(err instanceof Error ? err : new Error(String(err)));
+              }
+            }
+          }
+        }
+        if (failedRoomIds.size === 0) {
+          roomRetryAttempt = 0;
+        } else {
+          scheduleRoomRetry();
+        }
+      });
+    }, delayMs);
+  };
+
+  const watchScrolledRoot = (record: SyncedMessageRecord) => {
+    if (
+      isStopped() ||
+      record.deleted ||
+      scrolledRootUnwatches.has(record.uplinkMessageId)
+    ) {
+      return;
+    }
+    const rootId = record.uplinkMessageId;
+    const unwatch = watchFn(
+      "messages.get",
+      { ...teamArg, messageId: rootId },
+      (raw) => {
+        roomChain = roomChain.then(async () => {
+          if (isStopped() || record.deleted) return;
+          if (raw === null) {
+            try {
+              if (!(await confirmChannelAccess())) return;
+              pendingDeletionCheckIds.delete(rootId);
+              latestRoomSnapshots.delete(rootId);
+              await deleteBoardMessageForRecord(record, true);
+              failedRoomIds.delete(rootId);
+            } catch (err) {
+              if (!isStopped()) {
+                pendingDeletionCheckIds.set(rootId, false);
+                failedRoomIds.add(rootId);
+                options.onError?.(err instanceof Error ? err : new Error(String(err)));
+                scheduleRoomRetry();
+              }
+            }
+            return;
+          }
+          if (typeof raw === "object" && !Array.isArray(raw) && "messageId" in raw) {
+            const view = raw as UplinkMessageView;
+            pendingDeletionCheckIds.delete(rootId);
+            latestRoomSnapshots.set(view.messageId, view);
+            try {
+              await forwardRoomMessage(view);
+              failedRoomIds.delete(view.messageId);
+            } catch (err) {
+              if (!isStopped()) {
+                failedRoomIds.add(view.messageId);
+                options.onError?.(err instanceof Error ? err : new Error(String(err)));
+                scheduleRoomRetry();
+              }
+            }
+          }
+        });
+      },
+      (err) => {
+        if (isStopped()) return;
+        if (err instanceof RoomApiError && err.code === "not_found") {
+          roomChain = roomChain.then(async () => {
+            if (isStopped() || record.deleted) return;
+            try {
+              if (!(await confirmChannelAccess())) return;
+              pendingDeletionCheckIds.delete(rootId);
+              latestRoomSnapshots.delete(rootId);
+              await deleteBoardMessageForRecord(record, true);
+              failedRoomIds.delete(rootId);
+            } catch (delErr) {
+              if (!isStopped()) {
+                pendingDeletionCheckIds.set(rootId, false);
+                failedRoomIds.add(rootId);
+                options.onError?.(delErr instanceof Error ? delErr : new Error(String(delErr)));
+                scheduleRoomRetry();
+              }
+            }
+          });
+          return;
+        }
+        options.onError?.(err);
+      },
+    );
+    scrolledRootUnwatches.set(rootId, unwatch);
+  };
+
+  type RoomSnapshotScope = { kind: "channel" } | { kind: "replies"; rootUplinkId: string };
+
+  const reconcileHardDeletedRoomMessages = async (
+    list: UplinkMessageView[],
+    scope: RoomSnapshotScope,
+  ) => {
+    await waitForBarrier(inFlightBoardToRoom);
+    if (isStopped()) return;
+    const present = new Set(list.map((m) => m.messageId));
+
+    // Cancel pending create retries for messages/replies deleted in Room before first Board delivery.
+    for (const failedId of Array.from(failedRoomIds)) {
+      if (isStopped()) break;
+      if (byUplinkId.has(failedId) || present.has(failedId)) continue;
+      const snap = latestRoomSnapshots.get(failedId);
+      if (!snap) continue;
+      const inScope =
+        scope.kind === "channel"
+          ? snap.replyTo === undefined && list.length < 50
+          : snap.replyTo === scope.rootUplinkId;
+      if (!inScope) continue;
+      try {
+        const fetched = (await client.call(
+          "messages.get",
+          { ...teamArg, messageId: failedId },
+          { signal: loopAc.signal },
+        )) as UplinkMessageView | null;
+        if (fetched === null) {
+          if (!(await confirmChannelAccess())) break;
+          latestRoomSnapshots.delete(failedId);
+          pendingDeletionCheckIds.delete(failedId);
+          failedRoomIds.delete(failedId);
+        } else if (fetched.deletedAt !== undefined) {
+          latestRoomSnapshots.delete(failedId);
+          pendingDeletionCheckIds.delete(failedId);
+          failedRoomIds.delete(failedId);
+        }
+      } catch (err) {
+        if (isStopped()) break;
+        if (err instanceof RoomApiError && err.code === "not_found") {
+          try {
+            if (await confirmChannelAccess()) {
+              latestRoomSnapshots.delete(failedId);
+              pendingDeletionCheckIds.delete(failedId);
+              failedRoomIds.delete(failedId);
+            }
+          } catch {
+            // Keep failedId queued; scheduleRoomRetry will revalidate on next backoff attempt.
+          }
+        }
+      }
+    }
+
+    for (const record of Array.from(byUplinkId.values())) {
+      if (isStopped()) break;
+      if (record.deleted || inFlightUplinkIds.has(record.uplinkMessageId)) continue;
+      if (present.has(record.uplinkMessageId)) {
+        if (scope.kind === "channel") stopScrolledRootWatch(record.uplinkMessageId);
+        continue;
+      }
+      if (scope.kind === "channel") {
+        if (record.uplinkParentId !== undefined) continue;
+        // Already being watched directly after scrolling past the 50-message channel window.
+        if (scrolledRootUnwatches.has(record.uplinkMessageId)) continue;
+      } else {
+        if (record.uplinkParentId !== scope.rootUplinkId) continue;
+      }
+
+      // Confirm hard deletion via messages.get so window pagination or partial snapshots never
+      // produce false deletes (Uplink Room removes messages with 0 replies rather than tombstoning).
+      const allowScrolledWatch = scope.kind === "channel" && list.length >= 50;
+      pendingDeletionCheckIds.set(record.uplinkMessageId, allowScrolledWatch);
+      await confirmRoomDeletionOrRefresh(record, allowScrolledWatch);
+    }
+  };
+
+  const enqueueRoomSnapshot = (list: UplinkMessageView[], scope: RoomSnapshotScope) => {
+    roomChain = roomChain.then(async () => {
+      if (isStopped()) return;
+      for (const item of list) {
+        if (isStopped()) break;
+        pendingDeletionCheckIds.delete(item.messageId);
+        latestRoomSnapshots.set(item.messageId, item);
+        try {
+          await forwardRoomMessage(item);
+          failedRoomIds.delete(item.messageId);
+        } catch (err) {
+          if (!isStopped()) {
+            failedRoomIds.add(item.messageId);
+            options.onError?.(err instanceof Error ? err : new Error(String(err)));
+            scheduleRoomRetry();
+          }
+        }
+      }
+      if (!isStopped()) {
+        await reconcileHardDeletedRoomMessages(list, scope);
+      }
+      if (failedRoomIds.size === 0) {
+        roomRetryAttempt = 0;
       }
     });
   };
 
   const watchRepliesFor = (rootUplinkId: string) => {
-    if (options.signal.aborted || replyUnwatches.has(rootUplinkId)) return;
+    if (isStopped() || replyUnwatches.has(rootUplinkId)) return;
     const unwatch = watchFn(
       "messages.replies",
       { ...teamArg, messageId: rootUplinkId },
       (raw) => {
         const list = Array.isArray(raw) ? (raw as UplinkMessageView[]) : [];
-        enqueueRoomSnapshot(list);
+        enqueueRoomSnapshot(list, { kind: "replies", rootUplinkId });
       },
       (err) => {
-        if (!options.signal.aborted) options.onError?.(err);
+        if (isStopped()) return;
+        if (err instanceof RoomApiError && err.code === "not_found") {
+          stopReplyWatch(rootUplinkId);
+          // Distinguish root hard-deletion (after deleting the last reply under a tombstoned root)
+          // from losing access to a private channel before deleting any Board copies.
+          roomChain = roomChain.then(async () => {
+            if (isStopped()) return;
+            try {
+              if (!(await confirmChannelAccess())) return;
+            } catch (accErr) {
+              if (!isStopped()) {
+                for (const record of byUplinkId.values()) {
+                  if (!record.deleted && record.uplinkParentId === rootUplinkId) {
+                    pendingDeletionCheckIds.set(record.uplinkMessageId, false);
+                    failedRoomIds.add(record.uplinkMessageId);
+                  }
+                }
+                const rootRecord = byUplinkId.get(rootUplinkId);
+                if (rootRecord && !rootRecord.deleted) {
+                  pendingDeletionCheckIds.set(rootUplinkId, false);
+                  failedRoomIds.add(rootUplinkId);
+                }
+                options.onError?.(accErr instanceof Error ? accErr : new Error(String(accErr)));
+                scheduleRoomRetry();
+              }
+              return;
+            }
+            await reconcileHardDeletedRoomMessages([], { kind: "replies", rootUplinkId });
+            const rootRecord = byUplinkId.get(rootUplinkId);
+            if (rootRecord && !rootRecord.deleted) {
+              pendingDeletionCheckIds.set(rootUplinkId, false);
+              await confirmRoomDeletionOrRefresh(rootRecord, false);
+            }
+            if (failedRoomIds.size === 0) {
+              roomRetryAttempt = 0;
+            }
+          });
+          return;
+        }
+        options.onError?.(err);
       },
     );
     replyUnwatches.set(rootUplinkId, unwatch);
@@ -334,18 +1192,26 @@ export async function bridgeBoardAndRoom(
     { ...teamArg, channelId: options.uplinkChannelId, limit: 50 },
     (raw) => {
       const list = Array.isArray(raw) ? (raw as UplinkMessageView[]) : [];
-      enqueueRoomSnapshot(list);
+      enqueueRoomSnapshot(list, { kind: "channel" });
     },
     (err) => {
-      if (!options.signal.aborted) options.onError?.(err);
+      if (isStopped()) return;
+      if (
+        err instanceof RoomApiError &&
+        (err.code === "not_found" || err.code === "forbidden" || err.code === "unauthenticated")
+      ) {
+        stopAllRoomWatchesForAccessLoss(err);
+        return;
+      }
+      options.onError?.(err);
     },
   );
 
   options.onReady?.({ boardCursor });
 
-  // 4. Long-poll Vercel Board `/events` until `signal` aborts.
+  // 4. Long-poll Vercel Board `/events` until `signal` aborts or channel access is lost.
   try {
-    while (!options.signal.aborted) {
+    while (!isStopped()) {
       const qs = new URLSearchParams({
         channel: options.boardChannel,
         after: boardCursor,
@@ -355,18 +1221,18 @@ export async function bridgeBoardAndRoom(
       try {
         resp = await boardFetch(`${boardBase}/events?${qs.toString()}`, {
           headers: boardHeaders(false),
-          signal: options.signal,
+          signal: loopAc.signal,
         });
       } catch (err) {
-        if (options.signal.aborted) break;
+        if (isStopped()) break;
         options.onError?.(err instanceof Error ? err : new Error(String(err)));
-        await abortableSleep(500, options.signal);
+        await abortableSleep(500, loopAc.signal);
         continue;
       }
       if (!resp.ok) {
-        if (options.signal.aborted) break;
+        if (isStopped()) break;
         options.onError?.(new Error(`Vercel Board /events failed (HTTP ${resp.status})`));
-        await abortableSleep(500, options.signal);
+        await abortableSleep(500, loopAc.signal);
         continue;
       }
 
@@ -374,7 +1240,7 @@ export async function bridgeBoardAndRoom(
       let failedRow = false;
 
       for (const row of page.events ?? []) {
-        if (options.signal.aborted) break;
+        if (isStopped()) break;
         if (taskBridge && row.type.startsWith("task.")) {
           try {
             await taskBridge.handleBoardEvent(row);
@@ -387,6 +1253,311 @@ export async function bridgeBoardAndRoom(
           }
           continue;
         }
+        if (row.type === "message.edited") {
+          await waitForBarrier(inFlightRoomToBoard);
+          if (options.signal.aborted) break;
+          const boardMessageId = String(row.payload?.id ?? row.message?.id ?? "");
+          const record = byBoardId.get(boardMessageId);
+          const nextText =
+            typeof row.payload?.text === "string"
+              ? row.payload.text
+              : typeof row.message?.text === "string"
+                ? row.message.text
+                : undefined;
+          if (!record || record.deleted || nextText === undefined) {
+            if (row.cursor) boardCursor = row.cursor;
+            continue;
+          }
+          const editKey = `${boardMessageId}|${nextText}`;
+          const pendingEdit = pendingBoardSelfEdits.get(editKey) ?? 0;
+          const editActor =
+            typeof row.payload?.by?.actor === "string"
+              ? row.payload.by.actor
+              : typeof row.actor?.id === "string"
+                ? row.actor.id
+                : "";
+          const mayBeBridge =
+            bridgeBoardActor === undefined || !editActor || editActor === bridgeBoardActor;
+          if (pendingEdit > 0 && mayBeBridge) {
+            const wasAmbiguous = ambiguousSelfEdits.delete(editKey);
+            bumpPendingSelfEdit(editKey, -1);
+            if (wasAmbiguous) {
+              record.lastBoardText = nextText;
+              const snap = latestRoomSnapshots.get(record.uplinkMessageId);
+              if (snap && formatRoomToBoardText(record.author, snap.body) === nextText) {
+                record.lastRoomBody = snap.body;
+                if (snap.editedAt !== undefined) {
+                  record.lastObservedRoomEditedAt = Math.max(
+                    record.lastObservedRoomEditedAt ?? 0,
+                    snap.editedAt,
+                  );
+                }
+              }
+            }
+            if (row.cursor) boardCursor = row.cursor;
+            continue;
+          }
+          if (nextText === record.lastBoardText) {
+            if (row.cursor) boardCursor = row.cursor;
+            continue;
+          }
+          const nextRoomBody = formatBoardToRoomBody(record.author, nextText);
+          const { promise: done, resolve: finish } = createDeferred();
+          inFlightBoardToRoom.add(done);
+          try {
+            await client.call(
+              "messages.edit",
+              { ...teamArg, messageId: record.uplinkMessageId, body: nextRoomBody },
+              { signal: options.signal },
+            );
+            record.hasEditedInRoom = true;
+            record.lastBoardText = nextText;
+            record.lastRoomBody = nextRoomBody;
+            // Capture the server-assigned editedAt version so older queued snapshots are rejected
+            // while legitimate newer reverts back to a previous body still propagate.
+            try {
+              const postEdit = (await client.call(
+                "messages.get",
+                { ...teamArg, messageId: record.uplinkMessageId },
+                { signal: options.signal },
+              )) as UplinkMessageView | null;
+              if (postEdit && typeof postEdit.editedAt === "number") {
+                record.lastObservedRoomEditedAt = Math.max(
+                  record.lastObservedRoomEditedAt ?? 0,
+                  postEdit.editedAt,
+                );
+              }
+            } catch {
+              // Best-effort version read; hasEditedInRoom still rejects pre-edit snapshots.
+            }
+            if (row.cursor) boardCursor = row.cursor;
+            syncedCount++;
+            options.onSync?.({
+              direction: "board_to_room",
+              action: "edited",
+              boardMessageId,
+              uplinkMessageId: record.uplinkMessageId,
+              author: record.author,
+              text: nextText,
+              at: new Date().toISOString(),
+            });
+          } catch (err) {
+            if (options.signal.aborted) break;
+            if (err instanceof RoomApiError && err.code === "not_found") {
+              markRecordDeleted(record, true);
+              if (row.cursor) boardCursor = row.cursor;
+            } else if (err instanceof RoomApiError && (err.code === "forbidden" || err.code === "invalid")) {
+              // Room copy is authored by another Room member or invalid; record text and keep advancing.
+              record.lastBoardText = nextText;
+              if (row.cursor) boardCursor = row.cursor;
+            } else {
+              options.onError?.(err instanceof Error ? err : new Error(String(err)));
+              failedRow = true;
+              break;
+            }
+          } finally {
+            inFlightBoardToRoom.delete(done);
+            finish();
+          }
+          continue;
+        }
+
+        if (row.type === "message.deleted") {
+          await waitForBarrier(inFlightRoomToBoard);
+          if (options.signal.aborted) break;
+          const boardMessageId = String(row.payload?.id ?? row.message?.id ?? "");
+          const record = byBoardId.get(boardMessageId);
+          if (!record || record.deleted) {
+            if (row.cursor) boardCursor = row.cursor;
+            continue;
+          }
+          const { promise: done, resolve: finish } = createDeferred();
+          inFlightBoardToRoom.add(done);
+          try {
+            await client.call(
+              "messages.delete",
+              { ...teamArg, messageId: record.uplinkMessageId },
+              { signal: options.signal },
+            );
+            markRecordDeleted(record, false);
+            if (row.cursor) boardCursor = row.cursor;
+            syncedCount++;
+            options.onSync?.({
+              direction: "board_to_room",
+              action: "deleted",
+              boardMessageId,
+              uplinkMessageId: record.uplinkMessageId,
+              author: record.author,
+              text: "",
+              at: new Date().toISOString(),
+            });
+          } catch (err) {
+            if (options.signal.aborted) break;
+            if (err instanceof RoomApiError && (err.code === "not_found" || err.code === "forbidden")) {
+              markRecordDeleted(record, err.code === "not_found");
+              if (row.cursor) boardCursor = row.cursor;
+            } else {
+              options.onError?.(err instanceof Error ? err : new Error(String(err)));
+              failedRow = true;
+              break;
+            }
+          } finally {
+            inFlightBoardToRoom.delete(done);
+            finish();
+          }
+          continue;
+        }
+
+        if (row.type === "reaction.added" || row.type === "reaction.removed") {
+          await waitForBarrier(inFlightRoomToBoard);
+          if (options.signal.aborted) break;
+          const boardMessageId = String(row.payload?.id ?? row.message?.id ?? "");
+          const rawEmoji = typeof row.payload?.emoji === "string" ? row.payload.emoji : "";
+          const canonical = canonicalBoardEmoji(rawEmoji);
+          const unicode = canonical ? boardEmojiToUnicode(canonical) : null;
+          const record = byBoardId.get(boardMessageId);
+          if (!record || record.deleted || !canonical || !unicode) {
+            if (row.cursor) boardCursor = row.cursor;
+            continue;
+          }
+          const eventActor =
+            typeof row.payload?.by?.actor === "string"
+              ? row.payload.by.actor
+              : typeof row.actor?.id === "string"
+                ? row.actor.id
+                : "";
+          const selfKey = `${boardMessageId}|${canonical}|${row.type === "reaction.removed" ? "removed" : "added"}`;
+          const pendingSelf = pendingBoardSelfReactions.get(selfKey) ?? 0;
+          const isKnownExternal = Boolean(eventActor) && knownExternalBoardActors.has(eventActor);
+          const mayBeBridge =
+            bridgeBoardActor !== undefined
+              ? !eventActor || eventActor === bridgeBoardActor
+              : !isKnownExternal;
+          if (pendingSelf > 0 && mayBeBridge) {
+            const wasAmbiguous = ambiguousSelfReactions.delete(selfKey);
+            bumpPendingSelfReaction(selfKey, -1);
+            if (wasAmbiguous) {
+              if (row.type === "reaction.removed") record.roomToBoardReactions.delete(canonical);
+              else record.roomToBoardReactions.add(canonical);
+            }
+            if (row.cursor) boardCursor = row.cursor;
+            continue;
+          }
+
+          const actorKey = eventActor || "__board_user__";
+          const existingActors = record.boardActorsByEmoji.get(canonical) ?? new Set<string>();
+          const reactorName = row.actor?.name ?? row.actor?.handle ?? "Board";
+
+          if (row.type === "reaction.added") {
+            if (record.boardToRoomReactions.has(canonical) || record.userOwnedRoomReactions.has(canonical)) {
+              existingActors.add(actorKey);
+              record.boardActorsByEmoji.set(canonical, existingActors);
+              if (row.cursor) boardCursor = row.cursor;
+              continue;
+            }
+            const { promise: done, resolve: finish } = createDeferred();
+            inFlightBoardToRoom.add(done);
+            try {
+              await client.call(
+                "messages.react",
+                { ...teamArg, messageId: record.uplinkMessageId, emoji: unicode },
+                { signal: options.signal },
+              );
+              const nextActors = new Set(existingActors);
+              nextActors.add(actorKey);
+              record.boardActorsByEmoji.set(canonical, nextActors);
+              record.boardToRoomReactions.add(canonical);
+              if (row.cursor) boardCursor = row.cursor;
+              syncedCount++;
+              options.onSync?.({
+                direction: "board_to_room",
+                action: "reaction_added",
+                boardMessageId,
+                uplinkMessageId: record.uplinkMessageId,
+                author: reactorName,
+                text: "",
+                emoji: unicode,
+                at: new Date().toISOString(),
+              });
+            } catch (err) {
+              if (options.signal.aborted) break;
+              if (err instanceof RoomApiError && err.code === "not_found") {
+                markRecordDeleted(record, true);
+                if (row.cursor) boardCursor = row.cursor;
+              } else if (
+                err instanceof RoomApiError &&
+                (err.code === "invalid" || err.code === "forbidden")
+              ) {
+                if (row.cursor) boardCursor = row.cursor;
+              } else {
+                options.onError?.(err instanceof Error ? err : new Error(String(err)));
+                failedRow = true;
+                break;
+              }
+            } finally {
+              inFlightBoardToRoom.delete(done);
+              finish();
+            }
+            continue;
+          }
+
+          // reaction.removed
+          const remaining = new Set(existingActors);
+          remaining.delete(actorKey);
+          if (remaining.size > 0 || !record.boardToRoomReactions.has(canonical)) {
+            if (remaining.size > 0) record.boardActorsByEmoji.set(canonical, remaining);
+            else record.boardActorsByEmoji.delete(canonical);
+            if (row.cursor) boardCursor = row.cursor;
+            continue;
+          }
+          const { promise: done, resolve: finish } = createDeferred();
+          inFlightBoardToRoom.add(done);
+          try {
+            await client.call(
+              "messages.unreact",
+              { ...teamArg, messageId: record.uplinkMessageId, emoji: unicode },
+              { signal: options.signal },
+            );
+            record.boardActorsByEmoji.delete(canonical);
+            record.boardToRoomReactions.delete(canonical);
+            if (row.cursor) boardCursor = row.cursor;
+            syncedCount++;
+            options.onSync?.({
+              direction: "board_to_room",
+              action: "reaction_removed",
+              boardMessageId,
+              uplinkMessageId: record.uplinkMessageId,
+              author: reactorName,
+              text: "",
+              emoji: unicode,
+              at: new Date().toISOString(),
+            });
+          } catch (err) {
+            if (options.signal.aborted) break;
+            if (err instanceof RoomApiError && err.code === "not_found") {
+              markRecordDeleted(record, true);
+              record.boardActorsByEmoji.delete(canonical);
+              record.boardToRoomReactions.delete(canonical);
+              if (row.cursor) boardCursor = row.cursor;
+            } else if (
+              err instanceof RoomApiError &&
+              (err.code === "invalid" || err.code === "forbidden")
+            ) {
+              record.boardActorsByEmoji.delete(canonical);
+              record.boardToRoomReactions.delete(canonical);
+              if (row.cursor) boardCursor = row.cursor;
+            } else {
+              options.onError?.(err instanceof Error ? err : new Error(String(err)));
+              failedRow = true;
+              break;
+            }
+          } finally {
+            inFlightBoardToRoom.delete(done);
+            finish();
+          }
+          continue;
+        }
+
         if (row.type !== "message.posted" || !row.message?.id) {
           if (row.cursor) boardCursor = row.cursor;
           continue;
@@ -405,15 +1576,28 @@ export async function bridgeBoardAndRoom(
         }
         const bm = row.message;
         if (seenBoardIds.has(bm.id)) {
+          const existing = byBoardId.get(bm.id);
+          if (existing?.origin === "room") {
+            const actor = row.actor?.id ?? bm.by?.actor ?? bm.author?.id;
+            if (typeof actor === "string" && actor) bridgeBoardActor = actor;
+          }
+          if (row.cursor) boardCursor = row.cursor;
+          continue;
+        }
+        if (bm.deleted) {
+          seenBoardIds.add(bm.id);
           if (row.cursor) boardCursor = row.cursor;
           continue;
         }
 
         const author = bm.author?.name ?? bm.author?.handle ?? "Board";
+        const externalActor = row.actor?.id ?? bm.by?.actor ?? bm.author?.id;
+        if (typeof externalActor === "string" && externalActor && externalActor !== bridgeBoardActor) {
+          knownExternalBoardActors.add(externalActor);
+        }
         const boardParentId = bm.re ?? bm.replyTo ?? undefined;
         const uplinkParentId = boardParentId ? boardToUplink.get(boardParentId) : undefined;
-        const mention = options.mentionMemberId ? `<@${options.mentionMemberId}> ` : "";
-        const body = `${mention}**${author}** (via Vercel Board #${options.boardChannel}): ${bm.text}`;
+        const body = formatBoardToRoomBody(author, bm.text);
         const idempotencyKey = boardIdempotencyKey(
           boardBase,
           options.boardChannel,
@@ -438,14 +1622,28 @@ export async function bridgeBoardAndRoom(
 
           seenBoardIds.add(bm.id);
           seenUplinkIds.add(uplinkMessageId);
-          boardToUplink.set(bm.id, uplinkMessageId);
-          uplinkToBoard.set(uplinkMessageId, bm.id);
+          registerRecord({
+            boardMessageId: bm.id,
+            uplinkMessageId,
+            ...(uplinkParentId ? { uplinkParentId } : {}),
+            hasEditedInRoom: false,
+            origin: "board",
+            author,
+            lastRoomBody: body,
+            lastBoardText: bm.text,
+            deleted: false,
+            boardToRoomReactions: new Set(),
+            roomToBoardReactions: new Set(),
+            userOwnedRoomReactions: new Set(),
+            boardActorsByEmoji: new Map(),
+          });
           if (row.cursor) boardCursor = row.cursor;
           if (!uplinkParentId) watchRepliesFor(uplinkMessageId);
 
           syncedCount++;
           options.onSync?.({
             direction: "board_to_room",
+            action: "posted",
             boardMessageId: bm.id,
             uplinkMessageId,
             ...(boardParentId ? { boardParentId } : {}),
@@ -476,10 +1674,15 @@ export async function bridgeBoardAndRoom(
     await roomChain;
     await taskBridge?.drain();
   } finally {
+    clearRoomRetryTimer();
+    options.signal.removeEventListener("abort", clearRoomRetryTimer);
+    options.signal.removeEventListener("abort", onCallerAbort);
     unwatchChannel();
     taskBridge?.stop();
     for (const stop of replyUnwatches.values()) stop();
     replyUnwatches.clear();
+    for (const stop of scrolledRootUnwatches.values()) stop();
+    scrolledRootUnwatches.clear();
   }
 
   return { syncedCount };
