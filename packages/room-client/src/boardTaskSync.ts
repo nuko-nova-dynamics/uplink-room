@@ -567,7 +567,11 @@ export function createBoardTaskBridge(
           // If this pre-bridge Room task already carries a Board provenance marker, restore its
           // existing Board mapping instead of creating a duplicate Board task on restart.
           const link = extractBoardTaskLink(dep.description);
-          if (link && !boardToUplinkTask.has(link.boardTaskId)) {
+          if (
+            link &&
+            link.channel === opts.boardChannel &&
+            !boardToUplinkTask.has(link.boardTaskId)
+          ) {
             historicalUplinkTaskIds.delete(dep.taskId);
             seenUplinkTaskIds.add(dep.taskId);
             seenBoardTaskIds.add(link.boardTaskId);
@@ -656,7 +660,7 @@ export function createBoardTaskBridge(
       const boardLink = extractBoardTaskLink(task.description);
       if (boardLink) {
         const pendingInbound = pendingInboundCreates.get(boardLink.boardTaskId);
-        if (pendingInbound) {
+        if (pendingInbound && pendingInbound.sourceChannel === boardLink.channel) {
           registerInboundBoardTask(pendingInbound, task.taskId);
           return "ok";
         }

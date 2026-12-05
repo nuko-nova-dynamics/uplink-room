@@ -1836,6 +1836,83 @@ describe("Vercel Board <-> Uplink Room bidirectional task sync", () => {
     await run2;
   });
 
+  test("does not restore a foreign-channel provenance mapping when promoting a historical Room prerequisite", async () => {
+    const t = newBackend();
+    const { teamId, admin, key, generalId } = await newTeamWithAgent(t, [
+      "room.read",
+      "messages.post",
+      "work.manage",
+    ]);
+    const board = createFakeTaskBoard();
+    const bPrivate = board.createTask({ channel: "private", text: "Private board task" });
+
+    // Pre-existing Room task carries a provenance marker from a DIFFERENT Board channel (`#private`).
+    const uForeign = await admin.mutation(api.tasks.create, {
+      teamId,
+      title: "Imported from private channel",
+      description: `Notes\n\n[Vercel Board #private task ${bPrivate.id}]\nBoard status: ready`,
+    });
+
+    const client = new RoomClient({ url: SITE_URL, key, fetch: fetchTo(t) });
+    const reactive = createReactiveWatch(client);
+    const ac = new AbortController();
+    const syncedTasks: BoardTaskSyncEvent[] = [];
+    const errors: Error[] = [];
+    let ready = false;
+
+    const run = bridgeBoardAndRoom(client, {
+      boardUrl: "http://board.local",
+      boardChannel: "work",
+      uplinkChannelId: generalId,
+      syncTasks: true,
+      waitSec: 1,
+      signal: ac.signal,
+      boardFetch: board.fetchImpl,
+      watch: reactive.watch,
+      onReady: () => {
+        ready = true;
+      },
+      onTaskSync: (ev) => syncedTasks.push(ev),
+      onError: (e) => errors.push(e),
+    });
+
+    await waitForCondition(() => ready);
+
+    // Create a new Room task depending on uForeign -> promotes uForeign in #work, NEVER binding bPrivate!
+    const uDep = await admin.mutation(api.tasks.create, {
+      teamId,
+      title: "Work task depending on foreign task",
+      needs: [uForeign],
+    });
+    await reactive.notifyAll();
+    await waitForCondition(
+      () =>
+        syncedTasks.some((e) => e.uplinkTaskId === uForeign && e.action === "created") &&
+        syncedTasks.some((e) => e.uplinkTaskId === uDep && e.action === "created"),
+    );
+
+    const bWorkForeign = syncedTasks.find((e) => e.uplinkTaskId === uForeign)!.boardTaskId;
+    const bWorkDep = syncedTasks.find((e) => e.uplinkTaskId === uDep)!.boardTaskId;
+    expect(bWorkForeign).not.toBe(bPrivate.id);
+    expect(board.messages.find((m) => m.id === bWorkForeign)!.channel).toBe("work");
+    expect(board.messages.find((m) => m.id === bWorkDep)!.task?.needs).toEqual([bWorkForeign]);
+
+    // Closing uForeign posts status only to the #work task, NEVER into #private's thread!
+    await t.run(async (ctx) => {
+      await ctx.db.patch(uForeign, { closedAt: Date.now() });
+    });
+    await reactive.notifyAll();
+    await waitForCondition(() =>
+      syncedTasks.some((e) => e.uplinkTaskId === uForeign && e.state === "closed"),
+    );
+    expect(board.messages.filter((m) => m.re === bPrivate.id)).toHaveLength(0);
+    expect(board.messages.filter((m) => m.re === bWorkForeign)).toHaveLength(1);
+    expect(errors).toEqual([]);
+
+    ac.abort();
+    await run;
+  });
+
   test("CLI bridge-board rejects --project without --tasks", async () => {
     let stderr = "";
     const code = await main(
