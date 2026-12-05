@@ -324,6 +324,7 @@ export async function runWakeExec(
     ...(typeof event.data.messageId === "string" ? { UPLINK_MESSAGE_ID: event.data.messageId } : {}),
     ...(typeof event.data.channelId === "string" ? { UPLINK_CHANNEL_ID: event.data.channelId } : {}),
     ...(typeof event.data.runId === "string" ? { UPLINK_RUN_ID: event.data.runId } : {}),
+    ...(typeof event.data.pairId === "string" ? { UPLINK_PAIR_ID: event.data.pairId } : {}),
   };
 
   return await new Promise<ExecWakeResult>((resolve, reject) => {
