@@ -1706,6 +1706,8 @@ export type WaitForRoomEventsOptions = {
   after?: string | number;
   afterMessageId?: string;
   filter?: EventFilter;
+  /** Already-handled eventIds to skip (e.g. loaded from `--state-file`). */
+  seenEventIds?: ReadonlySet<string>;
   timeoutMs?: number;
   signal?: AbortSignal;
   watch?: RoomWatchFn;
@@ -1876,6 +1878,9 @@ export async function waitForRoomEvents(
         },
         onEvent: (ev) => {
           finalCursor = ev.cursor;
+          if (options.seenEventIds?.has(ev.eventId)) {
+            return;
+          }
           if (skipMessageIds && typeof ev.data.messageId === "string" && skipMessageIds.has(ev.data.messageId)) {
             return;
           }
@@ -1917,6 +1922,8 @@ export type TailRoomEventsOptions = {
   after?: string | number;
   afterMessageId?: string;
   filter?: EventFilter;
+  /** Already-handled eventIds to skip (e.g. loaded from `--state-file`). */
+  seenEventIds?: ReadonlySet<string>;
   signal: AbortSignal;
   watch?: RoomWatchFn;
   onActive?: (cursor: string) => void;
@@ -2027,6 +2034,9 @@ export async function tailRoomEvents(
     {
       onActive: ({ cursor }) => options.onActive?.(cursor),
       onEvent: (ev) => {
+        if (options.seenEventIds?.has(ev.eventId)) {
+          return;
+        }
         if (skipMessageIds && typeof ev.data.messageId === "string" && skipMessageIds.has(ev.data.messageId)) {
           return;
         }

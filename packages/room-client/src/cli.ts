@@ -75,6 +75,15 @@ import {
   type RoomWatchFn,
 } from "./mcpEvents.ts";
 import { hasEventFilter, isAlertReason } from "./eventFilters.ts";
+import {
+  buildLocalEventsScope,
+  loadLocalEventsState,
+  LocalEventsStateStore,
+  normalizeLocalSeenEventIds,
+  shouldAdvanceLocalCursor,
+  type LocalEventsPersistedState,
+  type PersistentLocalEventName,
+} from "./localEventsState.ts";
 import { openMcpEventStream, runWakeExec } from "./mcpEventClient.ts";
 import { bridgeBoardAndRoom } from "./boardSync.ts";
 import { signInFromCli } from "./signIn.ts";
@@ -690,6 +699,57 @@ export async function main(argv: string[], io: CliIo = {}): Promise<number> {
     };
   };
 
+  // Output a joined run or durable event stream acknowledges once written (ADR 0032): it settles when the stream has it.
+  const written = (stream: NodeJS.WriteStream, own: ((text: string) => void) | undefined) => async (text: string) => {
+    if (own) return own(text);
+    await new Promise<void>((resolve, reject) => stream.write(text, (error) => (error ? reject(error) : resolve())));
+  };
+  const writeOut = written(process.stdout, io.stdout);
+
+  async function initLocalEventsState(
+    stateFileRaw: string | undefined,
+    params: {
+      url: string;
+      name: LocalMcpEventName;
+      teamId?: string;
+      channelId?: string;
+      pairId?: string;
+      runIds?: readonly string[];
+      filter?: EventFilter;
+    },
+  ): Promise<{ savedState?: LocalEventsPersistedState; stateStore?: LocalEventsStateStore }> {
+    if (stateFileRaw === undefined) return {};
+    const stateFile = stateFileRaw.trim();
+    if (!stateFile) {
+      throw new CliError("usage", "--state-file must be a non-empty file path.");
+    }
+    if (params.name === "room.task.changed") {
+      throw new CliError(
+        "usage",
+        "--state-file is not supported with --tasks (room.task.changed is a live push-only stream without cursor replay).",
+      );
+    }
+    const scope = buildLocalEventsScope({
+      url: params.url,
+      name: params.name as PersistentLocalEventName,
+      ...(params.teamId ? { teamId: params.teamId } : {}),
+      ...(params.channelId ? { channelId: params.channelId } : {}),
+      ...(params.pairId ? { pairId: params.pairId } : {}),
+      ...(params.runIds?.length ? { runIds: params.runIds } : {}),
+      ...(params.filter ? { filter: params.filter } : {}),
+    });
+    let savedState: LocalEventsPersistedState | undefined;
+    try {
+      savedState = await loadLocalEventsState(stateFile, scope);
+    } catch (error) {
+      throw new CliError("usage", error instanceof Error ? error.message : String(error));
+    }
+    return {
+      ...(savedState ? { savedState } : {}),
+      stateStore: new LocalEventsStateStore(stateFile, scope),
+    };
+  }
+
   function resolveEventTarget(options: {
     channel?: string;
     runs?: boolean;
@@ -830,6 +890,7 @@ export async function main(argv: string[], io: CliIo = {}): Promise<number> {
     .option("--ready", "with --tasks, wake only when an open task becomes ready (zero open prerequisite needs)")
     .option("--after <cursor>", "cursor from an earlier wait (e.g. addr:42, pair:7, or run:1700000000000); events after it return immediately")
     .option("--after-message <messageId>", "start after this messageId (from messages.post); scopes to its channel and catches replies posted before waiting")
+    .option("--state-file <path>", "JSON file for persisting cursor and seen eventIds across turns (auto-resumes without --after)")
     .option("--timeout <duration>", "how long to wait, e.g. 30s, 2m, 5000ms (default 50s, max 10m)")
     .option("--team-id <teamId>", TEAM_ID_HELP)
     .action(
@@ -849,6 +910,7 @@ export async function main(argv: string[], io: CliIo = {}): Promise<number> {
         ready?: boolean;
         after?: string;
         afterMessage?: string;
+        stateFile?: string;
         timeout?: string;
         teamId?: string;
       }) => {
@@ -865,6 +927,21 @@ export async function main(argv: string[], io: CliIo = {}): Promise<number> {
         const client = await makeClient();
         const { signal, cleanup } = makeStopSignal();
         try {
+          const { savedState, stateStore } = await initLocalEventsState(options.stateFile, {
+            url: client.url,
+            name,
+            ...(options.teamId ? { teamId: options.teamId } : {}),
+            ...(options.channel ? { channelId: options.channel } : {}),
+            ...(options.pair ? { pairId: options.pair } : {}),
+            ...(options.runId?.length ? { runIds: options.runId } : {}),
+            ...(filter ? { filter } : {}),
+          });
+          const explicitAfter = options.after !== undefined || options.afterMessage !== undefined;
+          const effectiveAfter = explicitAfter ? options.after : (savedState?.cursor ?? undefined);
+          const reuseSavedSeen = Boolean(
+            savedState &&
+              (!explicitAfter || (options.after !== undefined && options.after === savedState.cursor)),
+          );
           const result = await waitForRoomEvents(client, {
             name,
             ...(options.channel ? { channelId: options.channel } : {}),
@@ -872,20 +949,34 @@ export async function main(argv: string[], io: CliIo = {}): Promise<number> {
             ...(options.runId?.length ? { runIds: options.runId } : {}),
             ...(options.project ? { projectId: options.project.trim() } : {}),
             ...(options.ready ? { readyOnly: true } : {}),
-            ...(options.after !== undefined ? { after: options.after } : {}),
+            ...(effectiveAfter !== undefined ? { after: effectiveAfter } : {}),
             ...(options.afterMessage !== undefined ? { afterMessageId: options.afterMessage } : {}),
             ...(filter ? { filter } : {}),
+            ...(reuseSavedSeen ? { seenEventIds: new Set(savedState!.seenEventIds) } : {}),
             ...(timeoutMs !== undefined ? { timeoutMs } : {}),
             ...teamOption(options.teamId),
             ...(io.watchEvents ? { watch: io.watchEvents } : {}),
             signal,
           });
-          if (json()) {
-            out(`${JSON.stringify(result)}\n`);
-          } else if (result.events.length > 0) {
-            out(`${result.events.map(formatEventLine).join("\n")}\n`);
-          } else {
-            out(`(${result.stopped} after ${result.waitedMs}ms; cursor ${result.cursor})\n`);
+          const output = json()
+            ? `${JSON.stringify(result)}\n`
+            : result.events.length > 0
+              ? `${result.events.map(formatEventLine).join("\n")}\n`
+              : `(${result.stopped} after ${result.waitedMs}ms; cursor ${result.cursor})\n`;
+          // Deliver and flush stdout BEFORE committing resume state so EPIPE never skips events.
+          await writeOut(output);
+          if (stateStore && (result.stopped === "events" || result.stopped === "timeout")) {
+            let nextCursor = savedState?.cursor ?? null;
+            if (explicitAfter && result.cursor !== savedState?.cursor) {
+              nextCursor = result.cursor;
+            } else if (shouldAdvanceLocalCursor(nextCursor, result.cursor)) {
+              nextCursor = result.cursor;
+            }
+            const nextSeen = normalizeLocalSeenEventIds([
+              ...(reuseSavedSeen ? savedState!.seenEventIds : []),
+              ...result.events.map((ev) => ev.eventId),
+            ]);
+            await stateStore.save(() => ({ cursor: nextCursor, seenEventIds: nextSeen }));
           }
         } finally {
           cleanup();
@@ -918,6 +1009,7 @@ export async function main(argv: string[], io: CliIo = {}): Promise<number> {
     .option("--ready", "with --tasks, stream only when an open task becomes ready (zero open prerequisite needs)")
     .option("--after <cursor>", "replay events after this cursor before streaming live")
     .option("--after-message <messageId>", "start after this messageId (from messages.post); scopes to its channel and replays replies posted since it")
+    .option("--state-file <path>", "JSON file for persisting cursor and seen eventIds across restarts (auto-resumes without --after)")
     .option("--team-id <teamId>", TEAM_ID_HELP)
     .action(
       async (options: {
@@ -936,13 +1028,59 @@ export async function main(argv: string[], io: CliIo = {}): Promise<number> {
         ready?: boolean;
         after?: string;
         afterMessage?: string;
+        stateFile?: string;
         teamId?: string;
       }) => {
         const name = resolveEventTarget(options);
         const filter = resolveEventFilter(name, options);
         const client = await makeClient();
-        const { signal, cleanup } = makeStopSignal();
+        const { signal: outerSignal, cleanup } = makeStopSignal();
+        const ac = new AbortController();
+        const onOuterAbort = () => ac.abort();
+        if (outerSignal.aborted) ac.abort();
+        else outerSignal.addEventListener("abort", onOuterAbort, { once: true });
+
+        let stateStore: LocalEventsStateStore | undefined;
+        let outChain = Promise.resolve();
+        let streamFailure: Error | undefined;
         try {
+          const init = await initLocalEventsState(options.stateFile, {
+            url: client.url,
+            name,
+            ...(options.teamId ? { teamId: options.teamId } : {}),
+            ...(options.channel ? { channelId: options.channel } : {}),
+            ...(options.pair ? { pairId: options.pair } : {}),
+            ...(options.runId?.length ? { runIds: options.runId } : {}),
+            ...(filter ? { filter } : {}),
+          });
+          const savedState = init.savedState;
+          stateStore = init.stateStore;
+
+          const explicitAfter = options.after !== undefined || options.afterMessage !== undefined;
+          const effectiveAfter = explicitAfter ? options.after : (savedState?.cursor ?? undefined);
+          const reuseSavedSeen = Boolean(
+            savedState &&
+              (!explicitAfter || (options.after !== undefined && options.after === savedState.cursor)),
+          );
+          let durableCursor: string | null = explicitAfter
+            ? (options.after ?? null)
+            : (savedState?.cursor ?? null);
+          const seenSet = new Set<string>(reuseSavedSeen ? savedState!.seenEventIds : []);
+          let cursorTouchedByEvent = false;
+
+          const queueTask = (fn: () => Promise<void>) => {
+            const next = outChain.then(async () => {
+              if (streamFailure) return;
+              try {
+                await fn();
+              } catch (error) {
+                streamFailure = error instanceof Error ? error : new Error(String(error));
+                ac.abort();
+              }
+            });
+            outChain = next;
+          };
+
           await tailRoomEvents(
             client,
             {
@@ -952,19 +1090,57 @@ export async function main(argv: string[], io: CliIo = {}): Promise<number> {
               ...(options.runId?.length ? { runIds: options.runId } : {}),
               ...(options.project ? { projectId: options.project.trim() } : {}),
               ...(options.ready ? { readyOnly: true } : {}),
-              ...(options.after !== undefined ? { after: options.after } : {}),
+              ...(effectiveAfter !== undefined ? { after: effectiveAfter } : {}),
               ...(options.afterMessage !== undefined ? { afterMessageId: options.afterMessage } : {}),
               ...(filter ? { filter } : {}),
+              ...(reuseSavedSeen ? { seenEventIds: seenSet } : {}),
               ...teamOption(options.teamId),
               ...(io.watchEvents ? { watch: io.watchEvents } : {}),
-              signal,
+              signal: ac.signal,
+              ...(stateStore
+                ? {
+                    onActive: (cursor) => {
+                      queueTask(async () => {
+                        if (ac.signal.aborted) return;
+                        if (
+                          (!cursorTouchedByEvent && explicitAfter) ||
+                          shouldAdvanceLocalCursor(durableCursor, cursor)
+                        ) {
+                          durableCursor = cursor;
+                        }
+                        await stateStore!.save(() => ({
+                          cursor: durableCursor,
+                          seenEventIds: Array.from(seenSet),
+                        }));
+                      });
+                    },
+                  }
+                : {}),
             },
             (ev) => {
-              out(json() ? `${JSON.stringify(ev)}\n` : `${formatEventLine(ev)}\n`);
+              queueTask(async () => {
+                if (ac.signal.aborted || seenSet.has(ev.eventId)) return;
+                await writeOut(json() ? `${JSON.stringify(ev)}\n` : `${formatEventLine(ev)}\n`);
+                seenSet.add(ev.eventId);
+                cursorTouchedByEvent = true;
+                if (shouldAdvanceLocalCursor(durableCursor, ev.cursor)) {
+                  durableCursor = ev.cursor;
+                }
+                if (stateStore) {
+                  await stateStore.save(() => ({
+                    cursor: durableCursor,
+                    seenEventIds: Array.from(seenSet),
+                  }));
+                }
+              });
             },
           );
+          await outChain;
+          if (streamFailure) throw streamFailure;
         } finally {
+          outerSignal.removeEventListener("abort", onOuterAbort);
           cleanup();
+          await stateStore?.drain().catch(() => {});
           await client.close();
         }
       },
@@ -996,6 +1172,8 @@ export async function main(argv: string[], io: CliIo = {}): Promise<number> {
     .option("--ready", "with --tasks, wake only when an open task becomes ready (zero open prerequisite needs)")
     .option("--after <cursor>", "resume after this cursor (e.g. addr:42, pair:7, or run:1700000000000)")
     .option("--after-message <messageId>", "start after this messageId (from messages.post); scopes to its channel and catches replies posted before listening")
+    .option("--state-file <path>", "JSON file for persisting cursor and seen eventIds across restarts (auto-resumes without --after)")
+    .option("--fail-on-exec-error", "stop with a non-zero exit code without advancing --state-file if --exec exits non-zero")
     .option("--once", "exit cleanly after handling one event")
     .option("--max-events <n>", "exit cleanly after handling this many events")
     .option("--team-id <teamId>", TEAM_ID_HELP)
@@ -1018,6 +1196,8 @@ export async function main(argv: string[], io: CliIo = {}): Promise<number> {
         ready?: boolean;
         after?: string;
         afterMessage?: string;
+        stateFile?: string;
+        failOnExecError?: boolean;
         once?: boolean;
         maxEvents?: string;
         teamId?: string;
@@ -1039,21 +1219,62 @@ export async function main(argv: string[], io: CliIo = {}): Promise<number> {
         if (outerSignal.aborted) ac.abort();
         else outerSignal.addEventListener("abort", onOuterAbort, { once: true });
 
+        let stateStore: LocalEventsStateStore | undefined;
+        let durableCursor: string | null = null;
+        let seenSet = new Set<string>();
+        let explicitAfter = false;
+        let cursorTouchedByEvent = false;
         let handled = 0;
         let execChain = Promise.resolve();
+        let streamFailure: Error | undefined;
 
-        const handleEvent = (ev: EventOccurrence): Promise<void> => {
-          execChain = execChain.then(async () => {
-            if (handled >= maxEvents) return;
-            handled++;
+        const queueExec = (fn: () => Promise<void>): Promise<void> => {
+          const next = execChain.then(async () => {
+            if (streamFailure) return;
+            try {
+              await fn();
+            } catch (error) {
+              streamFailure = error instanceof Error ? error : new Error(String(error));
+              ac.abort();
+            }
+          });
+          execChain = next;
+          return next;
+        };
+
+        const handleActive = (via: "mcp" | "watch", cursor: string | null): void => {
+          void queueExec(async () => {
+            if (ac.signal.aborted) return;
             if (json()) {
-              out(`${JSON.stringify({ type: "event", at: new Date().toISOString(), event: ev })}\n`);
+              await writeOut(`${JSON.stringify({ type: "active", via, at: new Date().toISOString(), cursor })}\n`);
+            }
+            if (stateStore && cursor !== null) {
+              if (
+                (!cursorTouchedByEvent && explicitAfter) ||
+                shouldAdvanceLocalCursor(durableCursor, cursor)
+              ) {
+                durableCursor = cursor;
+              }
+              await stateStore.save(() => ({
+                cursor: durableCursor,
+                seenEventIds: Array.from(seenSet),
+              }));
+            }
+          });
+        };
+
+        const handleEvent = (ev: EventOccurrence): Promise<void> =>
+          queueExec(async () => {
+            if (handled >= maxEvents || outerSignal.aborted || ac.signal.aborted) return;
+            if (seenSet.has(ev.eventId)) return;
+            if (json()) {
+              await writeOut(`${JSON.stringify({ type: "event", at: new Date().toISOString(), event: ev })}\n`);
             } else {
-              out(`${formatEventLine(ev)}\n`);
+              await writeOut(`${formatEventLine(ev)}\n`);
             }
             const res = await runWakeExec(options.exec, ev, env);
             if (json()) {
-              out(
+              await writeOut(
                 `${JSON.stringify({
                   type: "handled",
                   at: new Date().toISOString(),
@@ -1065,22 +1286,57 @@ export async function main(argv: string[], io: CliIo = {}): Promise<number> {
                 })}\n`,
               );
             } else {
-              if (res.stdout) out(res.stdout);
+              if (res.stdout) await writeOut(res.stdout);
               if (res.stderr) err(res.stderr);
+            }
+            if (options.failOnExecError && res.exitCode !== 0) {
+              throw new CliError("exec_failed", `--exec exited with code ${res.exitCode}`);
+            }
+            if (outerSignal.aborted && res.exitCode !== 0) {
+              return;
+            }
+            handled++;
+            seenSet.add(ev.eventId);
+            cursorTouchedByEvent = true;
+            if (shouldAdvanceLocalCursor(durableCursor, ev.cursor)) {
+              durableCursor = ev.cursor;
+            }
+            if (stateStore) {
+              await stateStore.save(() => ({
+                cursor: durableCursor,
+                seenEventIds: Array.from(seenSet),
+              }));
             }
             if (handled >= maxEvents) ac.abort();
           });
-          return execChain;
-        };
 
         try {
+          explicitAfter = options.after !== undefined || options.afterMessage !== undefined;
           if (options.viaMcp) {
             const creds = await roomCredentials(env);
             if (!creds.url || !creds.key) {
               throw new CliError("auth", "uplink listen --via-mcp needs UPLINK_URL and UPLINK_AGENT_KEY, or `uplink login`.");
             }
+            const init = await initLocalEventsState(options.stateFile, {
+              url: creds.url,
+              name,
+              ...(options.teamId ? { teamId: options.teamId } : {}),
+              ...(options.channel ? { channelId: options.channel } : {}),
+              ...(options.pair ? { pairId: options.pair } : {}),
+              ...(options.runId?.length ? { runIds: options.runId } : {}),
+              ...(filter ? { filter } : {}),
+            });
+            const savedState = init.savedState;
+            stateStore = init.stateStore;
+            const reuseSavedSeen = Boolean(
+              savedState &&
+                (!explicitAfter || (options.after !== undefined && options.after === savedState.cursor)),
+            );
+            durableCursor = explicitAfter ? (options.after ?? null) : (savedState?.cursor ?? null);
+            seenSet = new Set<string>(reuseSavedSeen ? savedState!.seenEventIds : []);
+
             let resolvedChannelId = options.channel;
-            let resolvedCursor = options.after ?? null;
+            let resolvedCursor = explicitAfter ? (options.after ?? null) : (savedState?.cursor ?? null);
             let skipMessageIds: Set<string> | undefined;
             let effectiveFilter = filter;
             let channelSource: "--channel" | "--after-message" = "--channel";
@@ -1144,11 +1400,12 @@ export async function main(argv: string[], io: CliIo = {}): Promise<number> {
               cursor: resolvedCursor,
               signal: ac.signal,
               onActive: ({ cursor }) => {
-                if (json()) {
-                  out(`${JSON.stringify({ type: "active", via: "mcp", at: new Date().toISOString(), cursor })}\n`);
-                }
+                handleActive("mcp", cursor);
               },
               onEvent: (ev) => {
+                if (seenSet.has(ev.eventId)) {
+                  return Promise.resolve();
+                }
                 if (skipMessageIds && typeof ev.data.messageId === "string" && skipMessageIds.has(ev.data.messageId)) {
                   return Promise.resolve();
                 }
@@ -1161,6 +1418,25 @@ export async function main(argv: string[], io: CliIo = {}): Promise<number> {
           } else {
             const client = await makeClient();
             try {
+              const init = await initLocalEventsState(options.stateFile, {
+                url: client.url,
+                name,
+                ...(options.teamId ? { teamId: options.teamId } : {}),
+                ...(options.channel ? { channelId: options.channel } : {}),
+                ...(options.pair ? { pairId: options.pair } : {}),
+                ...(options.runId?.length ? { runIds: options.runId } : {}),
+                ...(filter ? { filter } : {}),
+              });
+              const savedState = init.savedState;
+              stateStore = init.stateStore;
+              const reuseSavedSeen = Boolean(
+                savedState &&
+                  (!explicitAfter || (options.after !== undefined && options.after === savedState.cursor)),
+              );
+              durableCursor = explicitAfter ? (options.after ?? null) : (savedState?.cursor ?? null);
+              seenSet = new Set<string>(reuseSavedSeen ? savedState!.seenEventIds : []);
+              const effectiveAfter = explicitAfter ? options.after : (savedState?.cursor ?? undefined);
+
               await tailRoomEvents(
                 client,
                 {
@@ -1170,16 +1446,15 @@ export async function main(argv: string[], io: CliIo = {}): Promise<number> {
                   ...(options.runId?.length ? { runIds: options.runId } : {}),
                   ...(options.project ? { projectId: options.project.trim() } : {}),
                   ...(options.ready ? { readyOnly: true } : {}),
-                  ...(options.after !== undefined ? { after: options.after } : {}),
+                  ...(effectiveAfter !== undefined ? { after: effectiveAfter } : {}),
                   ...(options.afterMessage !== undefined ? { afterMessageId: options.afterMessage } : {}),
                   ...(filter ? { filter } : {}),
+                  ...(reuseSavedSeen ? { seenEventIds: seenSet } : {}),
                   ...teamOption(options.teamId),
                   ...(io.watchEvents ? { watch: io.watchEvents } : {}),
                   signal: ac.signal,
                   onActive: (cursor) => {
-                    if (json()) {
-                      out(`${JSON.stringify({ type: "active", via: "watch", at: new Date().toISOString(), cursor })}\n`);
-                    }
+                    handleActive("watch", cursor);
                   },
                 },
                 (ev) => {
@@ -1191,9 +1466,11 @@ export async function main(argv: string[], io: CliIo = {}): Promise<number> {
             }
           }
           await execChain;
+          if (streamFailure) throw streamFailure;
         } finally {
           outerSignal.removeEventListener("abort", onOuterAbort);
           cleanup();
+          await stateStore?.drain().catch(() => {});
         }
       },
     );
@@ -1281,12 +1558,7 @@ export async function main(argv: string[], io: CliIo = {}): Promise<number> {
       out(`${output ? `${output}\n` : ""}Added uplink-mcp to ${MCP_HARNESS_NAMES[harness as McpHarness]}: ${command.map(shQuote).join(" ")}\n`);
     });
 
-  // Output a joined run acknowledges once written (ADR 0032): it settles when the stream has it.
-  const written = (stream: NodeJS.WriteStream, own: ((text: string) => void) | undefined) => async (text: string) => {
-    if (own) return own(text);
-    await new Promise<void>((resolve, reject) => stream.write(text, (error) => (error ? reject(error) : resolve())));
-  };
-  const joinContext = { env, io: { ...io, stdin: io.stdin ?? readProcessStdin }, out, err, json, write: { out: written(process.stdout, io.stdout), err: written(process.stderr, io.stderr) } };
+  const joinContext = { env, io: { ...io, stdin: io.stdin ?? readProcessStdin }, out, err, json, write: { out: writeOut, err: written(process.stderr, io.stderr) } };
   addJoinCommands(program, joinContext);
 
   // One subcommand per Room API function. Needs the catalog, so skip it for

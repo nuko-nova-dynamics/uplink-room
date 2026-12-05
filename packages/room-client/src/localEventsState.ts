@@ -1,0 +1,314 @@
+/**
+ * Atomic, scope-validated disk persistence (`--state-file`) for local Uplink Room event commands:
+ * `uplink wait`, `uplink tail`, and `uplink listen` (direct WebSocket and `--via-mcp`).
+ *
+ * Persists the latest durable cursor (`addr:<seq>`, `run:<ms>`, `pair:<seq>`) and bounded
+ * already-handled `eventId` history so repeated turns, shell loops, and restarted listeners never
+ * miss offline events or re-trigger handlers on already-consumed deliveries.
+ */
+import { randomBytes } from "node:crypto";
+import { mkdir, readFile, rename, unlink, writeFile } from "node:fs/promises";
+import { dirname } from "node:path";
+import type { EventFilter } from "./eventFilters.ts";
+
+export const LOCAL_EVENTS_STATE_VERSION = 1;
+export const DEFAULT_MAX_LOCAL_EVENT_IDS = 4_096;
+
+export type PersistentLocalEventName =
+  | "room.message.addressed"
+  | "room.run.changed"
+  | "room.pair.message";
+
+export type LocalEventsScope = {
+  /** Normalized Uplink Room base URL. */
+  url: string;
+  /** Event stream name. */
+  name: PersistentLocalEventName;
+  teamId?: string;
+  channelId?: string;
+  pairId?: string;
+  runIds?: string[];
+  /** Canonical JSON encoding of active event filters (`"{}"` when unfiltered). */
+  filterKey: string;
+};
+
+export type LocalEventsPersistedState = {
+  version: 1;
+  scope: LocalEventsScope;
+  cursor: string | null;
+  seenEventIds: string[];
+  updatedAt: string;
+};
+
+export type LocalEventsSnapshot = {
+  cursor: string | null;
+  seenEventIds: readonly string[];
+};
+
+function stableFilterKey(filter?: EventFilter): string {
+  if (!filter) return "{}";
+  const normalized: Record<string, unknown> = {};
+  if (filter.threadId !== undefined) normalized.threadId = filter.threadId.trim();
+  if (filter.from !== undefined) {
+    normalized.from = filter.from
+      .trim()
+      .replace(/^<@([^>]+)>$/, "$1")
+      .replace(/^@+/, "")
+      .toLowerCase();
+  }
+  if (filter.text !== undefined) normalized.text = filter.text.toLowerCase();
+  if (filter.reasons && filter.reasons.length > 0) {
+    normalized.reasons = [...new Set(filter.reasons)].sort();
+  }
+  const keys = Object.keys(normalized).sort();
+  return `{${keys.map((k) => `${JSON.stringify(k)}:${JSON.stringify(normalized[k])}`).join(",")}}`;
+}
+
+/** Normalizes `(url, name, target args, filter)` into a deterministic scope descriptor. */
+export function buildLocalEventsScope(params: {
+  url: string;
+  name: PersistentLocalEventName;
+  teamId?: string;
+  channelId?: string;
+  pairId?: string;
+  runIds?: readonly string[];
+  filter?: EventFilter;
+}): LocalEventsScope {
+  let normalizedUrl = params.url.replace(/\/+$/, "");
+  try {
+    normalizedUrl = new URL(params.url).href.replace(/\/+$/, "");
+  } catch {
+    // Keep trimmed string if already validated elsewhere.
+  }
+  const sortedRunIds = params.runIds?.length
+    ? [...new Set(params.runIds.map((id) => id.trim()).filter(Boolean))].sort()
+    : undefined;
+  return {
+    url: normalizedUrl,
+    name: params.name,
+    ...(params.teamId ? { teamId: params.teamId } : {}),
+    ...(params.channelId ? { channelId: params.channelId } : {}),
+    ...(params.pairId ? { pairId: params.pairId } : {}),
+    ...(sortedRunIds?.length ? { runIds: sortedRunIds } : {}),
+    filterKey: stableFilterKey(params.filter),
+  };
+}
+
+function parseLocalCursor(cursor: string | null): { prefix: string; seq: number } | null {
+  if (typeof cursor !== "string") return null;
+  const match = /^(addr|run|pair|task):(\d+)$/.exec(cursor);
+  if (!match) return null;
+  const seq = Number(match[2]);
+  if (!Number.isSafeInteger(seq)) return null;
+  return { prefix: match[1]!, seq };
+}
+
+/**
+ * Prevents cursor regression for monotonically numbered local cursors (`addr:<n>`, `run:<ms>`,
+ * `pair:<n>`), while allowing advancement from `null` or across explicit changes.
+ */
+export function shouldAdvanceLocalCursor(current: string | null, candidate: string): boolean {
+  if (current === null) return true;
+  const cur = parseLocalCursor(current);
+  const cand = parseLocalCursor(candidate);
+  if (cur && cand && cur.prefix === cand.prefix) {
+    return cand.seq > cur.seq;
+  }
+  return candidate !== current;
+}
+
+/** Keeps unique event IDs in insertion order, retaining the newest `maxEntries`. */
+export function normalizeLocalSeenEventIds(
+  ids: Iterable<string>,
+  maxEntries = DEFAULT_MAX_LOCAL_EVENT_IDS,
+): string[] {
+  const cap = Math.max(16, Math.floor(maxEntries));
+  const set = new Set<string>();
+  for (const id of ids) {
+    if (typeof id !== "string" || !id) continue;
+    if (set.has(id)) set.delete(id);
+    set.add(id);
+  }
+  const list = Array.from(set);
+  return list.length > cap ? list.slice(-cap) : list;
+}
+
+function scopesEqual(a: LocalEventsScope, b: LocalEventsScope): boolean {
+  if (
+    a.url !== b.url ||
+    a.name !== b.name ||
+    a.teamId !== b.teamId ||
+    a.channelId !== b.channelId ||
+    a.pairId !== b.pairId ||
+    a.filterKey !== b.filterKey
+  ) {
+    return false;
+  }
+  const aRuns = a.runIds ?? [];
+  const bRuns = b.runIds ?? [];
+  if (aRuns.length !== bRuns.length) return false;
+  return aRuns.every((id, idx) => id === bRuns[idx]);
+}
+
+function formatScopeSummary(s: LocalEventsScope): string {
+  const parts = [`${s.name} @ ${s.url}`];
+  if (s.teamId) parts.push(`team=${s.teamId}`);
+  if (s.channelId) parts.push(`channel=${s.channelId}`);
+  if (s.pairId) parts.push(`pair=${s.pairId}`);
+  if (s.runIds?.length) parts.push(`runs=${s.runIds.join(",")}`);
+  if (s.filterKey !== "{}") parts.push(`filter=${s.filterKey}`);
+  return parts.join(" ");
+}
+
+/**
+ * Loads and validates a persisted local events state file against `expectedScope`.
+ * Returns `undefined` when the file does not exist (`ENOENT`), and throws on corrupt JSON,
+ * unsupported version, or scope mismatch before opening any WebSocket or child process.
+ */
+export async function loadLocalEventsState(
+  filePath: string,
+  expectedScope: LocalEventsScope,
+  maxEventIds = DEFAULT_MAX_LOCAL_EVENT_IDS,
+): Promise<LocalEventsPersistedState | undefined> {
+  let raw: string;
+  try {
+    raw = await readFile(filePath, "utf8");
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException | undefined)?.code === "ENOENT") {
+      return undefined;
+    }
+    throw err;
+  }
+
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch (err) {
+    throw new Error(
+      `Invalid JSON in events state file "${filePath}": ${err instanceof Error ? err.message : String(err)}`,
+    );
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw new Error(`Invalid events state file "${filePath}": expected a JSON object.`);
+  }
+  const obj = parsed as Record<string, unknown>;
+  if (obj.version !== LOCAL_EVENTS_STATE_VERSION) {
+    throw new Error(
+      `Unsupported events state file version in "${filePath}": expected ${LOCAL_EVENTS_STATE_VERSION}, got ${String(obj.version)}.`,
+    );
+  }
+
+  const rawScope = obj.scope;
+  if (!rawScope || typeof rawScope !== "object" || Array.isArray(rawScope)) {
+    throw new Error(`Invalid events state file "${filePath}": missing scope metadata.`);
+  }
+  const s = rawScope as Record<string, unknown>;
+  if (
+    typeof s.url !== "string" ||
+    (s.name !== "room.message.addressed" && s.name !== "room.run.changed" && s.name !== "room.pair.message") ||
+    typeof s.filterKey !== "string" ||
+    (s.teamId !== undefined && typeof s.teamId !== "string") ||
+    (s.channelId !== undefined && typeof s.channelId !== "string") ||
+    (s.pairId !== undefined && typeof s.pairId !== "string") ||
+    (s.runIds !== undefined &&
+      (!Array.isArray(s.runIds) || !s.runIds.every((id) => typeof id === "string")))
+  ) {
+    throw new Error(`Invalid events state file "${filePath}": malformed scope metadata.`);
+  }
+
+  const loadedScope: LocalEventsScope = {
+    url: s.url,
+    name: s.name,
+    ...(typeof s.teamId === "string" ? { teamId: s.teamId } : {}),
+    ...(typeof s.channelId === "string" ? { channelId: s.channelId } : {}),
+    ...(typeof s.pairId === "string" ? { pairId: s.pairId } : {}),
+    ...(Array.isArray(s.runIds) && s.runIds.length > 0 ? { runIds: [...(s.runIds as string[])].sort() } : {}),
+    filterKey: s.filterKey,
+  };
+  if (!scopesEqual(loadedScope, expectedScope)) {
+    throw new Error(
+      `State file "${filePath}" belongs to (${formatScopeSummary(loadedScope)}), ` +
+        `not (${formatScopeSummary(expectedScope)}). Use a separate --state-file.`,
+    );
+  }
+
+  if (obj.cursor !== null && typeof obj.cursor !== "string") {
+    throw new Error(`Invalid events state file "${filePath}": cursor must be a string or null.`);
+  }
+
+  const rawSeen = Array.isArray(obj.seenEventIds)
+    ? obj.seenEventIds.filter((id): id is string => typeof id === "string" && id.length > 0)
+    : [];
+
+  return {
+    version: LOCAL_EVENTS_STATE_VERSION,
+    scope: expectedScope,
+    cursor: obj.cursor,
+    seenEventIds: normalizeLocalSeenEventIds(rawSeen, maxEventIds),
+    updatedAt: typeof obj.updatedAt === "string" ? obj.updatedAt : new Date().toISOString(),
+  };
+}
+
+async function atomicWriteFile(filePath: string, payload: string): Promise<void> {
+  await mkdir(dirname(filePath), { recursive: true });
+  const tmpPath = `${filePath}.${process.pid}.${randomBytes(6).toString("hex")}.tmp`;
+  await writeFile(tmpPath, payload, { encoding: "utf8", mode: 0o600 });
+  const maxAttempts = process.platform === "win32" ? 4 : 1;
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    try {
+      await rename(tmpPath, filePath);
+      return;
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException | undefined)?.code;
+      const retryableWin =
+        attempt < maxAttempts && (code === "EPERM" || code === "EACCES" || code === "EBUSY");
+      if (retryableWin) {
+        await new Promise((r) => setTimeout(r, 15 * attempt));
+        continue;
+      }
+      await unlink(tmpPath).catch(() => {});
+      throw err;
+    }
+  }
+}
+
+/**
+ * Serialized atomic writer for `LocalEventsPersistedState`.
+ * Evaluates `getSnapshot()` inside the write queue so overlapping saves always persist the newest state.
+ */
+export class LocalEventsStateStore {
+  readonly filePath: string;
+  readonly scope: LocalEventsScope;
+  readonly #maxEventIds: number;
+  #writeChain: Promise<void> = Promise.resolve();
+
+  constructor(
+    filePath: string,
+    scope: LocalEventsScope,
+    options: { maxEventIds?: number } = {},
+  ) {
+    this.filePath = filePath;
+    this.scope = scope;
+    this.#maxEventIds = Math.max(16, Math.floor(options.maxEventIds ?? DEFAULT_MAX_LOCAL_EVENT_IDS));
+  }
+
+  async save(getSnapshot: () => LocalEventsSnapshot): Promise<void> {
+    const run = this.#writeChain.then(async () => {
+      const snap = getSnapshot();
+      const doc: LocalEventsPersistedState = {
+        version: LOCAL_EVENTS_STATE_VERSION,
+        scope: this.scope,
+        cursor: snap.cursor,
+        seenEventIds: normalizeLocalSeenEventIds(snap.seenEventIds, this.#maxEventIds),
+        updatedAt: new Date().toISOString(),
+      };
+      await atomicWriteFile(this.filePath, `${JSON.stringify(doc, null, 2)}\n`);
+    });
+    this.#writeChain = run.catch(() => {});
+    await run;
+  }
+
+  async drain(): Promise<void> {
+    await this.#writeChain;
+  }
+}
