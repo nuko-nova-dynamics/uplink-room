@@ -144,6 +144,7 @@ type SyncedMessageRecord = {
   deleted: boolean;
   boardToRoomReactions: Set<string>;
   roomToBoardReactions: Set<string>;
+  userOwnedRoomReactions: Set<string>;
   boardActorsByEmoji: Map<string, Set<string>>;
 };
 
@@ -239,6 +240,7 @@ export async function bridgeBoardAndRoom(
   const replyUnwatches = new Map<string, () => void>();
   const scrolledRootUnwatches = new Map<string, () => void>();
   const latestRoomSnapshots = new Map<string, UplinkMessageView>();
+  const pendingDeletionCheckIds = new Map<string, boolean>();
   const failedRoomIds = new Set<string>();
   let roomRetryTimer: ReturnType<typeof setTimeout> | undefined;
   let roomRetryAttempt = 0;
@@ -295,6 +297,7 @@ export async function bridgeBoardAndRoom(
   const markRecordDeleted = (record: SyncedMessageRecord, hardDeleted = false) => {
     record.deleted = true;
     failedRoomIds.delete(record.uplinkMessageId);
+    pendingDeletionCheckIds.delete(record.uplinkMessageId);
     latestRoomSnapshots.delete(record.uplinkMessageId);
     stopScrolledRootWatch(record.uplinkMessageId);
     // Keep reply watches alive when a root is merely tombstoned (surviving replies still exist);
@@ -367,11 +370,23 @@ export async function bridgeBoardAndRoom(
   const syncRoomReactionsToBoard = async (record: SyncedMessageRecord, msg: UplinkMessageView) => {
     if (options.signal.aborted || record.deleted) return;
     const desiredBoardEmojis = new Set<string>();
+    const observedUserOwned = new Set<string>();
     for (const r of msg.reactions ?? []) {
-      const othersCount = r.count - (r.mine ? 1 : 0);
-      if (othersCount <= 0) continue;
       const canonical = unicodeToBoardEmoji(r.emoji);
-      if (canonical) desiredBoardEmojis.add(canonical);
+      if (!canonical) continue;
+      // Only exclude `mine` when the bridge itself mirrored that emoji from Board -> Room;
+      // when running under a person's CLI sign-in, their own desktop reactions also have `mine: true`.
+      const bridgeMirrored = r.mine && record.boardToRoomReactions.has(canonical);
+      if (r.mine && !bridgeMirrored) {
+        observedUserOwned.add(canonical);
+      }
+      const roomOriginCount = r.count - (bridgeMirrored ? 1 : 0);
+      if (roomOriginCount <= 0) continue;
+      desiredBoardEmojis.add(canonical);
+    }
+    record.userOwnedRoomReactions.clear();
+    for (const canonical of observedUserOwned) {
+      record.userOwnedRoomReactions.add(canonical);
     }
 
     const toAdd = Array.from(desiredBoardEmojis).filter((e) => !record.roomToBoardReactions.has(e));
@@ -632,6 +647,7 @@ export async function bridgeBoardAndRoom(
         deleted: false,
         boardToRoomReactions: new Set(),
         roomToBoardReactions: new Set(),
+        userOwnedRoomReactions: new Set(),
         boardActorsByEmoji: new Map(),
       };
       registerRecord(createdRecord);
@@ -660,6 +676,64 @@ export async function bridgeBoardAndRoom(
     }
   };
 
+  const confirmRoomDeletionOrRefresh = async (
+    record: SyncedMessageRecord,
+    allowScrolledWatch: boolean,
+  ): Promise<void> => {
+    if (options.signal.aborted || record.deleted) {
+      pendingDeletionCheckIds.delete(record.uplinkMessageId);
+      failedRoomIds.delete(record.uplinkMessageId);
+      return;
+    }
+    try {
+      const fetched = (await client.call(
+        "messages.get",
+        { ...teamArg, messageId: record.uplinkMessageId },
+        { signal: options.signal },
+      )) as UplinkMessageView | null;
+      pendingDeletionCheckIds.delete(record.uplinkMessageId);
+      if (fetched === null) {
+        latestRoomSnapshots.delete(record.uplinkMessageId);
+        await deleteBoardMessageForRecord(record, true);
+        failedRoomIds.delete(record.uplinkMessageId);
+      } else if (typeof fetched === "object" && !Array.isArray(fetched)) {
+        latestRoomSnapshots.set(record.uplinkMessageId, fetched);
+        if (fetched.deletedAt !== undefined) {
+          await deleteBoardMessageForRecord(record, false);
+          failedRoomIds.delete(record.uplinkMessageId);
+        } else {
+          if (allowScrolledWatch) {
+            // Root scrolled past the 50-message channel window: attach a live messages.get watch
+            // so future edits, reactions, and deletions still sync immediately.
+            watchScrolledRoot(record);
+          }
+          await reconcileExistingRoomMessage(fetched);
+          failedRoomIds.delete(record.uplinkMessageId);
+        }
+      }
+    } catch (err) {
+      if (options.signal.aborted) return;
+      if (err instanceof RoomApiError && err.code === "not_found") {
+        pendingDeletionCheckIds.delete(record.uplinkMessageId);
+        latestRoomSnapshots.delete(record.uplinkMessageId);
+        try {
+          await deleteBoardMessageForRecord(record, true);
+          failedRoomIds.delete(record.uplinkMessageId);
+        } catch (delErr) {
+          if (!options.signal.aborted) {
+            failedRoomIds.add(record.uplinkMessageId);
+            options.onError?.(delErr instanceof Error ? delErr : new Error(String(delErr)));
+            scheduleRoomRetry();
+          }
+        }
+      } else {
+        failedRoomIds.add(record.uplinkMessageId);
+        options.onError?.(err instanceof Error ? err : new Error(String(err)));
+        scheduleRoomRetry();
+      }
+    }
+  };
+
   const scheduleRoomRetry = () => {
     if (options.signal.aborted || failedRoomIds.size === 0 || roomRetryTimer !== undefined) return;
     const delayMs = Math.min(5_000, 120 * 2 ** roomRetryAttempt);
@@ -673,13 +747,17 @@ export async function bridgeBoardAndRoom(
           const record = byUplinkId.get(messageId);
           const snap = latestRoomSnapshots.get(messageId);
           try {
-            if (record && !record.deleted && !snap) {
+            if (record && !record.deleted && pendingDeletionCheckIds.has(messageId)) {
+              const allowScrolledWatch = pendingDeletionCheckIds.get(messageId) ?? false;
+              await confirmRoomDeletionOrRefresh(record, allowScrolledWatch);
+            } else if (record && !record.deleted && !snap) {
               await deleteBoardMessageForRecord(record, true);
               failedRoomIds.delete(messageId);
             } else if (snap) {
               await forwardRoomMessage(snap);
               failedRoomIds.delete(messageId);
             } else {
+              pendingDeletionCheckIds.delete(messageId);
               failedRoomIds.delete(messageId);
             }
           } catch (err) {
@@ -712,6 +790,7 @@ export async function bridgeBoardAndRoom(
       (raw) => {
         roomChain = roomChain.then(async () => {
           if (options.signal.aborted || record.deleted) return;
+          pendingDeletionCheckIds.delete(rootId);
           if (raw === null) {
             latestRoomSnapshots.delete(rootId);
             try {
@@ -747,6 +826,7 @@ export async function bridgeBoardAndRoom(
         if (err instanceof RoomApiError && err.code === "not_found") {
           roomChain = roomChain.then(async () => {
             if (options.signal.aborted || record.deleted) return;
+            pendingDeletionCheckIds.delete(rootId);
             latestRoomSnapshots.delete(rootId);
             try {
               await deleteBoardMessageForRecord(record, true);
@@ -794,48 +874,9 @@ export async function bridgeBoardAndRoom(
 
       // Confirm hard deletion via messages.get so window pagination or partial snapshots never
       // produce false deletes (Uplink Room removes messages with 0 replies rather than tombstoning).
-      try {
-        const fetched = (await client.call(
-          "messages.get",
-          { ...teamArg, messageId: record.uplinkMessageId },
-          { signal: options.signal },
-        )) as UplinkMessageView | null;
-        if (fetched === null) {
-          latestRoomSnapshots.delete(record.uplinkMessageId);
-          await deleteBoardMessageForRecord(record, true);
-          failedRoomIds.delete(record.uplinkMessageId);
-        } else if (typeof fetched === "object" && !Array.isArray(fetched)) {
-          latestRoomSnapshots.set(record.uplinkMessageId, fetched);
-          if (fetched.deletedAt !== undefined) {
-            await deleteBoardMessageForRecord(record, false);
-            failedRoomIds.delete(record.uplinkMessageId);
-          } else if (scope.kind === "channel" && list.length >= 50) {
-            // Root scrolled past the 50-message channel window: attach a live messages.get watch
-            // so future edits, reactions, and deletions still sync immediately.
-            await reconcileExistingRoomMessage(fetched);
-            watchScrolledRoot(record);
-          }
-        }
-      } catch (err) {
-        if (options.signal.aborted) break;
-        if (err instanceof RoomApiError && err.code === "not_found") {
-          latestRoomSnapshots.delete(record.uplinkMessageId);
-          try {
-            await deleteBoardMessageForRecord(record, true);
-            failedRoomIds.delete(record.uplinkMessageId);
-          } catch (delErr) {
-            if (!options.signal.aborted) {
-              failedRoomIds.add(record.uplinkMessageId);
-              options.onError?.(delErr instanceof Error ? delErr : new Error(String(delErr)));
-              scheduleRoomRetry();
-            }
-          }
-        } else {
-          failedRoomIds.add(record.uplinkMessageId);
-          options.onError?.(err instanceof Error ? err : new Error(String(err)));
-          scheduleRoomRetry();
-        }
-      }
+      const allowScrolledWatch = scope.kind === "channel" && list.length >= 50;
+      pendingDeletionCheckIds.set(record.uplinkMessageId, allowScrolledWatch);
+      await confirmRoomDeletionOrRefresh(record, allowScrolledWatch);
     }
   };
 
@@ -843,6 +884,7 @@ export async function bridgeBoardAndRoom(
     roomChain = roomChain.then(async () => {
       for (const item of list) {
         if (options.signal.aborted) break;
+        pendingDeletionCheckIds.delete(item.messageId);
         latestRoomSnapshots.set(item.messageId, item);
         try {
           await forwardRoomMessage(item);
@@ -877,6 +919,21 @@ export async function bridgeBoardAndRoom(
         if (options.signal.aborted) return;
         if (err instanceof RoomApiError && err.code === "not_found") {
           stopReplyWatch(rootUplinkId);
+          // When the last reply under a tombstoned root is deleted, Uplink Room also hard-deletes
+          // the root and this watch reports `not_found` instead of emitting an empty reply list.
+          // Reconcile any tracked replies (and the root if still marked live) before dropping it.
+          roomChain = roomChain.then(async () => {
+            if (options.signal.aborted) return;
+            await reconcileHardDeletedRoomMessages([], { kind: "replies", rootUplinkId });
+            const rootRecord = byUplinkId.get(rootUplinkId);
+            if (rootRecord && !rootRecord.deleted) {
+              pendingDeletionCheckIds.set(rootUplinkId, false);
+              await confirmRoomDeletionOrRefresh(rootRecord, false);
+            }
+            if (failedRoomIds.size === 0) {
+              roomRetryAttempt = 0;
+            }
+          });
           return;
         }
         options.onError?.(err);
@@ -1151,7 +1208,7 @@ export async function bridgeBoardAndRoom(
           const reactorName = row.actor?.name ?? row.actor?.handle ?? "Board";
 
           if (row.type === "reaction.added") {
-            if (record.boardToRoomReactions.has(canonical)) {
+            if (record.boardToRoomReactions.has(canonical) || record.userOwnedRoomReactions.has(canonical)) {
               existingActors.add(actorKey);
               record.boardActorsByEmoji.set(canonical, existingActors);
               if (row.cursor) boardCursor = row.cursor;
@@ -1336,6 +1393,7 @@ export async function bridgeBoardAndRoom(
             deleted: false,
             boardToRoomReactions: new Set(),
             roomToBoardReactions: new Set(),
+            userOwnedRoomReactions: new Set(),
             boardActorsByEmoji: new Map(),
           });
           if (row.cursor) boardCursor = row.cursor;

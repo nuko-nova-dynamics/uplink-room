@@ -1172,4 +1172,134 @@ describe("Vercel Board <-> Uplink Room bidirectional live sync", () => {
     ac.abort();
     await bridgePromise;
   });
+
+  test("reconciles final reply when tombstoned root hard-deletes, retries transient messages.get deletion confirmation, and syncs bridge identity own Room reactions", async () => {
+    const t = newBackend();
+    const { admin, teamId, key, generalId } = await newTeamWithAgent(t);
+    const hub = createLiveWatchHub(t, key);
+    const fakeBoard = createFakeBoard();
+
+    let failNextMessagesGet = false;
+    const baseCall = hub.client.call.bind(hub.client);
+    const flakyClient = Object.assign(Object.create(Object.getPrototypeOf(hub.client)), hub.client, {
+      call: async (fn: string, args?: Record<string, unknown>, opts?: { signal?: AbortSignal }) => {
+        if (fn === "messages.get" && failNextMessagesGet) {
+          failNextMessagesGet = false;
+          throw new Error("transient messages.get timeout");
+        }
+        return baseCall(fn, args, opts);
+      },
+    }) as typeof hub.client;
+
+    const synced: BoardSyncEvent[] = [];
+    const ac = new AbortController();
+
+    const bridgePromise = bridgeBoardAndRoom(flakyClient, {
+      boardUrl: "http://board.local",
+      boardChannel: "dev",
+      uplinkChannelId: generalId,
+      boardFetch: fakeBoard.fetchImpl,
+      watch: hub.watch,
+      waitSec: 1,
+      signal: ac.signal,
+      onSync: (ev) => synced.push(ev),
+    });
+
+    const waitFor = async (pred: () => boolean, ms = 3000) => {
+      const deadline = Date.now() + ms;
+      while (!pred() && Date.now() < deadline) await new Promise((r) => setTimeout(r, 15));
+    };
+
+    await new Promise((r) => setTimeout(r, 30));
+
+    // 1. Tombstoned root + deleting its LAST reply causes Uplink Room to hard-delete the root too,
+    //    so `messages.replies` errors with `not_found`. Bridge MUST still delete the reply on Board!
+    const rootId = await admin.mutation(api.messages.post, {
+      teamId,
+      channelId: generalId,
+      body: "Tombstone root for last-reply delete",
+    });
+    await hub.notify();
+    await waitFor(() => synced.some((s) => s.uplinkMessageId === rootId && s.action === "posted"));
+
+    const lastReplyId = await admin.mutation(api.messages.post, {
+      teamId,
+      channelId: generalId,
+      replyTo: rootId,
+      body: "Only reply under tombstoned root",
+    });
+    await hub.notify();
+    await waitFor(() => synced.some((s) => s.uplinkMessageId === lastReplyId && s.action === "posted"));
+    const lastReplyBoardId = synced.find((s) => s.uplinkMessageId === lastReplyId)!.boardMessageId;
+
+    // Tombstone root first, then delete its sole surviving reply -> root hard-deletes too!
+    await admin.mutation(api.messages.delete, { teamId, messageId: rootId });
+    await hub.notify();
+    await waitFor(() => synced.some((s) => s.uplinkMessageId === rootId && s.action === "deleted"));
+
+    await admin.mutation(api.messages.delete, { teamId, messageId: lastReplyId });
+    await hub.notify();
+    await waitFor(() => synced.some((s) => s.uplinkMessageId === lastReplyId && s.action === "deleted"));
+    expect(fakeBoard.messages.find((m) => m.id === lastReplyBoardId)?.deleted).toBe(true);
+
+    // 2. Transient `messages.get` error during hard-deletion confirmation MUST retry `messages.get`
+    //    via automatic backoff (NOT replay cached pre-delete snapshot!) and delete the Board copy.
+    const transientDelRoot = await admin.mutation(api.messages.post, {
+      teamId,
+      channelId: generalId,
+      body: "Delete me while messages.get flakes",
+    });
+    await hub.notify();
+    await waitFor(() => synced.some((s) => s.uplinkMessageId === transientDelRoot && s.action === "posted"));
+    const transientDelBoardId = synced.find((s) => s.uplinkMessageId === transientDelRoot)!.boardMessageId;
+
+    failNextMessagesGet = true;
+    await admin.mutation(api.messages.delete, { teamId, messageId: transientDelRoot });
+    await hub.notify();
+    // Do NOT call hub.notify() again — backoff retry must re-check messages.get and delete on Board!
+    await waitFor(() => synced.some((s) => s.uplinkMessageId === transientDelRoot && s.action === "deleted"), 3000);
+    expect(fakeBoard.messages.find((m) => m.id === transientDelBoardId)?.deleted).toBe(true);
+
+    // 3. Own Room identity reaction (`mine: true` without bridge Board->Room mirror) MUST sync to Board
+    //    (supports normal person CLI sign-in), while Board->Room mirrored reaction (`mine: true`) does NOT echo!
+    const reactRoot = await admin.mutation(api.messages.post, {
+      teamId,
+      channelId: generalId,
+      body: "Self-identity reaction test",
+    });
+    await hub.notify();
+    await waitFor(() => synced.some((s) => s.uplinkMessageId === reactRoot && s.action === "posted"));
+    const reactBoardId = synced.find((s) => s.uplinkMessageId === reactRoot)!.boardMessageId;
+
+    // Bridge's own Room client identity reacts directly in Room (so `mine: true` in Room watch!).
+    await baseCall("messages.react", { messageId: reactRoot, emoji: "🔥" });
+    await hub.notify();
+    await waitFor(() =>
+      synced.some(
+        (s) =>
+          s.uplinkMessageId === reactRoot &&
+          s.direction === "room_to_board" &&
+          s.action === "reaction_added" &&
+          s.emoji === "🔥",
+      ),
+    );
+    expect(fakeBoard.reactionCalls).toContainEqual({ id: reactBoardId, emoji: "fire" });
+
+    // And when the same Room identity removes 🔥, Board removes `fire` too!
+    await baseCall("messages.unreact", { messageId: reactRoot, emoji: "🔥" });
+    await hub.notify();
+    await waitFor(() =>
+      synced.some(
+        (s) =>
+          s.uplinkMessageId === reactRoot &&
+          s.direction === "room_to_board" &&
+          s.action === "reaction_removed" &&
+          s.emoji === "🔥",
+      ),
+    );
+    expect(fakeBoard.reactionCalls).toContainEqual({ id: reactBoardId, emoji: "fire", remove: true });
+
+    ac.abort();
+    await bridgePromise;
+  });
 });
