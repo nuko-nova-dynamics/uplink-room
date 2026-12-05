@@ -663,4 +663,142 @@ describe("durable --state-file persistence for bridge-board --tasks", () => {
     });
     expect(loadedUpgraded?.tasks).toBeUndefined();
   });
+
+  test("replays Board task completions skipped during a temporary --no-tasks run, preserves offline Room closure on crashed inbound creates, and adopts uncheckpointed historical promotions without duplicates", async () => {
+    const t = newBackend();
+    const { teamId, admin, key, generalId } = await newTeamWithAgent(t, [
+      "room.read",
+      "messages.post",
+      "work.manage",
+    ]);
+    const hub = createLiveWatchHub(t, key);
+    const board = createFakeTaskBoard();
+    const stateFile = await makeTempStateFile();
+
+    // Historical pre-bridge Room task (will later simulate an uncheckpointed promotion crash!)
+    const hPromoted = await admin.mutation(api.tasks.create, {
+      teamId,
+      title: "Historical promoted prerequisite",
+    });
+
+    // --- Run 1 (with --tasks): bridge a 2-step Board DAG (bPre -> bDep) ---
+    const ac1 = new AbortController();
+    let ready1 = false;
+    const synced1: BoardTaskSyncEvent[] = [];
+    const run1 = bridgeBoardAndRoom(hub.client, {
+      boardUrl: "http://board.test",
+      boardChannel: "dev",
+      boardFetch: board.fetchImpl,
+      uplinkChannelId: generalId,
+      syncTasks: true,
+      stateFile,
+      watch: hub.watch,
+      signal: ac1.signal,
+      onReady: () => {
+        ready1 = true;
+      },
+      onTaskSync: (ev) => synced1.push(ev),
+    });
+    await waitUntil(() => ready1);
+
+    const bPre = board.createTask({ channel: "dev", text: "Board prereq P1" });
+    await waitUntil(() => synced1.some((e) => e.boardTaskId === bPre.id));
+    const bDep = board.createTask({ channel: "dev", text: "Board dependent D1", needs: [bPre.id] });
+    await waitUntil(() => synced1.some((e) => e.boardTaskId === bDep.id));
+    const uDep = synced1.find((e) => e.boardTaskId === bDep.id)!.uplinkTaskId;
+    const uPre = synced1.find((e) => e.boardTaskId === bPre.id)!.uplinkTaskId;
+
+    // Confirm uDep initially depends on uPre
+    const depBefore = await admin.query(api.tasks.get, { teamId, taskId: uDep as never });
+    expect(depBefore.needs?.map((n) => n.taskId)).toEqual([uPre]);
+
+    ac1.abort();
+    await run1;
+
+    // --- Run 2 (WITHOUT --tasks!): bPre completes on Board + a chat message arrives so boardCursor advances past task.completed ---
+    const ac2 = new AbortController();
+    let ready2 = false;
+    let chatSynced = false;
+    const run2 = bridgeBoardAndRoom(hub.client, {
+      boardUrl: "http://board.test",
+      boardChannel: "dev",
+      boardFetch: board.fetchImpl,
+      uplinkChannelId: generalId,
+      syncTasks: false,
+      stateFile,
+      watch: hub.watch,
+      signal: ac2.signal,
+      onReady: () => {
+        ready2 = true;
+      },
+      onSync: (ev) => {
+        if (ev.text.includes("Chat message advancing boardCursor")) chatSynced = true;
+      },
+    });
+    await waitUntil(() => ready2);
+
+    board.transitionTask(bPre.id, "task.completed", "completed", { result: "Done while --tasks off" });
+    board.postMessage({ channel: "dev", text: "Chat message advancing boardCursor past task.completed" });
+    await waitUntil(() => chatSynced);
+    ac2.abort();
+    await run2;
+
+    const afterNoTasks = JSON.parse(await readFile(stateFile, "utf8")) as PersistedBoardSyncState;
+    expect(afterNoTasks.tasks?.taskBoardCursor).toBeDefined();
+    expect(afterNoTasks.boardCursor).not.toBe(afterNoTasks.tasks?.taskBoardCursor);
+
+    // Also simulate BEFORE Run 3 (after Run 2's boardCursor):
+    // 1) Crashed inbound Board->Room task creation that was THEN closed in Room while offline!
+    const bClosedCrash = board.createTask({ channel: "dev", text: "Inbound crash then closed in Room" });
+    const uClosedCrash = await admin.mutation(api.tasks.create, {
+      teamId,
+      title: "Inbound crash then closed in Room",
+      description: upsertBoardStatusFooter("", "http://board.test", "dev", bClosedCrash.id, "ready"),
+    });
+    await t.run(async (ctx) => {
+      await ctx.db.patch(uClosedCrash, { closedAt: Date.now() });
+    });
+
+    // 2) Uncheckpointed historical Room task promotion: hPromoted is STILL in historicalUplinkTaskIds,
+    //    yet POST /tasks already committed on Board with its deterministic clientId!
+    board.createTask({
+      channel: "dev",
+      text: "Historical promoted prerequisite",
+      id: uplinkTaskBoardClientId("http://board.test", "dev", undefined, hPromoted),
+    });
+
+    // --- Run 3 (re-enable --tasks!): ---
+    const ac3 = new AbortController();
+    let ready3 = false;
+    const run3 = bridgeBoardAndRoom(hub.client, {
+      boardUrl: "http://board.test",
+      boardChannel: "dev",
+      boardFetch: board.fetchImpl,
+      uplinkChannelId: generalId,
+      syncTasks: true,
+      stateFile,
+      watch: hub.watch,
+      signal: ac3.signal,
+      onReady: () => {
+        ready3 = true;
+      },
+    });
+    await waitUntil(() => ready3);
+    ac3.abort();
+    await run3;
+
+    // 1. Deferred Board completion of bPre replayed from taskBoardCursor and unblocked uDep in Room!
+    const depAfter = await admin.query(api.tasks.get, { teamId, taskId: uDep as never });
+    expect(depAfter.needs ?? []).toEqual([]);
+
+    // 2. Offline Room closure on crashed inbound task posted **closed** reply to Board!
+    expect(
+      board.messages.filter((m) => m.re === bClosedCrash.id && m.text.includes("**closed**")),
+    ).toHaveLength(1);
+
+    // 3. Uncheckpointed historical promotion adopted without duplicating hPromoted in Room!
+    const allRoomTasks = await admin.query(api.tasks.board, { teamId, includeClosed: true });
+    expect(allRoomTasks.filter((r) => r.title === "Historical promoted prerequisite")).toHaveLength(1);
+    expect(allRoomTasks.filter((r) => r.title === "Inbound crash then closed in Room")).toHaveLength(1);
+  });
 });

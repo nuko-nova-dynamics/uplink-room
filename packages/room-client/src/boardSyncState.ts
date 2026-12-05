@@ -64,6 +64,8 @@ export type PersistedTaskMapping = {
 
 export type PersistedTaskSyncState = {
   projectId?: string;
+  /** Last Vercel Board `/events` cursor processed by task sync (preserved across temporary `--no-tasks` runs). */
+  taskBoardCursor?: string;
   historicalUplinkTaskIds: string[];
   permanentlyFailedUplinkTaskIds: string[];
   completedBoardTaskIds: string[];
@@ -192,6 +194,9 @@ function parseTaskSyncState(raw: unknown): PersistedTaskSyncState | null {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
   const o = raw as Record<string, unknown>;
   if (o.projectId !== undefined && (typeof o.projectId !== "string" || !o.projectId)) return null;
+  if (o.taskBoardCursor !== undefined && (typeof o.taskBoardCursor !== "string" || !o.taskBoardCursor)) {
+    return null;
+  }
   if (
     !isStringArray(o.historicalUplinkTaskIds) ||
     !isStringArray(o.permanentlyFailedUplinkTaskIds) ||
@@ -229,6 +234,7 @@ function parseTaskSyncState(raw: unknown): PersistedTaskSyncState | null {
   }
   return {
     ...(typeof o.projectId === "string" ? { projectId: o.projectId } : {}),
+    ...(typeof o.taskBoardCursor === "string" ? { taskBoardCursor: o.taskBoardCursor } : {}),
     historicalUplinkTaskIds: [...o.historicalUplinkTaskIds],
     permanentlyFailedUplinkTaskIds: [...o.permanentlyFailedUplinkTaskIds],
     completedBoardTaskIds: [...o.completedBoardTaskIds],

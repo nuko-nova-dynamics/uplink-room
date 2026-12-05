@@ -1556,13 +1556,16 @@ export function createBoardTaskBridge(
     const PROBE_BATCH_SIZE = 8;
 
     if (opts.initialState) {
-      // Restart with persisted task state: adopt any crashed pre-flush writes (either Room-side
-      // provenance markers or Board-side deterministic client IDs) BEFORE offline Board `/events`
-      // drain, while leaving genuinely offline-created Room tasks unseen for `startLive()` catch-up.
+      // Restart with persisted task state: adopt any crashed pre-flush writes (Room-side
+      // provenance markers, unseen Room-origin Board posts, and uncheckpointed historical
+      // prerequisite promotions) BEFORE offline Board `/events` drain, while leaving genuinely
+      // offline-created Room tasks unseen for `startLive()` catch-up.
       let adopted = false;
       const unmappedProbeCandidates: UplinkTaskCard[] = [];
       for (const t of existingList) {
-        if (uplinkToBoardTask.has(t.taskId) || seenUplinkTaskIds.has(t.taskId)) continue;
+        if (uplinkToBoardTask.has(t.taskId)) continue;
+        const isHistorical = historicalUplinkTaskIds.has(t.taskId);
+        if (seenUplinkTaskIds.has(t.taskId) && !isHistorical) continue;
         const link = extractBoardTaskLink(t.description);
         if (
           link &&
@@ -1570,6 +1573,7 @@ export function createBoardTaskBridge(
           link.channel === opts.boardChannel &&
           !boardToUplinkTask.has(link.boardTaskId)
         ) {
+          historicalUplinkTaskIds.delete(t.taskId);
           seenBoardTaskIds.add(link.boardTaskId);
           seenUplinkTaskIds.add(t.taskId);
           opts.seenBoardIds.add(link.boardTaskId);
@@ -1577,9 +1581,11 @@ export function createBoardTaskBridge(
           uplinkToBoardTask.set(t.taskId, link.boardTaskId);
           boardTaskTitle.set(link.boardTaskId, t.title);
           if (link.completed) completedBoardTaskIds.add(link.boardTaskId);
+          // Initialize from original inbound creation state (`not_started`, open) so any offline
+          // Room move or closure after the crash still publishes its status update in `startLive()`.
           lastSyncedUplink.set(t.taskId, {
-            column: t.column,
-            closed: t.closedAt !== undefined,
+            column: "not_started",
+            closed: false,
             needsKey: canonicalNeedsKey(mapUplinkNeedsToBoard(t.needs)),
           });
           adopted = true;
@@ -1605,6 +1611,7 @@ export function createBoardTaskBridge(
         );
         for (const { task: t, probed } of results) {
           if (probed.found && !boardToUplinkTask.has(probed.boardTaskId)) {
+            historicalUplinkTaskIds.delete(t.taskId);
             seenBoardTaskIds.add(probed.boardTaskId);
             seenUplinkTaskIds.add(t.taskId);
             opts.seenBoardIds.add(probed.boardTaskId);
