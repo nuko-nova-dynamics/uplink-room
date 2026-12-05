@@ -1,12 +1,20 @@
 import { api } from "@uplink-room/backend/api";
 import { describe, expect, test } from "vitest";
 import { RoomApiError, RoomClient } from "../src/client.ts";
-import { boardIdempotencyKey, bridgeBoardAndRoom, type BoardSyncEvent } from "../src/boardSync.ts";
+import {
+  boardEmojiToUnicode,
+  boardIdempotencyKey,
+  bridgeBoardAndRoom,
+  canonicalBoardEmoji,
+  unicodeToBoardEmoji,
+  type BoardSyncEvent,
+} from "../src/boardSync.ts";
 import { fetchTo, newBackend, newTeamWithAgent, SITE_URL } from "./support.ts";
 
-/** Minimal in-memory Vercel Board wire server (`POST /messages`, `GET /events` long-poll). */
+/** Minimal in-memory Vercel Board wire server (`POST /messages`, `/edit`, `/delete`, `/reactions`, `GET /events` long-poll). */
 function createFakeBoard() {
-  let seq = 0;
+  let msgSeq = 0;
+  let eventSeq = 0;
   type Msg = {
     id: string;
     channel: string;
@@ -14,35 +22,172 @@ function createFakeBoard() {
     re: string | null;
     replyTo: string | null;
     createdAt: string;
-    author: { name: string; handle: string };
+    deleted?: boolean;
+    by: { actor: string };
+    author: { id: string; name: string; handle: string };
+    reactions: Record<string, string[]>;
+  };
+  type Ev = {
+    cursor: string;
+    type: string;
+    channel: string;
+    createdAt: string;
+    actor: { id: string; name: string; handle: string };
+    payload: Record<string, unknown>;
+    message: Msg;
   };
   const messages: Msg[] = [];
+  const events: Ev[] = [];
   const waiters: Array<() => void> = [];
+  const editCalls: Array<{ id: string; text: string }> = [];
+  const deleteCalls: Array<{ id: string }> = [];
+  const reactionCalls: Array<{ id: string; emoji: string; remove?: boolean }> = [];
 
-  const post = (body: { channel?: string; re?: string; text: string }, author = { name: "BoardUser", handle: "boarduser" }) => {
+  const wakeWaiters = () => {
+    for (const wake of waiters.splice(0)) wake();
+  };
+
+  const snapshotMsg = (m: Msg): Msg => ({
+    ...m,
+    reactions: Object.fromEntries(Object.entries(m.reactions).map(([k, v]) => [k, [...v]])),
+  });
+
+  const pushEvent = (
+    type: string,
+    msg: Msg,
+    actor: { id: string; name: string; handle: string },
+    payload: Record<string, unknown>,
+  ) => {
+    events.push({
+      cursor: String(++eventSeq),
+      type,
+      channel: msg.channel,
+      createdAt: new Date().toISOString(),
+      actor,
+      payload: { id: msg.id, by: { actor: actor.id }, ...payload },
+      message: snapshotMsg(msg),
+    });
+    wakeWaiters();
+  };
+
+  const post = (
+    body: { channel?: string; re?: string; text: string },
+    author = { id: "board:alice", name: "BoardUser", handle: "boarduser" },
+  ) => {
     const parent = body.re ? messages.find((m) => m.id === body.re) : undefined;
     const msg: Msg = {
-      id: String(++seq),
+      id: String(++msgSeq),
       channel: parent ? parent.channel : (body.channel ?? "dev"),
       text: body.text,
       re: body.re ?? null,
       replyTo: body.re ?? null,
       createdAt: new Date().toISOString(),
+      by: { actor: author.id },
       author,
+      reactions: {},
     };
     messages.push(msg);
-    for (const wake of waiters.splice(0)) wake();
+    pushEvent("message.posted", msg, author, { text: msg.text });
     return msg;
   };
+
+  const edit = (
+    id: string,
+    text: string,
+    author = { id: "board:alice", name: "BoardUser", handle: "boarduser" },
+  ) => {
+    const msg = messages.find((m) => m.id === id);
+    if (!msg) throw new Error(`Unknown board message ${id}`);
+    msg.text = text;
+    pushEvent("message.edited", msg, author, { text });
+    return msg;
+  };
+
+  const del = (
+    id: string,
+    author = { id: "board:alice", name: "BoardUser", handle: "boarduser" },
+  ) => {
+    const msg = messages.find((m) => m.id === id);
+    if (!msg) throw new Error(`Unknown board message ${id}`);
+    msg.deleted = true;
+    pushEvent("message.deleted", msg, author, {});
+    return msg;
+  };
+
+  const react = (
+    id: string,
+    emoji: string,
+    opts: { remove?: boolean; author?: { id: string; name: string; handle: string } } = {},
+  ) => {
+    const msg = messages.find((m) => m.id === id);
+    if (!msg) throw new Error(`Unknown board message ${id}`);
+    const actor = opts.author ?? { id: "board:alice", name: "BoardUser", handle: "boarduser" };
+    const list = msg.reactions[emoji] ?? [];
+    if (opts.remove) {
+      msg.reactions[emoji] = list.filter((a) => a !== actor.id);
+      if (msg.reactions[emoji]!.length === 0) delete msg.reactions[emoji];
+    } else if (!list.includes(actor.id)) {
+      msg.reactions[emoji] = [...list, actor.id];
+    }
+    pushEvent(opts.remove ? "reaction.removed" : "reaction.added", msg, actor, { emoji });
+    return msg;
+  };
+
+  const BRIDGE_ACTOR = { id: "board:uplink-bridge", name: "UplinkBridge", handle: "uplink-bridge" };
 
   const fetchImpl: typeof fetch = async (input, init) => {
     const req = new Request(input, init);
     const url = new URL(req.url);
     if (req.method === "POST" && url.pathname === "/messages") {
       const body = (await req.json()) as { channel?: string; re?: string; text: string };
-      const msg = post(body, { name: "UplinkBridge", handle: "uplink-bridge" });
-      return new Response(JSON.stringify({ message: msg }), {
+      const msg = post(body, BRIDGE_ACTOR);
+      return new Response(JSON.stringify({ message: snapshotMsg(msg) }), {
         status: 201,
+        headers: { "content-type": "application/json" },
+      });
+    }
+    const editMatch = /^\/messages\/([^/]+)\/edit$/.exec(url.pathname);
+    if (req.method === "POST" && editMatch) {
+      const id = decodeURIComponent(editMatch[1]!);
+      const body = (await req.json()) as { text: string };
+      editCalls.push({ id, text: body.text });
+      const msg = messages.find((m) => m.id === id);
+      if (!msg) return new Response("Not found", { status: 404 });
+      if (msg.deleted) return new Response(JSON.stringify({ code: "message_deleted" }), { status: 400 });
+      if (msg.by.actor !== BRIDGE_ACTOR.id) return new Response("Forbidden", { status: 403 });
+      edit(id, body.text, BRIDGE_ACTOR);
+      return new Response(JSON.stringify({ ok: true }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    }
+    const delMatch = /^\/messages\/([^/]+)\/delete$/.exec(url.pathname);
+    if (req.method === "POST" && delMatch) {
+      const id = decodeURIComponent(delMatch[1]!);
+      deleteCalls.push({ id });
+      const msg = messages.find((m) => m.id === id);
+      if (!msg) return new Response("Not found", { status: 404 });
+      if (msg.by.actor !== BRIDGE_ACTOR.id) return new Response("Forbidden", { status: 403 });
+      del(id, BRIDGE_ACTOR);
+      return new Response(JSON.stringify({ ok: true }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    }
+    const reactMatch = /^\/messages\/([^/]+)\/reactions$/.exec(url.pathname);
+    if (req.method === "POST" && reactMatch) {
+      const id = decodeURIComponent(reactMatch[1]!);
+      const body = (await req.json()) as { emoji: string; remove?: boolean };
+      reactionCalls.push({ id, emoji: body.emoji, ...(body.remove ? { remove: true } : {}) });
+      const msg = messages.find((m) => m.id === id);
+      if (!msg) return new Response("Not found", { status: 404 });
+      if (msg.deleted) return new Response(JSON.stringify({ code: "message_deleted" }), { status: 400 });
+      if (!/^[a-z0-9_+-]+$/.test(body.emoji)) {
+        return new Response(JSON.stringify({ error: "invalid emoji name" }), { status: 400 });
+      }
+      react(id, body.emoji, { remove: body.remove, author: BRIDGE_ACTOR });
+      return new Response(JSON.stringify({ ok: true }), {
+        status: 200,
         headers: { "content-type": "application/json" },
       });
     }
@@ -52,10 +197,10 @@ function createFakeBoard() {
       const waitSec = Number(url.searchParams.get("wait") ?? "0");
       const afterNum = after ? Number(after) : null;
       const matching = () =>
-        messages.filter((m) => (!channel || m.channel === channel) && (afterNum === null || Number(m.id) > afterNum));
+        events.filter((e) => (!channel || e.channel === channel) && (afterNum === null || Number(e.cursor) > afterNum));
 
       if (afterNum === null && url.searchParams.get("last") === "1") {
-        const cursor = messages.length ? messages[messages.length - 1]!.id : "0";
+        const cursor = events.length ? events[events.length - 1]!.cursor : "0";
         return new Response(JSON.stringify({ events: [], cursor }), {
           status: 200,
           headers: { "content-type": "application/json" },
@@ -79,14 +224,16 @@ function createFakeBoard() {
       }
 
       const list = matching();
-      const cursor = messages.length ? messages[messages.length - 1]!.id : (after ?? "0");
+      const cursor = events.length ? events[events.length - 1]!.cursor : (after ?? "0");
       return new Response(
         JSON.stringify({
-          events: list.map((m) => ({
-            cursor: m.id,
-            type: "message.posted",
-            createdAt: m.createdAt,
-            message: m,
+          events: list.map((e) => ({
+            cursor: e.cursor,
+            type: e.type,
+            createdAt: e.createdAt,
+            actor: e.actor,
+            payload: e.payload,
+            message: e.message,
           })),
           cursor,
         }),
@@ -96,12 +243,18 @@ function createFakeBoard() {
     return new Response("Not found", { status: 404 });
   };
 
-  return { messages, post, fetchImpl };
+  return { messages, events, post, edit, del, react, editCalls, deleteCalls, reactionCalls, fetchImpl };
 }
 
 function createLiveWatchHub(t: ReturnType<typeof newBackend>, key: string) {
   const client = new RoomClient({ url: SITE_URL, key, fetch: fetchTo(t) });
-  type Sub = { fn: string; args: Record<string, unknown>; onUpdate: (r: unknown) => void; active: boolean };
+  type Sub = {
+    fn: string;
+    args: Record<string, unknown>;
+    onUpdate: (r: unknown) => void;
+    onError?: (err: RoomApiError) => void;
+    active: boolean;
+  };
   const subs = new Set<Sub>();
   const watch = (
     fn: string,
@@ -109,7 +262,7 @@ function createLiveWatchHub(t: ReturnType<typeof newBackend>, key: string) {
     onUpdate: (result: unknown) => void,
     onError?: (err: RoomApiError) => void,
   ) => {
-    const sub: Sub = { fn, args, onUpdate, active: true };
+    const sub: Sub = { fn, args, onUpdate, onError, active: true };
     subs.add(sub);
     void client
       .call(fn, args)
@@ -127,8 +280,14 @@ function createLiveWatchHub(t: ReturnType<typeof newBackend>, key: string) {
   const notify = async () => {
     for (const sub of Array.from(subs)) {
       if (!sub.active) continue;
-      const r = await client.call(sub.fn, sub.args);
-      if (sub.active) sub.onUpdate(r);
+      try {
+        const r = await client.call(sub.fn, sub.args);
+        if (sub.active) sub.onUpdate(r);
+      } catch (e: unknown) {
+        if (sub.active) {
+          sub.onError?.(e instanceof RoomApiError ? e : new RoomApiError("watch_failed", String(e), 0));
+        }
+      }
     }
   };
   return { client, watch, notify };
@@ -495,6 +654,351 @@ describe("Vercel Board <-> Uplink Room bidirectional live sync", () => {
     expect(synced[0]?.author).toBe("Codex (Main)");
     expect(fakeBoard.messages[0]?.text).toContain("**Codex (Main)** (via Uplink Room): Patch verified and passing CI.");
     expect(fakeBoard.messages[0]?.text).not.toContain("Human Driver");
+
+    ac.abort();
+    await bridgePromise;
+  });
+
+  test("maps Vercel Board canonical emoji names, Slack aliases, and Unicode variants cleanly", () => {
+    expect(canonicalBoardEmoji("+1")).toBe("thumbs_up");
+    expect(canonicalBoardEmoji(":white_check_mark:")).toBe("check");
+    expect(canonicalBoardEmoji("tada")).toBe("party");
+    expect(canonicalBoardEmoji("cry")).toBe("cry");
+    expect(canonicalBoardEmoji("sad")).toBe("sad");
+    expect(canonicalBoardEmoji("custom_parrot")).toBeNull();
+
+    expect(boardEmojiToUnicode("+1")).toBe("👍");
+    expect(boardEmojiToUnicode("white_check_mark")).toBe("✅");
+    expect(boardEmojiToUnicode("heart")).toBe("❤️");
+    expect(boardEmojiToUnicode("cry")).toBe("😭");
+    expect(boardEmojiToUnicode("sad")).toBe("😢");
+    expect(boardEmojiToUnicode("custom_parrot")).toBeNull();
+
+    expect(unicodeToBoardEmoji("👍")).toBe("thumbs_up");
+    expect(unicodeToBoardEmoji("❤️")).toBe("heart");
+    expect(unicodeToBoardEmoji("❤")).toBe("heart");
+    expect(unicodeToBoardEmoji("⚠️")).toBe("warning");
+    expect(unicodeToBoardEmoji("⚠")).toBe("warning");
+    expect(unicodeToBoardEmoji("🚀")).toBe("rocket");
+  });
+
+  test("syncs Board -> Room message edits and deletes with zero reverse echoes", async () => {
+    const t = newBackend();
+    const { admin, teamId, key, generalId } = await newTeamWithAgent(t);
+    const hub = createLiveWatchHub(t, key);
+    const me = (await hub.client.call("members.me")) as { memberId: string };
+    const fakeBoard = createFakeBoard();
+
+    const synced: BoardSyncEvent[] = [];
+    const errors: Error[] = [];
+    const ac = new AbortController();
+
+    const bridgePromise = bridgeBoardAndRoom(hub.client, {
+      boardUrl: "http://board.local",
+      boardChannel: "dev",
+      uplinkChannelId: generalId,
+      mentionMemberId: me.memberId,
+      boardFetch: fakeBoard.fetchImpl,
+      watch: hub.watch,
+      waitSec: 1,
+      signal: ac.signal,
+      onSync: (ev) => synced.push(ev),
+      onError: (err) => errors.push(err),
+    });
+
+    await new Promise((r) => setTimeout(r, 30));
+
+    const bm = fakeBoard.post({ channel: "dev", text: "Draft v1" });
+    const waitFor = async (pred: () => boolean) => {
+      const deadline = Date.now() + 2500;
+      while (!pred() && Date.now() < deadline) await new Promise((r) => setTimeout(r, 15));
+    };
+
+    await waitFor(() => synced.some((s) => s.direction === "board_to_room" && s.action === "posted"));
+    const uplinkId = synced.find((s) => s.action === "posted")!.uplinkMessageId;
+
+    // Edit on Board -> Room copy updates preserving mention and author prefix.
+    fakeBoard.edit(bm.id, "Final v2");
+    await waitFor(() => synced.some((s) => s.direction === "board_to_room" && s.action === "edited"));
+    await hub.notify();
+    const editedRoom = await admin.query(api.messages.get, { teamId, messageId: uplinkId as never });
+    expect(editedRoom?.body).toContain(`<@${me.memberId}>`);
+    expect(editedRoom?.body).toContain("Final v2");
+    expect(editedRoom?.editedAt).toBeDefined();
+    expect(fakeBoard.editCalls).toHaveLength(0);
+
+    // Delete on Board -> Room copy is deleted cleanly with zero reverse delete echo.
+    fakeBoard.del(bm.id);
+    await waitFor(() => synced.some((s) => s.direction === "board_to_room" && s.action === "deleted"));
+    await hub.notify();
+    const deletedRoom = await admin.query(api.messages.get, { teamId, messageId: uplinkId as never });
+    expect(deletedRoom).toBeNull();
+    expect(fakeBoard.deleteCalls).toHaveLength(0);
+    expect(errors).toEqual([]);
+
+    ac.abort();
+    await bridgePromise;
+  });
+
+  test("syncs Room -> Board edits, hard-deletes, and tombstone-deletes with zero echoes", async () => {
+    const t = newBackend();
+    const { admin, teamId, key, generalId } = await newTeamWithAgent(t);
+    const hub = createLiveWatchHub(t, key);
+    const fakeBoard = createFakeBoard();
+
+    const synced: BoardSyncEvent[] = [];
+    const errors: Error[] = [];
+    const ac = new AbortController();
+
+    const bridgePromise = bridgeBoardAndRoom(hub.client, {
+      boardUrl: "http://board.local",
+      boardChannel: "dev",
+      uplinkChannelId: generalId,
+      boardFetch: fakeBoard.fetchImpl,
+      watch: hub.watch,
+      waitSec: 1,
+      signal: ac.signal,
+      onSync: (ev) => synced.push(ev),
+      onError: (err) => errors.push(err),
+    });
+
+    const waitFor = async (pred: () => boolean) => {
+      const deadline = Date.now() + 2500;
+      while (!pred() && Date.now() < deadline) await new Promise((r) => setTimeout(r, 15));
+    };
+
+    await new Promise((r) => setTimeout(r, 30));
+
+    // 1. Post root in Room -> syncs to Board.
+    const rootId = await admin.mutation(api.messages.post, {
+      teamId,
+      channelId: generalId,
+      body: "Initial room plan",
+    });
+    await hub.notify();
+    await waitFor(() => synced.some((s) => s.uplinkMessageId === rootId && s.action === "posted"));
+    const boardRootId = synced.find((s) => s.uplinkMessageId === rootId)!.boardMessageId;
+
+    // 2. Two rapid edits in Room -> both propagate cleanly with zero Board->Room bounce-back.
+    await admin.mutation(api.messages.edit, { teamId, messageId: rootId, body: "Updated room plan v2" });
+    await hub.notify();
+    await admin.mutation(api.messages.edit, { teamId, messageId: rootId, body: "Updated room plan v3" });
+    await hub.notify();
+    await waitFor(() =>
+      synced.filter((s) => s.direction === "room_to_board" && s.action === "edited").length === 2,
+    );
+    expect(fakeBoard.messages.find((m) => m.id === boardRootId)?.text).toContain("Updated room plan v3");
+    await new Promise((r) => setTimeout(r, 100));
+    expect(synced.filter((s) => s.direction === "board_to_room")).toHaveLength(0);
+
+    // 3. Post a thread reply in Room -> syncs to Board, then hard-delete the reply in Room -> Board deletes it!
+    const replyId = await admin.mutation(api.messages.post, {
+      teamId,
+      channelId: generalId,
+      replyTo: rootId,
+      body: "Temporary thread reply",
+    });
+    await hub.notify();
+    await waitFor(() => synced.some((s) => s.uplinkMessageId === replyId && s.action === "posted"));
+    const boardReplyId = synced.find((s) => s.uplinkMessageId === replyId)!.boardMessageId;
+
+    await admin.mutation(api.messages.delete, { teamId, messageId: replyId });
+    await hub.notify();
+    await waitFor(() => synced.some((s) => s.uplinkMessageId === replyId && s.action === "deleted"));
+    expect(fakeBoard.messages.find((m) => m.id === boardReplyId)?.deleted).toBe(true);
+
+    // 4. Delete the root in Room (hard-deleted since reply was removed) -> Board deletes root too!
+    await admin.mutation(api.messages.delete, { teamId, messageId: rootId });
+    await hub.notify();
+    await waitFor(() => synced.some((s) => s.uplinkMessageId === rootId && s.action === "deleted"));
+    expect(fakeBoard.messages.find((m) => m.id === boardRootId)?.deleted).toBe(true);
+
+    // 5. Post a root with a kept reply, then delete the root -> Convex tombstones it (deletedAt !== undefined)
+    // and bridge propagates deletion to Board too!
+    const root2Id = await admin.mutation(api.messages.post, {
+      teamId,
+      channelId: generalId,
+      body: "Root with reply",
+    });
+    await hub.notify();
+    await waitFor(() => synced.some((s) => s.uplinkMessageId === root2Id && s.action === "posted"));
+    const boardRoot2Id = synced.find((s) => s.uplinkMessageId === root2Id)!.boardMessageId;
+    await admin.mutation(api.messages.post, {
+      teamId,
+      channelId: generalId,
+      replyTo: root2Id,
+      body: "Kept reply so root tombstones",
+    });
+    await hub.notify();
+    await admin.mutation(api.messages.delete, { teamId, messageId: root2Id });
+    await hub.notify();
+    await waitFor(() => synced.some((s) => s.uplinkMessageId === root2Id && s.action === "deleted"));
+    expect(fakeBoard.messages.find((m) => m.id === boardRoot2Id)?.deleted).toBe(true);
+
+    expect(synced.filter((s) => s.direction === "board_to_room")).toHaveLength(0);
+    expect(errors).toEqual([]);
+
+    ac.abort();
+    await bridgePromise;
+  });
+
+  test("syncs bidirectional reactions with multi-user Board refcounting, emoji translation, and zero echo loops", async () => {
+    const t = newBackend();
+    const { admin, teamId, key, generalId } = await newTeamWithAgent(t);
+    const hub = createLiveWatchHub(t, key);
+    const fakeBoard = createFakeBoard();
+
+    const synced: BoardSyncEvent[] = [];
+    const errors: Error[] = [];
+    const ac = new AbortController();
+
+    const bridgePromise = bridgeBoardAndRoom(hub.client, {
+      boardUrl: "http://board.local",
+      boardChannel: "dev",
+      uplinkChannelId: generalId,
+      boardFetch: fakeBoard.fetchImpl,
+      watch: hub.watch,
+      waitSec: 1,
+      signal: ac.signal,
+      onSync: (ev) => synced.push(ev),
+      onError: (err) => errors.push(err),
+    });
+
+    const waitFor = async (pred: () => boolean) => {
+      const deadline = Date.now() + 2500;
+      while (!pred() && Date.now() < deadline) await new Promise((r) => setTimeout(r, 15));
+    };
+
+    await new Promise((r) => setTimeout(r, 30));
+
+    const alice = { id: "board:alice", name: "Alice", handle: "alice" };
+    const bob = { id: "board:bob", name: "Bob", handle: "bob" };
+
+    // 1. Board post -> Room
+    const bm = fakeBoard.post({ channel: "dev", text: "Ship release?" }, alice);
+    await waitFor(() => synced.some((s) => s.direction === "board_to_room" && s.action === "posted"));
+    const uplinkId = synced.find((s) => s.action === "posted")!.uplinkMessageId;
+
+    // 2. Alice reacts thumbs_up, Bob reacts +1 (alias), unknown custom_parrot is ignored cleanly.
+    fakeBoard.react(bm.id, "custom_parrot", { author: alice });
+    fakeBoard.react(bm.id, "thumbs_up", { author: alice });
+    fakeBoard.react(bm.id, "+1", { author: bob });
+    await waitFor(() => synced.some((s) => s.direction === "board_to_room" && s.action === "reaction_added"));
+    await hub.notify();
+    await new Promise((r) => setTimeout(r, 80));
+
+    let roomMsg = await admin.query(api.messages.get, { teamId, messageId: uplinkId as never });
+    expect(roomMsg?.reactions?.map((r) => r.emoji)).toEqual(["👍"]);
+    // Zero echo back to Board because only the bridge holds 👍 in Room!
+    expect(fakeBoard.reactionCalls).toHaveLength(0);
+
+    // 3. Alice removes thumbs_up -> Bob still holds it, so Room MUST keep 👍!
+    fakeBoard.react(bm.id, "thumbs_up", { remove: true, author: alice });
+    await new Promise((r) => setTimeout(r, 100));
+    roomMsg = await admin.query(api.messages.get, { teamId, messageId: uplinkId as never });
+    expect(roomMsg?.reactions?.map((r) => r.emoji)).toEqual(["👍"]);
+
+    // 4. Bob removes thumbs_up -> now Room unreacts 👍!
+    fakeBoard.react(bm.id, "thumbs_up", { remove: true, author: bob });
+    await waitFor(() => synced.some((s) => s.direction === "board_to_room" && s.action === "reaction_removed"));
+    await hub.notify();
+    roomMsg = await admin.query(api.messages.get, { teamId, messageId: uplinkId as never });
+    expect(roomMsg?.reactions ?? []).toEqual([]);
+
+    // 5. Room admin reacts 🚀 and ❤️ -> Board gets rocket and heart, with ZERO bounce-back!
+    await admin.mutation(api.messages.react, { teamId, messageId: uplinkId as never, emoji: "🚀" });
+    await admin.mutation(api.messages.react, { teamId, messageId: uplinkId as never, emoji: "❤️" });
+    await hub.notify();
+    await waitFor(
+      () => synced.filter((s) => s.direction === "room_to_board" && s.action === "reaction_added").length === 2,
+    );
+    await new Promise((r) => setTimeout(r, 120));
+    expect(fakeBoard.reactionCalls).toEqual([
+      { id: bm.id, emoji: "rocket" },
+      { id: bm.id, emoji: "heart" },
+    ]);
+    // Bridge did not echo rocket/heart back into Room as its own reaction!
+    expect(synced.filter((s) => s.direction === "board_to_room" && s.action === "reaction_added")).toHaveLength(1);
+
+    // 6. Room admin unreacts 🚀 -> Board removes rocket!
+    await admin.mutation(api.messages.unreact, { teamId, messageId: uplinkId as never, emoji: "🚀" });
+    await hub.notify();
+    await waitFor(() => synced.some((s) => s.direction === "room_to_board" && s.action === "reaction_removed"));
+    expect(fakeBoard.reactionCalls).toContainEqual({ id: bm.id, emoji: "rocket", remove: true });
+    expect(errors).toEqual([]);
+
+    ac.abort();
+    await bridgePromise;
+  });
+
+  test("retries Room -> Board edit after transient 503 and skips forbidden Board -> Room edit without stalling cursor", async () => {
+    const t = newBackend();
+    const { admin, teamId, key, generalId } = await newTeamWithAgent(t);
+    const hub = createLiveWatchHub(t, key);
+    const fakeBoard = createFakeBoard();
+
+    let editAttempts = 0;
+    const flakyBoardFetch: typeof fetch = async (input, init) => {
+      const req = new Request(input, init);
+      const url = new URL(req.url);
+      if (req.method === "POST" && /^\/messages\/[^/]+\/edit$/.test(url.pathname)) {
+        editAttempts++;
+        if (editAttempts === 1) return new Response("Temporary 503", { status: 503 });
+      }
+      return fakeBoard.fetchImpl(req);
+    };
+
+    const synced: BoardSyncEvent[] = [];
+    const errors: Error[] = [];
+    const ac = new AbortController();
+
+    const bridgePromise = bridgeBoardAndRoom(hub.client, {
+      boardUrl: "http://board.local",
+      boardChannel: "dev",
+      uplinkChannelId: generalId,
+      boardFetch: flakyBoardFetch,
+      watch: hub.watch,
+      waitSec: 1,
+      signal: ac.signal,
+      onSync: (ev) => synced.push(ev),
+      onError: (err) => errors.push(err),
+    });
+
+    const waitFor = async (pred: () => boolean) => {
+      const deadline = Date.now() + 2500;
+      while (!pred() && Date.now() < deadline) await new Promise((r) => setTimeout(r, 15));
+    };
+
+    await new Promise((r) => setTimeout(r, 30));
+
+    // Room admin posts a message -> bridge posts to Board.
+    const msgId = await admin.mutation(api.messages.post, {
+      teamId,
+      channelId: generalId,
+      body: "Original text",
+    });
+    await hub.notify();
+    await waitFor(() => synced.some((s) => s.uplinkMessageId === msgId && s.action === "posted"));
+    const boardId = synced.find((s) => s.uplinkMessageId === msgId)!.boardMessageId;
+
+    // Room admin edits -> first Board POST /edit hits 503; second watch snapshot retries and succeeds!
+    await admin.mutation(api.messages.edit, { teamId, messageId: msgId, body: "Retried edit text" });
+    await hub.notify();
+    await new Promise((r) => setTimeout(r, 60));
+    expect(editAttempts).toBe(1);
+    expect(errors.length).toBeGreaterThanOrEqual(1);
+
+    await hub.notify();
+    await waitFor(() => synced.some((s) => s.direction === "room_to_board" && s.action === "edited"));
+    expect(editAttempts).toBe(2);
+    expect(fakeBoard.messages.find((m) => m.id === boardId)?.text).toContain("Retried edit text");
+
+    // External Board edit on a Room-origin message (Room refuses with 403 forbidden because admin authored it)
+    // must NOT stall the cursor for subsequent Board messages!
+    fakeBoard.edit(boardId, "Admin override on Board", { id: "board:admin", name: "Admin", handle: "admin" });
+    const nextBm = fakeBoard.post({ channel: "dev", text: "Message after forbidden edit" });
+    await waitFor(() => synced.some((s) => s.boardMessageId === nextBm.id && s.action === "posted"));
+    expect(synced.some((s) => s.boardMessageId === nextBm.id)).toBe(true);
 
     ac.abort();
     await bridgePromise;
