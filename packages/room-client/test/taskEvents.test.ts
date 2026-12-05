@@ -468,4 +468,140 @@ describe("SEP-3415 room.task.changed events and CLI --tasks support", () => {
       expect(errText.length).toBeGreaterThan(0);
     }
   });
+
+  test("accounts for channel-redacted prerequisites via authoritative backend readiness and batches sibling readiness transitions in wait", async () => {
+    const t = newBackend();
+    const { teamId, admin, key } = await newTeamWithAgent(t, [
+      "room.read",
+      "messages.post",
+      "work.manage",
+    ]);
+
+    // --- Part 1: channel-limited agent key (ADR 0049) ---
+    const pAllowed = await admin.mutation(api.projects.create, { teamId, name: "Allowed Proj" });
+    const pHidden = await admin.mutation(api.projects.create, { teamId, name: "Hidden Proj" });
+    const projects = await admin.query(api.projects.list, { teamId });
+    const allowedChId = projects.find((p) => p.projectId === pAllowed)!.channelId;
+
+    const scopedAgentId = await admin.mutation(api.agents.add, {
+      teamId,
+      name: "Scoped Worker",
+      connection: "http",
+    });
+    const { keyId: scopedKeyId, secret: scopedKey } = await admin.mutation(api.agents.createKey, {
+      teamId,
+      agentId: scopedAgentId,
+      name: "scoped",
+      scopes: ["room.read", "messages.post"],
+    });
+    await admin.mutation(api.agents.setKeyChannels, {
+      teamId,
+      keyId: scopedKeyId,
+      channelIds: [allowedChId],
+    });
+    const scopedHub = createLiveWatchHub(t, scopedKey);
+
+    const ac = new AbortController();
+    const readyEvents: EventOccurrence[] = [];
+    let streamActive = false;
+    const stream = streamRoomEvents(
+      scopedHub.client,
+      {
+        name: "room.task.changed",
+        arguments: { projectId: pAllowed, readyOnly: true },
+        cursor: null,
+        signal: ac.signal,
+        watch: scopedHub.watch,
+      },
+      {
+        onActive: () => {
+          streamActive = true;
+        },
+        onEvent: (ev) => {
+          readyEvents.push(ev);
+        },
+      },
+    );
+    await waitFor(() => streamActive);
+
+    // Task in Hidden Proj (outside scopedKey's channels) blocks a task in Allowed Proj!
+    const tHiddenPrereq = await admin.mutation(api.tasks.create, {
+      teamId,
+      projectId: pHidden,
+      title: "Secret prerequisite in Hidden Proj",
+    });
+    const tAllowedDep = await admin.mutation(api.tasks.create, {
+      teamId,
+      projectId: pAllowed,
+      title: "Allowed task blocked by hidden prerequisite",
+      needs: [tHiddenPrereq],
+    });
+    await scopedHub.notify();
+
+    // Scoped key sees empty visible `needs`, YET backend `ready` is false -> MUST NOT wake readyOnly!
+    const scopedBoard = (await scopedHub.client.call("tasks.board", {
+      projectId: pAllowed,
+      includeClosed: true,
+    })) as Array<{ taskId: string; needs: unknown[]; ready: boolean }>;
+    const depCard = scopedBoard.find((c) => c.taskId === tAllowedDep)!;
+    expect(depCard.needs).toEqual([]);
+    expect(depCard.ready).toBe(false);
+    await new Promise((r) => setTimeout(r, 50));
+    expect(readyEvents).toHaveLength(0);
+
+    // Closing the hidden prerequisite flips authoritative `ready` to true -> wakes readyOnly without leaking hidden ID!
+    await t.run(async (ctx) => {
+      await ctx.db.patch(tHiddenPrereq, { closedAt: Date.now() });
+    });
+    await scopedHub.notify();
+    await waitFor(() => readyEvents.length === 1);
+    expect(readyEvents[0]!.data).toMatchObject({
+      taskId: tAllowedDep,
+      change: "ready",
+      ready: true,
+      openNeedIds: [],
+    });
+    ac.abort();
+    await stream;
+
+    // --- Part 2: sibling readiness batching in `uplink wait --tasks --ready` ---
+    const hub = createLiveWatchHub(t, key);
+    const tRoot = await admin.mutation(api.tasks.create, { teamId, title: "Shared root prereq" });
+    const tSib1 = await admin.mutation(api.tasks.create, {
+      teamId,
+      title: "Sibling dependent 1",
+      needs: [tRoot],
+    });
+    const tSib2 = await admin.mutation(api.tasks.create, {
+      teamId,
+      title: "Sibling dependent 2",
+      needs: [tRoot],
+    });
+
+    let waitOut = "";
+    const waitPromise = main(["wait", "--tasks", "--ready", "--timeout", "5s", "--json"], {
+      env: { UPLINK_URL: SITE_URL, UPLINK_AGENT_KEY: key },
+      fetch: fetchTo(t),
+      watchEvents: hub.watch,
+      stdout: (s) => {
+        waitOut += s;
+      },
+      stderr: () => {},
+    });
+
+    await new Promise((r) => setTimeout(r, 80));
+    await t.run(async (ctx) => {
+      await ctx.db.patch(tRoot, { closedAt: Date.now() });
+    });
+    await hub.notify();
+
+    expect(await waitPromise).toBe(0);
+    const parsed = JSON.parse(waitOut.trim()) as {
+      stopped: string;
+      events: EventOccurrence[];
+    };
+    expect(parsed.stopped).toBe("events");
+    expect(parsed.events.map((e) => e.data.taskId).sort()).toEqual([tSib1, tSib2].sort());
+    expect(parsed.events.every((e) => e.data.change === "ready" && e.data.ready === true)).toBe(true);
+  });
 });

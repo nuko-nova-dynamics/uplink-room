@@ -246,6 +246,7 @@ type TaskBoardCard = {
   projectId?: string;
   title: string;
   private?: boolean;
+  ready?: boolean;
   owner?: { memberId?: string; name?: string; [key: string]: unknown };
   createdAt: number;
   state: string;
@@ -272,12 +273,18 @@ function snapshotTaskCard(card: TaskBoardCard, prevTransitionCount = 0): TaskSna
   const openNeedIds = isPrivate
     ? []
     : [...new Set((card.needs ?? []).filter((n) => !n.closed).map((n) => n.taskId))].sort();
-  // Private tasks have redacted `needs` in `tasks.board`, so never mark them ready to non-members.
-  const ready = !closed && !isPrivate && openNeedIds.length === 0;
+  // Prefer the backend's authoritative `ready` flag, which accounts for channel-redacted
+  // prerequisites (ADR 0049) without revealing their identities; fall back to visible needs
+  // for older deployments. Private tasks are never marked ready to non-members.
+  const ready =
+    !closed &&
+    !isPrivate &&
+    (typeof card.ready === "boolean" ? card.ready : openNeedIds.length === 0);
   const ownerId = typeof card.owner?.memberId === "string" ? card.owner.memberId : "";
   const fingerprint = JSON.stringify([
     closed ? 1 : 0,
     isPrivate ? 1 : 0,
+    ready ? 1 : 0,
     card.column,
     card.state,
     card.settled === true ? 1 : 0,
@@ -959,7 +966,7 @@ export async function streamRoomEvents(
       });
     };
 
-    const emitUnique = async (ev: EventOccurrence) => {
+    const emitUnique = (ev: EventOccurrence): Promise<void> | void => {
       if (settled || options.signal.aborted) return;
       if (seenIds.has(ev.eventId)) return;
       seenIds.add(ev.eventId);
@@ -969,7 +976,7 @@ export async function streamRoomEvents(
       }
       const evNum = parseCursor(options.name, ev.cursor);
       if (evNum !== null) deliveredCursorNum = Math.max(deliveredCursorNum, evNum);
-      await callbacks.onEvent(ev);
+      return callbacks.onEvent(ev);
     };
 
     if (options.name === "room.message.addressed") {
@@ -1135,8 +1142,8 @@ export async function streamRoomEvents(
           chain = chain.then(async () => {
             if (settled || options.signal.aborted) return;
             const presentIds = new Set<string>();
+            const batch: EventOccurrence[] = [];
             for (const card of snapshot) {
-              if (settled || options.signal.aborted) return;
               presentIds.add(card.taskId);
               const prev = taskStateMap.get(card.taskId);
               const next = snapshotTaskCard(card, prev?.transitionCount ?? 0);
@@ -1159,10 +1166,17 @@ export async function streamRoomEvents(
                 continue;
               }
               lastCursorNum += 1;
-              await emitUnique(taskCardToOccurrence(card, updated, change, lastCursorNum));
+              batch.push(taskCardToOccurrence(card, updated, change, lastCursorNum));
             }
             for (const id of taskStateMap.keys()) {
               if (!presentIds.has(id)) taskStateMap.delete(id);
+            }
+            // Emit without yielding between synchronous handlers so `waitForRoomEvents` collects
+            // every sibling task transition from the same board snapshot before aborting.
+            for (const ev of batch) {
+              if (settled || options.signal.aborted) return;
+              const pending = emitUnique(ev);
+              if (pending) await pending;
             }
           });
         },
