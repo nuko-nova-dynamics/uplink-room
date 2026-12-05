@@ -6,7 +6,7 @@
  * revocation `terminated` envelopes, `reach: "mcp_events"`, and real end-to-end wake-up + reply.
  */
 import { afterEach, beforeEach, describe, expect, inject, test, vi } from "vitest";
-import { api } from "../convex/_generated/api";
+import { api, internal } from "../convex/_generated/api";
 import { setResolverForTests } from "../convex/lib/a2a/guardedFetch";
 import { setMcpEventRetryDelaysForTests } from "../convex/lib/mcpEvents";
 import { CLIENT_ID as CLI_CLIENT_ID, fakeClerk, type FakeClerk } from "./fakeClerk";
@@ -1025,5 +1025,133 @@ describe("SEP-3415 webhook delivery, security, retries, and end-to-end wake-up",
       type: "terminated",
       error: { code: -32024 },
     });
+  });
+
+  test("preserves deferred immediate gap until an earlier pending delivery is filtered and releases gap marker when channel access is temporarily removed", async () => {
+    setMcpEventRetryDelaysForTests([120, 120, 120]);
+    const { t, teamId, admin, ana, token, dotMemberId, keyId, general } = await dotTeam();
+    const otherChannel = await admin.as.mutation(api.channels.create, {
+      teamId,
+      name: "other-gap-test",
+    });
+
+    // Subscribe to room.channel.message on #general so deleting msg1 before retry settles it as `filtered`.
+    const hook = await fakeMcpHook({ secrets: [SECRET_A], statuses: [503, 413, 200, 200, 200] });
+    const sub = await rpc(t, token, "events/subscribe", {
+      name: "room.channel.message",
+      arguments: { channelId: general },
+      delivery: { mode: "webhook", url: hook.url, secret: SECRET_A },
+      cursor: null,
+    });
+    expect(sub.status).toBe(200);
+    const subId = sub.body.result.id as string;
+
+    // Post msg1 (seq 1 -> 503 retry scheduled) and msg2 (seq 2 -> immediate 413 while seq 1 is pending!).
+    const msg1 = await ana.as.mutation(api.messages.post, {
+      teamId,
+      channelId: general,
+      body: "msg1 will be deleted before retry",
+    });
+    await until(
+      t,
+      () => mcpHookCalls(hook),
+      (c) => c.length >= 2, // verification + msg1 attempt 1 (503)
+    );
+    await ana.as.mutation(api.messages.post, {
+      teamId,
+      channelId: general,
+      body: "msg2 gets 413 while msg1 is pending",
+    });
+    await until(
+      t,
+      () => mcpHookCalls(hook),
+      (c) => c.length >= 3, // +msg2 (413)
+    );
+    // Delete msg1 before its retry runs -> retry claims `filtered`, advancing watermark to seq 2
+    // and immediately firing the persisted immediate gap envelope!
+    await ana.as.mutation(api.messages.delete, { teamId, messageId: msg1 });
+    const afterFilteredGap = await until(
+      t,
+      () => mcpHookCalls(hook),
+      (c) => c.length >= 4,
+      15_000,
+    );
+    expect(afterFilteredGap[3]!.verified).toBe(true);
+    expect(afterFilteredGap[3]!.headers["x-mcp-subscription-id"]).toBe(subId);
+    expect(JSON.parse(afterFilteredGap[3]!.body)).toEqual({ type: "gap", cursor: "ch1:2" });
+
+    // Part 2: Temporarily remove #general from key's allowed channels while a gap is scheduled,
+    // verify sendGap defers and releases pendingGapNotifiedSeq (without sending a gap while restricted),
+    // then restore channel access and confirm the next acked delivery sends the verified gap!
+    const hook2 = await fakeMcpHook({ secrets: [SECRET_A], statuses: [503, 503, 503, 503] });
+    const sub2 = await rpc(t, token, "events/subscribe", {
+      name: "room.message.addressed",
+      arguments: { channelId: general },
+      delivery: { mode: "webhook", url: hook2.url, secret: SECRET_A },
+      cursor: null,
+    });
+    expect(sub2.status).toBe(200);
+    const sub2Id = sub2.body.result.id as string;
+    await admin.as.mutation(api.agents.setKeyChannels, {
+      teamId,
+      keyId,
+      channelIds: [general],
+    });
+    // Exhaust retries so pendingGapSeq is recorded cleanly.
+    setMcpEventRetryDelaysForTests([15, 15, 15, 15]);
+    await ana.as.mutation(api.messages.post, {
+      teamId,
+      channelId: general,
+      body: `<@${dotMemberId}> exhaust retries for gap defer test`,
+    });
+    await until(
+      t,
+      () => mcpHookCalls(hook2),
+      (c) => c.length >= 5,
+      15_000,
+    );
+    await sleep(100);
+    await t.finishInProgressScheduledFunctions();
+
+    // Simulate sendGap running while channel access is temporarily removed (mark notified, restrict key, run sendGap).
+    const sub2DocId = await t.run(async (ctx) => {
+      const subs = await ctx.db.query("mcpEventSubscriptions").collect();
+      const found = subs.find((s) => s.subscriptionId === sub2Id)!;
+      await ctx.db.patch(found._id, { pendingGapNotifiedSeq: found.pendingGapSeq });
+      return found._id;
+    });
+    await admin.as.mutation(api.agents.setKeyChannels, {
+      teamId,
+      keyId,
+      channelIds: [otherChannel],
+    });
+    await updateMcpHook(hook2, { secrets: [SECRET_A], statuses: [200, 200] });
+    await t.action(internal.mcpEventsNode.sendGap, { subscriptionDocId: sub2DocId });
+    // No gap sent while restricted, AND pendingGapNotifiedSeq was cleanly released!
+    expect(await mcpHookCalls(hook2)).toHaveLength(5);
+    const sub2AfterDefer = await t.run(async (ctx) => ctx.db.get(sub2DocId));
+    expect(sub2AfterDefer?.pendingGapSeq).toBeDefined();
+    expect(sub2AfterDefer?.pendingGapNotifiedSeq).toBeUndefined();
+
+    // Restore channel access -> next acked delivery reschedules sendGap and delivers the verified gap!
+    await admin.as.mutation(api.agents.setKeyChannels, {
+      teamId,
+      keyId,
+      channelIds: [general],
+    });
+    await ana.as.mutation(api.messages.post, {
+      teamId,
+      channelId: general,
+      body: `<@${dotMemberId}> post after channel access restored`,
+    });
+    const hook2Final = await until(
+      t,
+      () => mcpHookCalls(hook2),
+      (c) => c.length >= 7,
+    );
+    const deferredGapCall = hook2Final[6]!;
+    expect(deferredGapCall.verified).toBe(true);
+    expect(deferredGapCall.headers["x-mcp-subscription-id"]).toBe(sub2Id);
+    expect(JSON.parse(deferredGapCall.body).type).toBe("gap");
   });
 });

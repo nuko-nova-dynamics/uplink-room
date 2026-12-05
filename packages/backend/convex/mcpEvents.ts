@@ -791,6 +791,7 @@ export const upsertSubscription = internalMutation({
         verifiedAt: now,
         cursorSeq: replayFromSeq,
         pendingGapSeq: undefined,
+        pendingGapImmediate: undefined,
         pendingGapNotifiedSeq: undefined,
         active: true,
         lastError: undefined,
@@ -821,6 +822,7 @@ export const upsertSubscription = internalMutation({
         verifiedAt: now,
         cursorSeq: replayFromSeq,
         pendingGapSeq: undefined,
+        pendingGapImmediate: undefined,
         pendingGapNotifiedSeq: undefined,
         active: true,
         consecutiveFailures: 0,
@@ -1089,20 +1091,22 @@ export const claimGap = internalQuery({
   handler: async (ctx, { subscriptionDocId }) => {
     const sub = await ctx.db.get(subscriptionDocId);
     const now = Date.now();
-    if (!sub || !sub.active || sub.expiresAt <= now || sub.pendingGapSeq === undefined) {
+    if (!sub || sub.pendingGapSeq === undefined) {
       return { kind: "skip" as const };
     }
+    const defer = { kind: "defer" as const, ackedGapSeq: sub.pendingGapSeq };
+    if (!sub.active || sub.expiresAt <= now) return defer;
     const approved = await resolveApprovedConnector(ctx, sub.subject, sub.clientId);
-    if (!approved.ok) return { kind: "skip" as const };
+    if (!approved.ok) return defer;
     if (sub.channelId !== undefined) {
       const channelCheck = await checkChannelAccess(ctx, approved.value, sub.channelId);
-      if (!channelCheck.ok) return { kind: "skip" as const };
+      if (!channelCheck.ok) return defer;
     }
     const pairCheck = await checkPairAccess(ctx, approved.value, sub.name, sub.pairId);
-    if (!pairCheck.ok) return { kind: "skip" as const };
+    if (!pairCheck.ok) return defer;
     if (sub.runId !== undefined) {
       const runCheck = await checkRunAccess(ctx, approved.value, sub.runId);
-      if (!runCheck.ok) return { kind: "skip" as const };
+      if (!runCheck.ok) return defer;
     }
 
     // Never report a gap cursor ahead of any still-pending delivery or behind pendingGapSeq.
@@ -1115,9 +1119,7 @@ export const claimGap = internalQuery({
     const safeCursorSeq = stillPending.length
       ? Math.min(sub.cursorSeq, Math.min(...stillPending.map((d) => d.eventSeq)) - 1)
       : sub.cursorSeq;
-    if (safeCursorSeq < sub.pendingGapSeq) {
-      return { kind: "defer" as const, ackedGapSeq: sub.pendingGapSeq };
-    }
+    if (safeCursorSeq < sub.pendingGapSeq) return defer;
 
     const usePrev =
       sub.previousCiphertext !== undefined &&
@@ -1160,7 +1162,7 @@ export const recordGapResult = internalMutation({
       sub.pendingGapNotifiedSeq <= args.ackedGapSeq;
     if (!clearPending && !clearNotified) return null;
     await ctx.db.patch(sub._id, {
-      ...(clearPending ? { pendingGapSeq: undefined } : {}),
+      ...(clearPending ? { pendingGapSeq: undefined, pendingGapImmediate: undefined } : {}),
       ...(clearNotified ? { pendingGapNotifiedSeq: undefined } : {}),
       updatedAt: Date.now(),
     });
@@ -1212,7 +1214,23 @@ export const recordDeliveryResult = internalMutation({
             Math.min(settledCeiling, Math.min(...stillPending.map((d) => d.eventSeq)) - 1),
           )
         : settledCeiling;
-      await ctx.db.patch(sub._id, { cursorSeq: Math.max(0, nextWatermark), updatedAt: now });
+      const shouldSendImmediateGap =
+        sub.active &&
+        sub.expiresAt > now &&
+        sub.pendingGapImmediate === true &&
+        sub.pendingGapSeq !== undefined &&
+        nextWatermark >= sub.pendingGapSeq &&
+        sub.pendingGapNotifiedSeq !== sub.pendingGapSeq;
+      await ctx.db.patch(sub._id, {
+        cursorSeq: Math.max(0, nextWatermark),
+        ...(shouldSendImmediateGap ? { pendingGapNotifiedSeq: sub.pendingGapSeq } : {}),
+        updatedAt: now,
+      });
+      if (shouldSendImmediateGap) {
+        await ctx.scheduler.runAfter(0, internal.mcpEventsNode.sendGap, {
+          subscriptionDocId: sub._id,
+        });
+      }
       return null;
     }
 
@@ -1302,6 +1320,8 @@ export const recordDeliveryResult = internalMutation({
     const nextGapSeq = recordGap
       ? Math.max(sub.pendingGapSeq ?? 0, delivery.eventSeq)
       : sub.pendingGapSeq;
+    const nextGapImmediate =
+      (recordGap && Boolean(args.immediateGap)) || sub.pendingGapImmediate === true;
     const settledCeiling = Math.max(sub.cursorSeq, delivery.eventSeq, nextGapSeq ?? 0);
     const nextWatermark = stillPending.length
       ? Math.max(
@@ -1310,8 +1330,7 @@ export const recordDeliveryResult = internalMutation({
         )
       : settledCeiling;
     const sendImmediateGap =
-      recordGap &&
-      Boolean(args.immediateGap) &&
+      nextGapImmediate &&
       sub.active &&
       sub.expiresAt > now &&
       !suspend &&
@@ -1321,6 +1340,7 @@ export const recordDeliveryResult = internalMutation({
     await ctx.db.patch(sub._id, {
       cursorSeq: Math.max(0, nextWatermark),
       ...(recordGap && nextGapSeq !== undefined ? { pendingGapSeq: nextGapSeq } : {}),
+      ...(nextGapImmediate && nextGapSeq !== undefined ? { pendingGapImmediate: true } : {}),
       ...(sendImmediateGap ? { pendingGapNotifiedSeq: nextGapSeq } : {}),
       updatedAt: now,
     });
