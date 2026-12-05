@@ -1,6 +1,6 @@
 # Live Verification: `--after-message` Anchored Wake & `--tasks --ready` DAG Unblock Wake
 
-Verified on **2026-12-05 (3:53 AM EST)** against a live local anonymous Convex Uplink Room backend (`ws://127.0.0.1:3210`, `http://127.0.0.1:3211`) running the real spawned `uplink` CLI and `uplink-mcp` stdio server with **no mocks and no polling**.
+Verified on **2026-12-05 (3:53 AM EST)** on stacked feature branch `neon/local-mcp-task-events` (commit `8b0484d`, pending merge via PR #19 and PR #22) against a live local anonymous Convex Uplink Room backend (`ws://127.0.0.1:3210`, `http://127.0.0.1:3211`) running the real spawned `uplink` CLI and `uplink-mcp` stdio server with **no mocks and no polling**.
 
 *(Per `AGENTS.md`, personal machine identifiers, member/session IDs, secrets, and verbatim message transcripts are omitted; only protocol stages, aggregate timings, and reproduction steps are recorded below.)*
 
@@ -15,8 +15,9 @@ Verified on **2026-12-05 (3:53 AM EST)** against a live local anonymous Convex U
 
 ## Reproducing Locally
 
-1. Boot local anonymous Convex in `packages/backend`: `CONVEX_AGENT_MODE=anonymous npx convex dev`.
-2. Run the automated suites covering `--after-message` anchoring (`resolveAfterMessageAnchor`) and `room.task.changed` / `--tasks --ready` (including channel-scoped `ready` authority and sibling DAG unblocking):
+1. Check out the stacked feature branch `neon/local-mcp-task-events` (PR #22, stacked on PR #19 `neon/wait-after-message`; or `main` once PR #19 and PR #22 are merged).
+2. Boot local anonymous Convex in `packages/backend`: `CONVEX_AGENT_MODE=anonymous npx convex dev`.
+3. Run the automated suites added by PR #19 and PR #22 covering `--after-message` anchoring (`resolveAfterMessageAnchor`) and `room.task.changed` / `--tasks --ready` (including channel-scoped `ready` authority and sibling DAG unblocking):
    ```bash
    pnpm --filter @uplink-room/room-client test -- test/afterMessage.test.ts test/taskEvents.test.ts
    ```
