@@ -1,4 +1,4 @@
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { api } from "@uplink-room/backend/api";
@@ -12,7 +12,7 @@ import {
 } from "../src/boardTaskSync.ts";
 import { RoomClient } from "../src/client.ts";
 import type { RoomWatchFn } from "../src/mcpEvents.ts";
-import { fetchTo, newBackend, newTeamWithAgent, SITE_URL } from "./support.ts";
+import { fetchTo, linkMachine, newBackend, newTeamWithAgent, SITE_URL } from "./support.ts";
 
 function createFakeEditableTaskBoard() {
   let msgSeq = 0;
@@ -542,6 +542,151 @@ describe("bidirectional Vercel Board <-> Uplink Room task title & description ed
       expect(updatedRoomCopy.title).toBe("Offline Board Task v2");
       expect(updatedRoomCopy.description).toContain("Offline Board Task v2\nv2 notes edited offline");
       expect(events2.filter((e) => e.action === "created")).toEqual([]);
+
+      ac2.abort();
+      await p2;
+      await hub.client.close();
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("syncs metadata edits made before/after Room task closure and detects offline edits on adopted pre-flush tasks", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "uplink-board-task-edit-edge-"));
+    try {
+      const stateFile = join(dir, "edge-state.json");
+      const t = newBackend();
+      const { teamId, admin, key, generalId } = await newTeamWithAgent(t, [
+        "room.read",
+        "messages.post",
+        "work.manage",
+        "runs.start",
+        "terminals.drive",
+      ]);
+      const { machineId } = await linkMachine(t, admin, teamId);
+      const hub = createWatchHub(t, key);
+      const board = createFakeEditableTaskBoard();
+
+      // Run 1: create Room-origin task + Board-origin task and flush state.
+      const events1: BoardTaskSyncEvent[] = [];
+      const ac1 = new AbortController();
+      const p1 = bridgeBoardAndRoom(hub.client, {
+        boardUrl: "http://127.0.0.1:4100",
+        boardChannel: "dev",
+        uplinkChannelId: generalId,
+        syncTasks: true,
+        stateFile,
+        boardFetch: board.fetch,
+        watch: hub.watch,
+        signal: ac1.signal,
+        onTaskSync: (ev) => events1.push(ev),
+      });
+      await new Promise((r) => setTimeout(r, 80));
+
+      const roomTaskId = await admin.mutation(api.tasks.create, {
+        teamId,
+        title: "Close With Edit v1",
+        description: "initial body",
+      });
+      await hub.notify();
+      const boardTask = board.createTask({ channel: "dev", text: "Adopted Task v1\noriginal board body" });
+      await waitFor(
+        () =>
+          events1.some((e) => e.action === "created" && e.uplinkTaskId === roomTaskId) &&
+          events1.some((e) => e.action === "created" && e.boardTaskId === boardTask.id),
+        "Run 1 tasks synced",
+      );
+      const createdRoom = events1.find((e) => e.action === "created" && e.uplinkTaskId === roomTaskId)!;
+      const createdBoard = events1.find((e) => e.action === "created" && e.boardTaskId === boardTask.id)!;
+
+      ac1.abort();
+      await p1;
+
+      // Simulate pre-flush crash for `boardTask` by stripping its mapping & seen IDs from stateFile
+      // (while leaving its Room task with the `[Vercel Board ...]` provenance footer intact).
+      const persisted = JSON.parse(await readFile(stateFile, "utf8")) as {
+        tasks: {
+          mappings: Array<{ boardTaskId: string; uplinkTaskId: string }>;
+          seenBoardTaskIds: string[];
+          seenUplinkTaskIds: string[];
+        };
+      };
+      persisted.tasks.mappings = persisted.tasks.mappings.filter((m) => m.boardTaskId !== boardTask.id);
+      persisted.tasks.seenBoardTaskIds = persisted.tasks.seenBoardTaskIds.filter((id) => id !== boardTask.id);
+      persisted.tasks.seenUplinkTaskIds = persisted.tasks.seenUplinkTaskIds.filter(
+        (id) => id !== createdBoard.uplinkTaskId,
+      );
+      await writeFile(stateFile, `${JSON.stringify(persisted, null, 2)}\n`, "utf8");
+
+      // While offline:
+      // (a) Edit AND close `roomTaskId` before restart -> metadata edit MUST still sync alongside closure!
+      await admin.mutation(api.tasks.update, {
+        teamId,
+        taskId: roomTaskId,
+        title: "Close With Edit v2",
+        description: "final body before close",
+      });
+      const { runId } = await admin.mutation(api.runs.start, {
+        teamId,
+        taskId: roomTaskId,
+        machineId: machineId as never,
+        harness: "shell",
+      });
+      await admin.mutation(api.tasks.keepRun, { teamId, taskId: roomTaskId, runId });
+
+      // (b) Edit the uncheckpointed adopted Room task while offline -> restart MUST detect divergence from live Board text!
+      const adoptedRoomBefore = (await hub.client.call("tasks.get", {
+        taskId: createdBoard.uplinkTaskId,
+      })) as { description?: string };
+      await admin.mutation(api.tasks.update, {
+        teamId,
+        taskId: createdBoard.uplinkTaskId as never,
+        title: "Adopted Task v2",
+        description: adoptedRoomBefore.description!.replace("Adopted Task v1", "Adopted Task v2"),
+      });
+
+      // Run 2: restart bridge from stateFile!
+      const events2: BoardTaskSyncEvent[] = [];
+      const ac2 = new AbortController();
+      const p2 = bridgeBoardAndRoom(hub.client, {
+        boardUrl: "http://127.0.0.1:4100",
+        boardChannel: "dev",
+        uplinkChannelId: generalId,
+        syncTasks: true,
+        stateFile,
+        boardFetch: board.fetch,
+        watch: hub.watch,
+        signal: ac2.signal,
+        onTaskSync: (ev) => events2.push(ev),
+      });
+
+      await waitFor(
+        () =>
+          events2.some((e) => e.direction === "room_to_board" && e.action === "edited" && e.uplinkTaskId === roomTaskId) &&
+          events2.some(
+            (e) => e.direction === "room_to_board" && e.action === "edited" && e.uplinkTaskId === createdBoard.uplinkTaskId,
+          ),
+        "Run 2 closed-task edit and adopted-task offline edit synced",
+      );
+
+      expect(board.messages.find((m) => m.id === createdRoom.boardTaskId)?.text).toBe(
+        "Close With Edit v2\n\nfinal body before close",
+      );
+      const adoptedReplies = board.messages.filter((m) => m.re === boardTask.id);
+      expect(adoptedReplies.some((r) => r.text.includes("Uplink Room task updated: **Adopted Task v2**"))).toBe(true);
+
+      // (c) Edit the ALREADY-CLOSED Room task while live -> MUST also sync to Board!
+      await admin.mutation(api.tasks.update, {
+        teamId,
+        taskId: roomTaskId,
+        title: "Close With Edit v3",
+        description: "post-close addendum",
+      });
+      await hub.notify();
+      await waitFor(
+        () => board.messages.find((m) => m.id === createdRoom.boardTaskId)?.text === "Close With Edit v3\n\npost-close addendum",
+        "Post-close live edit synced to Board",
+      );
 
       ac2.abort();
       await p2;

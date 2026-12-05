@@ -1055,6 +1055,30 @@ export function createBoardTaskBridge(
     );
   };
 
+  const baselineTextKeyFromBoardText = (
+    liveText: string | undefined,
+    boardTaskId: string,
+    fallbackTask: UplinkTaskCard,
+  ): string => {
+    if (liveText !== undefined) {
+      const title = extractTaskTitle(liveText, boardTaskId);
+      const syntheticDesc = upsertBoardStatusFooter(
+        liveText,
+        opts.boardBase,
+        opts.boardChannel,
+        boardTaskId,
+        "open",
+      );
+      return formatUplinkTaskTextForBoard(
+        { title, description: syntheticDesc },
+        opts.boardBase,
+        opts.boardChannel,
+        boardTaskId,
+      );
+    }
+    return formatUplinkTaskTextForBoard(fallbackTask, opts.boardBase, opts.boardChannel, boardTaskId);
+  };
+
   const forwardRoomTask = async (
     task: UplinkTaskCard,
     snapshotVersion: number,
@@ -1100,7 +1124,7 @@ export function createBoardTaskBridge(
             column: task.column,
             closed: task.closedAt !== undefined,
             needsKey: baselineNeedsKey,
-            textKey: formatUplinkTaskTextForBoard(task, opts.boardBase, opts.boardChannel, boardLink.boardTaskId),
+            textKey: baselineTextKeyFromBoardText(live?.text, boardLink.boardTaskId, task),
           });
           notifyStateChanged();
           return "ok";
@@ -1207,12 +1231,7 @@ export function createBoardTaskBridge(
         await releaseCompletedBoardNeedsOnRoomTask(effectiveTask, effectiveNeeds);
       }
 
-      if (
-        effectiveTask.closedAt === undefined &&
-        prev &&
-        prev.textKey !== undefined &&
-        prev.textKey !== nextTextKey
-      ) {
+      if (prev && prev.textKey !== undefined && prev.textKey !== nextTextKey) {
         pendingInboundText.delete(task.taskId);
         const editKey = `${existingBoardId}|${nextTextKey}`;
         addPendingSelfTaskEdit(editKey);
@@ -2091,12 +2110,7 @@ export function createBoardTaskBridge(
             column: "not_started",
             closed: false,
             needsKey: baselineNeedsKey,
-            textKey: formatUplinkTaskTextForBoard(
-              entry.task,
-              opts.boardBase,
-              opts.boardChannel,
-              entry.boardTaskId,
-            ),
+            textKey: baselineTextKeyFromBoardText(live?.text, entry.boardTaskId, entry.task),
           });
           adoptedUnreconciledNeeds.add(entry.task.taskId);
         }
