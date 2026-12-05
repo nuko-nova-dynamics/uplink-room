@@ -218,7 +218,12 @@ describe("SEP-3415 capability discovery and routing headers", () => {
     expect(listed.status).toBe(200);
     expect(listed.body.result.resultType).toBe("complete");
     const names = listed.body.result.events.map((e: { name: string }) => e.name);
-    expect(names).toEqual(["room.message.addressed", "room.task.assigned", "room.run.changed"]);
+    expect(names).toEqual([
+      "room.message.addressed",
+      "room.task.assigned",
+      "room.run.changed",
+      "room.pair.message",
+    ]);
     for (const ev of listed.body.result.events) {
       expect(ev.delivery).toEqual(["webhook", "poll"]);
       expect(ev.inputSchema).toBeTruthy();

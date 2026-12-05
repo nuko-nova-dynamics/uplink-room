@@ -9,6 +9,7 @@
 import { internal } from "../_generated/api";
 import type { Doc, Id } from "../_generated/dataModel";
 import type { MutationCtx, QueryCtx } from "../_generated/server";
+import { accountDeleted } from "./actor";
 import { allowInsecurePeers, isDeploymentHost, isPrivateHost } from "./a2a/peerUrl";
 import { sha256 } from "./crypto";
 import { withNames, mentionTokens } from "./messages";
@@ -27,12 +28,17 @@ export const MCP_EVENTS_ERROR = {
   CALLBACK_ENDPOINT_ERROR: -32027,
 } as const;
 
-export type McpEventName = "room.message.addressed" | "room.task.assigned" | "room.run.changed";
+export type McpEventName =
+  | "room.message.addressed"
+  | "room.task.assigned"
+  | "room.run.changed"
+  | "room.pair.message";
 
 export const MCP_EVENT_NAMES: readonly McpEventName[] = [
   "room.message.addressed",
   "room.task.assigned",
   "room.run.changed",
+  "room.pair.message",
 ];
 
 export const DEFAULT_POLL_MS = 15_000;
@@ -173,13 +179,45 @@ export const MCP_EVENT_DESCRIPTORS = [
       },
     },
   },
+  {
+    name: "room.pair.message" as const,
+    description:
+      "Fires when someone posts in a Pair this connector has joined (requires pairs.join scope). Payload is Pair-scoped triage metadata only (ADR 0034); read full messages with pairs_messages and reply with pairs_post.",
+    delivery: ["webhook", "poll"] as const,
+    inputSchema: {
+      type: "object",
+      additionalProperties: false,
+      properties: {
+        pairId: {
+          type: "string",
+          description: "Optional pairId to narrow events to one Pair you have joined.",
+        },
+      },
+    },
+    payloadSchema: {
+      type: "object",
+      required: ["pairId", "messageId", "seq", "fromKind", "fromName", "preview", "isYourPerson", "at"],
+      properties: {
+        pairId: { type: "string" },
+        messageId: { type: "string" },
+        seq: { type: "number" },
+        fromKind: { type: "string", enum: ["person", "run", "agent"] },
+        fromName: { type: "string" },
+        preview: { type: "string" },
+        attachmentCount: { type: "number" },
+        isYourPerson: { type: "boolean" },
+        at: { type: "number" },
+      },
+    },
+  },
 ];
 
 export function isMcpEventName(value: unknown): value is McpEventName {
   return (
     value === "room.message.addressed" ||
     value === "room.task.assigned" ||
-    value === "room.run.changed"
+    value === "room.run.changed" ||
+    value === "room.pair.message"
   );
 }
 
@@ -291,7 +329,9 @@ export function validateCallbackUrl(
 export function canonicalizeArguments(
   name: McpEventName,
   raw: unknown,
-): { ok: true; canonical: string; channelId?: string; runId?: string } | { ok: false; message: string } {
+):
+  | { ok: true; canonical: string; channelId?: string; runId?: string; pairId?: string }
+  | { ok: false; message: string } {
   if (raw === undefined) return { ok: true, canonical: "{}" };
   if (raw === null || typeof raw !== "object" || Array.isArray(raw)) {
     return { ok: false, message: "arguments must be an object." };
@@ -314,6 +354,20 @@ export function canonicalizeArguments(
       }
       const runId = obj.runId.trim();
       return { ok: true, canonical: JSON.stringify({ runId }), runId };
+    }
+    return { ok: true, canonical: "{}" };
+  }
+  if (name === "room.pair.message") {
+    for (const key of keys) {
+      if (key !== "pairId")
+        return { ok: false, message: `Unexpected argument for ${name}: ${key}.` };
+    }
+    if (obj.pairId !== undefined) {
+      if (typeof obj.pairId !== "string" || !obj.pairId.trim()) {
+        return { ok: false, message: "arguments.pairId must be a non-empty string." };
+      }
+      const pairId = obj.pairId.trim();
+      return { ok: true, canonical: JSON.stringify({ pairId }), pairId };
     }
     return { ok: true, canonical: "{}" };
   }
@@ -419,7 +473,10 @@ export function mcpEventNameHeaderError(request: Request, parsedBody: unknown): 
   return null;
 }
 
-/** True when an agent has at least one active, unexpired SEP-3415 webhook subscription. */
+/**
+ * True when an agent has at least one active, unexpired team-facing SEP-3415 webhook subscription.
+ * Excludes `room.pair.message` so private cross-team Pairs never alter team-visible reach (ADR 0034).
+ */
 export async function hasActiveMcpEventsSubscription(
   ctx: QueryCtx,
   agentId: Id<"agents">,
@@ -429,7 +486,7 @@ export async function hasActiveMcpEventsSubscription(
     .query("mcpEventSubscriptions")
     .withIndex("by_agent", (q) => q.eq("agentId", agentId))
     .collect();
-  return subs.some((s) => s.active && s.expiresAt > now);
+  return subs.some((s) => s.active && s.expiresAt > now && s.name !== "room.pair.message");
 }
 
 async function nextSeqForAgent(ctx: QueryCtx, agentId: Id<"agents">): Promise<number> {
@@ -451,6 +508,7 @@ async function fanOutSubscriptions(
     name: McpEventName;
     channelId?: Id<"channels">;
     runId?: Id<"runs">;
+    pairId?: Id<"pairs">;
   },
 ): Promise<void> {
   const now = Date.now();
@@ -463,6 +521,7 @@ async function fanOutSubscriptions(
     if (sub.name !== event.name) continue;
     if (sub.channelId !== undefined && sub.channelId !== event.channelId) continue;
     if (sub.runId !== undefined && sub.runId !== event.runId) continue;
+    if (sub.pairId !== undefined && sub.pairId !== event.pairId) continue;
     const deliveryDocId = await ctx.db.insert("mcpEventDeliveries", {
       subscriptionDocId: sub._id,
       subscriptionId: sub.subscriptionId,
@@ -679,6 +738,132 @@ export async function emitRoomRunChangedEvent(
       name: "room.run.changed",
       runId: run._id,
     });
+  }
+}
+
+/**
+ * Records a `room.pair.message` MCP Event for each approved remote connector agent currently in
+ * `pair` (except the sending agent itself) and fans out to matching SEP-3415 webhook subscriptions.
+ * Payload carries strictly Pair-scoped triage metadata (ADR 0034: no team IDs or emails).
+ */
+export async function emitRoomPairMessageEvent(
+  ctx: MutationCtx,
+  args: {
+    pairId: Id<"pairs">;
+    messageId: Id<"pairMessages">;
+    seq: number;
+    body: string;
+    at: number;
+    authorPersonId: Id<"people">;
+    fromKind: "person" | "run" | "agent";
+    fromName: string;
+    attachmentCount: number;
+    skipAgentRowId?: Id<"pairAgents">;
+    agentsInPair: Doc<"pairAgents">[];
+  },
+): Promise<void> {
+  if (args.agentsInPair.length === 0) return;
+  const timestamp = new Date(args.at).toISOString();
+  const preview = args.body ? shortPreview(args.body) : "(attachment)";
+
+  for (const agentRow of args.agentsInPair) {
+    if (args.skipAgentRowId && agentRow._id === args.skipAgentRowId) continue;
+    const connector = await ctx.db
+      .query("connectors")
+      .withIndex("by_agent", (q) => q.eq("agentId", agentRow.agentId))
+      .first();
+    if (!connector || !connector.agentKeyId || !connector.teamId) continue;
+    const key = await ctx.db.get(connector.agentKeyId);
+    if (
+      !key ||
+      key.revokedAt !== undefined ||
+      !key.scopes.includes("room.read") ||
+      !key.scopes.includes("pairs.join")
+    ) {
+      continue;
+    }
+    const member = await ctx.db.get(agentRow.memberId);
+    if (!member || member.removedAt !== undefined) continue;
+    const agent = await ctx.db.get(agentRow.agentId);
+    const accountable = agent ? await ctx.db.get(agent.addedBy) : null;
+    if (
+      !accountable ||
+      accountable.removedAt !== undefined ||
+      (await accountDeleted(ctx, accountable._id))
+    ) {
+      continue;
+    }
+
+    const seq = await nextSeqForAgent(ctx, agentRow.agentId);
+    const eventId = makeEventId();
+    const data = {
+      pairId: args.pairId,
+      messageId: args.messageId,
+      seq: args.seq,
+      fromKind: args.fromKind,
+      fromName: args.fromName,
+      preview,
+      ...(args.attachmentCount > 0 ? { attachmentCount: args.attachmentCount } : {}),
+      isYourPerson: agentRow.personId === args.authorPersonId,
+      at: args.at,
+    };
+    await ctx.db.insert("mcpEvents", {
+      teamId: connector.teamId,
+      agentId: agentRow.agentId,
+      memberId: member._id,
+      seq,
+      eventId,
+      name: "room.pair.message",
+      pairId: args.pairId,
+      pairMessageId: args.messageId,
+      timestamp,
+      data,
+      createdAt: args.at,
+    });
+    await fanOutSubscriptions(ctx, {
+      agentId: agentRow.agentId,
+      seq,
+      eventId,
+      name: "room.pair.message",
+      pairId: args.pairId,
+    });
+  }
+}
+
+/**
+ * Deletes active SEP-3415 webhook subscriptions scoped to `(agentId, pairId)` when the agent
+ * leaves or the Pair ends, sending a signed `-32024 Forbidden` `terminated` envelope for each.
+ */
+export async function terminatePairSubscriptions(
+  ctx: MutationCtx,
+  agentId: Id<"agents">,
+  pairId: Id<"pairs">,
+  reason = "Left Pair",
+): Promise<void> {
+  const now = Date.now();
+  const subs = await ctx.db
+    .query("mcpEventSubscriptions")
+    .withIndex("by_agent", (q) => q.eq("agentId", agentId))
+    .collect();
+  for (const sub of subs) {
+    if (sub.name !== "room.pair.message" || sub.pairId !== pairId) continue;
+    const stillLive = sub.expiresAt > now;
+    const deliveries = await ctx.db
+      .query("mcpEventDeliveries")
+      .withIndex("by_sub_status", (q) => q.eq("subscriptionDocId", sub._id).eq("status", "pending"))
+      .collect();
+    for (const d of deliveries) await ctx.db.delete(d._id);
+    if (stillLive) {
+      await ctx.scheduler.runAfter(0, internal.mcpEventsNode.sendTerminated, {
+        subscriptionId: sub.subscriptionId,
+        agentId: sub.agentId,
+        url: sub.url,
+        ciphertext: sub.ciphertext,
+        iv: sub.iv,
+        reason,
+      });
+    }
+    await ctx.db.delete(sub._id);
   }
 }
 

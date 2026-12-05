@@ -29,6 +29,7 @@ import { sha256 } from "./crypto";
 import { roomError, roomRefusal, type RoomRefusal } from "./errors";
 import { harnessName } from "./harnesses";
 import { MAX_WAITING } from "./runDelivery";
+import { emitRoomPairMessageEvent, terminatePairSubscriptions } from "./mcpEvents";
 import { checkPairAttachments, keepPairAttachments, pairAttachmentsOf, pairAttachmentView, type NewPairAttachment } from "./pairAttachments";
 
 /** How long a pair code works. */
@@ -556,7 +557,10 @@ export async function redeemPairCode(
  * pair's people.
  */
 export async function removeAgent(ctx: MutationCtx, agentRow: Doc<"pairAgents">): Promise<void> {
-  if (agentRow.leftAt === undefined) await ctx.db.patch(agentRow._id, { leftAt: Date.now() });
+  if (agentRow.leftAt === undefined) {
+    await ctx.db.patch(agentRow._id, { leftAt: Date.now() });
+    await terminatePairSubscriptions(ctx, agentRow.agentId, agentRow.pairId, "Left Pair");
+  }
 }
 
 // ---------- messages ----------
@@ -627,6 +631,28 @@ export async function postInPair(
       fromDriver: run.personId === personId,
       status: "waiting",
       at: now,
+    });
+  }
+  const agentsInPair = await pairAgentsIn(ctx, pair._id);
+  if (agentsInPair.length > 0) {
+    const fromName =
+      author.kind === "run"
+        ? (label ?? "A run")
+        : author.kind === "agent"
+          ? agentName!
+          : await personName(ctx, personId);
+    await emitRoomPairMessageEvent(ctx, {
+      pairId: pair._id,
+      messageId,
+      seq,
+      body,
+      at: now,
+      authorPersonId: personId,
+      fromKind: author.kind,
+      fromName,
+      attachmentCount: files.length,
+      ...(author.kind === "agent" ? { skipAgentRowId: author.agentRow._id } : {}),
+      agentsInPair,
     });
   }
   return { messageId, seq, ...(label ? { label } : {}), notDelivered };
