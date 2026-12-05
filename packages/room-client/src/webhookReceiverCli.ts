@@ -113,7 +113,11 @@ async function runWebhookExec(
   event: WebhookEventOccurrence,
   subscriptionId: string | undefined,
   baseEnv: Record<string, string | undefined>,
+  signal: AbortSignal,
 ): Promise<{ exitCode: number; stdout: string; stderr: string; durationMs: number }> {
+  if (signal.aborted) {
+    throw new Error("--exec aborted by shutdown signal");
+  }
   const started = Date.now();
   const payload = JSON.stringify(event);
   const env: Record<string, string | undefined> = {
@@ -131,9 +135,80 @@ async function runWebhookExec(
   };
 
   return await new Promise((resolve, reject) => {
-    const child = spawn(command, { shell: true, env, stdio: ["pipe", "pipe", "pipe"] });
+    const useProcessGroup = process.platform !== "win32";
+    const child = spawn(command, {
+      shell: true,
+      env,
+      stdio: ["pipe", "pipe", "pipe"],
+      detached: useProcessGroup,
+    });
     let stdout = "";
     let stderr = "";
+    let aborted = false;
+    let settled = false;
+    let forceKillTimer: ReturnType<typeof setTimeout> | undefined;
+    let settleTimer: ReturnType<typeof setTimeout> | undefined;
+
+    const killChild = (sig: NodeJS.Signals) => {
+      if (child.pid !== undefined) {
+        if (useProcessGroup) {
+          try {
+            process.kill(-child.pid, sig);
+            return;
+          } catch {
+            // Process group may already have exited; fall through to direct child.kill.
+          }
+        } else {
+          // On Windows, kill the entire cmd.exe + grandchild tree immediately before cmd.exe exits
+          // (killing cmd.exe alone first would orphan grandchildren before taskkill /t can walk them).
+          try {
+            const killer = spawn("taskkill", ["/pid", String(child.pid), "/t", "/f"], { stdio: "ignore" });
+            killer.on("error", () => {
+              try {
+                child.kill(sig);
+              } catch {
+                // Ignore already-exited child.
+              }
+            });
+            return;
+          } catch {
+            // Ignore taskkill errors and fall through to child.kill.
+          }
+        }
+      }
+      try {
+        child.kill(sig);
+      } catch {
+        // Ignore already-exited child.
+      }
+    };
+
+    const finish = (cb: () => void) => {
+      if (settled) return;
+      settled = true;
+      if (forceKillTimer !== undefined) clearTimeout(forceKillTimer);
+      if (settleTimer !== undefined) clearTimeout(settleTimer);
+      signal.removeEventListener("abort", onAbort);
+      cb();
+    };
+
+    const onAbort = () => {
+      if (aborted) return;
+      aborted = true;
+      killChild("SIGTERM");
+      forceKillTimer = setTimeout(() => {
+        killChild("SIGKILL");
+        child.stdin.destroy();
+        child.stdout.destroy();
+        child.stderr.destroy();
+      }, 200);
+      settleTimer = setTimeout(() => {
+        finish(() => reject(new Error("--exec aborted by shutdown signal")));
+      }, 1000);
+    };
+
+    signal.addEventListener("abort", onAbort, { once: true });
+
     child.stdout.setEncoding("utf8");
     child.stderr.setEncoding("utf8");
     child.stdout.on("data", (d: string) => {
@@ -142,9 +217,15 @@ async function runWebhookExec(
     child.stderr.on("data", (d: string) => {
       stderr += d;
     });
-    child.once("error", reject);
+    child.once("error", (err) => {
+      finish(() => reject(err));
+    });
     child.once("close", (code) => {
-      resolve({ exitCode: code ?? 1, stdout, stderr, durationMs: Date.now() - started });
+      if (aborted) {
+        finish(() => reject(new Error("--exec aborted by shutdown signal")));
+        return;
+      }
+      finish(() => resolve({ exitCode: code ?? 1, stdout, stderr, durationMs: Date.now() - started }));
     });
     child.stdin.on("error", () => {});
     child.stdin.end(`${payload}\n`);
@@ -218,17 +299,20 @@ export async function runWebhookReceiverCli(
   });
 
   const ac = new AbortController();
-  const onOuterAbort = () => ac.abort();
-  if (options.signal.aborted) {
-    ac.abort();
-  } else {
-    options.signal.addEventListener("abort", onOuterAbort, { once: true });
-  }
-
   let handledEvents = 0;
   let reservedSlots = 0;
   let execChain = Promise.resolve();
   let shuttingDown = false;
+  const onOuterAbort = () => {
+    shuttingDown = true;
+    ac.abort();
+  };
+  if (options.signal.aborted) {
+    shuttingDown = true;
+    ac.abort();
+  } else {
+    options.signal.addEventListener("abort", onOuterAbort, { once: true });
+  }
 
   const { path, url } = receiver.add(
     {
@@ -243,7 +327,10 @@ export async function runWebhookReceiverCli(
           if (options.exec) {
             let execResult!: { exitCode: number; stdout: string; stderr: string; durationMs: number };
             const runTask = execChain.then(async () => {
-              execResult = await runWebhookExec(options.exec!, event, subscriptionId, env);
+              if (shuttingDown || options.signal.aborted) {
+                throw new Error("--exec aborted by shutdown signal");
+              }
+              execResult = await runWebhookExec(options.exec!, event, subscriptionId, env, options.signal);
             });
             execChain = runTask.catch(() => {});
             await runTask;
