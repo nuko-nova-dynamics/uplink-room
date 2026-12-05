@@ -221,6 +221,7 @@ describe("SEP-3415 capability discovery and routing headers", () => {
     expect(names).toEqual([
       "room.message.addressed",
       "room.task.assigned",
+      "room.task.changed",
       "room.run.changed",
       "room.pair.message",
       "room.channel.message",

@@ -23,6 +23,7 @@ import { belongsToMember, isOnline } from "./lib/machines";
 import { cloudFor, holdsQueue, wakeForWork } from "./lib/cloudMachines";
 import { isLive } from "./lib/terminals";
 import { parsePullRef } from "./lib/github/pulls";
+import { emitNewlyReadyDependentTasks, emitRoomTaskChangedEvent, openTaskNeeds } from "./lib/mcpEvents";
 import { repoKey } from "./lib/repos";
 import { startRun } from "./runs";
 
@@ -74,6 +75,14 @@ export const { person: create, agent: createAgent } = roomMutation({
       const needs = args.needs ? await checkNeeds(ctx, actor, null, args.needs) : [];
       const taskId = await insertTask(ctx, actor, args);
       if (needs.length) await ctx.db.patch(taskId, { needs });
+      let created = (await ctx.db.get(taskId))!;
+      const openNeeds = await openTaskNeeds(ctx, created);
+      if (openNeeds.length === 0) {
+        const now = Date.now();
+        await ctx.db.patch(taskId, { readyNotifiedAt: now });
+        created = { ...created, readyNotifiedAt: now };
+      }
+      await emitRoomTaskChangedEvent(ctx, created, "created");
       return taskId;
     }),
 });
@@ -145,7 +154,34 @@ export const { person: update, agent: updateAgent } = roomMutation({
       patch.needs = needs.length ? needs : undefined;
       await audit(ctx, actor, "task.needs_changed", task._id, { needs });
     }
+    const wasOpenNeeds = task.closedAt === undefined ? (await openTaskNeeds(ctx, task)).length : -1;
     await ctx.db.patch(task._id, patch);
+    let updated = (await ctx.db.get(task._id))!;
+    const nowOpenNeeds = updated.closedAt === undefined ? (await openTaskNeeds(ctx, updated)).length : -1;
+    const movedIntoProject =
+      args.projectId !== undefined &&
+      updated.projectId !== undefined &&
+      updated.projectId !== task.projectId;
+    const claimedPendingReady =
+      updated.closedAt === undefined &&
+      nowOpenNeeds === 0 &&
+      (task.needs?.length ?? 0) > 0 &&
+      updated.readyNotifiedAt === undefined;
+    const becameReady =
+      updated.closedAt === undefined &&
+      nowOpenNeeds === 0 &&
+      (wasOpenNeeds > 0 || movedIntoProject || claimedPendingReady);
+    if (updated.closedAt === undefined) {
+      if (nowOpenNeeds > 0 && updated.readyNotifiedAt !== undefined) {
+        await ctx.db.patch(task._id, { readyNotifiedAt: undefined });
+        updated = { ...updated, readyNotifiedAt: undefined };
+      } else if (becameReady) {
+        const now = Date.now();
+        await ctx.db.patch(task._id, { readyNotifiedAt: now });
+        updated = { ...updated, readyNotifiedAt: now };
+      }
+    }
+    await emitRoomTaskChangedEvent(ctx, updated, becameReady ? "ready" : "updated");
     // Waiting for fewer tasks can make it ready to start from the queue.
     if (needsChanged) {
       const queued = await queueRowOf(ctx, task._id);
@@ -210,8 +246,14 @@ export const { person: keepRun, agent: keepRunAgent } = roomMutation({
     }
     const run = await inTeam(ctx, actor, args.runId);
     if (run.taskId !== task._id) throw roomError("invalid", "That run belongs to another task.");
+    const wasClosed = task.closedAt !== undefined;
     await ctx.db.patch(task._id, { keptRunId: run._id, closedAt: Date.now() });
     await audit(ctx, actor, "task.run_kept", task._id, { runId: run._id });
+    const closedTask = (await ctx.db.get(task._id))!;
+    await emitRoomTaskChangedEvent(ctx, closedTask, wasClosed ? "updated" : "closed");
+    if (!wasClosed) {
+      await emitNewlyReadyDependentTasks(ctx, closedTask);
+    }
     // A closed task leaves the queue, and the tasks that waited for it may be ready now (ADR 0050).
     const queued = await queueRowOf(ctx, task._id);
     if (queued) await ctx.db.delete(queued._id);
@@ -374,6 +416,17 @@ export const { person: createMany, agent: createManyAgent } = roomMutation({
       }
       for (const [i, item] of args.tasks.entries()) {
         if (item.queue) await enqueue(ctx, actor, (await ctx.db.get(ids[i]!))!, item.queue);
+      }
+      for (const id of ids) {
+        let created = await ctx.db.get(id);
+        if (!created) continue;
+        const openNeeds = await openTaskNeeds(ctx, created);
+        if (openNeeds.length === 0) {
+          const now = Date.now();
+          await ctx.db.patch(id, { readyNotifiedAt: now });
+          created = { ...created, readyNotifiedAt: now };
+        }
+        await emitRoomTaskChangedEvent(ctx, created, "created");
       }
       await audit(ctx, actor, "task.plan_created", ids[0]!, { count: ids.length });
       return { tasks: args.tasks.map((item, i) => ({ ...(item.key !== undefined ? { key: item.key } : {}), taskId: ids[i]! })) };

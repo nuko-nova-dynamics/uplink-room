@@ -11,7 +11,7 @@ import type { Doc, Id } from "../_generated/dataModel";
 import type { MutationCtx, QueryCtx } from "../_generated/server";
 import { accountDeleted } from "./actor";
 import { allowInsecurePeers, isDeploymentHost, isPrivateHost } from "./a2a/peerUrl";
-import { memberCanSee } from "./channels";
+import { memberCanSee, privateTitle, taskOutsideChannels } from "./channels";
 import { sha256 } from "./crypto";
 import { withNames, mentionTokens } from "./messages";
 import { runNamer, runNamesIn, seesRun } from "./runLabels";
@@ -32,6 +32,7 @@ export const MCP_EVENTS_ERROR = {
 export type McpEventName =
   | "room.message.addressed"
   | "room.task.assigned"
+  | "room.task.changed"
   | "room.run.changed"
   | "room.pair.message"
   | "room.channel.message";
@@ -39,6 +40,7 @@ export type McpEventName =
 export const MCP_EVENT_NAMES: readonly McpEventName[] = [
   "room.message.addressed",
   "room.task.assigned",
+  "room.task.changed",
   "room.run.changed",
   "room.pair.message",
   "room.channel.message",
@@ -152,6 +154,44 @@ export const MCP_EVENT_DESCRIPTORS = [
     },
   },
   {
+    name: "room.task.changed" as const,
+    description:
+      "Fires when a task is created, becomes ready (all prerequisite needs closed), is updated, or is closed. Narrow by projectId or readyOnly: true; fetch full task details with tasks_get.",
+    delivery: ["webhook", "poll"] as const,
+    inputSchema: {
+      type: "object",
+      additionalProperties: false,
+      properties: {
+        projectId: {
+          type: "string",
+          description: "Optional projectId to narrow task events to one project.",
+        },
+        readyOnly: {
+          type: "boolean",
+          description:
+            "When true, emit only when an open non-private task becomes ready (all prerequisite needs closed).",
+        },
+      },
+    },
+    payloadSchema: {
+      type: "object",
+      required: ["taskId", "change", "title", "ready", "private", "openNeedIds", "ownerMemberId", "at"],
+      properties: {
+        taskId: { type: "string" },
+        change: { type: "string", enum: ["created", "ready", "updated", "closed"] },
+        title: { type: "string" },
+        projectId: { type: "string" },
+        ready: { type: "boolean" },
+        private: { type: "boolean" },
+        openNeedIds: { type: "array", items: { type: "string" } },
+        ownerMemberId: { type: "string" },
+        keptRunId: { type: "string" },
+        closedAt: { type: "number" },
+        at: { type: "number" },
+      },
+    },
+  },
+  {
     name: "room.run.changed" as const,
     description:
       "Fires when a run this connector drives or started changes state (working, waiting, done, failed, stopped). Fetch full details or reply with runs_get, terminals_read, and runs_reply.",
@@ -261,6 +301,7 @@ export function isMcpEventName(value: unknown): value is McpEventName {
   return (
     value === "room.message.addressed" ||
     value === "room.task.assigned" ||
+    value === "room.task.changed" ||
     value === "room.run.changed" ||
     value === "room.pair.message" ||
     value === "room.channel.message"
@@ -400,7 +441,15 @@ export function canonicalizeArguments(
   name: McpEventName,
   raw: unknown,
 ):
-  | { ok: true; canonical: string; channelId?: string; runId?: string; pairId?: string }
+  | {
+      ok: true;
+      canonical: string;
+      channelId?: string;
+      runId?: string;
+      pairId?: string;
+      projectId?: string;
+      readyOnly?: boolean;
+    }
   | { ok: false; message: string } {
   if (raw === undefined) {
     if (name === "room.channel.message") {
@@ -417,6 +466,36 @@ export function canonicalizeArguments(
     if (keys.length > 0)
       return { ok: false, message: `Unexpected argument for ${name}: ${keys[0]}.` };
     return { ok: true, canonical: "{}" };
+  }
+  if (name === "room.task.changed") {
+    for (const key of keys) {
+      if (key !== "projectId" && key !== "readyOnly") {
+        return { ok: false, message: `Unexpected argument for ${name}: ${key}.` };
+      }
+    }
+    let projectId: string | undefined;
+    if (obj.projectId !== undefined) {
+      if (typeof obj.projectId !== "string" || !obj.projectId.trim()) {
+        return { ok: false, message: "arguments.projectId must be a non-empty string." };
+      }
+      projectId = obj.projectId.trim();
+    }
+    let readyOnly: boolean | undefined;
+    if (obj.readyOnly !== undefined) {
+      if (typeof obj.readyOnly !== "boolean") {
+        return { ok: false, message: "arguments.readyOnly must be a boolean." };
+      }
+      if (obj.readyOnly) readyOnly = true;
+    }
+    const canonicalObj: Record<string, unknown> = {};
+    if (projectId !== undefined) canonicalObj.projectId = projectId;
+    if (readyOnly) canonicalObj.readyOnly = true;
+    return {
+      ok: true,
+      canonical: JSON.stringify(canonicalObj),
+      ...(projectId !== undefined ? { projectId } : {}),
+      ...(readyOnly ? { readyOnly: true } : {}),
+    };
   }
   if (name === "room.run.changed") {
     for (const key of keys) {
@@ -587,6 +666,8 @@ async function fanOutSubscriptions(
     channelId?: Id<"channels">;
     runId?: Id<"runs">;
     pairId?: Id<"pairs">;
+    projectId?: Id<"projects">;
+    taskReady?: boolean;
   },
 ): Promise<void> {
   const now = Date.now();
@@ -600,6 +681,8 @@ async function fanOutSubscriptions(
     if (sub.channelId !== undefined && sub.channelId !== event.channelId) continue;
     if (sub.runId !== undefined && sub.runId !== event.runId) continue;
     if (sub.pairId !== undefined && sub.pairId !== event.pairId) continue;
+    if (sub.projectId !== undefined && sub.projectId !== event.projectId) continue;
+    if (sub.readyOnly === true && event.taskReady !== true) continue;
     const deliveryDocId = await ctx.db.insert("mcpEventDeliveries", {
       subscriptionDocId: sub._id,
       subscriptionId: sub.subscriptionId,
@@ -1005,6 +1088,151 @@ export async function emitRoomChannelMessageEvent(
     });
     await ctx.scheduler.runAfter(0, internal.mcpEventsNode.deliver, { deliveryDocId });
   }
+}
+
+export type TaskChangeKind = "created" | "ready" | "updated" | "closed";
+
+/** Returns the prerequisite task docs in `task.needs` that are still open (not closed or deleted). */
+export async function openTaskNeeds(
+  ctx: QueryCtx,
+  task: Pick<Doc<"tasks">, "needs">,
+): Promise<Doc<"tasks">[]> {
+  const open: Doc<"tasks">[] = [];
+  for (const needId of task.needs ?? []) {
+    const need = await ctx.db.get(needId);
+    if (need && need.closedAt === undefined) open.push(need);
+  }
+  return open;
+}
+
+/**
+ * Records a `room.task.changed` MCP Event for each approved remote connector in `task.teamId`
+ * allowed to see `task`, redacting private-channel tasks per ADR 0016 and respecting channel-limited
+ * keys per ADR 0049. Teams with no remote connectors incur zero database writes.
+ */
+export async function emitRoomTaskChangedEvent(
+  ctx: MutationCtx,
+  task: Doc<"tasks">,
+  change: TaskChangeKind,
+): Promise<void> {
+  const connectors = await ctx.db
+    .query("connectors")
+    .withIndex("by_team", (q) => q.eq("teamId", task.teamId))
+    .collect();
+  if (connectors.length === 0) return;
+
+  const now = Date.now();
+  const timestamp = new Date(now).toISOString();
+  const openNeeds = await openTaskNeeds(ctx, task);
+  const directChannel = task.directChannelId ? await ctx.db.get(task.directChannelId) : null;
+
+  for (const connector of connectors) {
+    if (!connector.agentId || !connector.agentKeyId) continue;
+    const key = await ctx.db.get(connector.agentKeyId);
+    if (!key || key.revokedAt !== undefined || !key.scopes.includes("room.read")) continue;
+    const agent = await ctx.db.get(connector.agentId);
+    if (!agent) continue;
+    const member = await ctx.db
+      .query("members")
+      .withIndex("by_agent", (q) => q.eq("agentId", agent._id))
+      .unique();
+    if (!member || member.removedAt !== undefined) continue;
+    const accountable = await ctx.db.get(agent.addedBy);
+    if (
+      !accountable ||
+      accountable.removedAt !== undefined ||
+      (await accountDeleted(ctx, accountable._id))
+    ) {
+      continue;
+    }
+
+    const visActor = {
+      member,
+      ...(key.channelIds ? { channelIds: new Set(key.channelIds) } : {}),
+    };
+    if (await taskOutsideChannels(ctx, visActor, task)) continue;
+
+    const allowedByKey =
+      !visActor.channelIds ||
+      (directChannel !== null && visActor.channelIds.has(directChannel._id));
+    const hidden =
+      task.directChannelId !== undefined &&
+      !(
+        directChannel !== null &&
+        directChannel.teamId === task.teamId &&
+        allowedByKey &&
+        (await memberCanSee(ctx, directChannel, member._id))
+      );
+    const title = hidden ? privateTitle(directChannel, "task") : shortPreview(task.title);
+    const visibleOpenNeedIds: Id<"tasks">[] = [];
+    if (!hidden) {
+      for (const need of openNeeds) {
+        if (await taskOutsideChannels(ctx, visActor, need)) continue;
+        visibleOpenNeedIds.push(need._id);
+      }
+    }
+    const ready = task.closedAt === undefined && !hidden && openNeeds.length === 0;
+    const taskReady = ready && (change === "created" || change === "ready");
+    const data = {
+      taskId: task._id,
+      change,
+      title,
+      ...(task.projectId ? { projectId: task.projectId } : {}),
+      ready,
+      private: hidden,
+      openNeedIds: visibleOpenNeedIds,
+      ownerMemberId: task.ownerId,
+      ...(task.keptRunId ? { keptRunId: task.keptRunId } : {}),
+      ...(task.closedAt !== undefined ? { closedAt: task.closedAt } : {}),
+      at: now,
+    };
+
+    const seq = await nextSeqForAgent(ctx, agent._id);
+    const eventId = makeEventId();
+    await ctx.db.insert("mcpEvents", {
+      teamId: task.teamId,
+      agentId: agent._id,
+      memberId: member._id,
+      seq,
+      eventId,
+      name: "room.task.changed",
+      taskId: task._id,
+      ...(task.projectId ? { projectId: task.projectId } : {}),
+      taskReady,
+      timestamp,
+      data,
+      createdAt: now,
+    });
+    await fanOutSubscriptions(ctx, {
+      agentId: agent._id,
+      seq,
+      eventId,
+      name: "room.task.changed",
+      ...(task.projectId ? { projectId: task.projectId } : {}),
+      taskReady,
+    });
+  }
+}
+
+/**
+ * Schedules a paginated background scan outside `tasks.keepRun` to emit `room.task.changed`
+ * (`change: "ready"`) for open dependent tasks unblocked by `closedTask` (ADR 0050).
+ * Keeps task closure O(1) regardless of team task history size.
+ */
+export async function emitNewlyReadyDependentTasks(
+  ctx: MutationCtx,
+  closedTask: Doc<"tasks">,
+): Promise<void> {
+  const hasConnector = await ctx.db
+    .query("connectors")
+    .withIndex("by_team", (q) => q.eq("teamId", closedTask.teamId))
+    .first();
+  if (!hasConnector) return;
+
+  await ctx.scheduler.runAfter(0, internal.mcpEvents.cascadeReadyDependents, {
+    teamId: closedTask.teamId,
+    closedTaskId: closedTask._id,
+  });
 }
 
 /**

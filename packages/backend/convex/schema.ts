@@ -442,7 +442,8 @@ export default defineSchema({
     .index("by_subject", ["subject"])
     .index("by_key_last_seen", ["agentKeyId", "lastSeenAt"])
     // The connection behind an agent: one that only reads and posts through it checks in on its own schedule.
-    .index("by_agent", ["agentId"]),
+    .index("by_agent", ["agentId"])
+    .index("by_team", ["teamId"]),
 
   teams: defineTable({
     name: v.string(),
@@ -1085,8 +1086,11 @@ export default defineSchema({
      * At most MAX_NEEDS, in the same team, never itself or a task that waits for it.
      */
     needs: v.optional(v.array(v.id("tasks"))),
+    /** Timestamp when this task's latest unblocked/ready state was claimed for MCP event emission. */
+    readyNotifiedAt: v.optional(v.number()),
   })
     .index("by_team", ["teamId"])
+    .index("by_team_closed", ["teamId", "closedAt"])
     .index("by_project", ["projectId"])
     .index("by_owner", ["ownerId"]),
 
@@ -1408,6 +1412,7 @@ export default defineSchema({
     name: v.union(
       v.literal("room.message.addressed"),
       v.literal("room.task.assigned"),
+      v.literal("room.task.changed"),
       v.literal("room.run.changed"),
       v.literal("room.pair.message"),
       v.literal("room.channel.message"),
@@ -1417,6 +1422,10 @@ export default defineSchema({
     runId: v.optional(v.id("runs")),
     pairId: v.optional(v.id("pairs")),
     pairMessageId: v.optional(v.id("pairMessages")),
+    taskId: v.optional(v.id("tasks")),
+    projectId: v.optional(v.id("projects")),
+    /** True when a `room.task.changed` event transitioned a non-private task into the ready state. */
+    taskReady: v.optional(v.boolean()),
     timestamp: v.string(),
     data: v.any(),
     createdAt: v.number(),
@@ -1443,6 +1452,7 @@ export default defineSchema({
     name: v.union(
       v.literal("room.message.addressed"),
       v.literal("room.task.assigned"),
+      v.literal("room.task.changed"),
       v.literal("room.run.changed"),
       v.literal("room.pair.message"),
       v.literal("room.channel.message"),
@@ -1451,6 +1461,8 @@ export default defineSchema({
     channelId: v.optional(v.id("channels")),
     runId: v.optional(v.id("runs")),
     pairId: v.optional(v.id("pairs")),
+    projectId: v.optional(v.id("projects")),
+    readyOnly: v.optional(v.boolean()),
     url: v.string(),
     ciphertext: v.string(),
     iv: v.string(),
