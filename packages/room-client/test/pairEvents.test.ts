@@ -5,7 +5,7 @@ import { main } from "../src/cli.ts";
 import { RoomApiError, RoomClient } from "../src/client.ts";
 import { serveRoomMcp } from "../src/mcp.ts";
 import { openMcpEventStream } from "../src/mcpEventClient.ts";
-import type { EventOccurrence } from "../src/mcpEvents.ts";
+import { pollRoomEvents, streamRoomEvents, type EventOccurrence } from "../src/mcpEvents.ts";
 import { fetchTo, newBackend, newTeamWithAgent, SITE_URL } from "./support.ts";
 
 const MODERN_META = {
@@ -327,5 +327,149 @@ describe("SEP-3415 room.pair.message events and CLI --pair support", () => {
       .map((l) => JSON.parse(l) as { type: string; stdout?: string; event?: EventOccurrence });
     const handled = lines.find((l) => l.type === "handled");
     expect(handled?.stdout?.trim()).toBe(`PAIR:${pairId}:room.pair.message:pair:1`);
+  });
+
+  test("drains Pair bursts larger than 500 messages completely without stalling at a 10-page cap", async () => {
+    const pairId = "pair_burst";
+    const now = Date.now();
+    const total = 620;
+    const allMessages = Array.from({ length: total }, (_, idx) => ({
+      messageId: `pm_${idx + 1}`,
+      seq: idx + 1,
+      body: `msg ${idx + 1}`,
+      at: now + idx,
+      from: { kind: "person", name: "Sender" },
+    }));
+    let liveCount = 0;
+
+    const stubClient = new RoomClient({
+      url: SITE_URL,
+      key: "urk_test",
+      fetch: async (_input, init) => {
+        const body = JSON.parse(String(init?.body ?? "{}")) as {
+          fn: string;
+          args: { pairId: string; afterSeq?: number; limit?: number };
+        };
+        const current = allMessages.slice(0, liveCount);
+        const limit = Math.min(body.args.limit ?? 50, 200);
+        const rows =
+          body.args.afterSeq !== undefined
+            ? current.filter((m) => m.seq > body.args.afterSeq!).slice(0, limit)
+            : current.slice(-limit);
+        return new Response(
+          JSON.stringify({ ok: true, result: { pairId, seq: liveCount, messages: rows } }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      },
+    });
+
+    let pushSnapshot: ((raw: unknown) => void) | undefined;
+    const ac = new AbortController();
+    const receivedSeqs: number[] = [];
+
+    const streamPromise = streamRoomEvents(
+      stubClient,
+      {
+        name: "room.pair.message",
+        arguments: { pairId },
+        cursor: null,
+        signal: ac.signal,
+        watch: (_fn, _args, onUpdate) => {
+          pushSnapshot = onUpdate;
+          return () => {};
+        },
+      },
+      {
+        onActive: () => {},
+        onEvent: (ev) => {
+          receivedSeqs.push(Number(ev.data.seq));
+          if (receivedSeqs.length === total) ac.abort();
+        },
+      },
+    );
+
+    await new Promise((r) => setTimeout(r, 20));
+    liveCount = total;
+    // Deliver only the newest 50 messages in the watch snapshot (571..620), triggering burst drain from pair:0.
+    pushSnapshot?.({ pairId, seq: total, messages: allMessages.slice(-50) });
+
+    const res = await streamPromise;
+    expect(receivedSeqs).toHaveLength(total);
+    expect(receivedSeqs[0]).toBe(1);
+    expect(receivedSeqs[receivedSeqs.length - 1]).toBe(total);
+    expect(res.cursor).toBe(`pair:${total}`);
+  });
+
+  test("maxAgeMs lookback recovers 150 recent Pair messages across pages and reports truncated when >200 fall in window", async () => {
+    const pairId = "pair_lookback";
+    const now = Date.now();
+    const makeStub = (count: number) => {
+      const msgs = Array.from({ length: count }, (_, idx) => ({
+        messageId: `pm_${idx + 1}`,
+        seq: idx + 1,
+        body: `recent ${idx + 1}`,
+        at: now - 1_000 + idx,
+        from: { kind: "person", name: "Sender" },
+      }));
+      return new RoomClient({
+        url: SITE_URL,
+        key: "urk_test",
+        fetch: async (_input, init) => {
+          const body = JSON.parse(String(init?.body ?? "{}")) as {
+            args: { afterSeq?: number; limit?: number };
+          };
+          const limit = Math.min(body.args.limit ?? 50, 200);
+          const rows =
+            body.args.afterSeq !== undefined
+              ? msgs.filter((m) => m.seq > body.args.afterSeq!).slice(0, limit)
+              : msgs.slice(-limit);
+          return new Response(
+            JSON.stringify({ ok: true, result: { pairId, seq: count, messages: rows } }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        },
+      });
+    };
+
+    // 150 recent messages within maxAgeMs, maxEvents: 100 -> first page gets 1..100 with hasMore: true, truncated: false
+    const client150 = makeStub(150);
+    const p1 = await pollRoomEvents(client150, {
+      name: "room.pair.message",
+      arguments: { pairId },
+      cursor: null,
+      maxAgeMs: 60_000,
+      maxEvents: 100,
+    });
+    expect(p1.events).toHaveLength(100);
+    expect(p1.events[0]?.data.seq).toBe(1);
+    expect(p1.events[99]?.data.seq).toBe(100);
+    expect(p1.cursor).toBe("pair:100");
+    expect(p1.hasMore).toBe(true);
+    expect(p1.truncated).toBe(false);
+
+    const p2 = await pollRoomEvents(client150, {
+      name: "room.pair.message",
+      arguments: { pairId },
+      cursor: p1.cursor,
+      maxEvents: 100,
+    });
+    expect(p2.events).toHaveLength(50);
+    expect(p2.events[0]?.data.seq).toBe(101);
+    expect(p2.events[49]?.data.seq).toBe(150);
+    expect(p2.cursor).toBe("pair:150");
+    expect(p2.hasMore).toBe(false);
+
+    // 250 recent messages exceed PAIR_PAGE_MAX (200) -> explicitly reports truncated: true
+    const client250 = makeStub(250);
+    const pTrunc = await pollRoomEvents(client250, {
+      name: "room.pair.message",
+      arguments: { pairId },
+      cursor: null,
+      maxAgeMs: 60_000,
+      maxEvents: 100,
+    });
+    expect(pTrunc.truncated).toBe(true);
+    expect(pTrunc.hasMore).toBe(true);
+    expect(pTrunc.events[0]?.data.seq).toBe(51);
   });
 });
