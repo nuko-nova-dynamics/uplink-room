@@ -63,6 +63,7 @@ import {
   formatEventLine,
   matchesEventFilter,
   parseDurationMs,
+  pollRoomEvents,
   resolveAfterMessageAnchor,
   resolveThreadFilter,
   tailRoomEvents,
@@ -1028,6 +1029,7 @@ export async function main(argv: string[], io: CliIo = {}): Promise<number> {
     const explicitAfterStreams = new Set<LocalMcpEventName>();
     const effectiveAfterByStream: Partial<Record<LocalMcpEventName, string>> = {};
     const reuseSavedSeenByStream = new Map<LocalMcpEventName, boolean>();
+    const unanchoredStreams: PersistentLocalEventName[] = [];
     for (const streamName of params.names) {
       const isExplicit =
         params.afterByStream[streamName] !== undefined ||
@@ -1038,7 +1040,11 @@ export async function main(argv: string[], io: CliIo = {}): Promise<number> {
           ? (savedState.cursors[streamName] ?? null)
           : null;
       const effective = isExplicit ? resolvedAfterByStream[streamName] : (savedCursor ?? undefined);
-      if (effective !== undefined) effectiveAfterByStream[streamName] = effective;
+      if (effective !== undefined) {
+        effectiveAfterByStream[streamName] = effective;
+      } else if (trimmedStateFile !== undefined && streamName !== "room.task.changed") {
+        unanchoredStreams.push(streamName);
+      }
       const reuseSaved = Boolean(
         savedState &&
           (!isExplicit ||
@@ -1046,6 +1052,39 @@ export async function main(argv: string[], io: CliIo = {}): Promise<number> {
               resolvedAfterByStream[streamName] === savedCursor)),
       );
       reuseSavedSeenByStream.set(streamName, reuseSaved);
+    }
+
+    if (unanchoredStreams.length > 0) {
+      // Establish a durable baseline for every unanchored stream before starting live delivery so a
+      // fast winning stream can never abort a sibling baseline and persist `null` into `--state-file`.
+      const baselines = await Promise.all(
+        unanchoredStreams.map(async (streamName) => {
+          const streamArgs: Record<string, unknown> =
+            streamName === "room.pair.message"
+              ? params.pair
+                ? { pairId: params.pair }
+                : {}
+              : streamName === "room.run.changed"
+                ? {
+                    ...teamOption(params.teamId),
+                    ...(params.runIds?.length ? { runIds: params.runIds } : {}),
+                  }
+                : {
+                    ...teamOption(params.teamId),
+                    ...(resolvedChannelId ? { channelId: resolvedChannelId } : {}),
+                  };
+          const res = await pollRoomEvents(client, {
+            name: streamName,
+            arguments: streamArgs,
+            cursor: null,
+            ...(params.signal ? { signal: params.signal } : {}),
+          });
+          return [streamName, res.cursor] as const;
+        }),
+      );
+      for (const [streamName, cursor] of baselines) {
+        effectiveAfterByStream[streamName] = cursor;
+      }
     }
 
     return {
@@ -1587,7 +1626,8 @@ export async function main(argv: string[], io: CliIo = {}): Promise<number> {
             if (setup.stateStore && (result.stopped === "events" || result.stopped === "timeout")) {
               const nextCursors: Partial<Record<PersistentLocalEventName, string | null>> = {};
               for (const streamName of setup.stateStore.scope.names) {
-                const savedCursor = setup.savedState?.cursors[streamName] ?? null;
+                const baseCursor =
+                  setup.savedState?.cursors[streamName] ?? setup.afterByStream[streamName] ?? null;
                 const isExplicit = setup.explicitAfterStreams.has(streamName);
                 const streamEvents = result.events.filter((ev) => ev.name === streamName);
                 if (streamEvents.length > 0) {
@@ -1599,27 +1639,25 @@ export async function main(argv: string[], io: CliIo = {}): Promise<number> {
                   }
                   const replayCursor = durableReplayCursorForEvent(streamName, highestEventCursor);
                   nextCursors[streamName] =
-                    isExplicit || shouldAdvanceLocalCursor(savedCursor, replayCursor)
+                    isExplicit || shouldAdvanceLocalCursor(baseCursor, replayCursor)
                       ? replayCursor
-                      : savedCursor;
+                      : baseCursor;
                 } else {
                   const candidate = result.cursors[streamName] ?? null;
                   if (result.stopped === "timeout") {
                     if (candidate !== null) {
                       nextCursors[streamName] =
-                        isExplicit || shouldAdvanceLocalCursor(savedCursor, candidate)
+                        isExplicit || shouldAdvanceLocalCursor(baseCursor, candidate)
                           ? candidate
-                          : savedCursor;
+                          : baseCursor;
                     } else {
-                      nextCursors[streamName] = savedCursor;
+                      nextCursors[streamName] = baseCursor;
                     }
                   } else if (isExplicit) {
-                    nextCursors[streamName] = setup.afterByStream[streamName] ?? savedCursor;
-                  } else if (savedCursor === null && candidate !== null) {
-                    nextCursors[streamName] = candidate;
+                    nextCursors[streamName] = setup.afterByStream[streamName] ?? baseCursor;
                   } else {
-                    // Never advance a sibling stream's saved cursor when another stream won and aborted it mid-replay.
-                    nextCursors[streamName] = savedCursor;
+                    // Never advance a sibling stream's anchor when another stream won and aborted it mid-replay.
+                    nextCursors[streamName] = baseCursor;
                   }
                 }
               }

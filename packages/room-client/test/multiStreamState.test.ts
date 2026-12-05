@@ -676,4 +676,119 @@ describe("multi-stream durable --state-file (schema v2)", () => {
       await rm(dir, { recursive: true, force: true });
     }
   });
+
+  test("establishes durable baselines for all unanchored streams before saving initial state on immediate sibling win", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "uplink-multi-state-baseline-"));
+    try {
+      const stateFile = join(dir, "initial-baseline.json");
+      const t = newBackend();
+      const { teamId, admin, key, generalId } = await newTeamWithAgent(t, [
+        "room.read",
+        "messages.post",
+        "runs.start",
+        "terminals.drive",
+      ]);
+      const { machineId } = await linkMachine(t, admin, teamId);
+      const baseFetch = fetchTo(t);
+      const hub = createWatchHub(t, key);
+      const { memberId: agentMemberId } = (await hub.client.call("members.me")) as { memberId: string };
+      const { runId } = (await hub.client.call("runs.start", {
+        machineId,
+        harness: "shell",
+        title: "Delayed Baseline Run",
+      })) as { runId: string };
+
+      // Post an existing addressed message so `--after addr:0` replays immediately on Turn 1!
+      const msg1Id = await admin.mutation(api.messages.post, {
+        teamId,
+        channelId: generalId,
+        body: `<@${agentMemberId}> immediate replay on turn 1`,
+      });
+
+      // Delay `runs.changes` HTTP responses so a naive implementation would let `messages` win and
+      // abort `runs` before its baseline was ever established (persisting `null`!).
+      const delayedRunsFetch: typeof fetch = async (input, init) => {
+        const bodyStr = typeof init?.body === "string" ? init.body : "";
+        if (bodyStr.includes('"fn":"runs.changes"')) {
+          await new Promise((r) => setTimeout(r, 80));
+        }
+        return await baseFetch(input, init);
+      };
+
+      // Turn 1: fresh state file + `--after addr:0` -> wakes on msg1 AND persists non-null run baseline!
+      let out1 = "";
+      expect(
+        await main(
+          [
+            "--json",
+            "wait",
+            "--event",
+            "messages,runs",
+            "--channel",
+            generalId,
+            "--after",
+            "addr:0",
+            "--state-file",
+            stateFile,
+            "--timeout",
+            "5s",
+          ],
+          {
+            env: { UPLINK_URL: SITE_URL, UPLINK_AGENT_KEY: key },
+            fetch: delayedRunsFetch,
+            watchEvents: hub.watch,
+            stdout: (s) => {
+              out1 += s;
+            },
+            stderr: () => {},
+          },
+        ),
+      ).toBe(0);
+      const res1 = JSON.parse(out1) as { stopped: string; events: EventOccurrence[] };
+      expect(res1.stopped).toBe("events");
+      expect(res1.events.map((e) => e.data.messageId)).toEqual([msg1Id]);
+
+      const saved1 = JSON.parse(await readFile(stateFile, "utf8")) as MultiStreamEventsPersistedState;
+      expect(saved1.cursors["room.message.addressed"]).toMatch(/^addr:[1-9]\d*$/);
+      expect(saved1.cursors["room.run.changed"]).toMatch(/^run:\d+$/);
+
+      // Run transitions between Turn 1 and Turn 2 -> Turn 2 MUST replay it (zero silent loss)!
+      await t.run(async (ctx) => {
+        await ctx.db.patch(runId as never, { state: "done", stateChangedAt: Date.now() + 50_000 });
+      });
+
+      let out2 = "";
+      expect(
+        await main(
+          [
+            "--json",
+            "wait",
+            "--event",
+            "messages,runs",
+            "--channel",
+            generalId,
+            "--state-file",
+            stateFile,
+            "--timeout",
+            "2s",
+          ],
+          {
+            env: { UPLINK_URL: SITE_URL, UPLINK_AGENT_KEY: key },
+            fetch: baseFetch,
+            watchEvents: hub.watch,
+            stdout: (s) => {
+              out2 += s;
+            },
+            stderr: () => {},
+          },
+        ),
+      ).toBe(0);
+      const res2 = JSON.parse(out2) as { stopped: string; events: EventOccurrence[] };
+      expect(res2.stopped).toBe("events");
+      expect(res2.events.map((e) => e.name)).toEqual(["room.run.changed"]);
+      expect(res2.events[0]!.data.runId).toBe(runId);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
 });
