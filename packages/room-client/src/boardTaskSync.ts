@@ -1561,6 +1561,7 @@ export function createBoardTaskBridge(
       // prerequisite promotions) BEFORE offline Board `/events` drain, while leaving genuinely
       // offline-created Room tasks unseen for `startLive()` catch-up.
       let adopted = false;
+      const adoptedInboundCandidates: Array<{ task: UplinkTaskCard; boardTaskId: string; footerCompleted: boolean }> = [];
       const unmappedProbeCandidates: UplinkTaskCard[] = [];
       for (const t of existingList) {
         if (uplinkToBoardTask.has(t.taskId)) continue;
@@ -1581,16 +1582,43 @@ export function createBoardTaskBridge(
           uplinkToBoardTask.set(t.taskId, link.boardTaskId);
           boardTaskTitle.set(link.boardTaskId, t.title);
           if (link.completed) completedBoardTaskIds.add(link.boardTaskId);
-          // Initialize from original inbound creation state (`not_started`, open) so any offline
-          // Room move or closure after the crash still publishes its status update in `startLive()`.
-          lastSyncedUplink.set(t.taskId, {
-            column: "not_started",
-            closed: false,
-            needsKey: canonicalNeedsKey(mapUplinkNeedsToBoard(t.needs)),
+          adoptedInboundCandidates.push({
+            task: t,
+            boardTaskId: link.boardTaskId,
+            footerCompleted: link.completed,
           });
           adopted = true;
         } else {
           unmappedProbeCandidates.push(t);
+        }
+      }
+
+      // Probe live Board dependencies for adopted inbound tasks so offline Room `needs` edits
+      // are compared against Board's actual dependencies rather than silently treated as synced.
+      for (let i = 0; i < adoptedInboundCandidates.length; i += PROBE_BATCH_SIZE) {
+        if (opts.signal.aborted) return;
+        const batch = adoptedInboundCandidates.slice(i, i + PROBE_BATCH_SIZE);
+        const probedBatch = await Promise.all(
+          batch.map(async (entry) => ({
+            entry,
+            live: await probeLiveBoardTask(entry.boardTaskId),
+          })),
+        );
+        for (const { entry, live } of probedBatch) {
+          if (live?.state === "completed") {
+            completedBoardTaskIds.add(entry.boardTaskId);
+          }
+          const baselineNeedsKey =
+            live?.needs !== undefined && !completedBoardTaskIds.has(entry.boardTaskId)
+              ? canonicalNeedsKey(live.needs.filter((id) => !completedBoardTaskIds.has(id)))
+              : canonicalNeedsKey(mapUplinkNeedsToBoard(entry.task.needs));
+          // Initialize from original inbound creation state (`not_started`, open) so any offline
+          // Room move or closure after the crash still publishes its status update in `startLive()`.
+          lastSyncedUplink.set(entry.task.taskId, {
+            column: "not_started",
+            closed: false,
+            needsKey: baselineNeedsKey,
+          });
         }
       }
 
@@ -1623,8 +1651,10 @@ export function createBoardTaskBridge(
               probed.needs !== undefined && !completedBoardTaskIds.has(probed.boardTaskId)
                 ? canonicalNeedsKey(probed.needs.filter((id) => !completedBoardTaskIds.has(id)))
                 : canonicalNeedsKey(mapUplinkNeedsToBoard(t.needs));
+            // Initialize from original creation state (`not_started`, open) so any offline Room
+            // column move or closure after the uncheckpointed POST /tasks publishes to Board.
             lastSyncedUplink.set(t.taskId, {
-              column: t.closedAt !== undefined ? "not_started" : t.column,
+              column: "not_started",
               closed: false,
               needsKey: baselineNeedsKey,
             });

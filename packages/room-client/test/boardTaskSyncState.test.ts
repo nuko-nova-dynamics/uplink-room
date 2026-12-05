@@ -801,4 +801,103 @@ describe("durable --state-file persistence for bridge-board --tasks", () => {
     expect(allRoomTasks.filter((r) => r.title === "Historical promoted prerequisite")).toHaveLength(1);
     expect(allRoomTasks.filter((r) => r.title === "Inbound crash then closed in Room")).toHaveLength(1);
   });
+
+  test("reconciles offline Room needs edits on adopted inbound creates and offline column moves on adopted outbound creates", async () => {
+    const t = newBackend();
+    const { teamId, admin, key, generalId } = await newTeamWithAgent(t, [
+      "room.read",
+      "messages.post",
+      "work.manage",
+    ]);
+    const hub = createLiveWatchHub(t, key);
+    const board = createFakeTaskBoard();
+    const stateFile = await makeTempStateFile();
+
+    // Run 1: map one prereq task P1 and save clean state file
+    const ac1 = new AbortController();
+    let ready1 = false;
+    const synced1: BoardTaskSyncEvent[] = [];
+    const run1 = bridgeBoardAndRoom(hub.client, {
+      boardUrl: "http://board.test",
+      boardChannel: "dev",
+      boardFetch: board.fetchImpl,
+      uplinkChannelId: generalId,
+      syncTasks: true,
+      stateFile,
+      watch: hub.watch,
+      signal: ac1.signal,
+      onReady: () => {
+        ready1 = true;
+      },
+      onTaskSync: (ev) => synced1.push(ev),
+    });
+    await waitUntil(() => ready1);
+
+    const uPrereq = await admin.mutation(api.tasks.create, { teamId, title: "Mapped Prereq" });
+    await hub.notify();
+    await waitUntil(() => synced1.some((e) => e.uplinkTaskId === uPrereq));
+    const bPrereqId = synced1.find((e) => e.uplinkTaskId === uPrereq)!.boardTaskId;
+
+    ac1.abort();
+    await run1;
+
+    // Simulate two uncheckpointed crashes followed by offline Room edits:
+    // 1) Inbound Board->Room crash where Board has needs=[] yet Room added `needs: [uPrereq]` while offline!
+    const bInNeeds = board.createTask({ channel: "dev", text: "Inbound crash with offline Room need" });
+    await admin.mutation(api.tasks.create, {
+      teamId,
+      title: "Inbound crash with offline Room need",
+      description: upsertBoardStatusFooter("", "http://board.test", "dev", bInNeeds.id, "ready"),
+      needs: [uPrereq],
+    });
+
+    // 2) Outbound Room->Board crash where open Room task moved to `working` (via a run) while offline!
+    const uOutMoved = await admin.mutation(api.tasks.create, {
+      teamId,
+      title: "Outbound crash then moved to working",
+    });
+    const bOutMoved = board.createTask({
+      channel: "dev",
+      text: "Outbound crash then moved to working",
+      id: uplinkTaskBoardClientId("http://board.test", "dev", undefined, uOutMoved),
+    });
+    const me = (await hub.client.call("members.me")) as { memberId: string };
+    await t.run(async (ctx) => {
+      await ctx.db.insert("runs", {
+        teamId,
+        taskId: uOutMoved,
+        harness: "codex",
+        state: "working",
+        stateChangedAt: Date.now(),
+        startedBy: me.memberId as never,
+      });
+    });
+
+    // Run 2: restart from pre-crash state file
+    const ac2 = new AbortController();
+    let ready2 = false;
+    const run2 = bridgeBoardAndRoom(hub.client, {
+      boardUrl: "http://board.test",
+      boardChannel: "dev",
+      boardFetch: board.fetchImpl,
+      uplinkChannelId: generalId,
+      syncTasks: true,
+      stateFile,
+      watch: hub.watch,
+      signal: ac2.signal,
+      onReady: () => {
+        ready2 = true;
+      },
+    });
+    await waitUntil(() => ready2);
+    ac2.abort();
+    await run2;
+
+    // 1. Offline Room `needs: [uPrereq]` synced to Board task `bInNeeds`!
+    expect(board.messages.find((m) => m.id === bInNeeds.id)?.task?.needs).toEqual([bPrereqId]);
+    // 2. Offline Room column move (`working`) posted to Board thread `bOutMoved`!
+    expect(
+      board.messages.filter((m) => m.re === bOutMoved.id && m.text.includes("**working**")),
+    ).toHaveLength(1);
+  });
 });
