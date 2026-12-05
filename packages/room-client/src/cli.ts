@@ -1271,6 +1271,10 @@ export async function main(argv: string[], io: CliIo = {}): Promise<number> {
     .option("--tasks", "also bidirectionally sync Vercel Board tasks with Uplink Room tasks (including DAG needs)")
     .option("--project <projectId>", "with --tasks, scope synced Uplink Room tasks to this projectId")
     .option("--state-file <path>", "JSON file to persist Board cursor and bridged message state across restarts")
+    .option(
+      "--max-attachment-mb <mb>",
+      "maximum size in MB per bridged attachment (default 20; pass 0 to disable attachment transfer)",
+    )
     .option("--team-id <teamId>", TEAM_ID_HELP)
     .action(
       async (options: {
@@ -1282,10 +1286,19 @@ export async function main(argv: string[], io: CliIo = {}): Promise<number> {
         tasks?: boolean;
         project?: string;
         stateFile?: string;
+        maxAttachmentMb?: string;
         teamId?: string;
       }) => {
         if (options.project && !options.tasks) {
           throw new CliError("usage", "--project requires --tasks.");
+        }
+        let maxAttachmentBytes: number | undefined;
+        if (options.maxAttachmentMb !== undefined) {
+          const parsedMb = Number(options.maxAttachmentMb);
+          if (!Number.isFinite(parsedMb) || parsedMb < 0 || parsedMb > 50) {
+            throw new CliError("usage", "--max-attachment-mb must be a number between 0 and 50.");
+          }
+          maxAttachmentBytes = Math.floor(parsedMb * 1024 * 1024);
         }
         const client = await makeClient();
         const { signal, cleanup } = makeStopSignal();
@@ -1300,6 +1313,7 @@ export async function main(argv: string[], io: CliIo = {}): Promise<number> {
             ...(options.tasks ? { syncTasks: true } : {}),
             ...(options.project ? { projectId: options.project } : {}),
             ...(options.stateFile ? { stateFile: options.stateFile } : {}),
+            ...(maxAttachmentBytes !== undefined ? { maxAttachmentBytes } : {}),
             ...teamOption(options.teamId),
             ...(io.watchEvents ? { watch: io.watchEvents } : {}),
             signal,

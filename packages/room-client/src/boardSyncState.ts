@@ -43,6 +43,12 @@ export type PendingRoomCreate = {
   editedAt?: number;
 };
 
+export type PersistedPendingAttachment = {
+  uploadId: string;
+  storageId: string;
+  name: string;
+};
+
 export type PendingBoardCreate = {
   boardMessageId: string;
   boardParentId?: string;
@@ -50,6 +56,7 @@ export type PendingBoardCreate = {
   author: string;
   boardText: string;
   roomBody: string;
+  attachments?: PersistedPendingAttachment[];
   cursor?: string;
 };
 
@@ -181,6 +188,26 @@ function parsePendingBoardCreates(raw: unknown): PendingBoardCreate[] | null {
     ) {
       return null;
     }
+    let attachments: PersistedPendingAttachment[] | undefined;
+    if (o.attachments !== undefined) {
+      if (!Array.isArray(o.attachments)) return null;
+      attachments = [];
+      for (const att of o.attachments) {
+        if (!att || typeof att !== "object" || Array.isArray(att)) return null;
+        const a = att as Record<string, unknown>;
+        if (
+          typeof a.uploadId !== "string" ||
+          !a.uploadId ||
+          typeof a.storageId !== "string" ||
+          !a.storageId ||
+          typeof a.name !== "string" ||
+          !a.name
+        ) {
+          return null;
+        }
+        attachments.push({ uploadId: a.uploadId, storageId: a.storageId, name: a.name });
+      }
+    }
     out.push({
       boardMessageId: o.boardMessageId,
       ...(typeof o.boardParentId === "string" ? { boardParentId: o.boardParentId } : {}),
@@ -188,6 +215,7 @@ function parsePendingBoardCreates(raw: unknown): PendingBoardCreate[] | null {
       author: o.author,
       boardText: o.boardText,
       roomBody: o.roomBody,
+      ...(attachments && attachments.length > 0 ? { attachments } : {}),
       ...(typeof o.cursor === "string" && o.cursor ? { cursor: o.cursor } : {}),
     });
   }
