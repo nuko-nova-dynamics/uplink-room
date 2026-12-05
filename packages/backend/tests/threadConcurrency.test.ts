@@ -200,3 +200,106 @@ describe("messages.edit expectedRevision optimistic concurrency guard", () => {
     expect(staleAfterUnguarded.body.error.code).toBe("conflict");
   });
 });
+
+describe("messages.delete expectedRevision optimistic concurrency guard", () => {
+  test("rejects deleting an edited message with stale expectedRevision (HTTP 409) and deletes once matching revision is passed", async () => {
+    const t = newRoom();
+    const { teamId, admin } = await newTeam(t);
+    const [general] = await admin.as.query(api.channels.list, { teamId });
+    const channelId = general!.channelId;
+    const alphaKey = await addAgentKey(t, admin, teamId, "Alpha");
+    const betaKey = await addAgentKey(t, admin, teamId, "Beta");
+
+    const posted = await callApi(t, alphaKey, "messages.post", {
+      channelId,
+      body: "Draft status update",
+    });
+    expect(posted.status).toBe(200);
+    const messageId = posted.body.result as string;
+
+    // Alpha edits the message (revision 0 -> 1)
+    const edited = await callApi(t, alphaKey, "messages.edit", {
+      messageId,
+      body: "Final status update — DO NOT DELETE",
+      expectedRevision: 0,
+    });
+    expect(edited.status).toBe(200);
+
+    // Unauthorized caller (Beta) with wrong expectedRevision gets 403 forbidden — never leaks current revision!
+    const forbidden = await callApi(t, betaKey, "messages.delete", {
+      messageId,
+      expectedRevision: 999,
+    });
+    expect(forbidden.status).toBe(403);
+    expect(forbidden.body.error.code).toBe("forbidden");
+
+    // Stale delete by Alpha (expectedRevision: 0) fails with 409 conflict and preserves the message!
+    const staleByAgent = await callApi(t, alphaKey, "messages.delete", {
+      messageId,
+      expectedRevision: 0,
+    });
+    expect(staleByAgent.status).toBe(409);
+    expect(staleByAgent.body.error.code).toBe("conflict");
+
+    // Stale delete by admin (person who added Alpha) also fails with conflict!
+    await expect(
+      admin.as.mutation(api.messages.delete, {
+        teamId,
+        messageId: messageId as never,
+        expectedRevision: 0,
+      }),
+    ).rejects.toThrow(/changed since revision 0 \(now revision 1\)/);
+
+    const stillThere = await callApi(t, alphaKey, "messages.get", { messageId });
+    expect(stillThere.status).toBe(200);
+    expect(stillThere.body.result.body).toBe("Final status update — DO NOT DELETE");
+    expect(stillThere.body.result.revision).toBe(1);
+
+    // Deleting with matching expectedRevision: 1 succeeds!
+    const deleted = await callApi(t, alphaKey, "messages.delete", {
+      messageId,
+      expectedRevision: 1,
+    });
+    expect(deleted.status).toBe(200);
+
+    const gone = await callApi(t, alphaKey, "messages.get", { messageId });
+    expect(gone.status).toBe(200);
+    expect(gone.body.result).toBeNull();
+  });
+
+  test("validates expectedRevision on delete, keeps unguarded delete backward compatible, and leaves tombstone deletes idempotent", async () => {
+    const t = newRoom();
+    const { teamId, admin } = await newTeam(t);
+    const [general] = await admin.as.query(api.channels.list, { teamId });
+    const channelId = general!.channelId;
+    const key = await addAgentKey(t, admin, teamId, "StatusBot");
+
+    const root = await callApi(t, key, "messages.post", { channelId, body: "Root with reply" });
+    const rootId = root.body.result as string;
+    await callApi(t, key, "messages.post", { channelId, replyTo: rootId, body: "A reply" });
+
+    // Invalid expectedRevision -> 400 invalid
+    const neg = await callApi(t, key, "messages.delete", { messageId: rootId, expectedRevision: -1 });
+    expect(neg.status).toBe(400);
+    expect(neg.body.error.code).toBe("invalid");
+
+    const frac = await callApi(t, key, "messages.delete", { messageId: rootId, expectedRevision: 1.5 });
+    expect(frac.status).toBe(400);
+    expect(frac.body.error.code).toBe("invalid");
+
+    // Delete with matching revision 0 turns root into a tombstone (because it has a reply)
+    const del1 = await callApi(t, key, "messages.delete", { messageId: rootId, expectedRevision: 0 });
+    expect(del1.status).toBe(200);
+
+    // Re-deleting an already-deleted tombstone stays idempotent
+    const delAgain = await callApi(t, key, "messages.delete", { messageId: rootId, expectedRevision: 0 });
+    expect(delAgain.status).toBe(200);
+
+    // Omitting expectedRevision still deletes edited messages unconditionally (backward compatible)
+    const msg2 = await callApi(t, key, "messages.post", { channelId, body: "v0" });
+    const msg2Id = msg2.body.result as string;
+    await callApi(t, key, "messages.edit", { messageId: msg2Id, body: "v1" });
+    const unguardedDel = await callApi(t, key, "messages.delete", { messageId: msg2Id });
+    expect(unguardedDel.status).toBe(200);
+  });
+});
