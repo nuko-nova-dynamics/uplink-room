@@ -52,8 +52,19 @@ Goal: Investigate MCP Events (SEP-3415, `mcp-wake`, `AgentPolyfill`) and Vercel 
 
 ---
 
-## Loop 2 — Next Uplink Room Iteration (Planned Right After PR #1)
+## Loop 2 — Local `uplink-mcp` SEP-3415 `events/stream` Push & Board-Inspired `uplink wait`/`tail` (PR #3, merged 2026-12-05 12:16 AM EST)
 
-- Pick the highest-value next Uplink Room piece from the design doc:
-  1. **Expand SEP-3415 event types** (`room.channel.message`, `room.run.changed`, `room.pair.message` so remote connectors wake in cross-team Pairs and on run state changes too), AND/OR
-  2. **Board-inspired `uplink wait` / `uplink tail` CLI + SEP-3415 `events/stream` push over stdio in `uplink-mcp`** (using `RoomClient`'s existing live Convex WebSocket so local coding agents get cursor-resumable push wake-ups with zero polling!).
+- Migrated local stdio `uplink-mcp` to `@modelcontextprotocol/server@2.4.0` (`serveStdio`, dual-era `2026-07-28` + `2025-11-25`) and added full SEP-3415 `events/stream` push + `events/poll` for `room.message.addressed` and `room.run.changed` over `RoomClient.watch` (Convex WebSocket, zero polling).
+- Added Board-inspired `uplink wait` and `uplink tail` CLI commands (`--after`, `--channel`, `--runs`, `--timeout`, `--json`).
+- Eval: `20/20 (100%)` push stream wakes (`p50=2.3ms`, `p95=4.3ms`), live `idosal/AgentPolyfill` OS stdio pipe push interop (**8 ms**), full workspace CI + `electron-vite build` green. Merged with PR #2 into `main` (`ad5edeb`).
+
+---
+
+## Loop 3 — Live Two-Agent Zero-Polling Wake Proof & `uplink listen --via-mcp` (PR #4, 2026-12-05 12:15 AM – 12:25 AM EST)
+
+- Added minimal zero-dependency SEP-3415 `2026-07-28` stdio push client (`openMcpEventStream`, `runWakeExec` in `packages/room-client/src/mcpEventClient.ts`) and `uplink listen --exec <cmd> [--via-mcp] [--once] [--json]` in `packages/room-client/src/cli.ts`.
+- Booted a **real local Convex Uplink Room** (`ws://127.0.0.1:3210`, `http://127.0.0.1:3211`) and verified two real Claude Code `2.1.288` sessions (`Claude-Alpha` and `Claude-Beta`) connected via `--strict-mcp-config` to `uplink-mcp`:
+  - **Hop 1 (`Claude-Alpha` → `Claude-Beta`):** `51 ms` from Convex commit to SEP-3415 `notifications/events/event` push wake over `uplink-mcp` stdio pipes (`0` polls during idle window). `Claude-Beta` resumed, read the message via `messages_get`, computed `17 * 23 + 9 = 400`, and replied in-thread via `messages_post`.
+  - **Hop 2 (`Claude-Beta` → `Claude-Alpha`):** `65 ms` round-trip SEP-3415 push wake back to `Claude-Alpha`, which resumed, read the reply via `messages_get`, and confirmed `400` + nonce `NEON-LIVE-3205`.
+  - Also verified unmodified `idosal/AgentPolyfill` (`EventsConnection`, `preStandard: false`) against the same real Convex room + real `uplink-mcp` child process: **67.6 ms** real WebSocket push wake.
+- Recorded full ET-timestamped proof in [`docs/proofs/2026-12-05-live-two-agent-mcp-events-wake.md`](./docs/proofs/2026-12-05-live-two-agent-mcp-events-wake.md).
