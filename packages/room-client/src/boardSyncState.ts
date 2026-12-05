@@ -53,6 +53,29 @@ export type PendingBoardCreate = {
   cursor?: string;
 };
 
+export type PersistedTaskMapping = {
+  boardTaskId: string;
+  uplinkTaskId: string;
+  title: string;
+  column: string;
+  closed: boolean;
+  needsKey: string;
+  /** True while an adopted pre-flush task still awaits offline Board dependency replay before `startLive()`. */
+  needsReconcile?: boolean;
+};
+
+export type PersistedTaskSyncState = {
+  projectId?: string;
+  /** Last Vercel Board `/events` cursor processed by task sync (preserved across temporary `--no-tasks` runs). */
+  taskBoardCursor?: string;
+  historicalUplinkTaskIds: string[];
+  permanentlyFailedUplinkTaskIds: string[];
+  completedBoardTaskIds: string[];
+  seenBoardTaskIds: string[];
+  seenUplinkTaskIds: string[];
+  mappings: PersistedTaskMapping[];
+};
+
 export type PersistedBoardSyncState = {
   version: typeof BOARD_SYNC_STATE_VERSION;
   boardBase: string;
@@ -75,6 +98,7 @@ export type PersistedBoardSyncState = {
   pendingRoomCreates: PendingRoomCreate[];
   pendingBoardCreates: PendingBoardCreate[];
   records: PersistedMessageRecord[];
+  tasks?: PersistedTaskSyncState;
   updatedAt: string;
 };
 
@@ -82,6 +106,8 @@ export type BoardSyncStateScope = {
   boardBase: string;
   boardChannel: string;
   uplinkChannelId: string;
+  syncTasks?: boolean;
+  projectId?: string;
 };
 
 function isStringArray(value: unknown): value is string[] {
@@ -164,6 +190,62 @@ function parsePendingBoardCreates(raw: unknown): PendingBoardCreate[] | null {
     });
   }
   return out;
+}
+
+function parseTaskSyncState(raw: unknown): PersistedTaskSyncState | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const o = raw as Record<string, unknown>;
+  if (o.projectId !== undefined && (typeof o.projectId !== "string" || !o.projectId)) return null;
+  if (o.taskBoardCursor !== undefined && (typeof o.taskBoardCursor !== "string" || !o.taskBoardCursor)) {
+    return null;
+  }
+  if (
+    !isStringArray(o.historicalUplinkTaskIds) ||
+    !isStringArray(o.permanentlyFailedUplinkTaskIds) ||
+    !isStringArray(o.completedBoardTaskIds) ||
+    !isStringArray(o.seenBoardTaskIds) ||
+    !isStringArray(o.seenUplinkTaskIds) ||
+    !Array.isArray(o.mappings)
+  ) {
+    return null;
+  }
+  const mappings: PersistedTaskMapping[] = [];
+  for (const item of o.mappings) {
+    if (!item || typeof item !== "object" || Array.isArray(item)) return null;
+    const m = item as Record<string, unknown>;
+    if (
+      typeof m.boardTaskId !== "string" ||
+      !m.boardTaskId ||
+      typeof m.uplinkTaskId !== "string" ||
+      !m.uplinkTaskId ||
+      typeof m.title !== "string" ||
+      typeof m.column !== "string" ||
+      typeof m.closed !== "boolean" ||
+      typeof m.needsKey !== "string" ||
+      (m.needsReconcile !== undefined && typeof m.needsReconcile !== "boolean")
+    ) {
+      return null;
+    }
+    mappings.push({
+      boardTaskId: m.boardTaskId,
+      uplinkTaskId: m.uplinkTaskId,
+      title: m.title,
+      column: m.column,
+      closed: m.closed,
+      needsKey: m.needsKey,
+      ...(m.needsReconcile === true ? { needsReconcile: true } : {}),
+    });
+  }
+  return {
+    ...(typeof o.projectId === "string" ? { projectId: o.projectId } : {}),
+    ...(typeof o.taskBoardCursor === "string" ? { taskBoardCursor: o.taskBoardCursor } : {}),
+    historicalUplinkTaskIds: [...o.historicalUplinkTaskIds],
+    permanentlyFailedUplinkTaskIds: [...o.permanentlyFailedUplinkTaskIds],
+    completedBoardTaskIds: [...o.completedBoardTaskIds],
+    seenBoardTaskIds: [...o.seenBoardTaskIds],
+    seenUplinkTaskIds: [...o.seenUplinkTaskIds],
+    mappings,
+  };
 }
 
 function parseRecord(raw: unknown): PersistedMessageRecord | null {
@@ -291,6 +373,19 @@ export async function loadBoardSyncState(
   ) {
     throw new Error(`Invalid bridge state file ${filePath}: malformed pending sync metadata.`);
   }
+  let tasks: PersistedTaskSyncState | undefined;
+  if (obj.tasks !== undefined) {
+    const parsedTasks = parseTaskSyncState(obj.tasks);
+    if (!parsedTasks) {
+      throw new Error(`Invalid bridge state file ${filePath}: malformed task sync metadata.`);
+    }
+    if (expectedScope.syncTasks && (parsedTasks.projectId ?? undefined) !== (expectedScope.projectId ?? undefined)) {
+      throw new Error(
+        `Bridge state file ${filePath} task sync belongs to project ${parsedTasks.projectId ?? "(team board)"}, not ${expectedScope.projectId ?? "(team board)"}. Use a separate --state-file per project.`,
+      );
+    }
+    tasks = parsedTasks;
+  }
 
   return {
     version: BOARD_SYNC_STATE_VERSION,
@@ -322,6 +417,7 @@ export async function loadBoardSyncState(
     pendingRoomCreates,
     pendingBoardCreates,
     records,
+    ...(tasks ? { tasks } : {}),
     updatedAt: typeof obj.updatedAt === "string" ? obj.updatedAt : new Date().toISOString(),
   };
 }
@@ -421,6 +517,9 @@ export function pruneBoardSyncState(
   };
 
   const pinnedBoard = new Set(records.map((r) => r.boardMessageId));
+  if (state.tasks) {
+    for (const m of state.tasks.mappings) pinnedBoard.add(m.boardTaskId);
+  }
   const pinnedUplink = new Set(records.map((r) => r.uplinkMessageId));
 
   return {

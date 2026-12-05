@@ -26,6 +26,7 @@ import {
   boardTaskIdempotencyKey,
   createBoardTaskBridge,
   uplinkTaskBoardClientId,
+  type BoardTaskBridge,
   type BoardTaskEventRow,
   type BoardTaskSyncEvent,
 } from "./boardTaskSync.ts";
@@ -418,7 +419,10 @@ export async function bridgeBoardAndRoom(
   };
 
   let boardCursor = "0";
+  let taskBoardCursor: string | undefined;
   let stateWriter: BoardSyncStateWriter | undefined;
+  let taskBridge: BoardTaskBridge | null = null;
+  let preservedLoadedTasks: PersistedBoardSyncState["tasks"];
 
   const serializeState = (): PersistedBoardSyncState => {
     const records: PersistedMessageRecord[] = [];
@@ -447,6 +451,13 @@ export async function bridgeBoardAndRoom(
         ]),
       });
     }
+    const rawTasks = taskBridge ? taskBridge.exportState() : preservedLoadedTasks;
+    const persistedTasks = rawTasks
+      ? {
+          ...rawTasks,
+          ...(taskBridge && taskBoardCursor ? { taskBoardCursor } : {}),
+        }
+      : undefined;
     return {
       version: BOARD_SYNC_STATE_VERSION,
       boardBase,
@@ -469,6 +480,7 @@ export async function bridgeBoardAndRoom(
       pendingRoomCreates: Array.from(pendingRoomCreates.values()),
       pendingBoardCreates: Array.from(pendingBoardCreates.values()),
       records,
+      ...(persistedTasks ? { tasks: persistedTasks } : {}),
       updatedAt: new Date().toISOString(),
     };
   };
@@ -484,9 +496,20 @@ export async function bridgeBoardAndRoom(
         boardBase,
         boardChannel: options.boardChannel,
         uplinkChannelId: options.uplinkChannelId,
+        ...(options.syncTasks ? { syncTasks: true } : {}),
+        ...(options.projectId ? { projectId: options.projectId } : {}),
       })
     : null;
   if (options.signal.aborted) return { syncedCount: 0 };
+  preservedLoadedTasks = loadedState?.tasks
+    ? {
+        ...loadedState.tasks,
+        taskBoardCursor: loadedState.tasks.taskBoardCursor ?? loadedState.boardCursor,
+      }
+    : undefined;
+  if (options.syncTasks && preservedLoadedTasks?.taskBoardCursor) {
+    taskBoardCursor = preservedLoadedTasks.taskBoardCursor;
+  }
 
   if (loadedState) {
     boardCursor = loadedState.boardCursor;
@@ -1554,8 +1577,10 @@ export async function bridgeBoardAndRoom(
     replyUnwatches.set(rootUplinkId, unwatch);
   };
 
-  // 3. Watch Uplink Room channel (and optionally tasks board) live via Convex WebSocket.
-  const taskBridge = options.syncTasks
+  // 3. Initialize task bridge Phase 1 (hydrate persisted mappings or baseline existing tasks).
+  //    Phase 2 (`startLive()`) runs AFTER offline Board `/events` drain so offline Board task
+  //    events never race with outbound Room task catch-up.
+  taskBridge = options.syncTasks
     ? createBoardTaskBridge(client, {
         boardBase,
         boardChannel: options.boardChannel,
@@ -1568,13 +1593,21 @@ export async function bridgeBoardAndRoom(
         seenBoardIds,
         inFlightBoardToRoom,
         inFlightRoomToBoard,
+        ...(loadedState?.tasks ? { initialState: loadedState.tasks } : {}),
+        onStateChanged: () => stateWriter?.schedule(),
         ...(options.onTaskSync ? { onTaskSync: options.onTaskSync } : {}),
         ...(options.onError ? { onError: options.onError } : {}),
       })
     : null;
   if (taskBridge) {
     try {
-      await taskBridge.start();
+      await taskBridge.restore();
+      if (!loadedState?.tasks) {
+        taskBoardCursor = boardCursor;
+      }
+      if (!loadedState?.tasks && stateWriter && !options.signal.aborted) {
+        await stateWriter.flush();
+      }
     } catch (err) {
       if (options.signal.aborted) return { syncedCount: 0 };
       throw err;
@@ -1697,7 +1730,11 @@ export async function bridgeBoardAndRoom(
       if (taskBridge && row.type.startsWith("task.")) {
         try {
           await taskBridge.handleBoardEvent(row);
-          if (row.cursor) boardCursor = row.cursor;
+          if (row.cursor) {
+            boardCursor = row.cursor;
+            taskBoardCursor = row.cursor;
+          }
+          stateWriter?.schedule();
         } catch (err) {
           if (options.signal.aborted) break;
           options.onError?.(err instanceof Error ? err : new Error(String(err)));
@@ -2317,6 +2354,70 @@ export async function bridgeBoardAndRoom(
     }
   };
 
+  /**
+   * When a `--state-file` was reused temporarily without `--tasks`, `boardCursor` advanced past
+   * skipped `task.*` events while `taskBoardCursor` stayed pinned to the last task-enabled cursor.
+   * Replay only `task.*` events in `(taskBoardCursor, boardCursor]` before normal offline catch-up.
+   */
+  const drainDeferredBoardTaskEvents = async () => {
+    if (!taskBridge || !taskBoardCursor || taskBoardCursor === boardCursor) return;
+    const targetCursor = boardCursor;
+    const targetIsInt = /^\d+$/.test(targetCursor);
+    const targetBig = targetIsInt ? BigInt(targetCursor) : null;
+    const seenCursors = new Set<string>();
+
+    while (!isStopped() && taskBoardCursor !== targetCursor) {
+      const qs = new URLSearchParams({
+        channel: options.boardChannel,
+        after: taskBoardCursor,
+        wait: "0",
+      });
+      const resp = await boardFetch(`${boardBase}/events?${qs.toString()}`, {
+        headers: boardHeaders(false),
+        signal: loopAc.signal,
+      });
+      if (!resp.ok) {
+        throw new Error(`Vercel Board /events task catch-up failed (HTTP ${resp.status})`);
+      }
+      const page = (await resp.json()) as { events?: BoardEventRow[]; cursor?: string };
+      const rows = page.events ?? [];
+      if (rows.length === 0) {
+        taskBoardCursor = targetCursor;
+        break;
+      }
+      const prevCursor: string = taskBoardCursor;
+      let reachedTarget = false;
+      for (const row of rows) {
+        if (isStopped()) break;
+        if (targetBig !== null && row.cursor && /^\d+$/.test(row.cursor) && BigInt(row.cursor) > targetBig) {
+          taskBoardCursor = targetCursor;
+          reachedTarget = true;
+          break;
+        }
+        if (row.type.startsWith("task.")) {
+          await taskBridge.handleBoardEvent(row);
+        }
+        if (row.cursor) {
+          taskBoardCursor = row.cursor;
+          stateWriter?.schedule();
+          if (row.cursor === targetCursor) {
+            reachedTarget = true;
+            break;
+          }
+        }
+      }
+      if (reachedTarget) break;
+      if (taskBoardCursor === prevCursor || seenCursors.has(taskBoardCursor)) {
+        taskBoardCursor = targetCursor;
+        break;
+      }
+      seenCursors.add(taskBoardCursor);
+    }
+    if (!isStopped() && stateWriter) {
+      await stateWriter.flush();
+    }
+  };
+
   const drainOfflineBoardEvents = async () => {
     const seenCursors = new Set<string>();
     while (!isStopped()) {
@@ -2337,6 +2438,9 @@ export async function bridgeBoardAndRoom(
       const { failedRow } = await processBoardEventPage(page, false);
       if (failedRow) {
         throw new Error("Vercel Board startup catch-up failed before outbound Room sync could resume");
+      }
+      if (taskBridge) {
+        taskBoardCursor = boardCursor;
       }
       const rows = page.events ?? [];
       if (rows.length === 0 || boardCursor === prevCursor || seenCursors.has(boardCursor)) {
@@ -2379,6 +2483,15 @@ export async function bridgeBoardAndRoom(
         }
       }
       if (isStopped()) return { syncedCount };
+      if (taskBridge && taskBoardCursor && taskBoardCursor !== boardCursor) {
+        try {
+          await drainDeferredBoardTaskEvents();
+        } catch (err) {
+          if (isStopped()) return { syncedCount };
+          throw err;
+        }
+      }
+      if (isStopped()) return { syncedCount };
       try {
         await drainOfflineBoardEvents();
       } catch (err) {
@@ -2390,6 +2503,19 @@ export async function bridgeBoardAndRoom(
       roomChain = catchUpDone;
       try {
         await catchUpDone;
+      } catch (err) {
+        if (isStopped()) return { syncedCount };
+        throw err;
+      }
+      if (isStopped()) return { syncedCount };
+    }
+
+    if (taskBridge) {
+      try {
+        await taskBridge.startLive();
+        if (loadedState?.tasks && stateWriter && !isStopped()) {
+          await stateWriter.flush();
+        }
       } catch (err) {
         if (isStopped()) return { syncedCount };
         throw err;
@@ -2456,6 +2582,9 @@ export async function bridgeBoardAndRoom(
 
       const page = (await resp.json()) as { events?: BoardEventRow[]; cursor?: string };
       const { failedRow } = await processBoardEventPage(page, true);
+      if (!failedRow && taskBridge) {
+        taskBoardCursor = boardCursor;
+      }
       if (failedRow) {
         await abortableSleep(500, loopAc.signal);
       }
@@ -2473,6 +2602,7 @@ export async function bridgeBoardAndRoom(
     for (const stop of scrolledRootUnwatches.values()) stop();
     scrolledRootUnwatches.clear();
     await roomChain.catch(() => {});
+    await taskBridge?.drain().catch(() => {});
     await stateWriter
       ?.flush()
       .catch((err) => options.onError?.(err instanceof Error ? err : new Error(String(err))));
