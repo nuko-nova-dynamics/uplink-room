@@ -3,9 +3,9 @@
  * across teams without polling `pairs.messages`, while preserving ADR 0034 Pair isolation.
  */
 import { afterEach, beforeEach, describe, expect, inject, test, vi } from "vitest";
-import { api } from "../convex/_generated/api";
+import { api, internal } from "../convex/_generated/api";
 import { CLIENT_ID as CLI_CLIENT_ID, fakeClerk, type FakeClerk } from "./fakeClerk";
-import { newRoom, newTeam, type Room } from "./setup";
+import { newRoom, newTeam, signIn, type Room } from "./setup";
 import { sleep } from "./a2a/helpers";
 
 const SITE = "https://some.convex.site";
@@ -393,5 +393,68 @@ describe("SEP-3415 room.pair.message on remote /mcp", () => {
     expect(preview1).toBe(borderText);
     expect(preview2.isWellFormed()).toBe(true);
     expect(preview2).toBe(`${"a".repeat(238)}😀…`);
+  });
+
+  test("anonymizes stored Pair events in poll, webhook replay, and DB when their author deletes their account", async () => {
+    const { t, admin, token } = await setupConnector();
+    const bob = await signIn(t, "Bob");
+    const carol = await signIn(t, "Carol SecretName");
+
+    // 3-person Pair so it survives after Carol deletes her account
+    const pairId = await createAndJoinPair(t, admin, token);
+    const { code: bobCode } = await admin.as.mutation(api.pairs.code, { pairId: pairId as never });
+    await bob.as.mutation(api.pairs.join, { code: bobCode });
+    const { code: carolCode } = await admin.as.mutation(api.pairs.code, { pairId: pairId as never });
+    await carol.as.mutation(api.pairs.join, { code: carolCode });
+
+    await carol.as.mutation(api.pairs.post, {
+      pairId: pairId as never,
+      text: "Status update from Carol",
+    });
+
+    // 1. Even before async cleanup finishes, marking Carol's account deleted anonymizes poll immediately
+    await t.run(async (ctx) => {
+      await ctx.db.patch(carol.personId, { deletedAt: Date.now() });
+    });
+    const polledEarly = await mcp(
+      t,
+      "events/poll",
+      { name: "room.pair.message", arguments: { pairId }, cursor: "ev1:0" },
+      token,
+    );
+    expect(polledEarly.body.result.events).toHaveLength(1);
+    expect(polledEarly.body.result.events[0].data).toMatchObject({
+      fromKind: "deleted",
+      fromName: "A deleted account",
+      isYourPerson: false,
+      preview: "Status update from Carol",
+    });
+    expect(JSON.stringify(polledEarly.body.result.events)).not.toContain("Carol SecretName");
+
+    // 2. Running forgetMessages scrubs the stored mcpEvents row in DB too, and webhook replay is anonymized
+    await t.mutation(internal.pairs.forgetMessages, { personId: carol.personId });
+    const storedEvents = await t.run(async (ctx) => ctx.db.query("mcpEvents").collect());
+    expect(JSON.stringify(storedEvents)).not.toContain("Carol SecretName");
+
+    const hook = await fakeMcpHook();
+    await mcp(
+      t,
+      "events/subscribe",
+      {
+        name: "room.pair.message",
+        arguments: { pairId },
+        delivery: { mode: "webhook", url: hook.url, secret: SECRET },
+        cursor: "ev1:0",
+      },
+      token,
+    );
+    const replayed = await waitForPayloads(t, hook, (p) => p.length >= 1);
+    expect(replayed).toHaveLength(1);
+    expect(replayed[0]!.payload.data).toMatchObject({
+      fromKind: "deleted",
+      fromName: "A deleted account",
+      isYourPerson: false,
+    });
+    expect(JSON.stringify(replayed)).not.toContain("Carol SecretName");
   });
 });

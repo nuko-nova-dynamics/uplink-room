@@ -863,7 +863,22 @@ export async function forgetMessagesStep(ctx: MutationCtx, personId: Id<"people"
     .query("pairMessages")
     .withIndex("by_person", (q) => q.eq("personId", personId))
     .take(FORGET_STEP);
-  for (const m of messages) await ctx.db.patch(m._id, { personId: undefined, run: undefined, agent: undefined, deletedAuthor: true });
+  for (const m of messages) {
+    await ctx.db.patch(m._id, { personId: undefined, run: undefined, agent: undefined, deletedAuthor: true });
+    const events = await ctx.db
+      .query("mcpEvents")
+      .withIndex("by_pair_message", (q) => q.eq("pairMessageId", m._id))
+      .collect();
+    for (const ev of events) {
+      const data =
+        ev.data && typeof ev.data === "object" && !Array.isArray(ev.data)
+          ? (ev.data as Record<string, unknown>)
+          : {};
+      await ctx.db.patch(ev._id, {
+        data: { ...data, fromKind: "deleted", fromName: DELETED_ACCOUNT, isYourPerson: false },
+      });
+    }
+  }
   return messages.length;
 }
 

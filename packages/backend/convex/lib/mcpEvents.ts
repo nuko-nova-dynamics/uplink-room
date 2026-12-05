@@ -201,7 +201,7 @@ export const MCP_EVENT_DESCRIPTORS = [
         pairId: { type: "string" },
         messageId: { type: "string" },
         seq: { type: "number" },
-        fromKind: { type: "string", enum: ["person", "run", "agent"] },
+        fromKind: { type: "string", enum: ["person", "run", "agent", "deleted"] },
         fromName: { type: "string" },
         preview: { type: "string" },
         attachmentCount: { type: "number" },

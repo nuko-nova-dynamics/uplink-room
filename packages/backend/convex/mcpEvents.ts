@@ -10,6 +10,7 @@ import { internal } from "./_generated/api";
 import { internalMutation, internalQuery, type QueryCtx } from "./_generated/server";
 import { accountDeleted } from "./lib/actor";
 import { memberCanSee } from "./lib/channels";
+import { DELETED_ACCOUNT, pairPersonName } from "./lib/pairs";
 import { seesRun } from "./lib/runLabels";
 import {
   DEFAULT_POLL_MAX_EVENTS,
@@ -282,6 +283,29 @@ async function checkPairAccess(
   return { ok: true, pairId };
 }
 
+/**
+ * Derives live Pair author metadata so a deleted account's name or run label is immediately
+ * anonymized in `events/poll` and webhook replay, even before async cleanup completes (ADR 0035).
+ */
+async function liveEventData(ctx: QueryCtx, row: Doc<"mcpEvents">): Promise<unknown> {
+  if (row.name !== "room.pair.message" || !row.pairMessageId) return row.data;
+  const msg = await ctx.db.get(row.pairMessageId);
+  const data =
+    row.data && typeof row.data === "object" && !Array.isArray(row.data)
+      ? (row.data as Record<string, unknown>)
+      : {};
+  if (!msg || msg.deletedAuthor || !msg.personId) {
+    return { ...data, fromKind: "deleted", fromName: DELETED_ACCOUNT, isYourPerson: false };
+  }
+  const person = await ctx.db.get(msg.personId);
+  if (!person || person.deletedAt !== undefined) {
+    return { ...data, fromKind: "deleted", fromName: DELETED_ACCOUNT, isYourPerson: false };
+  }
+  const fromKind = msg.run ? "run" : msg.agent ? "agent" : "person";
+  const fromName = msg.run ? msg.run.label : msg.agent ? msg.agent.name : pairPersonName(person);
+  return { ...data, fromKind, fromName };
+}
+
 /** SEP-3415 `events/poll`. */
 export const poll = internalQuery({
   args: {
@@ -419,7 +443,7 @@ export const poll = internalQuery({
         eventId: row.eventId,
         name: row.name,
         timestamp: row.timestamp,
-        data: row.data,
+        data: await liveEventData(ctx, row),
       });
       lastScannedSeq = row.seq;
     }
@@ -860,7 +884,7 @@ export const claimDelivery = internalQuery({
         eventId: event.eventId,
         name: event.name,
         timestamp: event.timestamp,
-        data: event.data,
+        data: await liveEventData(ctx, event),
         cursor: encodeCursor(Math.max(0, watermarkSeq)),
       },
     };

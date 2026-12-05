@@ -1418,6 +1418,7 @@ export default defineSchema({
     createdAt: v.number(),
   })
     .index("by_agent_seq", ["agentId", "seq"])
+    .index("by_pair_message", ["pairMessageId"])
     .index("by_created_at", ["createdAt"]),
 
   /**
