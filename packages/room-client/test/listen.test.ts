@@ -899,4 +899,108 @@ describe("SEP-3415 stdio event client and uplink listen CLI", () => {
     ]);
     expect(res.cursor).toBe("addr:2");
   });
+
+  test("transport error during pending server/discover unblocks immediately and reconnects when enabled", async () => {
+    // 1. reconnect: false -> rejects promptly with the transport error instead of hanging.
+    const failingDiscoverTransport = {
+      onmessage: undefined as ((msg: unknown) => void) | undefined,
+      onerror: undefined as ((err: Error) => void) | undefined,
+      onclose: undefined as (() => void) | undefined,
+      async start() {},
+      async send() {
+        setTimeout(() => {
+          failingDiscoverTransport.onerror?.(new Error("EPIPE during discover"));
+          failingDiscoverTransport.onclose?.();
+        }, 10);
+      },
+      async close() {},
+    };
+    const ac1 = new AbortController();
+    await expect(
+      openMcpEventStream({
+        transport: failingDiscoverTransport as never,
+        name: "room.message.addressed",
+        signal: ac1.signal,
+        onEvent: () => {},
+      }),
+    ).rejects.toThrow("EPIPE during discover");
+
+    // 2. reconnect: true -> unblocks attempt 1, cleans up, reconnects on attempt 2, and delivers event.
+    const servers: InMemoryTransport[] = [];
+    const reconnects: Array<{ attempt: number; message: string }> = [];
+    const ac2 = new AbortController();
+    let closedFirst = false;
+
+    const res = await openMcpEventStream({
+      connect: ({ attempt }) => {
+        if (attempt === 1) {
+          const flaky = {
+            onmessage: undefined as ((msg: unknown) => void) | undefined,
+            onerror: undefined as ((err: Error) => void) | undefined,
+            onclose: undefined as (() => void) | undefined,
+            async start() {},
+            async send() {
+              setTimeout(() => {
+                flaky.onerror?.(new Error("discover socket reset"));
+                flaky.onclose?.();
+              }, 10);
+            },
+            async close() {
+              closedFirst = true;
+            },
+          };
+          return flaky as never;
+        }
+        const [serverSide, clientSide] = InMemoryTransport.createLinkedPair();
+        servers.push(serverSide);
+        serverSide.onmessage = (raw) => {
+          const msg = raw as { id?: number; method?: string };
+          if (msg.method === "server/discover" && msg.id !== undefined) {
+            void serverSide.send({
+              jsonrpc: "2.0",
+              id: msg.id,
+              result: { capabilities: { extensions: { "io.modelcontextprotocol/events": {} } } },
+            });
+          } else if (msg.method === "events/stream" && msg.id !== undefined) {
+            const meta = { "io.modelcontextprotocol/subscriptionId": msg.id };
+            void serverSide.send({
+              jsonrpc: "2.0",
+              method: "notifications/events/active",
+              params: { cursor: "addr:0", truncated: false, _meta: meta },
+            });
+            void serverSide.send({
+              jsonrpc: "2.0",
+              method: "notifications/events/event",
+              params: {
+                eventId: "evt_after_discover_err",
+                name: "room.message.addressed",
+                timestamp: new Date().toISOString(),
+                data: { recovered: true },
+                cursor: "addr:12",
+                _meta: meta,
+              },
+            });
+          }
+        };
+        void serverSide.start();
+        return clientSide;
+      },
+      reconnect: true,
+      retryBaseMs: 10,
+      maxRetryMs: 40,
+      name: "room.message.addressed",
+      signal: ac2.signal,
+      onReconnect: ({ attempt, error }) => {
+        reconnects.push({ attempt, message: error.message });
+      },
+      onEvent: () => {
+        ac2.abort();
+      },
+    });
+
+    expect(closedFirst).toBe(true);
+    expect(reconnects).toEqual([{ attempt: 1, message: "discover socket reset" }]);
+    expect(res.cursor).toBe("addr:12");
+    for (const s of servers) await s.close();
+  });
 });

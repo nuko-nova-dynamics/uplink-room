@@ -358,6 +358,11 @@ async function runSingleStreamAttempt(ctx: {
     clearHeartbeatWatchdog();
     if (!settled) {
       settled = true;
+      const pendingErr =
+        failure?.original ??
+        (options.signal.aborted ? abortedErr : new Error("MCP event stream attempt ended"));
+      for (const waiter of pending.values()) waiter.reject(pendingErr);
+      pending.clear();
       resolveStreamEnded();
     }
   };
