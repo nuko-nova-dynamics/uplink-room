@@ -219,7 +219,9 @@ export async function bridgeBoardAndRoom(
   const byBoardId = new Map<string, SyncedMessageRecord>();
   const byUplinkId = new Map<string, SyncedMessageRecord>();
   const pendingBoardSelfEdits = new Map<string, number>();
+  const ambiguousSelfEdits = new Set<string>();
   const pendingBoardSelfReactions = new Map<string, number>();
+  const ambiguousSelfReactions = new Set<string>();
   const knownExternalBoardActors = new Set<string>();
   let bridgeBoardActor: string | undefined;
   let meEndpointMissing = false;
@@ -416,10 +418,12 @@ export async function bridgeBoardAndRoom(
   const syncRoomReactionsToBoard = async (record: SyncedMessageRecord, msg: UplinkMessageView) => {
     if (options.signal.aborted || record.deleted) return;
     const desiredBoardEmojis = new Set<string>();
+    const observedAllMine = new Set<string>();
     const observedUserOwned = new Set<string>();
     for (const r of msg.reactions ?? []) {
       const canonical = unicodeToBoardEmoji(r.emoji);
       if (!canonical) continue;
+      if (r.mine) observedAllMine.add(canonical);
       // Only exclude `mine` when the bridge itself mirrored that emoji from Board -> Room;
       // when running under a person's CLI sign-in, their own desktop reactions also have `mine: true`.
       const bridgeMirrored = r.mine && record.boardToRoomReactions.has(canonical);
@@ -429,6 +433,12 @@ export async function bridgeBoardAndRoom(
       const roomOriginCount = r.count - (bridgeMirrored ? 1 : 0);
       if (roomOriginCount <= 0) continue;
       desiredBoardEmojis.add(canonical);
+    }
+    // Invalidate cached bridge ownership if the Room identity removed a bridge-created reaction.
+    for (const canonical of Array.from(record.boardToRoomReactions)) {
+      if (!observedAllMine.has(canonical)) {
+        record.boardToRoomReactions.delete(canonical);
+      }
     }
     record.userOwnedRoomReactions.clear();
     for (const canonical of observedUserOwned) {
@@ -477,8 +487,11 @@ export async function bridgeBoardAndRoom(
       const selfKey = `${record.boardMessageId}|${canonical}|${remove ? "removed" : "added"}`;
       const { promise: done, resolve: finish } = createDeferred();
       inFlightRoomToBoard.add(done);
-      bumpPendingSelfReaction(selfKey, 1);
+      if (!ambiguousSelfReactions.delete(selfKey)) {
+        bumpPendingSelfReaction(selfKey, 1);
+      }
       let committed = false;
+      let confirmedNotCommitted = false;
       try {
         const res = await boardFetch(
           `${boardBase}/messages/${encodeURIComponent(record.boardMessageId)}/reactions`,
@@ -506,6 +519,7 @@ export async function bridgeBoardAndRoom(
           });
           return;
         }
+        confirmedNotCommitted = true;
         const errText = await res.text();
         if (res.status === 404 || (res.status === 400 && errText.includes("message_deleted"))) {
           markRecordDeleted(record);
@@ -519,7 +533,12 @@ export async function bridgeBoardAndRoom(
           `Vercel Board POST /messages/${record.boardMessageId}/reactions failed (HTTP ${res.status}): ${errText}`,
         );
       } finally {
-        if (!committed) bumpPendingSelfReaction(selfKey, -1);
+        if (confirmedNotCommitted) {
+          bumpPendingSelfReaction(selfKey, -1);
+        } else if (!committed) {
+          // Ambiguous outcome (network/timeout before HTTP response): preserve echo tracking.
+          ambiguousSelfReactions.add(selfKey);
+        }
         inFlightRoomToBoard.delete(done);
         finish();
       }
@@ -606,8 +625,11 @@ export async function bridgeBoardAndRoom(
       const { promise: done, resolve: finish } = createDeferred();
       inFlightRoomToBoard.add(done);
       inFlightUplinkIds.add(msg.messageId);
-      bumpPendingSelfEdit(editKey, 1);
+      if (!ambiguousSelfEdits.delete(editKey)) {
+        bumpPendingSelfEdit(editKey, 1);
+      }
       let committed = false;
+      let confirmedNotCommitted = false;
       try {
         const res = await boardFetch(
           `${boardBase}/messages/${encodeURIComponent(record.boardMessageId)}/edit`,
@@ -636,6 +658,7 @@ export async function bridgeBoardAndRoom(
             at: new Date().toISOString(),
           });
         } else {
+          confirmedNotCommitted = true;
           const errText = await res.text();
           if (res.status === 404 || (res.status === 400 && errText.includes("message_deleted"))) {
             markRecordDeleted(record, false);
@@ -654,7 +677,13 @@ export async function bridgeBoardAndRoom(
           }
         }
       } finally {
-        if (!committed) bumpPendingSelfEdit(editKey, -1);
+        if (confirmedNotCommitted) {
+          bumpPendingSelfEdit(editKey, -1);
+        } else if (!committed) {
+          // Ambiguous outcome (network error/timeout after Board may have committed): keep pending
+          // self-edit entry so the resulting Board `message.edited` event is recognized as our echo.
+          ambiguousSelfEdits.add(editKey);
+        }
         inFlightUplinkIds.delete(msg.messageId);
         inFlightRoomToBoard.delete(done);
         finish();
@@ -1250,7 +1279,21 @@ export async function bridgeBoardAndRoom(
           const mayBeBridge =
             bridgeBoardActor === undefined || !editActor || editActor === bridgeBoardActor;
           if (pendingEdit > 0 && mayBeBridge) {
+            const wasAmbiguous = ambiguousSelfEdits.delete(editKey);
             bumpPendingSelfEdit(editKey, -1);
+            if (wasAmbiguous) {
+              record.lastBoardText = nextText;
+              const snap = latestRoomSnapshots.get(record.uplinkMessageId);
+              if (snap && formatRoomToBoardText(record.author, snap.body) === nextText) {
+                record.lastRoomBody = snap.body;
+                if (snap.editedAt !== undefined) {
+                  record.lastObservedRoomEditedAt = Math.max(
+                    record.lastObservedRoomEditedAt ?? 0,
+                    snap.editedAt,
+                  );
+                }
+              }
+            }
             if (row.cursor) boardCursor = row.cursor;
             continue;
           }
@@ -1391,7 +1434,12 @@ export async function bridgeBoardAndRoom(
               ? !eventActor || eventActor === bridgeBoardActor
               : !isKnownExternal;
           if (pendingSelf > 0 && mayBeBridge) {
+            const wasAmbiguous = ambiguousSelfReactions.delete(selfKey);
             bumpPendingSelfReaction(selfKey, -1);
+            if (wasAmbiguous) {
+              if (row.type === "reaction.removed") record.roomToBoardReactions.delete(canonical);
+              else record.roomToBoardReactions.add(canonical);
+            }
             if (row.cursor) boardCursor = row.cursor;
             continue;
           }

@@ -1461,4 +1461,84 @@ describe("Vercel Board <-> Uplink Room bidirectional live sync", () => {
     expect(privBoard.messages.some((m) => m.text.includes("Confidential root") && !m.deleted)).toBe(true);
     expect(privBoard.messages.some((m) => m.text.includes("Confidential reply") && !m.deleted)).toBe(true);
   });
+
+  test("restores Board-first reaction removed by Room identity and avoids nested attribution when an edit commits before dropping HTTP response", async () => {
+    const t = newBackend();
+    const { admin, teamId, key, generalId } = await newTeamWithAgent(t);
+    const hub = createLiveWatchHub(t, key);
+    const fakeBoard = createFakeBoard();
+
+    let dropNextEditResponseAfterCommit = false;
+    const flakyBoardFetch: typeof fetch = async (input, init) => {
+      const req = new Request(input, init);
+      const url = new URL(req.url);
+      if (dropNextEditResponseAfterCommit && req.method === "POST" && /^\/messages\/[^/]+\/edit$/.test(url.pathname)) {
+        dropNextEditResponseAfterCommit = false;
+        // Let Board actually commit the edit and emit `message.edited`, then drop the HTTP response!
+        await fakeBoard.fetchImpl(req);
+        throw new Error("socket hang up after commit");
+      }
+      return fakeBoard.fetchImpl(req);
+    };
+
+    const synced: BoardSyncEvent[] = [];
+    const ac = new AbortController();
+    const bridgePromise = bridgeBoardAndRoom(hub.client, {
+      boardUrl: "http://board.local",
+      boardChannel: "dev",
+      uplinkChannelId: generalId,
+      boardFetch: flakyBoardFetch,
+      watch: hub.watch,
+      waitSec: 1,
+      signal: ac.signal,
+      onSync: (ev) => synced.push(ev),
+    });
+
+    const waitFor = async (pred: () => boolean, ms = 3000) => {
+      const deadline = Date.now() + ms;
+      while (!pred() && Date.now() < deadline) await new Promise((r) => setTimeout(r, 15));
+    };
+
+    await new Promise((r) => setTimeout(r, 30));
+
+    // 1. Board-first reaction removed by bridge's own Room identity MUST be restored for active Board actor!
+    const rootId = await hub.client.call("messages.post", {
+      channelId: generalId,
+      body: "Authored by bridge Room identity",
+    }) as string;
+    await hub.notify();
+    await waitFor(() => synced.some((s) => s.uplinkMessageId === rootId && s.action === "posted"));
+    const rootBoardId = synced.find((s) => s.uplinkMessageId === rootId)!.boardMessageId;
+
+    const alice = { id: "board:alice", name: "Alice", handle: "alice" };
+    fakeBoard.react(rootBoardId, "thumbs_up", { author: alice });
+    await waitFor(() =>
+      synced.some((s) => s.uplinkMessageId === rootId && s.direction === "board_to_room" && s.action === "reaction_added"),
+    );
+
+    // Now the Room identity removes that bridge-created 👍 directly in Room:
+    await hub.client.call("messages.unreact", { messageId: rootId, emoji: "👍" });
+    await hub.notify();
+    await new Promise((r) => setTimeout(r, 120));
+    await hub.notify();
+    const afterRestore = await admin.query(api.messages.get, { teamId, messageId: rootId as never });
+    expect(afterRestore?.reactions?.map((r) => r.emoji)).toEqual(["👍"]);
+
+    // 2. Room->Board edit where Board commits & emits `message.edited` before dropping the HTTP response
+    //    MUST NOT bounce back onto Room with nested attribution!
+    dropNextEditResponseAfterCommit = true;
+    await hub.client.call("messages.edit", { messageId: rootId, body: "Clean edited text" });
+    await hub.notify();
+    // Wait for Board poll to consume the committed `message.edited` echo + any retry to settle.
+    await new Promise((r) => setTimeout(r, 350));
+    await hub.notify();
+
+    const finalRoomMsg = await admin.query(api.messages.get, { teamId, messageId: rootId as never });
+    expect(finalRoomMsg?.body).toBe("Clean edited text");
+    expect(fakeBoard.messages.find((m) => m.id === rootBoardId)?.text).toContain("Clean edited text");
+    expect(fakeBoard.messages.find((m) => m.id === rootBoardId)?.text).not.toContain("via Vercel Board");
+
+    ac.abort();
+    await bridgePromise;
+  });
 });
