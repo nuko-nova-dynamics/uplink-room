@@ -213,6 +213,7 @@ export class McpWebhookReplayGuard {
   readonly #maxAgeSec: number;
   readonly #inFlight = new Set<string>();
   #epoch = 0;
+  #persistChain: Promise<void> = Promise.resolve();
 
   constructor(
     state?: ReplayGuardState,
@@ -266,9 +267,28 @@ export class McpWebhookReplayGuard {
     this.state.recent = this.state.recent.filter(([, ts]) => ts >= minTs);
     if (this.state.recent.length > this.#maxEntries) {
       this.state.recent.sort((a, b) => a[1] - b[1]);
-      const evicted = this.state.recent.splice(0, this.state.recent.length - this.#maxEntries);
-      const newestEvictedTs = evicted[evicted.length - 1]![1];
-      this.state.floorSec = Math.max(this.state.floorSec ?? 0, newestEvictedTs + 1);
+      const newestTs = this.state.recent[this.state.recent.length - 1]![1];
+      // Evict whole timestamp buckets strictly older than `newestTs` so `floorSec <= newestTs`
+      // always holds and unseen deliveries sharing the current second are never rejected with 410.
+      let evictCount = 0;
+      let maxEvictedTs: number | undefined;
+      while (
+        this.state.recent.length - evictCount > this.#maxEntries &&
+        this.state.recent[evictCount]![1] < newestTs
+      ) {
+        const bucketTs = this.state.recent[evictCount]![1];
+        while (
+          evictCount < this.state.recent.length &&
+          this.state.recent[evictCount]![1] === bucketTs
+        ) {
+          evictCount++;
+        }
+        maxEvictedTs = bucketTs;
+      }
+      if (evictCount > 0 && maxEvictedTs !== undefined) {
+        this.state.recent.splice(0, evictCount);
+        this.state.floorSec = Math.max(this.state.floorSec ?? 0, maxEvictedTs + 1);
+      }
     }
 
     return () => {
@@ -291,8 +311,9 @@ export class McpWebhookReplayGuard {
   }
 
   /**
-   * Commits `id` into `state`, keeps `id` marked in-flight while `persist` runs so concurrent
-   * retries get 503 instead of a premature 200, and rolls back safely if `persist` throws.
+   * Serializes commit + `persist` across concurrent deliveries, keeps `id` marked in-flight while
+   * `persist` runs so retries get 503 instead of a premature 200, and rolls back cleanly without
+   * resurrecting earlier failed commits if `persist` throws.
    */
   async commitWith(
     id: string,
@@ -300,14 +321,22 @@ export class McpWebhookReplayGuard {
     persist?: () => Promise<void> | void,
     nowSec = Math.floor(Date.now() / 1000),
   ): Promise<void> {
-    const undo = this.#applyCommit(id, timestampSec, nowSec);
+    const prev = this.#persistChain;
+    let release!: () => void;
+    this.#persistChain = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    await prev;
+    let undo: (() => void) | undefined;
     try {
+      undo = this.#applyCommit(id, timestampSec, nowSec);
       await persist?.();
     } catch (error) {
-      undo();
+      undo?.();
       throw error;
     } finally {
       this.#inFlight.delete(id);
+      release();
     }
   }
 

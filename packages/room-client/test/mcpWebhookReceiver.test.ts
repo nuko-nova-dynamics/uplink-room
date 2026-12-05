@@ -188,39 +188,70 @@ describe("McpWebhookReplayGuard", () => {
     expect(reloaded.begin("w_ancient", now - 4000, now)).toBe("too_old");
   });
 
-  test("commitWith keeps ID in-flight while persisting and safely rolls back without wiping concurrent siblings", async () => {
+  test("commitWith serializes concurrent commits so overlapping failures never resurrect an earlier rolled-back ID", async () => {
     const now = 1_780_000_000;
     const guard = new McpWebhookReplayGuard(undefined, { maxEntries: 10, maxAgeSec: 3600 });
 
-    let releaseA!: () => void;
     let rejectA!: (err: Error) => void;
-    const persistA = new Promise<void>((res, rej) => {
-      releaseA = res;
+    const persistA = new Promise<void>((_res, rej) => {
       rejectA = rej;
+    });
+    let rejectB!: (err: Error) => void;
+    const persistB = new Promise<void>((_res, rej) => {
+      rejectB = rej;
     });
 
     expect(guard.begin("wA", now, now)).toBeUndefined();
-    const commitAPromise = guard.commitWith("wA", now, () => persistA, now);
-
-    // While persistA is pending, a retry of wA MUST get "busy" (503), NOT "duplicate" (200).
-    expect(guard.begin("wA", now, now)).toBe("busy");
-
-    // Meanwhile, sibling wB commits and persists successfully.
     expect(guard.begin("wB", now, now)).toBeUndefined();
-    await guard.commitWith("wB", now, async () => {}, now);
-    expect(guard.begin("wB", now, now)).toBe("duplicate");
 
-    // Now persistA fails: wA rolls back for retry while wB stays committed!
-    rejectA(new Error("disk full"));
-    await expect(commitAPromise).rejects.toThrow("disk full");
+    const commitAPromise = guard.commitWith("wA", now, () => persistA, now);
+    const commitBPromise = guard.commitWith("wB", now, () => persistB, now);
 
-    expect(guard.begin("wB", now, now)).toBe("duplicate");
+    // While persistA is pending, retries of both wA and wB MUST get "busy" (503), NOT "duplicate" (200).
+    expect(guard.begin("wA", now, now)).toBe("busy");
+    expect(guard.begin("wB", now, now)).toBe("busy");
+
+    // Reject A first, then reject B: B must NOT resurrect A into `recent`!
+    rejectA(new Error("disk full A"));
+    await expect(commitAPromise).rejects.toThrow("disk full A");
+    rejectB(new Error("disk full B"));
+    await expect(commitBPromise).rejects.toThrow("disk full B");
+
+    expect(guard.state.recent).toEqual([]);
     expect(guard.begin("wA", now, now)).toBeUndefined();
+    expect(guard.begin("wB", now, now)).toBeUndefined();
     await guard.commitWith("wA", now, async () => {}, now);
+    await guard.commitWith("wB", now, async () => {}, now);
     expect(guard.begin("wA", now, now)).toBe("duplicate");
+    expect(guard.begin("wB", now, now)).toBe("duplicate");
+  });
 
-    // Keep reference used for lint clarity.
-    void releaseA;
+  test("preserves unseen deliveries sharing the current timestamp second during bursts and evicts the whole bucket once time advances", () => {
+    const now = 1_780_000_000;
+    const guard = new McpWebhookReplayGuard(undefined, { maxEntries: 2, maxAgeSec: 3600 });
+
+    // Four distinct deliveries within the exact same second `now` all succeed (never 410!).
+    for (const id of ["w1", "w2", "w3", "w4"]) {
+      expect(guard.begin(id, now, now)).toBeUndefined();
+      guard.commit(id, now, now);
+    }
+    expect(guard.state.floorSec).toBeUndefined();
+    for (const id of ["w1", "w2", "w3", "w4"]) {
+      expect(guard.begin(id, now, now)).toBe("duplicate");
+    }
+
+    // Once a delivery arrives in the next second (now + 1), the entire `now` bucket evicts cleanly
+    // and floorSec advances to now + 1 (rejecting replays of w1..w4 with 410 while accepting unseen now+1 IDs).
+    expect(guard.begin("w5", now + 1, now + 1)).toBeUndefined();
+    guard.commit("w5", now + 1, now + 1);
+    expect(guard.state.floorSec).toBe(now + 1);
+    expect(guard.state.recent).toEqual([["w5", now + 1]]);
+    for (const id of ["w1", "w2", "w3", "w4"]) {
+      expect(guard.begin(id, now, now + 1)).toBe("replayed_before_floor");
+    }
+    expect(guard.begin("w6", now + 1, now + 1)).toBeUndefined();
+    guard.commit("w6", now + 1, now + 1);
+    expect(guard.begin("w6", now + 1, now + 1)).toBe("duplicate");
   });
 });
 
