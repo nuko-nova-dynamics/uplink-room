@@ -220,13 +220,31 @@ describe("SEP-3415 room.run.changed on remote /mcp", () => {
 
     expect(allEvents.every((e) => e.verified)).toBe(true);
     expect(run1Events.every((e) => e.verified)).toBe(true);
-    expect(run1Events.map((e) => e.payload.data.state)).toEqual(["working", "waiting", "done"]);
-    expect(run1Events[1]!.payload.data.promptText).toBe("Deploy now?");
+    expect(run1Events).toHaveLength(3);
+    // Webhook deliveries scheduled in one batch run concurrently, so HTTP arrival order is
+    // non-deterministic; verify the delivered set here and canonical order via events/poll.
+    expect(new Set(run1Events.map((e) => e.payload.data.state))).toEqual(
+      new Set(["working", "waiting", "done"]),
+    );
+    expect(
+      run1Events.find((e) => e.payload.data.state === "waiting")?.payload.data.promptText,
+    ).toBe("Deploy now?");
     expect(run1Events.every((e) => e.payload.data.runId === run1.runId)).toBe(true);
     // Unfiltered subscription sees both run1's transitions AND run2's stop!
     expect(allEvents.some((e) => e.payload.data.runId === run2.runId && e.payload.data.state === "stopped")).toBe(true);
 
-    // 5. Polling with runId filter returns only run2's stop transition
+    // 5. Polling preserves canonical emission order and isolates runs by runId filter
+    const polledRun1 = await mcp(
+      t,
+      "events/poll",
+      { name: "room.run.changed", arguments: { runId: run1.runId }, cursor: "ev1:0" },
+      token,
+    );
+    expect(polledRun1.body.result.events.map((e: any) => e.data.state)).toEqual([
+      "working",
+      "waiting",
+      "done",
+    ]);
     const polled = await mcp(
       t,
       "events/poll",
@@ -294,8 +312,20 @@ describe("SEP-3415 room.run.changed on remote /mcp", () => {
     }
 
     const events = await waitForEvents(t, hook, 2);
+    expect(events).toHaveLength(2);
     expect(events.every((e) => e.verified)).toBe(true);
-    expect(events.map((e) => e.payload.data.state)).toEqual(["waiting", "done"]);
-    expect(events[0]!.payload.data.promptText).toBe("Need API key");
+    // Concurrent webhook deliveries can arrive in either order over HTTP; assert the delivered
+    // set here and canonical emission order via events/poll.
+    expect(new Set(events.map((e) => e.payload.data.state))).toEqual(new Set(["waiting", "done"]));
+    expect(events.find((e) => e.payload.data.state === "waiting")?.payload.data.promptText).toBe(
+      "Need API key",
+    );
+    const polled = await mcp(
+      t,
+      "events/poll",
+      { name: "room.run.changed", arguments: { runId }, cursor: "ev1:0" },
+      token,
+    );
+    expect(polled.body.result.events.map((e: any) => e.data.state)).toEqual(["waiting", "done"]);
   });
 });
