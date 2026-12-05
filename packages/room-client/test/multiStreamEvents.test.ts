@@ -9,6 +9,7 @@ import type { EventOccurrence, RoomWatchFn } from "../src/mcpEvents.ts";
 import {
   parseEventStreamName,
   parseMultiStreamAfter,
+  tailAnyRoomEvents,
   waitForAnyRoomEvent,
 } from "../src/multiStreamEvents.ts";
 import { fetchTo, linkMachine, newBackend, newTeamWithAgent, SITE_URL } from "./support.ts";
@@ -439,5 +440,139 @@ describe("multi-stream fan-in (--event messages,runs,tasks,pair)", () => {
       expect(stderr, `expected "${expected}" for ${args.join(" ")}`).toContain(expected);
     }
     expect(fetched).toBe(false);
+  });
+
+  test("aborts stalled sibling baseline and replay HTTP requests on winning event, timeout, and cancellation", async () => {
+    const t = newBackend();
+    const { teamId, admin, key, generalId } = await newTeamWithAgent(t, [
+      "room.read",
+      "messages.post",
+      "runs.start",
+      "terminals.drive",
+    ]);
+    const baseFetch = fetchTo(t);
+    const { memberId: agentMemberId } = (await new RoomClient({
+      url: SITE_URL,
+      key,
+      fetch: baseFetch,
+    }).call("members.me")) as { memberId: string };
+
+    let stalledRunsAborted = 0;
+    const stallRunsFetch: typeof fetch = async (input, init) => {
+      const bodyStr = typeof init?.body === "string" ? init.body : "";
+      if (bodyStr.includes('"fn":"runs.changes"')) {
+        return await new Promise<Response>((_resolve, reject) => {
+          const onAbort = () => {
+            stalledRunsAborted += 1;
+            reject(init?.signal?.reason ?? new DOMException("Aborted", "AbortError"));
+          };
+          if (init?.signal?.aborted) {
+            onAbort();
+            return;
+          }
+          init?.signal?.addEventListener("abort", onAbort, { once: true });
+        });
+      }
+      return await baseFetch(input, init);
+    };
+
+    const client = new RoomClient({ url: SITE_URL, key, fetch: stallRunsFetch });
+    const subs = new Set<{ fn: string; args: Record<string, unknown>; onUpdate: (v: unknown) => void }>();
+    const watch: RoomWatchFn = (fn, args, onUpdate) => {
+      const entry = { fn, args, onUpdate };
+      subs.add(entry);
+      void new RoomClient({ url: SITE_URL, key, fetch: baseFetch }).call(fn, args).then((v) => {
+        if (subs.has(entry)) onUpdate(v);
+      });
+      return () => {
+        subs.delete(entry);
+      };
+    };
+    const notify = async () => {
+      const reader = new RoomClient({ url: SITE_URL, key, fetch: baseFetch });
+      for (const entry of Array.from(subs)) {
+        const v = await reader.call(entry.fn, entry.args);
+        if (subs.has(entry)) entry.onUpdate(v);
+      }
+    };
+
+    // Case 1: Winning message arrives while sibling `runs.changes` baseline hangs -> returns immediately!
+    const started1 = Date.now();
+    const wait1Promise = waitForAnyRoomEvent(
+      client,
+      [
+        { name: "room.message.addressed", channelId: generalId },
+        { name: "room.run.changed" },
+      ],
+      { timeoutMs: 5_000, watch },
+    );
+    await new Promise((r) => setTimeout(r, 60));
+    const msgId = await admin.mutation(api.messages.post, {
+      teamId,
+      channelId: generalId,
+      body: `<@${agentMemberId}> wake despite stalled runs baseline`,
+    });
+    await notify();
+
+    const res1 = await wait1Promise;
+    expect(Date.now() - started1).toBeLessThan(2_000);
+    expect(res1.stopped).toBe("events");
+    expect(res1.events.map((e) => e.data.messageId)).toEqual([msgId]);
+    expect(res1.cursors["room.message.addressed"]).toBeTruthy();
+    expect(res1.cursors["room.run.changed"]).toBeUndefined();
+    expect(stalledRunsAborted).toBe(1);
+    expect(subs.size).toBe(0);
+
+    // Case 2: Timeout deadline fires while `runs.changes` baseline hangs -> returns timeout promptly!
+    const started2 = Date.now();
+    const res2 = await waitForAnyRoomEvent(
+      client,
+      [
+        { name: "room.message.addressed", channelId: generalId },
+        { name: "room.run.changed" },
+      ],
+      { timeoutMs: 120, watch },
+    );
+    expect(Date.now() - started2).toBeLessThan(2_000);
+    expect(res2.stopped).toBe("timeout");
+    expect(res2.events).toEqual([]);
+    expect(stalledRunsAborted).toBe(2);
+    expect(subs.size).toBe(0);
+
+    // Case 3: External cancel during stalled replay (`--after run:12345`) aborts promptly and preserves cursor!
+    const cancelAc = new AbortController();
+    setTimeout(() => cancelAc.abort(), 80);
+    const started3 = Date.now();
+    const res3 = await waitForAnyRoomEvent(
+      client,
+      [
+        { name: "room.message.addressed", channelId: generalId },
+        { name: "room.run.changed", after: "run:12345" },
+      ],
+      { timeoutMs: 5_000, signal: cancelAc.signal, watch },
+    );
+    expect(Date.now() - started3).toBeLessThan(2_000);
+    expect(res3.stopped).toBe("cancelled");
+    expect(res3.cursors["room.run.changed"]).toBe("run:12345");
+    expect(stalledRunsAborted).toBe(3);
+    expect(subs.size).toBe(0);
+
+    // Case 4: `tailAnyRoomEvents` external cancel aborts stalled sibling baseline cleanly!
+    const tailAc = new AbortController();
+    setTimeout(() => tailAc.abort(), 80);
+    const started4 = Date.now();
+    const tailRes = await tailAnyRoomEvents(
+      client,
+      [
+        { name: "room.message.addressed", channelId: generalId },
+        { name: "room.run.changed", after: "run:99999" },
+      ],
+      { onEvent: () => {} },
+      { signal: tailAc.signal, watch },
+    );
+    expect(Date.now() - started4).toBeLessThan(2_000);
+    expect(tailRes.cursors["room.run.changed"]).toBe("run:99999");
+    expect(stalledRunsAborted).toBe(4);
+    expect(subs.size).toBe(0);
   });
 });
