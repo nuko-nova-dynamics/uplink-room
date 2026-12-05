@@ -10,6 +10,7 @@ import { internal } from "./_generated/api";
 import { internalMutation, internalQuery, type QueryCtx } from "./_generated/server";
 import { accountDeleted } from "./lib/actor";
 import { memberCanSee } from "./lib/channels";
+import { DELETED_ACCOUNT, pairPersonName } from "./lib/pairs";
 import { seesRun } from "./lib/runLabels";
 import {
   DEFAULT_POLL_MAX_EVENTS,
@@ -50,17 +51,35 @@ function connectorVisibilityActor(approved: ApprovedConnector) {
   };
 }
 
+async function agentInPair(
+  ctx: QueryCtx,
+  pairId: Id<"pairs">,
+  agentId: Id<"agents">,
+): Promise<boolean> {
+  const pair = await ctx.db.get(pairId);
+  if (!pair || pair.endedAt !== undefined) return false;
+  const rows = await ctx.db
+    .query("pairAgents")
+    .withIndex("by_pair_left", (q) => q.eq("pairId", pairId).eq("leftAt", undefined))
+    .collect();
+  return rows.some((row) => row.agentId === agentId);
+}
+
 /** Verifies whether `approved` is still permitted to view the resource behind `event` right now. */
 async function eventVisibleToConnector(
   ctx: QueryCtx,
   approved: ApprovedConnector,
-  event: Pick<Doc<"mcpEvents">, "name" | "channelId" | "runId">,
+  event: Pick<Doc<"mcpEvents">, "name" | "channelId" | "runId" | "pairId">,
 ): Promise<boolean> {
   if (event.name === "room.run.changed" || event.name === "room.task.assigned") {
     if (!event.runId) return false;
     const run = await ctx.db.get(event.runId);
     if (!run || run.teamId !== approved.teamId) return false;
     return await seesRun(ctx, run, connectorVisibilityActor(approved));
+  }
+  if (event.name === "room.pair.message") {
+    if (!approved.key.scopes.includes("pairs.join") || !event.pairId) return false;
+    return await agentInPair(ctx, event.pairId, approved.agentId);
   }
   if (event.name === "room.message.addressed" && event.channelId) {
     if (approved.key.channelIds && !approved.key.channelIds.includes(event.channelId)) {
@@ -234,6 +253,59 @@ async function checkRunAccess(
   return { ok: true, runId };
 }
 
+async function checkPairAccess(
+  ctx: QueryCtx,
+  approved: ApprovedConnector,
+  name: McpEventName,
+  pairIdStr: string | undefined,
+): Promise<
+  | { ok: true; pairId?: Id<"pairs"> }
+  | { ok: false; code: number; message: string; data?: Record<string, unknown> }
+> {
+  if (name !== "room.pair.message") return { ok: true };
+  if (!approved.key.scopes.includes("pairs.join")) {
+    return {
+      ok: false,
+      code: MCP_EVENTS_ERROR.FORBIDDEN,
+      message: "This connector lacks the pairs.join scope required for Pair events.",
+      data: { reason: "missing_scope", scope: "pairs.join" },
+    };
+  }
+  if (pairIdStr === undefined) return { ok: true };
+  const pairId = ctx.db.normalizeId("pairs", pairIdStr);
+  if (!pairId || !(await agentInPair(ctx, pairId, approved.agentId))) {
+    return {
+      ok: false,
+      code: MCP_EVENTS_ERROR.FORBIDDEN,
+      message: "Pair is not accessible to this connector.",
+    };
+  }
+  return { ok: true, pairId };
+}
+
+/**
+ * Derives live Pair author metadata so a deleted account's name or run label is immediately
+ * anonymized in `events/poll` and webhook replay, even before async cleanup completes (ADR 0035).
+ */
+async function liveEventData(ctx: QueryCtx, row: Doc<"mcpEvents">): Promise<unknown> {
+  if (row.name !== "room.pair.message" || !row.pairMessageId) return row.data;
+  const msg = await ctx.db.get(row.pairMessageId);
+  const data =
+    row.data && typeof row.data === "object" && !Array.isArray(row.data)
+      ? (row.data as Record<string, unknown>)
+      : {};
+  if (!msg || msg.deletedAuthor || !msg.personId) {
+    return { ...data, fromKind: "deleted", fromName: DELETED_ACCOUNT, isYourPerson: false };
+  }
+  const person = await ctx.db.get(msg.personId);
+  if (!person || person.deletedAt !== undefined) {
+    return { ...data, fromKind: "deleted", fromName: DELETED_ACCOUNT, isYourPerson: false };
+  }
+  const fromKind = msg.run ? "run" : msg.agent ? "agent" : "person";
+  const fromName = msg.run ? msg.run.label : msg.agent ? msg.agent.name : pairPersonName(person);
+  return { ...data, fromKind, fromName };
+}
+
 /** SEP-3415 `events/poll`. */
 export const poll = internalQuery({
   args: {
@@ -290,6 +362,8 @@ export const poll = internalQuery({
     if (!channelCheck.ok) return channelCheck;
     const runCheck = await checkRunAccess(ctx, approved.value, parsedArgs.runId);
     if (!runCheck.ok) return runCheck;
+    const pairCheck = await checkPairAccess(ctx, approved.value, args.name, parsedArgs.pairId);
+    if (!pairCheck.ok) return pairCheck;
 
     const latest = await ctx.db
       .query("mcpEvents")
@@ -348,6 +422,10 @@ export const poll = internalQuery({
         lastScannedSeq = row.seq;
         continue;
       }
+      if (pairCheck.pairId !== undefined && row.pairId !== pairCheck.pairId) {
+        lastScannedSeq = row.seq;
+        continue;
+      }
       if (minTs !== null && row.createdAt < minTs) {
         truncated = true;
         lastScannedSeq = row.seq;
@@ -365,7 +443,7 @@ export const poll = internalQuery({
         eventId: row.eventId,
         name: row.name,
         timestamp: row.timestamp,
-        data: row.data,
+        data: await liveEventData(ctx, row),
       });
       lastScannedSeq = row.seq;
     }
@@ -421,6 +499,8 @@ export const prepareSubscribe = internalQuery({
     if (!channelCheck.ok) return channelCheck;
     const runCheck = await checkRunAccess(ctx, approved.value, parsedArgs.runId);
     if (!runCheck.ok) return runCheck;
+    const pairCheck = await checkPairAccess(ctx, approved.value, args.name, parsedArgs.pairId);
+    if (!pairCheck.ok) return pairCheck;
 
     const { keyHash, subscriptionId } = await subscriptionIdentity(
       args.subject,
@@ -469,6 +549,7 @@ export const prepareSubscribe = internalQuery({
       argumentsJson: parsedArgs.canonical,
       ...(channelCheck.channelId ? { channelId: channelCheck.channelId } : {}),
       ...(runCheck.runId ? { runId: runCheck.runId } : {}),
+      ...(pairCheck.pairId ? { pairId: pairCheck.pairId } : {}),
       alreadyVerified,
       ...(existing && existing.expiresAt > now
         ? { existingCiphertext: existing.ciphertext, existingIv: existing.iv }
@@ -486,10 +567,12 @@ export const upsertSubscription = internalMutation({
       v.literal("room.message.addressed"),
       v.literal("room.task.assigned"),
       v.literal("room.run.changed"),
+      v.literal("room.pair.message"),
     ),
     argumentsJson: v.string(),
     channelId: v.optional(v.id("channels")),
     runId: v.optional(v.id("runs")),
+    pairId: v.optional(v.id("pairs")),
     url: v.string(),
     keyHash: v.string(),
     subscriptionId: v.string(),
@@ -503,6 +586,8 @@ export const upsertSubscription = internalMutation({
   handler: async (ctx, args) => {
     const approved = await resolveApprovedConnector(ctx, args.subject, args.clientId);
     if (!approved.ok) return approved;
+    const pairCheck = await checkPairAccess(ctx, approved.value, args.name, args.pairId);
+    if (!pairCheck.ok) return pairCheck;
     const parsedCursor = parseCursor(args.cursor);
     if (!parsedCursor.ok) {
       return {
@@ -624,6 +709,7 @@ export const upsertSubscription = internalMutation({
         argumentsJson: args.argumentsJson,
         ...(args.channelId ? { channelId: args.channelId } : {}),
         ...(args.runId ? { runId: args.runId } : {}),
+        ...(args.pairId ? { pairId: args.pairId } : {}),
         url: args.url,
         ciphertext: args.ciphertext,
         iv: args.iv,
@@ -651,6 +737,7 @@ export const upsertSubscription = internalMutation({
         if (row.name !== args.name) continue;
         if (args.channelId !== undefined && row.channelId !== args.channelId) continue;
         if (args.runId !== undefined && row.runId !== args.runId) continue;
+        if (args.pairId !== undefined && row.pairId !== args.pairId) continue;
         if (minTs !== null && row.createdAt < minTs) {
           truncated = true;
           continue;
@@ -797,7 +884,7 @@ export const claimDelivery = internalQuery({
         eventId: event.eventId,
         name: event.name,
         timestamp: event.timestamp,
-        data: event.data,
+        data: await liveEventData(ctx, event),
         cursor: encodeCursor(Math.max(0, watermarkSeq)),
       },
     };

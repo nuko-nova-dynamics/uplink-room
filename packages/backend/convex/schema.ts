@@ -1408,15 +1408,19 @@ export default defineSchema({
       v.literal("room.message.addressed"),
       v.literal("room.task.assigned"),
       v.literal("room.run.changed"),
+      v.literal("room.pair.message"),
     ),
     channelId: v.optional(v.id("channels")),
     messageId: v.optional(v.id("messages")),
     runId: v.optional(v.id("runs")),
+    pairId: v.optional(v.id("pairs")),
+    pairMessageId: v.optional(v.id("pairMessages")),
     timestamp: v.string(),
     data: v.any(),
     createdAt: v.number(),
   })
     .index("by_agent_seq", ["agentId", "seq"])
+    .index("by_pair_message", ["pairMessageId"])
     .index("by_created_at", ["createdAt"]),
 
   /**
@@ -1438,10 +1442,12 @@ export default defineSchema({
       v.literal("room.message.addressed"),
       v.literal("room.task.assigned"),
       v.literal("room.run.changed"),
+      v.literal("room.pair.message"),
     ),
     argumentsJson: v.string(),
     channelId: v.optional(v.id("channels")),
     runId: v.optional(v.id("runs")),
+    pairId: v.optional(v.id("pairs")),
     url: v.string(),
     ciphertext: v.string(),
     iv: v.string(),
