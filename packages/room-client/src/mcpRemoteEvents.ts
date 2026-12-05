@@ -62,6 +62,7 @@ export type McpEventDescriptor = {
   description?: string;
   delivery?: string[];
   inputSchema?: Record<string, unknown>;
+  payloadSchema?: Record<string, unknown>;
   outputSchema?: Record<string, unknown>;
 };
 
@@ -74,6 +75,9 @@ export type McpEventsPollParams = {
   name: string;
   arguments?: Record<string, unknown>;
   cursor: string | null;
+  /** Maximum events per page (sent as SEP-3415 `maxEvents`). */
+  maxEvents?: number;
+  /** Alias for `maxEvents`. */
   limit?: number;
   maxAgeMs?: number;
 };
@@ -155,12 +159,15 @@ function parseSseJsonRpc(raw: string, expectedId: number): Record<string, unknow
 }
 
 function encodeMcpRoutingHeader(value: string): string {
-  // Printable US-ASCII without leading/trailing whitespace passes directly per SEP-3415;
-  // otherwise use base64url sentinel encoding.
-  if (/^[\x21-\x7e]+$/.test(value) && !value.startsWith("base64:")) {
+  // Printable US-ASCII without whitespace or the SEP-2243 `=?base64?...?=` sentinel passes directly;
+  // otherwise encode using the SEP-2243 base64 sentinel understood by `decodeMcpHeaderValue`.
+  if (
+    /^[\x21-\x7e]+$/.test(value) &&
+    !(value.startsWith("=?base64?") && value.endsWith("?="))
+  ) {
     return value;
   }
-  return `base64:${Buffer.from(value, "utf8").toString("base64")}`;
+  return `=?base64?${Buffer.from(value, "utf8").toString("base64")}?=`;
 }
 
 function normalizeOccurrence(raw: unknown): WebhookEventOccurrence | null {
@@ -348,6 +355,9 @@ export class McpRemoteEventsClient {
         ...(obj.inputSchema && typeof obj.inputSchema === "object" && !Array.isArray(obj.inputSchema)
           ? { inputSchema: obj.inputSchema as Record<string, unknown> }
           : {}),
+        ...(obj.payloadSchema && typeof obj.payloadSchema === "object" && !Array.isArray(obj.payloadSchema)
+          ? { payloadSchema: obj.payloadSchema as Record<string, unknown> }
+          : {}),
         ...(obj.outputSchema && typeof obj.outputSchema === "object" && !Array.isArray(obj.outputSchema)
           ? { outputSchema: obj.outputSchema as Record<string, unknown> }
           : {}),
@@ -363,13 +373,14 @@ export class McpRemoteEventsClient {
     params: McpEventsPollParams,
     options: { signal?: AbortSignal } = {},
   ): Promise<McpEventsPollResult> {
+    const maxEvents = params.maxEvents ?? params.limit;
     const result = await this.call(
       "events/poll",
       {
         name: params.name,
         ...(params.arguments !== undefined ? { arguments: params.arguments } : {}),
         cursor: params.cursor,
-        ...(params.limit !== undefined ? { limit: params.limit } : {}),
+        ...(maxEvents !== undefined ? { maxEvents } : {}),
         ...(params.maxAgeMs !== undefined ? { maxAgeMs: params.maxAgeMs } : {}),
       },
       options,
@@ -391,7 +402,7 @@ export class McpRemoteEventsClient {
     };
   }
 
-  /** Drains paginated `events/poll` pages while `hasMore` is true (bounded by `maxPages`). */
+  /** Drains paginated `events/poll` pages while `hasMore` is true (bounded by `maxPages`, or unbounded when `Number.POSITIVE_INFINITY`). */
   async pollAll(
     params: McpEventsPollParams & { maxPages?: number },
     options: { signal?: AbortSignal } = {},
@@ -402,7 +413,11 @@ export class McpRemoteEventsClient {
     hasMore: boolean;
     pages: number;
   }> {
-    const maxPages = Math.max(1, Math.floor(params.maxPages ?? 50));
+    const maxPages =
+      params.maxPages === Number.POSITIVE_INFINITY
+        ? Number.POSITIVE_INFINITY
+        : Math.max(1, Math.floor(params.maxPages ?? 50));
+    const maxEvents = params.maxEvents ?? params.limit;
     const events: WebhookEventOccurrence[] = [];
     const seenCursors = new Set<string>();
     let cursor = params.cursor;
@@ -416,7 +431,7 @@ export class McpRemoteEventsClient {
           name: params.name,
           ...(params.arguments !== undefined ? { arguments: params.arguments } : {}),
           cursor,
-          ...(params.limit !== undefined ? { limit: params.limit } : {}),
+          ...(maxEvents !== undefined ? { maxEvents } : {}),
           ...(params.maxAgeMs !== undefined ? { maxAgeMs: params.maxAgeMs } : {}),
         },
         options,
@@ -616,19 +631,30 @@ export async function subscribeRemoteMcpWebhook(
   const maxDedupIds = Math.max(16, Math.floor(options.maxDedupEventIds ?? DEFAULT_MAX_DEDUP_IDS));
 
   let currentSecret = generateWhsecSecret();
-  let activeSecrets: string[] = [currentSecret];
+  let pendingSecret: string | undefined;
+  const retiringSecrets = new Set<string>();
+  const retireTimers = new Set<ReturnType<typeof setTimeout>>();
+  const activeSecretsList = (): string[] => {
+    const out: string[] = [];
+    if (pendingSecret) out.push(pendingSecret);
+    if (!out.includes(currentSecret)) out.push(currentSecret);
+    for (const old of retiringSecrets) {
+      if (!out.includes(old)) out.push(old);
+    }
+    return out;
+  };
   let currentId = "";
   let currentRefreshBefore: string | undefined;
   let currentCursor: string | null = options.cursor ?? null;
   let terminated = false;
   let closed = false;
   let renewTimer: ReturnType<typeof setTimeout> | undefined;
-  let graceTimer: ReturnType<typeof setTimeout> | undefined;
   let activeRenew: Promise<McpEventsSubscribeResult> | null = null;
   let gapChain = Promise.resolve();
   let renewRetryAttempt = 0;
 
   const seenEventIds = new Set<string>();
+  const inFlightEventIds = new Map<string, Promise<void>>();
   const recordSeenEventId = (eventId: string) => {
     if (!dedupEventIds) return;
     seenEventIds.add(eventId);
@@ -644,10 +670,8 @@ export async function subscribeRemoteMcpWebhook(
       clearTimeout(renewTimer);
       renewTimer = undefined;
     }
-    if (graceTimer !== undefined) {
-      clearTimeout(graceTimer);
-      graceTimer = undefined;
-    }
+    for (const t of retireTimers) clearTimeout(t);
+    retireTimers.clear();
   };
 
   const dispatchEvent = async (
@@ -655,18 +679,35 @@ export async function subscribeRemoteMcpWebhook(
     source: "webhook" | "gap_poll",
     subscriptionId?: string,
   ) => {
-    if (dedupEventIds && seenEventIds.has(event.eventId)) return;
-    await options.onEvent(event, { source, ...(subscriptionId ? { subscriptionId } : {}) });
-    recordSeenEventId(event.eventId);
-    if (typeof event.cursor === "string") {
-      currentCursor = event.cursor;
+    if (dedupEventIds) {
+      // Coordinate concurrent webhook + gap_poll dispatches of the same eventId so onEvent runs
+      // at most once when the first succeeds, while still letting a retry proceed if it fails.
+      while (inFlightEventIds.has(event.eventId)) {
+        await inFlightEventIds.get(event.eventId);
+      }
+      if (seenEventIds.has(event.eventId)) return;
+    }
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    if (dedupEventIds) inFlightEventIds.set(event.eventId, gate);
+    try {
+      await options.onEvent(event, { source, ...(subscriptionId ? { subscriptionId } : {}) });
+      recordSeenEventId(event.eventId);
+      if (typeof event.cursor === "string") {
+        currentCursor = event.cursor;
+      }
+    } finally {
+      if (dedupEventIds) inFlightEventIds.delete(event.eventId);
+      release();
     }
   };
 
   const hook = receiver.add(
     {
       get secret() {
-        return activeSecrets;
+        return activeSecretsList();
       },
       replay,
       onEvent: async (event, subscriptionId) => {
@@ -678,17 +719,22 @@ export async function subscribeRemoteMcpWebhook(
           let recovered = 0;
           let truncated = false;
           if (pollOnGap && !closed && !terminated) {
+            // Drain all poll pages until recovery finishes so we never acknowledge a partial gap.
             const drained = await client.pollAll({
               name: options.name,
               ...(options.arguments !== undefined ? { arguments: options.arguments } : {}),
               cursor: effectiveCursor,
+              maxPages: Number.POSITIVE_INFINITY,
             });
             truncated = drained.truncated;
             for (const ev of drained.events) {
-              if (closed) break;
+              if (closed) throw new Error("Subscription closed during gap recovery.");
               if (dedupEventIds && seenEventIds.has(ev.eventId)) continue;
               await dispatchEvent(ev, "gap_poll", subscriptionId);
               recovered++;
+            }
+            if (drained.hasMore) {
+              throw new Error("Incomplete gap recovery: server reported remaining events without advancing cursor.");
             }
             if (!closed && drained.cursor !== null) {
               currentCursor = drained.cursor;
@@ -767,12 +813,11 @@ export async function subscribeRemoteMcpWebhook(
     const shouldRotate = opts.rotateSecret ?? rotateSecretOnRenew;
     const run = (async () => {
       const prevSecret = currentSecret;
-      const prevActiveSecrets = [...activeSecrets];
       const nextSecret = shouldRotate ? generateWhsecSecret() : prevSecret;
       if (shouldRotate) {
-        // Accept BOTH nextSecret (for the server's verification challenge & new deliveries)
-        // and any currently active secrets (for in-flight deliveries signed before rotation).
-        activeSecrets = [nextSecret, ...prevActiveSecrets];
+        // Accept nextSecret provisionally alongside currentSecret & any still-retiring secrets;
+        // earlier grace timers only remove their own retired secret and can never clobber pendingSecret.
+        pendingSecret = nextSecret;
       }
       try {
         const res = await client.subscribeWebhook({
@@ -791,15 +836,15 @@ export async function subscribeRemoteMcpWebhook(
 
         if (shouldRotate) {
           currentSecret = nextSecret;
-          if (graceTimer !== undefined) clearTimeout(graceTimer);
+          pendingSecret = undefined;
           if (rotationGraceMs > 0) {
-            graceTimer = setTimeout(() => {
-              graceTimer = undefined;
-              activeSecrets = [currentSecret];
+            retiringSecrets.add(prevSecret);
+            const timer = setTimeout(() => {
+              retireTimers.delete(timer);
+              retiringSecrets.delete(prevSecret);
             }, rotationGraceMs);
-            graceTimer.unref?.();
-          } else {
-            activeSecrets = [currentSecret];
+            timer.unref?.();
+            retireTimers.add(timer);
           }
         }
         if (!closed) {
@@ -813,8 +858,7 @@ export async function subscribeRemoteMcpWebhook(
         return res;
       } catch (err) {
         if (shouldRotate) {
-          // Restore previous active secret list so live deliveries continue uninterrupted.
-          activeSecrets = prevActiveSecrets;
+          pendingSecret = undefined;
         }
         throw err;
       }

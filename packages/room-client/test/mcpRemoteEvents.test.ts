@@ -137,14 +137,25 @@ describe("McpRemoteEventsClient unit behavior", () => {
     expect(requests[0]!.headers["mcp-method"]).toBe("server/discover");
     expect(requests[0]!.headers.authorization).toBe("Bearer tok_1");
 
-    const drained = await client.pollAll({ name: "room.message.addressed", cursor: null });
+    const drained = await client.pollAll({ name: "room.message.addressed", cursor: null, limit: 7 });
     expect(drained.pages).toBe(2);
     expect(drained.cursor).toBe("cur:2");
     expect(drained.truncated).toBe(true);
     expect(drained.hasMore).toBe(false);
     expect(drained.events.map((e) => e.eventId)).toEqual(["e1", "e2"]);
     expect(requests[1]!.headers["mcp-name"]).toBe("room.message.addressed");
+    expect((requests[1]!.body.params as Record<string, unknown>).maxEvents).toBe(7);
     expect(requests[2]!.headers.authorization).toBe("Bearer tok_3");
+
+    // Non-ASCII and literal sentinel event names encode with SEP-2243 `=?base64?...?=`!
+    await client.poll({ name: "room event 🚀", cursor: null }).catch(() => {});
+    expect(requests[3]!.headers["mcp-name"]).toBe(
+      `=?base64?${Buffer.from("room event 🚀", "utf8").toString("base64")}?=`,
+    );
+    await client.poll({ name: "=?base64?literal?=", cursor: null }).catch(() => {});
+    expect(requests[4]!.headers["mcp-name"]).toBe(
+      `=?base64?${Buffer.from("=?base64?literal?=", "utf8").toString("base64")}?=`,
+    );
 
     await expect(client.listEvents()).rejects.toMatchObject({
       name: "McpJsonRpcError",
@@ -282,6 +293,163 @@ describe("McpRemoteEventsClient unit behavior", () => {
     await sub.close();
     expect(unsubscribed).toBe(true);
   });
+
+  test("drains >50-page gaps, coordinates concurrent webhook + gap_poll dispatches, and keeps pendingSecret intact when an earlier grace timer expires", async () => {
+    let latestSecret = "";
+    let subscribeCalls = 0;
+    let holdThirdSubscribe!: () => void;
+    const thirdSubscribeStarted = new Promise<void>((r) => {
+      holdThirdSubscribe = r;
+    });
+    let releaseThirdSubscribe!: () => void;
+    const thirdSubscribeRelease = new Promise<void>((r) => {
+      releaseThirdSubscribe = r;
+    });
+
+    const totalGapPages = 55;
+    const fakeFetch: typeof fetch = async (_input, init) => {
+      const body = JSON.parse(String(init?.body ?? "{}")) as {
+        id: number;
+        method: string;
+        params: Record<string, unknown>;
+      };
+      if (body.method === "events/subscribe") {
+        subscribeCalls++;
+        const delivery = body.params.delivery as { url: string; secret: string };
+        latestSecret = delivery.secret;
+        if (subscribeCalls === 3) {
+          holdThirdSubscribe();
+          await thirdSubscribeRelease;
+        }
+        return new Response(
+          JSON.stringify({
+            jsonrpc: "2.0",
+            id: body.id,
+            result: {
+              id: "sub_stress",
+              cursor: "cur:0",
+              refreshBefore: new Date(Date.now() + 3_600_000).toISOString(),
+            },
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (body.method === "events/poll") {
+        const cur = Number(String(body.params.cursor ?? "cur:0").split(":")[1] ?? "0");
+        const next = cur + 1;
+        return new Response(
+          JSON.stringify({
+            jsonrpc: "2.0",
+            id: body.id,
+            result: {
+              events: [
+                {
+                  eventId: `evt_p_${next}`,
+                  name: "room.message.addressed",
+                  timestamp: "2026-12-05T10:00:00Z",
+                  cursor: `cur:${next}`,
+                  data: { n: next },
+                },
+              ],
+              cursor: `cur:${next}`,
+              hasMore: next < totalGapPages,
+              truncated: false,
+            },
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (body.method === "events/unsubscribe") {
+        return new Response(
+          JSON.stringify({ jsonrpc: "2.0", id: body.id, result: { unsubscribed: true } }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      return new Response("Not found", { status: 404 });
+    };
+
+    const client = new McpRemoteEventsClient({ url: "https://remote.example.test/mcp", fetch: fakeFetch });
+
+    // Slow async onEvent on evt_p_1 to test concurrent webhook + gap_poll coordination!
+    const dispatchedIds: string[] = [];
+    const sub = await subscribeRemoteMcpWebhook(client, {
+      name: "room.message.addressed",
+      rotationGraceMs: 40,
+      onEvent: async (ev) => {
+        if (ev.eventId === "evt_p_1") {
+          await new Promise((r) => setTimeout(r, 30));
+        }
+        dispatchedIds.push(ev.eventId);
+      },
+    });
+    activeSubs.push(sub);
+
+    // 1. Fire live webhook for evt_p_1 AND 55-page gap recovery concurrently!
+    const ev1Body = JSON.stringify({
+      eventId: "evt_p_1",
+      name: "room.message.addressed",
+      timestamp: "2026-12-05T10:00:00Z",
+      cursor: "cur:1",
+      data: { n: 1 },
+    });
+    const gapBody = JSON.stringify({ type: "gap", cursor: "cur:0" });
+    const [whRes, gapRes] = await Promise.all([
+      fetch(sub.callbackUrl, {
+        method: "POST",
+        headers: makeSignedHeaders(latestSecret, ev1Body, { id: "wh_race_1", subscriptionId: sub.id }),
+        body: ev1Body,
+      }),
+      fetch(sub.callbackUrl, {
+        method: "POST",
+        headers: makeSignedHeaders(latestSecret, gapBody, { id: "wh_gap_55", subscriptionId: sub.id }),
+        body: gapBody,
+      }),
+    ]);
+    expect(whRes.status).toBe(200);
+    expect(gapRes.status).toBe(200);
+    // All 55 pages drained AND evt_p_1 dispatched EXACTLY ONCE!
+    expect(dispatchedIds).toHaveLength(55);
+    expect(dispatchedIds.filter((id) => id === "evt_p_1")).toHaveLength(1);
+    expect(sub.cursor).toBe("cur:55");
+
+    // 2. Rotate once (starts 40ms grace timer for secret1), immediately start a 2nd rotation
+    //    and let the 40ms grace timer expire WHILE the 2nd rotation is in-flight!
+    await sub.renew({ rotateSecret: true }); // subscribeCalls === 2
+    const secondRenewP = sub.renew({ rotateSecret: true }); // subscribeCalls === 3 (held)
+    await thirdSubscribeStarted;
+    // Wait past the 40ms grace timer from rotation #1 while rotation #2 is still pending!
+    await new Promise((r) => setTimeout(r, 70));
+    const secret3 = latestSecret;
+    // Verification challenge signed with secret3 MUST still return 200 (not clobbered by grace timer)!
+    const verBody = JSON.stringify({ type: "verification", challenge: "chal_overlap" });
+    const verRes = await fetch(sub.callbackUrl, {
+      method: "POST",
+      headers: makeSignedHeaders(secret3, verBody, { id: "wh_ver_overlap" }),
+      body: verBody,
+    });
+    expect(verRes.status).toBe(200);
+    expect(await verRes.json()).toEqual({ challenge: "chal_overlap" });
+
+    releaseThirdSubscribe();
+    await secondRenewP;
+
+    // Subsequent delivery signed with secret3 MUST succeed after renewal completes!
+    const afterBody = JSON.stringify({
+      eventId: "evt_after_overlap",
+      name: "room.message.addressed",
+      timestamp: "2026-12-05T10:01:00Z",
+      data: { ok: true },
+    });
+    const afterRes = await fetch(sub.callbackUrl, {
+      method: "POST",
+      headers: makeSignedHeaders(secret3, afterBody, { id: "wh_after_overlap", subscriptionId: sub.id }),
+      body: afterBody,
+    });
+    expect(afterRes.status).toBe(200);
+    expect(dispatchedIds).toContain("evt_after_overlap");
+
+    await sub.close();
+  });
 });
 
 describe("McpRemoteEventsClient real end-to-end interop with Uplink Room /mcp", () => {
@@ -349,9 +517,11 @@ describe("McpRemoteEventsClient real end-to-end interop with Uplink Room /mcp", 
       scopes: ["room.read", "messages.post"],
     });
 
-    // 2. List event types
+    // 2. List event types (preserving payloadSchema!)
     const listed = await client.listEvents();
-    expect(listed.events.map((e) => e.name)).toContain("room.message.addressed");
+    const addressedDesc = listed.events.find((e) => e.name === "room.message.addressed");
+    expect(addressedDesc).toBeDefined();
+    expect(addressedDesc?.payloadSchema).toBeDefined();
 
     // 3. Subscribe with managed receiver + live HMAC verification challenge
     const events: Array<{ event: WebhookEventOccurrence; source: string }> = [];
