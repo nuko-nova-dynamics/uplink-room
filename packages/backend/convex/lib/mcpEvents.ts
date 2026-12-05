@@ -12,7 +12,7 @@ import type { MutationCtx, QueryCtx } from "../_generated/server";
 import { allowInsecurePeers, isDeploymentHost, isPrivateHost } from "./a2a/peerUrl";
 import { sha256 } from "./crypto";
 import { withNames, mentionTokens } from "./messages";
-import { runNamer, runNamesIn } from "./runLabels";
+import { runNamer, runNamesIn, seesRun } from "./runLabels";
 
 export const MCP_EVENTS_EXTENSION = "io.modelcontextprotocol/events";
 
@@ -647,6 +647,17 @@ export async function emitRoomRunChangedEvent(
       .withIndex("by_agent", (q) => q.eq("agentId", member.agentId))
       .first();
     if (!connector || !connector.agentKeyId) continue;
+    const key = await ctx.db.get(connector.agentKeyId);
+    if (!key || key.revokedAt !== undefined) continue;
+    const agent = await ctx.db.get(member.agentId);
+    const accountable = agent ? await ctx.db.get(agent.addedBy) : null;
+    if (!accountable || accountable.removedAt !== undefined) continue;
+    const visible = await seesRun(ctx, run, {
+      member,
+      accountable,
+      ...(key.channelIds ? { channelIds: new Set(key.channelIds) } : {}),
+    });
+    if (!visible) continue;
     const seq = await nextSeqForAgent(ctx, member.agentId);
     const eventId = makeEventId();
     await ctx.db.insert("mcpEvents", {

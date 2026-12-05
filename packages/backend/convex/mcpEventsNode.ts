@@ -201,6 +201,13 @@ export const deliver = internalAction({
   handler: async (ctx, { deliveryDocId }) => {
     const claimed = await ctx.runQuery(internal.mcpEvents.claimDelivery, { deliveryDocId });
     if (claimed.kind === "skip") return null;
+    if (claimed.kind === "filtered") {
+      await ctx.runMutation(internal.mcpEvents.recordDeliveryResult, {
+        deliveryDocId,
+        outcome: "filtered",
+      });
+      return null;
+    }
     if (claimed.kind === "revoked") {
       await ctx.runMutation(internal.mcpEvents.recordDeliveryResult, {
         deliveryDocId,

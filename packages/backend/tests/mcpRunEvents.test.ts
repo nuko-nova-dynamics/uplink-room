@@ -6,7 +6,7 @@ import { afterEach, beforeEach, describe, expect, inject, test, vi } from "vites
 import { api } from "../convex/_generated/api";
 import { CLIENT_ID as CLI_CLIENT_ID, fakeClerk, type FakeClerk } from "./fakeClerk";
 import { newRoom, newTeam, type Room } from "./setup";
-import { sleep } from "./a2a/helpers";
+import { sleep, spawn, until } from "./a2a/helpers";
 
 const SITE = "https://some.convex.site";
 const RESOURCE = `${SITE}/mcp`;
@@ -297,5 +297,175 @@ describe("SEP-3415 room.run.changed on remote /mcp", () => {
     expect(events.every((e) => e.verified)).toBe(true);
     expect(events.map((e) => e.payload.data.state)).toEqual(["waiting", "done"]);
     expect(events[0]!.payload.data.promptText).toBe("Need API key");
+  });
+
+  test("enforces current key channel visibility on room.run.changed across poll, subscribe, and queued webhook deliveries", async () => {
+    const { t, admin, teamId, token, bridgeToken, machineId } = await setupConnectorWithMachine();
+    const billing = await admin.as.mutation(api.projects.create, { teamId, name: "Billing", repos: [] });
+    const payroll = await admin.as.mutation(api.projects.create, { teamId, name: "Payroll", repos: [] });
+    const projects = await admin.as.query(api.projects.list, { teamId });
+    const billingChannel = projects.find((p) => p.projectId === billing)!.channelId;
+    const billingTask = await admin.as.mutation(api.tasks.create, { teamId, projectId: billing, title: "Fix invoice" });
+    const payrollTask = await admin.as.mutation(api.tasks.create, { teamId, projectId: payroll, title: "Secret payroll" });
+
+    // Connector starts runs on both tasks while unrestricted
+    const startBilling = await mcp(
+      t,
+      "tools/call",
+      { name: "runs_start", arguments: { machineId, harness: "shell", command: "echo b", taskId: billingTask } },
+      token,
+    );
+    const billingRun = JSON.parse(startBilling.body.result.content[0].text) as { runId: string; terminalId: string };
+    const startPayroll = await mcp(
+      t,
+      "tools/call",
+      { name: "runs_start", arguments: { machineId, harness: "shell", command: "echo p", taskId: payrollTask } },
+      token,
+    );
+    const payrollRun = JSON.parse(startPayroll.body.result.content[0].text) as { runId: string; terminalId: string };
+
+    // Subscribe an unfiltered room.run.changed webhook before restricting channels
+    const hook = await fakeMcpHook();
+    const sub = await mcp(
+      t,
+      "events/subscribe",
+      { name: "room.run.changed", delivery: { mode: "webhook", url: hook.url, secret: SECRET }, cursor: null },
+      token,
+    );
+    expect(sub.body.error).toBeUndefined();
+
+    // Queue a payrollRun transition BEFORE restricting channels (scheduled delivery has not run yet!)
+    await t.mutation(api.bridge.send, {
+      token: bridgeToken,
+      messages: [
+        { v: 1, type: "terminal_started", terminalId: payrollRun.terminalId, localRef: "p-pay", title: "Payroll Job", tool: "shell", access: "watch" },
+        { v: 1, type: "run_state_changed", source: { kind: "terminal", terminalId: payrollRun.terminalId }, state: "waiting", prompt: { kind: "question", text: "Approve confidential salaries?" } },
+      ],
+    });
+
+    // Immediately restrict the connector's key to Billing only BEFORE scheduled delivery runs
+    const connectorRow = await t.run(async (ctx) => ctx.db.query("connectors").first());
+    await admin.as.mutation(api.agents.setKeyChannels, {
+      teamId,
+      keyId: connectorRow!.agentKeyId!,
+      channelIds: [billingChannel],
+    });
+
+    // Also trigger a new payroll transition AFTER restriction and a billing transition (allowed)
+    await t.mutation(api.bridge.send, {
+      token: bridgeToken,
+      messages: [
+        { v: 1, type: "terminal_ended", terminalId: payrollRun.terminalId, reason: "exited", exitCode: 1 },
+        { v: 1, type: "terminal_started", terminalId: billingRun.terminalId, localRef: "p-bill", title: "Billing Job", tool: "shell", access: "watch" },
+        { v: 1, type: "run_state_changed", source: { kind: "terminal", terminalId: billingRun.terminalId }, state: "working" },
+      ],
+    });
+
+    // 1. Filtered poll & subscribe for the restricted payroll run must return -32024 Forbidden
+    const pollDenied = await mcp(
+      t,
+      "events/poll",
+      { name: "room.run.changed", arguments: { runId: payrollRun.runId }, cursor: "ev1:0" },
+      token,
+    );
+    expect(pollDenied.body.error?.code).toBe(-32024);
+
+    const subDenied = await mcp(
+      t,
+      "events/subscribe",
+      { name: "room.run.changed", arguments: { runId: payrollRun.runId }, delivery: { mode: "webhook", url: hook.url, secret: SECRET }, cursor: null },
+      token,
+    );
+    expect(subDenied.body.error?.code).toBe(-32024);
+
+    // 2. Unfiltered poll from ev1:0 must NOT leak any payrollRun event (even ones recorded pre-restriction)
+    const polledAll = await mcp(
+      t,
+      "events/poll",
+      { name: "room.run.changed", cursor: "ev1:0" },
+      token,
+    );
+    expect(polledAll.body.error).toBeUndefined();
+    const polledRunIds = polledAll.body.result.events.map((e: any) => e.data.runId);
+    expect(polledRunIds).toContain(billingRun.runId);
+    expect(polledRunIds).not.toContain(payrollRun.runId);
+    expect(JSON.stringify(polledAll.body.result.events)).not.toContain("Approve confidential salaries?");
+
+    // 3. Unfiltered webhook must NOT deliver either the pre-queued or post-restriction payroll events,
+    //    yet MUST still deliver the allowed billing event cleanly.
+    const delivered = await waitForEvents(t, hook, 1);
+    await t.finishInProgressScheduledFunctions();
+    const allHookEvents = (await mcpHookCalls(hook))
+      .map((c) => JSON.parse(c.body))
+      .filter((p) => p.type !== "verification");
+    expect(delivered.length).toBeGreaterThanOrEqual(1);
+    expect(allHookEvents.every((p) => p.data.runId === billingRun.runId)).toBe(true);
+    expect(JSON.stringify(allHookEvents)).not.toContain("Approve confidential salaries?");
+    // Verify the pre-queued payroll delivery was settled (not left pending) and didn't penalize subscription health
+    const subState = await t.run(async (ctx) => {
+      const subs = await ctx.db.query("mcpEventSubscriptions").collect();
+      const pending = await ctx.db
+        .query("mcpEventDeliveries")
+        .filter((q) => q.eq(q.field("status"), "pending"))
+        .collect();
+      return { sub: subs[0], pendingCount: pending.length };
+    });
+    expect(subState.pendingCount).toBe(0);
+    expect(subState.sub?.active).toBe(true);
+    expect(subState.sub?.consecutiveFailures).toBe(0);
+  });
+
+  test("emits room.run.changed (failed) when an initial A2A peer send is refused via a2aWorker.sendFailed", async () => {
+    const { t, admin, teamId, token } = await setupConnectorWithMachine();
+    const fake = await spawn({ name: "RefusingPeer", refuseAll: true });
+    const a2aAgentId = await admin.as.mutation(api.agents.add, {
+      teamId,
+      name: "RefusingPeer",
+      connection: "a2a",
+    });
+    await admin.as.mutation(api.a2a.connect, {
+      teamId,
+      agentId: a2aAgentId,
+      cardUrl: fake.url,
+      sendWork: "team",
+    });
+    await until(
+      t,
+      () => admin.as.query(api.a2a.get, { teamId, agentId: a2aAgentId }),
+      (p) => p?.status === "ready",
+    );
+
+    const hook = await fakeMcpHook();
+    const sub = await mcp(
+      t,
+      "events/subscribe",
+      { name: "room.run.changed", delivery: { mode: "webhook", url: hook.url, secret: SECRET }, cursor: null },
+      token,
+    );
+    expect(sub.body.error).toBeUndefined();
+
+    // Connector starts an A2A run whose initial send will be refused
+    const started = await mcp(
+      t,
+      "tools/call",
+      { name: "runs_start", arguments: { via: "a2a", agentId: a2aAgentId, prompt: "work: refused" } },
+      token,
+    );
+    const { runId } = JSON.parse(started.body.result.content[0].text) as { runId: string };
+
+    // Drain A2A worker + MCP webhook delivery actions
+    const events = await waitForEvents(t, hook, 1);
+    expect(events.some((e) => e.verified && e.payload.data.runId === runId && e.payload.data.state === "failed")).toBe(true);
+    const failEvent = events.find((e) => e.payload.data.runId === runId && e.payload.data.state === "failed")!;
+    expect(failEvent.payload.data.failReason).toContain("RefusingPeer");
+
+    // Also visible via events/poll filtered by runId
+    const polled = await mcp(
+      t,
+      "events/poll",
+      { name: "room.run.changed", arguments: { runId }, cursor: "ev1:0" },
+      token,
+    );
+    expect(polled.body.result.events.some((e: any) => e.data.state === "failed")).toBe(true);
   });
 });
