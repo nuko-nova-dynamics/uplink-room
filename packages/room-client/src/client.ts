@@ -40,10 +40,24 @@ export {
 } from "./mcpEvents.ts";
 export {
   openMcpEventStream,
+  openMcpEventStreams,
   runWakeExec,
   type ExecWakeResult,
+  type McpStreamSpec,
   type OpenMcpEventStreamOptions,
+  type OpenMcpEventStreamsOptions,
 } from "./mcpEventClient.ts";
+export {
+  parseEventStreamName,
+  parseMultiStreamAfter,
+  tailAnyRoomEvents,
+  waitForAnyRoomEvent,
+  type EventStreamSpec,
+  type TailAnyRoomEventsCallbacks,
+  type TailAnyRoomEventsOptions,
+  type WaitForAnyRoomEventOptions,
+  type WaitForAnyRoomEventResult,
+} from "./multiStreamEvents.ts";
 export {
   bridgeBoardAndRoom,
   type BoardSyncEvent,

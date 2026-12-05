@@ -567,6 +567,7 @@ export type PollRoomEventsOptions = {
   maxAgeMs?: number;
   maxEvents?: number;
   allowBareCursor?: boolean;
+  signal?: AbortSignal;
 };
 
 export type PollRoomEventsResult = {
@@ -594,13 +595,14 @@ export async function pollRoomEvents(
   const parsedCursor = parseCursor(options.name, options.cursor, { allowBareNumber: options.allowBareCursor });
   const maxEvents = Math.min(Math.max(Math.floor(options.maxEvents ?? 50), 1), 100);
   const teamArg = args.teamId ? { teamId: args.teamId } : {};
+  const callOpts = options.signal ? { signal: options.signal } : {};
 
   try {
     if (options.name === "room.message.addressed") {
       if (parsedCursor === null) {
         if (options.maxAgeMs !== undefined && options.maxAgeMs > 0) {
           const since = Date.now() - options.maxAgeMs;
-          const recent = (await client.call("messages.addressed", { ...teamArg, since, limit: 50 })) as AddressedAlert[];
+          const recent = (await client.call("messages.addressed", { ...teamArg, since, limit: 50 }, callOpts)) as AddressedAlert[];
           const ascending = [...recent].sort((a, b) => a.seq - b.seq);
           const highestSeq = ascending.reduce((max, a) => Math.max(max, a.seq), 0);
           const matching = args.channelId ? ascending.filter((a) => a.channelId === args.channelId) : ascending;
@@ -616,7 +618,7 @@ export async function pollRoomEvents(
           };
         }
         // Establish baseline watermark without replaying old history.
-        const latest = (await client.call("messages.addressed", { ...teamArg, limit: 1 })) as AddressedAlert[];
+        const latest = (await client.call("messages.addressed", { ...teamArg, limit: 1 }, callOpts)) as AddressedAlert[];
         const baseSeq = latest[0]?.seq ?? 0;
         return {
           resultType: "complete",
@@ -629,11 +631,15 @@ export async function pollRoomEvents(
       }
 
       const pageSize = Math.min(maxEvents, 50);
-      const batch = (await client.call("messages.addressed", {
-        ...teamArg,
-        after: parsedCursor,
-        limit: pageSize,
-      })) as AddressedAlert[];
+      const batch = (await client.call(
+        "messages.addressed",
+        {
+          ...teamArg,
+          after: parsedCursor,
+          limit: pageSize,
+        },
+        callOpts,
+      )) as AddressedAlert[];
       const highestSeq = batch.reduce((max, a) => Math.max(max, a.seq), parsedCursor);
       const matching = args.channelId ? batch.filter((a) => a.channelId === args.channelId) : batch;
       return {
@@ -652,10 +658,14 @@ export async function pollRoomEvents(
         if (options.maxAgeMs !== undefined && options.maxAgeMs > 0) {
           const since = Date.now() - options.maxAgeMs;
           const lookbackLimit = 200; // PAIR_PAGE_MAX
-          const recent = (await client.call("pairs.messages", {
-            pairId,
-            limit: lookbackLimit,
-          })) as PairMessagesResult;
+          const recent = (await client.call(
+            "pairs.messages",
+            {
+              pairId,
+              limit: lookbackLimit,
+            },
+            callOpts,
+          )) as PairMessagesResult;
           const oldest = recent.messages[0];
           const truncated =
             recent.messages.length >= lookbackLimit &&
@@ -675,7 +685,7 @@ export async function pollRoomEvents(
             nextPollMs: hasMore ? 1_000 : 5_000,
           };
         }
-        const baseline = (await client.call("pairs.messages", { pairId, limit: 1 })) as PairMessagesResult;
+        const baseline = (await client.call("pairs.messages", { pairId, limit: 1 }, callOpts)) as PairMessagesResult;
         return {
           resultType: "complete",
           events: [],
@@ -687,11 +697,15 @@ export async function pollRoomEvents(
       }
 
       const pageSize = Math.min(maxEvents, 100);
-      const page = (await client.call("pairs.messages", {
-        pairId,
-        afterSeq: parsedCursor,
-        limit: pageSize,
-      })) as PairMessagesResult;
+      const page = (await client.call(
+        "pairs.messages",
+        {
+          pairId,
+          afterSeq: parsedCursor,
+          limit: pageSize,
+        },
+        callOpts,
+      )) as PairMessagesResult;
       const highestSeq = page.messages.reduce((max, m) => Math.max(max, m.seq), parsedCursor);
       const hasMore = page.messages.length >= pageSize && highestSeq < page.seq;
       const nextSeq = hasMore ? highestSeq : Math.max(highestSeq, page.seq);
@@ -710,7 +724,7 @@ export async function pollRoomEvents(
     if (parsedCursor === null) {
       if (options.maxAgeMs !== undefined && options.maxAgeMs > 0) {
         const since = Math.max(0, Date.now() - options.maxAgeMs);
-        const page = (await client.call("runs.changes", { ...runBase, after: since })) as RunsChangesPage;
+        const page = (await client.call("runs.changes", { ...runBase, after: since }, callOpts)) as RunsChangesPage;
         const events = page.changes.slice(0, maxEvents).map(runChangeToOccurrence);
         return {
           resultType: "complete",
@@ -721,7 +735,7 @@ export async function pollRoomEvents(
           nextPollMs: page.more ? 1_000 : 5_000,
         };
       }
-      const baseline = (await client.call("runs.changes", runBase)) as RunsChangesPage;
+      const baseline = (await client.call("runs.changes", runBase, callOpts)) as RunsChangesPage;
       return {
         resultType: "complete",
         events: [],
@@ -732,7 +746,7 @@ export async function pollRoomEvents(
       };
     }
 
-    const page = (await client.call("runs.changes", { ...runBase, after: parsedCursor })) as RunsChangesPage;
+    const page = (await client.call("runs.changes", { ...runBase, after: parsedCursor }, callOpts)) as RunsChangesPage;
     const events = page.changes.slice(0, maxEvents).map(runChangeToOccurrence);
     return {
       resultType: "complete",
@@ -784,9 +798,13 @@ export async function streamRoomEvents(
   // never advances the returned cursor past undelivered events.
   let initialEvents: EventOccurrence[] = [];
   let initialTruncated = false;
-  let fetchedCursorNum: number;
-  let deliveredCursorNum: number;
+  let fetchedCursorNum = startCursorNum ?? 0;
+  let deliveredCursorNum = startCursorNum ?? 0;
   const taskStateMap = new Map<string, TaskSnapshot>();
+
+  if (options.signal.aborted) {
+    return { cursor: formatCursor(options.name, deliveredCursorNum), terminated: false };
+  }
 
   if (options.name === "room.task.changed") {
     const taskBoardArgs = {
@@ -842,56 +860,68 @@ export async function streamRoomEvents(
         );
       }
     }
-  } else if (startCursorNum === null) {
-    const initial = await pollRoomEvents(client, {
-      name: options.name,
-      arguments: options.arguments,
-      cursor: null,
-      ...(options.maxAgeMs !== undefined ? { maxAgeMs: options.maxAgeMs } : {}),
-    });
-    initialEvents = initial.events;
-    initialTruncated = initial.truncated;
-    fetchedCursorNum = parseCursor(options.name, initial.cursor)!;
-    deliveredCursorNum =
-      initialEvents.length === 0
-        ? fetchedCursorNum
-        : Math.max(0, (parseCursor(options.name, initialEvents[0]!.cursor) ?? 1) - 1);
-    if (options.name === "room.pair.message" && initial.hasMore) {
-      while (!options.signal.aborted) {
-        const page = await pollRoomEvents(client, {
+  } else {
+    try {
+      if (startCursorNum === null) {
+        const initial = await pollRoomEvents(client, {
           name: options.name,
           arguments: options.arguments,
-          cursor: formatCursor(options.name, fetchedCursorNum),
-          maxEvents: 100,
+          cursor: null,
+          ...(options.maxAgeMs !== undefined ? { maxAgeMs: options.maxAgeMs } : {}),
+          signal: options.signal,
         });
-        initialEvents.push(...page.events);
-        const nextNum = parseCursor(options.name, page.cursor)!;
-        if (nextNum <= fetchedCursorNum || !page.hasMore) {
-          fetchedCursorNum = Math.max(fetchedCursorNum, nextNum);
-          break;
+        initialEvents = initial.events;
+        initialTruncated = initial.truncated;
+        fetchedCursorNum = parseCursor(options.name, initial.cursor)!;
+        deliveredCursorNum =
+          initialEvents.length === 0
+            ? fetchedCursorNum
+            : Math.max(0, (parseCursor(options.name, initialEvents[0]!.cursor) ?? 1) - 1);
+        if (options.name === "room.pair.message" && initial.hasMore) {
+          while (!options.signal.aborted) {
+            const page = await pollRoomEvents(client, {
+              name: options.name,
+              arguments: options.arguments,
+              cursor: formatCursor(options.name, fetchedCursorNum),
+              maxEvents: 100,
+              signal: options.signal,
+            });
+            initialEvents.push(...page.events);
+            const nextNum = parseCursor(options.name, page.cursor)!;
+            if (nextNum <= fetchedCursorNum || !page.hasMore) {
+              fetchedCursorNum = Math.max(fetchedCursorNum, nextNum);
+              break;
+            }
+            fetchedCursorNum = nextNum;
+          }
         }
-        fetchedCursorNum = nextNum;
+      } else {
+        fetchedCursorNum = startCursorNum;
+        deliveredCursorNum = startCursorNum;
+        // Drain backlog before opening live stream so fast events between turns are never missed.
+        const maxPages = options.name === "room.pair.message" ? Number.POSITIVE_INFINITY : 10;
+        for (let pages = 0; pages < maxPages && !options.signal.aborted; pages++) {
+          const page = await pollRoomEvents(client, {
+            name: options.name,
+            arguments: options.arguments,
+            cursor: formatCursor(options.name, fetchedCursorNum),
+            ...(options.name === "room.pair.message" ? { maxEvents: 100 } : {}),
+            signal: options.signal,
+          });
+          initialEvents.push(...page.events);
+          const nextNum = parseCursor(options.name, page.cursor)!;
+          if (nextNum <= fetchedCursorNum || !page.hasMore) {
+            fetchedCursorNum = Math.max(fetchedCursorNum, nextNum);
+            break;
+          }
+          fetchedCursorNum = nextNum;
+        }
       }
-    }
-  } else {
-    fetchedCursorNum = startCursorNum;
-    deliveredCursorNum = startCursorNum;
-    // Drain backlog before opening live stream so fast events between turns are never missed.
-    const maxPages = options.name === "room.pair.message" ? Number.POSITIVE_INFINITY : 10;
-    for (let pages = 0; pages < maxPages && !options.signal.aborted; pages++) {
-      const page = await pollRoomEvents(client, {
-        name: options.name,
-        arguments: options.arguments,
-        cursor: formatCursor(options.name, fetchedCursorNum),
-        ...(options.name === "room.pair.message" ? { maxEvents: 100 } : {}),
-      });
-      initialEvents.push(...page.events);
-      const nextNum = parseCursor(options.name, page.cursor)!;
-      if (nextNum <= fetchedCursorNum || !page.hasMore) {
-        fetchedCursorNum = Math.max(fetchedCursorNum, nextNum);
-        break;
+    } catch (error) {
+      if (options.signal.aborted) {
+        return { cursor: formatCursor(options.name, deliveredCursorNum), terminated: false };
       }
-      fetchedCursorNum = nextNum;
+      throw error;
     }
   }
 
@@ -1007,14 +1037,24 @@ export async function streamRoomEvents(
             const mayHaveGap = snapshot.length >= 50 && newer[0]!.seq > lastCursorNum + 1;
             if (mayHaveGap) {
               let cursor = lastCursorNum;
-              for (let pages = 0; pages < 10; pages++) {
-                const page = await pollRoomEvents(client, {
-                  name: "room.message.addressed",
-                  arguments: options.arguments,
-                  cursor: formatCursor("room.message.addressed", cursor),
-                });
+              for (let pages = 0; pages < 10 && !settled && !options.signal.aborted; pages++) {
+                let page: PollRoomEventsResult;
+                try {
+                  page = await pollRoomEvents(client, {
+                    name: "room.message.addressed",
+                    arguments: options.arguments,
+                    cursor: formatCursor("room.message.addressed", cursor),
+                    signal: options.signal,
+                  });
+                } catch (err) {
+                  if (settled || options.signal.aborted) return;
+                  throw err;
+                }
                 const nextNum = parseCursor("room.message.addressed", page.cursor)!;
-                for (const ev of page.events) await emitUnique(ev);
+                for (const ev of page.events) {
+                  if (settled || options.signal.aborted) return;
+                  await emitUnique(ev);
+                }
                 cursor = Math.max(cursor, nextNum);
                 lastCursorNum = Math.max(lastCursorNum, cursor);
                 if (!page.hasMore) break;
@@ -1051,6 +1091,7 @@ export async function streamRoomEvents(
             arguments: options.arguments,
             cursor: formatCursor("room.pair.message", cursor),
             maxEvents: 100,
+            signal: options.signal,
           });
           pairRetryAttempt = 0;
           const nextNum = parseCursor("room.pair.message", page.cursor)!;
@@ -1282,7 +1323,7 @@ export function registerLocalMcpEvents(
     })),
   }));
 
-  server.setRequestHandler("events/poll", { params: recordParamsSchema }, async (params) => {
+  server.setRequestHandler("events/poll", { params: recordParamsSchema }, async (params, ctx) => {
     if (typeof params.name !== "string" || !params.name.trim()) {
       throw new ProtocolError(MCP_EVENTS_ERROR.INVALID_PARAMS, "params.name must be a non-empty string.");
     }
@@ -1307,6 +1348,7 @@ export function registerLocalMcpEvents(
       ...(params.cursor !== undefined ? { cursor: params.cursor as string | null } : {}),
       ...(params.maxAgeMs !== undefined ? { maxAgeMs: params.maxAgeMs } : {}),
       ...(params.maxEvents !== undefined ? { maxEvents: params.maxEvents } : {}),
+      signal: ctx.mcpReq.signal,
     });
   });
 
