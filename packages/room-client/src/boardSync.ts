@@ -1605,7 +1605,7 @@ export async function bridgeBoardAndRoom(
       if (!loadedState?.tasks) {
         taskBoardCursor = boardCursor;
       }
-      if (!loadedState?.tasks && stateWriter && !options.signal.aborted) {
+      if ((!loadedState?.tasks || !loadedState.tasks.claimKey) && stateWriter && !options.signal.aborted) {
         await stateWriter.flush();
       }
     } catch (err) {

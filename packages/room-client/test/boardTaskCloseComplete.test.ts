@@ -1,10 +1,26 @@
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { api } from "@uplink-room/backend/api";
-import { describe, expect, test } from "vitest";
+import { afterEach, describe, expect, test } from "vitest";
 import { bridgeBoardAndRoom } from "../src/boardSync.ts";
 import type { BoardTaskSyncEvent } from "../src/boardTaskSync.ts";
 import { RoomClient } from "../src/client.ts";
 import type { RoomWatchFn } from "../src/mcpEvents.ts";
 import { fetchTo, newBackend, newTeamWithAgent, SITE_URL } from "./support.ts";
+
+const tempDirs: string[] = [];
+afterEach(async () => {
+  while (tempDirs.length > 0) {
+    await rm(tempDirs.pop()!, { recursive: true, force: true }).catch(() => {});
+  }
+});
+
+async function makeTempStateFile(name = "board-close-state.json"): Promise<string> {
+  const dir = await mkdtemp(join(tmpdir(), "uplink-board-close-"));
+  tempDirs.push(dir);
+  return join(dir, name);
+}
 
 const CLAIM_TOKEN_RE = /^[A-Za-z0-9_-]{43}$/;
 
@@ -638,5 +654,132 @@ describe("Room task closure -> Vercel Board claim+complete", () => {
     // 2. Unsupported /complete released the bridge's transient claim cleanly via POST /release!
     expect(board.releaseCalls.some((r) => r.id === bNoCompleteId)).toBe(true);
     expect(board.messages.find((m) => m.id === bNoCompleteId)?.task?.state).toBe("ready");
+  });
+
+  test("defers open dependent POST /needs while closed prerequisite retries, and resumes live Board claim across bridge restart via persisted claimKey", async () => {
+    const t = newBackend();
+    const { teamId, admin, key, generalId } = await newTeamWithAgent(t, [
+      "room.read",
+      "messages.post",
+      "work.manage",
+    ]);
+    const hub = createLiveWatchHub(t, key);
+    const failClaimOnceFor = new Set<string>();
+    const failCompleteOnceFor = new Set<string>();
+    const board = createClaimableTaskBoard({ failClaimOnceFor, failCompleteOnceFor });
+    const stateFile = await makeTempStateFile();
+
+    // --- Part A: Open dependent D MUST NOT send POST /needs while closed prerequisite P retries 503 ---
+    const synced1: BoardTaskSyncEvent[] = [];
+    const ac1 = new AbortController();
+    let ready1 = false;
+    const run1 = bridgeBoardAndRoom(hub.client, {
+      boardUrl: "http://board.test",
+      boardChannel: "dev",
+      boardFetch: board.fetchImpl,
+      uplinkChannelId: generalId,
+      syncTasks: true,
+      stateFile,
+      watch: hub.watch,
+      signal: ac1.signal,
+      onReady: () => {
+        ready1 = true;
+      },
+      onTaskSync: (ev) => synced1.push(ev),
+    });
+    await waitUntil(() => ready1);
+
+    const uP = await admin.mutation(api.tasks.create, { teamId, title: "Prereq P" });
+    const uD = await admin.mutation(api.tasks.create, { teamId, title: "Open Dependent D", needs: [uP] });
+    const uCrash = await admin.mutation(api.tasks.create, { teamId, title: "Crash Between Claim And Complete" });
+    await hub.notify();
+    await waitUntil(
+      () =>
+        synced1.some((e) => e.uplinkTaskId === uP && e.action === "created") &&
+        synced1.some((e) => e.uplinkTaskId === uD && e.action === "created") &&
+        synced1.some((e) => e.uplinkTaskId === uCrash && e.action === "created"),
+    );
+
+    const bPId = synced1.find((e) => e.uplinkTaskId === uP)!.boardTaskId;
+    const bDId = synced1.find((e) => e.uplinkTaskId === uD)!.boardTaskId;
+    const bCrashId = synced1.find((e) => e.uplinkTaskId === uCrash)!.boardTaskId;
+
+    // Close P while D remains OPEN; inject 503 on P's first /claim!
+    failClaimOnceFor.add(bPId);
+    await t.run(async (ctx) => {
+      await ctx.db.patch(uP, { closedAt: Date.now() });
+    });
+    await hub.notify();
+
+    await waitUntil(
+      () =>
+        board.messages.find((m) => m.id === bPId)?.task?.state === "completed" &&
+        board.messages.find((m) => m.id === bDId)?.task?.state === "ready",
+    );
+    // D NEVER sent POST /tasks/bD/needs (historical DAG edge preserved!)
+    expect(board.needsCalls).toEqual([]);
+    expect(board.messages.find((m) => m.id === bDId)?.task?.needs).toEqual([bPId]);
+
+    // --- Part B: Crash immediately after /claim succeeds and /complete returns 503 ---
+    // Stop Run 1 cleanly first so stateFile has claimKey + bCrashId mapping flushed, then run Run 2 with crash-on-503!
+    ac1.abort();
+    await run1;
+
+    await t.run(async (ctx) => {
+      await ctx.db.patch(uCrash, { closedAt: Date.now() });
+    });
+
+    const ac2 = new AbortController();
+    failCompleteOnceFor.add(bCrashId);
+    const crashAfterClaimFetch: typeof fetch = async (input, init) => {
+      const res = await board.fetchImpl(input, init);
+      const req = new Request(input, init);
+      const url = new URL(req.url);
+      if (req.method === "POST" && url.pathname === `/tasks/${bCrashId}/complete` && res.status === 503) {
+        // Simulate process crash right after /claim landed on Board and /complete returned 503!
+        ac2.abort();
+      }
+      return res;
+    };
+    await bridgeBoardAndRoom(hub.client, {
+      boardUrl: "http://board.test",
+      boardChannel: "dev",
+      boardFetch: crashAfterClaimFetch,
+      uplinkChannelId: generalId,
+      syncTasks: true,
+      stateFile,
+      watch: hub.watch,
+      signal: ac2.signal,
+    });
+
+    // Verify bCrashId is still actively claimed on Board after Run 2 crashed!
+    expect(board.messages.find((m) => m.id === bCrashId)?.task?.state).toBe("claimed");
+
+    // Run 3 restarts from stateFile -> restores persisted claimKey -> derives IDENTICAL 43-char token ->
+    // idempotently resumes the live Board claim and completes bCrashId with ZERO fallback reply!
+    const ac3 = new AbortController();
+    let ready3 = false;
+    const run3 = bridgeBoardAndRoom(hub.client, {
+      boardUrl: "http://board.test",
+      boardChannel: "dev",
+      boardFetch: board.fetchImpl,
+      uplinkChannelId: generalId,
+      syncTasks: true,
+      stateFile,
+      watch: hub.watch,
+      signal: ac3.signal,
+      onReady: () => {
+        ready3 = true;
+      },
+    });
+    await waitUntil(() => ready3);
+    await waitUntil(() => board.messages.find((m) => m.id === bCrashId)?.task?.state === "completed");
+    ac3.abort();
+    await run3;
+
+    const crashClaims = board.claimCalls.filter((c) => c.id === bCrashId);
+    expect(crashClaims).toHaveLength(2);
+    expect(crashClaims[0]!.token).toBe(crashClaims[1]!.token);
+    expect(board.messages.filter((m) => m.re === bCrashId)).toEqual([]);
   });
 });
