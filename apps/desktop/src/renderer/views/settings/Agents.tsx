@@ -20,7 +20,7 @@ import { Icon } from "../../components/Icon";
 import { Tip } from "../../components/Tip";
 import { Dialog } from "../../components/Dialog";
 import { CopyButton } from "../../components/Copy";
-import { HostedAssistants, ConnectorSection } from "./Connectors";
+import { HostedAssistants, ConnectorSection, McpEventsSection } from "./Connectors";
 import { WebhookSection } from "./Webhook";
 import { CHECKS_IN, MCP_EVENTS_REACH } from "../../lib/chat";
 import { DEFAULT_SCOPES, SCOPES, ScopePicker } from "./scopes";
@@ -182,6 +182,7 @@ function AgentPanel({ agent }: { agent: MemberRow }) {
       </div>
 
       {agentId ? <ConnectorSection agentId={agentId} /> : null}
+      {agentId ? <McpEventsSection agent={agent} canManage={mine || session.isAdmin} /> : null}
       {/* An agent is reached one way: an A2A endpoint or a routine webhook, never both. */}
       {agentId && agent.reach !== "webhook" ? (
         <A2AEndpoint agent={agent} canManage={mine || session.isAdmin} />

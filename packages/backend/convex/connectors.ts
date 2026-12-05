@@ -9,13 +9,17 @@
  * starts with `room.read` and `messages.post` (D14).
  */
 import { v } from "convex/values";
+import { internal } from "./_generated/api";
 import type { Doc, Id } from "./_generated/dataModel";
 import { internalMutation, internalQuery, type QueryCtx } from "./_generated/server";
+import { manageable } from "./a2a";
 import { checkScopes, insertAgent, insertAgentKey, revokeAgentKey } from "./agents";
 import { accountDeleted, teamActorForPerson } from "./lib/actor";
+import { canSee, canSeeId, isDirect } from "./lib/channels";
 import { roomError } from "./lib/errors";
-import { audit } from "./lib/members";
-import { accountMutation, accountQuery, roomMutation } from "./lib/room";
+import { audit, inTeam } from "./lib/members";
+import { accountMutation, accountQuery, roomMutation, roomQuery } from "./lib/room";
+import { seesRun } from "./lib/runLabels";
 import { DEFAULT_AGENT_SCOPES } from "./lib/scopes";
 import { hasWaiting, markRunSeen, markSeenMessages } from "./lib/deliveries";
 import { terminateAgentSubscriptions } from "./lib/mcpEvents";
@@ -346,5 +350,134 @@ export const noteRead = internalMutation({
       return messageId ? [messageId] : [];
     });
     return markSeenMessages(ctx, member._id, ids);
+  },
+});
+
+function webhookHostOf(url: string): string {
+  try {
+    return new URL(url).host;
+  } catch {
+    return "";
+  }
+}
+
+export const { person: subscriptions, agent: subscriptionsAgent } = roomQuery({
+  name: "connectors.subscriptions",
+  description:
+    "An agent's SEP-3415 MCP Events webhook subscriptions (ADR 0052), newest first: event name, destination host (never URL paths, query tokens, or signing secrets), status (active, suspended, or expired), delivery health, and expiry. Channel or run filters the caller cannot see are redacted.",
+  scope: "room.read",
+  args: { agentId: v.id("agents") },
+  handler: async (ctx, actor, args) => {
+    const agent = await inTeam(ctx, actor, args.agentId);
+    const subs = await ctx.db
+      .query("mcpEventSubscriptions")
+      .withIndex("by_agent", (q) => q.eq("agentId", agent._id))
+      .collect();
+    const now = Date.now();
+    const out = [];
+    for (const sub of subs
+      .filter((s) => s.teamId === actor.teamId)
+      .sort((a, b) => b.createdAt - a.createdAt)) {
+      const status: "active" | "suspended" | "expired" =
+        sub.expiresAt <= now ? "expired" : !sub.active ? "suspended" : "active";
+
+      let channelInfo:
+        | { channelId: Id<"channels">; channelName: string; isDirect: boolean }
+        | { privateChannel: true }
+        | undefined;
+      if (sub.channelId) {
+        const channel = await ctx.db.get(sub.channelId);
+        if (channel && (await canSee(ctx, actor, channel))) {
+          const dm = isDirect(channel);
+          channelInfo = {
+            channelId: channel._id,
+            channelName: dm ? "Direct message" : channel.name,
+            isDirect: dm,
+          };
+        } else {
+          channelInfo = { privateChannel: true };
+        }
+      }
+
+      let runInfo: { runId: Id<"runs"> } | { privateRun: true } | undefined;
+      if (sub.runId) {
+        const run = await ctx.db.get(sub.runId);
+        const visibleRun =
+          run !== null &&
+          run.teamId === actor.teamId &&
+          (await seesRun(ctx, run, actor)) &&
+          (!run.directChannelId || (await canSeeId(ctx, actor, run.directChannelId)));
+        runInfo = visibleRun ? { runId: sub.runId } : { privateRun: true };
+      }
+
+      out.push({
+        subscriptionId: sub.subscriptionId,
+        name: sub.name,
+        host: webhookHostOf(sub.url),
+        status,
+        expiresAt: sub.expiresAt,
+        createdAt: sub.createdAt,
+        updatedAt: sub.updatedAt,
+        consecutiveFailures: sub.consecutiveFailures,
+        ...(sub.lastDeliveryAt !== undefined ? { lastDeliveryAt: sub.lastDeliveryAt } : {}),
+        ...(sub.lastError ? { lastError: sub.lastError } : {}),
+        ...(sub.failedSince !== undefined ? { failedSince: sub.failedSince } : {}),
+        ...channelInfo,
+        ...runInfo,
+      });
+    }
+    return out;
+  },
+});
+
+export const { person: revokeSubscription, agent: revokeSubscriptionAgent } = roomMutation({
+  name: "connectors.revokeSubscription",
+  description:
+    "Revoke one of an agent's SEP-3415 MCP Events webhook subscriptions (ADR 0052): cancels pending deliveries, sends a signed SEP-3415 terminated notice when the subscription has not expired, and removes it. Only the person accountable for the agent, or an admin, can do this.",
+  scope: "people.invite",
+  args: {
+    agentId: v.id("agents"),
+    subscriptionId: v.string(),
+  },
+  argDocs: {
+    agentId: "Which agent's subscription to revoke",
+    subscriptionId: "The subscriptionId (sub_...) from connectors.subscriptions",
+  },
+  handler: async (ctx, actor, args) => {
+    const { agent } = await manageable(ctx, actor, args.agentId);
+    const subs = await ctx.db
+      .query("mcpEventSubscriptions")
+      .withIndex("by_agent", (q) => q.eq("agentId", agent._id))
+      .collect();
+    const sub = subs.find(
+      (s) => s.subscriptionId === args.subscriptionId && s.teamId === actor.teamId,
+    );
+    if (!sub) {
+      throw roomError("not_found", "No such MCP Events subscription for this agent.");
+    }
+    const pending = await ctx.db
+      .query("mcpEventDeliveries")
+      .withIndex("by_sub_status", (q) =>
+        q.eq("subscriptionDocId", sub._id).eq("status", "pending"),
+      )
+      .collect();
+    for (const d of pending) await ctx.db.delete(d._id);
+    if (sub.expiresAt > Date.now()) {
+      await ctx.scheduler.runAfter(0, internal.mcpEventsNode.sendTerminated, {
+        subscriptionId: sub.subscriptionId,
+        agentId: sub.agentId,
+        url: sub.url,
+        ciphertext: sub.ciphertext,
+        iv: sub.iv,
+        reason: "Subscription revoked",
+      });
+    }
+    await ctx.db.delete(sub._id);
+    await audit(ctx, actor, "mcp_event_subscription.revoked", agent._id, {
+      subscriptionId: sub.subscriptionId,
+      event: sub.name,
+      host: webhookHostOf(sub.url),
+    });
+    return null;
   },
 });
