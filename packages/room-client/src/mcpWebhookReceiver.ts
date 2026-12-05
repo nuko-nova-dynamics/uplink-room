@@ -536,6 +536,9 @@ export async function startMcpWebhookReceiver(
       ...(closing ? { connection: "close" } : {}),
       ...extraHeaders,
     };
+    if (closing) {
+      res.once("finish", () => server.closeIdleConnections?.());
+    }
     if (body === undefined) {
       res.writeHead(status, headers);
       res.end();

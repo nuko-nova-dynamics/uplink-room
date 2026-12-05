@@ -11,6 +11,7 @@
   "exports": {
     ".": "./src/client.ts",
     "./agentSetup": "./src/agentSetup.ts",
+    "./mcpRemoteEvents": "./src/mcpRemoteEvents.ts",
     "./mcpWebhookReceiver": "./src/mcpWebhookReceiver.ts",
     "./self": "./src/self.ts"
   },
