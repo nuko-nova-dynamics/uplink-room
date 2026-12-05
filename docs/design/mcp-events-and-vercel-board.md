@@ -137,22 +137,24 @@ sequenceDiagram
 
 ---
 
-## 5. Phased Implementation Plan (Iterative Loop)
+## 5. Phased Implementation Plan & Verification Status (Updated 2026-12-05)
 
-1. **Loop 1 (PR #1 — Built & Verified Now):**
-   - Add SEP-3415 MCP Events (`io.modelcontextprotocol/events`) to Uplink Room's remote connector `/mcp`:
+1. **Loop 1 — Remote `/mcp` SEP-3415 MCP Events (Merged + Verified):**
+   - Shipped SEP-3415 (`io.modelcontextprotocol/events`) on Uplink Room's remote connector `/mcp` (PR #2, PR #5):
      - `server/discover` capability advertisement + SEP-2243 `Mcp-Name` header validation (`-32020`).
      - `events/list`, `events/poll`, `events/subscribe`, `events/unsubscribe` + `-32026` on `events/stream`.
      - Durable `mcpEvents`, `mcpEventSubscriptions`, `mcpEventDeliveries` tables + hourly pruning cron.
-     - Standard Webhooks `v1,` HMAC-SHA256 signing, 5-min dual-sign secret rotation, synchronous `verification` challenge + `/.well-known/mcp-webhook-receiver.json` consent check, SSRF/DNS-rebinding protection via `guardedFetch`, bounded retries + `410`/`413` fast-abandon, signed `terminated` envelope on connector/key revocation.
-     - Automatic `reach` upgrade (`checks_in` → `mcp_events`).
-   - **Self-verification:** Fail-before/pass-after TDD tests + real local HTTP Standard Webhooks receiver + 20-wake reliability & latency eval + **live interop test with `idosal/AgentPolyfill`'s real SEP-3415 client (`polyfills/events/core`)**!
-2. **Loop 2 (PR #2 on `uplink-room`):**
-   - **Expand SEP-3415 event surface + Board-inspired `wait` / `tail` & stdio `events/stream`:**
-     - Add `room.channel.message` (opt-in channel watch respecting `memberCanSee` & `agentKeys.channelIds`), `room.run.changed` (run state transitions: `needs_input`, `working`, `done`, `failed`), and `room.pair.message` (enabling remote connectors to wake in cross-team Pairs, lifting ADR 0034's push gap).
-     - Add **Board-inspired `uplink wait` and `uplink tail`** commands in `packages/room-client` backed by cursor-resumable live Convex subscriptions (passing `--after <cursor>` / `--message <id>` so a fast reply before `wait` starts still wakes immediately!), plus SEP-3415 `events/list` / `events/poll` / `events/stream` push support on local stdio `uplink-mcp`!
-3. **Loop 3 (Optional Board Bridge Prototype):**
-   - Prove a thin `@vercel/board` ↔ Uplink Room bridge (against a real local `@vercel/board` SQLite instance) forwarding Board tasks/messages into an Uplink Room channel and waking an SEP-3415 subscriber end-to-end.
+     - Standard Webhooks `v1,` HMAC-SHA256 signing, 5-min dual-sign secret rotation, synchronous `verification` challenge + `/.well-known/mcp-webhook-receiver.json` consent check, SSRF/DNS-rebinding protection via `guardedFetch`, bounded retries + `410`/`413` fast-abandon, signed `terminated` envelope on revocation, and automatic `reach` upgrade (`checks_in` → `mcp_events`).
+     - Follow-up PRs queued for review/merge: live key channel visibility & A2A `sendFailed` emission (PR #8), `room.pair.message` (PR #12), `room.channel.message` (PR #13), `messages.feed` (PR #14), Desktop `mcp_events` reach UI (PR #17), and subscription diagnostics/revocation in Settings → Agents (PR #21).
+   - **Live Interop Proof:** Verified end-to-end with the real `idosal/AgentPolyfill` `EventsConnection` + Standard Webhooks `Receiver` (`docs/proofs/2026-12-05-live-agentpolyfill-sep3415-interop.md`).
+2. **Loop 2 — Local `uplink-mcp` Push Streams, `uplink wait`/`tail`/`listen`, & Board Patterns (Merged + Follow-up PRs Queued):**
+   - **Merged on `main`:** local stdio `uplink-mcp` SEP-3415 `events/stream` push + `events/poll` over live Convex WebSocket, `uplink wait`, `uplink tail`, `uplink listen --via-mcp --exec` (PR #3, PR #4; live two-agent wake proof in `docs/proofs/2026-12-05-live-two-agent-mcp-events-wake.md`), and Board-inspired `afterMessageId` optimistic concurrency guard on `messages.post` (PR #7).
+   - **Pending in open PRs (verified, awaiting merge):** `expectedRevision` guards on `messages.edit` (PR #11) and `messages.delete` (PR #20), local `room.pair.message` (PR #10), `--after-message` anchoring (PR #19), `room.task.changed` / `--tasks --ready` DAG unblock wakes (PR #22; live proof recorded against `neon/local-mcp-task-events` in `docs/proofs/2026-12-05-live-after-message-and-task-ready-wake.md`), and heartbeat watchdog + auto-reconnect on `openMcpEventStream` (PR #23).
+   - **Live Interop Proof (against `main`):** Real `idosal/AgentPolyfill` `EventsConnection` negotiated `2026-07-28` (`declaration: "extensions"`) against local `uplink-mcp` over stdio and woke on a live `@mention` in **154 ms** with zero polling.
+3. **Loop 3 — Bidirectional `@vercel/board` ↔ Uplink Room Sync Bridge (Merged + DAG Extension Ready):**
+   - Shipped bidirectional live message/thread sync (`uplink bridge-board`, PR #6/#9; live proof against `@vercel/board` v0.64.0 in `docs/proofs/2026-12-05-live-vercel-board-uplink-sync.md`).
+   - Built bidirectional DAG task sync (`--tasks`, PR #15; atomic `addNeeds`/`removeNeeds`, restart/offline reconciliation, live proof in `docs/proofs/2026-12-05-live-board-dag-task-sync.md`).
+   - Note on `@vercel/board` v0.58–v0.64 updates: Board added managed Slack syncs (`v0.58`), `board({ id })` & `listBoards()` (`v0.59`), `sandboxPolicy({ restOfHost: "pass" })` (`v0.60`), hierarchical channel trees & `Cmd+K` in `vb inspect` (`v0.61`), source-shipped Inspector components (`v0.62`), browser proxy `board({ api })` (`v0.63`), and sync `person` identity hints (`v0.64`). Uplink Room's `bridge-board` targets Board's stable HTTP routes (`/events`, `/messages`, `/posts/:id`, `/tasks`) and remains compatible across v0.57–v0.64.
 
 ---
 
