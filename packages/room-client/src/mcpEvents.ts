@@ -589,9 +589,12 @@ export async function streamRoomEvents(
   const teamArg = args.teamId ? { teamId: args.teamId } : {};
 
   // Step 1: Establish initial watermark (and catch up any events after an explicit cursor or maxAgeMs).
+  // Keep `fetchedCursorNum` separate from `deliveredCursorNum` so interrupting replay mid-backlog
+  // never advances the returned cursor past undelivered events.
   let initialEvents: EventOccurrence[] = [];
   let initialTruncated = false;
-  let lastCursorNum: number;
+  let fetchedCursorNum: number;
+  let deliveredCursorNum: number;
 
   if (startCursorNum === null) {
     const initial = await pollRoomEvents(client, {
@@ -602,63 +605,78 @@ export async function streamRoomEvents(
     });
     initialEvents = initial.events;
     initialTruncated = initial.truncated;
-    lastCursorNum = parseCursor(options.name, initial.cursor)!;
+    fetchedCursorNum = parseCursor(options.name, initial.cursor)!;
+    deliveredCursorNum =
+      initialEvents.length === 0
+        ? fetchedCursorNum
+        : Math.max(0, (parseCursor(options.name, initialEvents[0]!.cursor) ?? 1) - 1);
     if (options.name === "room.pair.message" && initial.hasMore) {
       while (!options.signal.aborted) {
         const page = await pollRoomEvents(client, {
           name: options.name,
           arguments: options.arguments,
-          cursor: formatCursor(options.name, lastCursorNum),
+          cursor: formatCursor(options.name, fetchedCursorNum),
           maxEvents: 100,
         });
         initialEvents.push(...page.events);
         const nextNum = parseCursor(options.name, page.cursor)!;
-        if (nextNum <= lastCursorNum || !page.hasMore) {
-          lastCursorNum = Math.max(lastCursorNum, nextNum);
+        if (nextNum <= fetchedCursorNum || !page.hasMore) {
+          fetchedCursorNum = Math.max(fetchedCursorNum, nextNum);
           break;
         }
-        lastCursorNum = nextNum;
+        fetchedCursorNum = nextNum;
       }
     }
   } else {
-    lastCursorNum = startCursorNum;
+    fetchedCursorNum = startCursorNum;
+    deliveredCursorNum = startCursorNum;
     // Drain backlog before opening live stream so fast events between turns are never missed.
     const maxPages = options.name === "room.pair.message" ? Number.POSITIVE_INFINITY : 10;
     for (let pages = 0; pages < maxPages && !options.signal.aborted; pages++) {
       const page = await pollRoomEvents(client, {
         name: options.name,
         arguments: options.arguments,
-        cursor: formatCursor(options.name, lastCursorNum),
+        cursor: formatCursor(options.name, fetchedCursorNum),
         ...(options.name === "room.pair.message" ? { maxEvents: 100 } : {}),
       });
       initialEvents.push(...page.events);
       const nextNum = parseCursor(options.name, page.cursor)!;
-      if (nextNum <= lastCursorNum || !page.hasMore) {
-        lastCursorNum = Math.max(lastCursorNum, nextNum);
+      if (nextNum <= fetchedCursorNum || !page.hasMore) {
+        fetchedCursorNum = Math.max(fetchedCursorNum, nextNum);
         break;
       }
-      lastCursorNum = nextNum;
+      fetchedCursorNum = nextNum;
     }
   }
 
   if (options.signal.aborted) {
-    return { cursor: formatCursor(options.name, lastCursorNum), terminated: false };
+    return { cursor: formatCursor(options.name, deliveredCursorNum), terminated: false };
   }
 
+  let lastCursorNum = fetchedCursorNum;
   const seenIds = new Set<string>();
 
   return await new Promise<{ cursor: string; terminated: boolean; terminalError?: ProtocolError }>((resolve, reject) => {
     let settled = false;
     let unwatch: (() => void) | undefined;
+    let pairRetryTimer: ReturnType<typeof setTimeout> | undefined;
+
+    const clearPairRetry = () => {
+      if (pairRetryTimer !== undefined) {
+        clearTimeout(pairRetryTimer);
+        pairRetryTimer = undefined;
+      }
+    };
 
     const finish = (terminated: boolean, terminalError?: ProtocolError) => {
       if (settled) return;
       settled = true;
+      clearPairRetry();
       options.signal.removeEventListener("abort", onAbort);
       unwatch?.();
       unwatch = undefined;
       resolve({
-        cursor: formatCursor(options.name, lastCursorNum),
+        cursor: formatCursor(options.name, deliveredCursorNum),
         terminated,
         ...(terminalError ? { terminalError } : {}),
       });
@@ -667,6 +685,7 @@ export async function streamRoomEvents(
     const fail = (error: unknown) => {
       if (settled) return;
       settled = true;
+      clearPairRetry();
       options.signal.removeEventListener("abort", onAbort);
       unwatch?.();
       unwatch = undefined;
@@ -680,13 +699,18 @@ export async function streamRoomEvents(
     // the watch before `onActive` never delivers out of order and never misses an immediate push/error.
     let chain: Promise<void> = (async () => {
       await callbacks.onActive({
-        cursor: formatCursor(options.name, lastCursorNum),
+        cursor: formatCursor(options.name, initialEvents.length > 0 ? deliveredCursorNum : fetchedCursorNum),
         truncated: initialTruncated,
       });
       for (const ev of initialEvents) {
         if (settled || options.signal.aborted) return;
         seenIds.add(ev.eventId);
+        const evNum = parseCursor(options.name, ev.cursor);
+        if (evNum !== null) deliveredCursorNum = Math.max(deliveredCursorNum, evNum);
         await callbacks.onEvent(ev);
+      }
+      if (!settled && !options.signal.aborted) {
+        deliveredCursorNum = Math.max(deliveredCursorNum, fetchedCursorNum);
       }
     })().catch((err) => {
       fail(err);
@@ -714,6 +738,8 @@ export async function streamRoomEvents(
         const first = seenIds.values().next().value;
         if (first !== undefined) seenIds.delete(first);
       }
+      const evNum = parseCursor(options.name, ev.cursor);
+      if (evNum !== null) deliveredCursorNum = Math.max(deliveredCursorNum, evNum);
       await callbacks.onEvent(ev);
     };
 
@@ -753,7 +779,10 @@ export async function streamRoomEvents(
             for (const alert of newer) {
               if (settled || options.signal.aborted) return;
               lastCursorNum = Math.max(lastCursorNum, alert.seq);
-              if (args.channelId && alert.channelId !== args.channelId) continue;
+              if (args.channelId && alert.channelId !== args.channelId) {
+                deliveredCursorNum = Math.max(deliveredCursorNum, alert.seq);
+                continue;
+              }
               await emitUnique(alertToOccurrence(alert));
             }
           });
@@ -765,8 +794,71 @@ export async function streamRoomEvents(
 
     if (options.name === "room.pair.message") {
       const pairId = args.pairId!;
+      let pairRetryAttempt = 0;
+
+      const drainPairGap = async (): Promise<void> => {
+        clearPairRetry();
+        let cursor = lastCursorNum;
+        while (!settled && !options.signal.aborted) {
+          const page = await pollRoomEvents(client, {
+            name: "room.pair.message",
+            arguments: options.arguments,
+            cursor: formatCursor("room.pair.message", cursor),
+            maxEvents: 100,
+          });
+          pairRetryAttempt = 0;
+          const nextNum = parseCursor("room.pair.message", page.cursor)!;
+          for (const ev of page.events) {
+            if (settled || options.signal.aborted) return;
+            const evSeq = parseCursor("room.pair.message", ev.cursor);
+            if (evSeq !== null) lastCursorNum = Math.max(lastCursorNum, evSeq);
+            await emitUnique(ev);
+          }
+          const advanced = Math.max(cursor, nextNum);
+          lastCursorNum = Math.max(lastCursorNum, advanced);
+          deliveredCursorNum = Math.max(deliveredCursorNum, advanced);
+          if (!page.hasMore || advanced <= cursor) break;
+          cursor = advanced;
+        }
+      };
+
+      const schedulePairDrainRetry = () => {
+        if (settled || options.signal.aborted || pairRetryTimer !== undefined) return;
+        const delayMs = Math.min(100 * 2 ** pairRetryAttempt, 5_000);
+        pairRetryAttempt = Math.min(pairRetryAttempt + 1, 6);
+        pairRetryTimer = setTimeout(() => {
+          pairRetryTimer = undefined;
+          if (settled || options.signal.aborted) return;
+          chain = chain.then(drainPairGap).catch(handlePairDrainError);
+        }, delayMs);
+        pairRetryTimer.unref?.();
+      };
+
+      const handlePairDrainError = (err: unknown) => {
+        if (settled || options.signal.aborted) return;
+        if (
+          err instanceof ProtocolError &&
+          (err.code === MCP_EVENTS_ERROR.FORBIDDEN || err.code === MCP_EVENTS_ERROR.NOT_FOUND)
+        ) {
+          chain = chain.then(async () => {
+            if (settled || options.signal.aborted) return;
+            await callbacks.onTerminated?.(err);
+            finish(true, err);
+          });
+          return;
+        }
+        const roomErr =
+          err instanceof RoomApiError
+            ? err
+            : new RoomApiError("watch_failed", err instanceof Error ? err.message : String(err), 0);
+        handleError(roomErr);
+        if (!isTerminalAuthError(roomErr, "room.pair.message")) {
+          schedulePairDrainRetry();
+        }
+      };
+
       // Watch newest 50 Pair messages continuously; if a burst >50 jumps past lastCursorNum,
-      // drain the gap via pairs.messages({ pairId, afterSeq: lastCursorNum }).
+      // drain the gap via pairs.messages({ pairId, afterSeq: lastCursorNum }) with retry on transient HTTP errors.
       unwatch = watchFn(
         "pairs.messages",
         { pairId, limit: 50 },
@@ -774,49 +866,25 @@ export async function streamRoomEvents(
           if (settled || options.signal.aborted) return;
           const result = raw as PairMessagesResult | null;
           const snapshot = Array.isArray(result?.messages) ? result.messages : [];
-          chain = chain.then(async () => {
-            if (settled || options.signal.aborted) return;
-            const newer = snapshot.filter((m) => m.seq > lastCursorNum).sort((a, b) => a.seq - b.seq);
-            if (newer.length === 0) return;
-
-            const mayHaveGap = snapshot.length >= 50 && newer[0]!.seq > lastCursorNum + 1;
-            if (mayHaveGap) {
-              let cursor = lastCursorNum;
-              while (!settled && !options.signal.aborted) {
-                const page = await pollRoomEvents(client, {
-                  name: "room.pair.message",
-                  arguments: options.arguments,
-                  cursor: formatCursor("room.pair.message", cursor),
-                  maxEvents: 100,
-                });
-                const nextNum = parseCursor("room.pair.message", page.cursor)!;
-                for (const ev of page.events) {
-                  if (settled || options.signal.aborted) return;
-                  const evSeq = parseCursor("room.pair.message", ev.cursor);
-                  if (evSeq !== null) lastCursorNum = Math.max(lastCursorNum, evSeq);
-                  await emitUnique(ev);
-                }
-                const advanced = Math.max(cursor, nextNum);
-                lastCursorNum = Math.max(lastCursorNum, advanced);
-                if (!page.hasMore || advanced <= cursor) break;
-                cursor = advanced;
-              }
-              return;
-            }
-
-            for (const msg of newer) {
+          chain = chain
+            .then(async () => {
               if (settled || options.signal.aborted) return;
-              lastCursorNum = Math.max(lastCursorNum, msg.seq);
-              await emitUnique(pairMessageToOccurrence(pairId, msg));
-            }
-          }).catch((err: unknown) => {
-            if (settled || options.signal.aborted) return;
-            handleError(
-              err instanceof RoomApiError
-                ? err
-                : new RoomApiError("watch_failed", err instanceof Error ? err.message : String(err), 0),
-            );
-          });
+              const newer = snapshot.filter((m) => m.seq > lastCursorNum).sort((a, b) => a.seq - b.seq);
+              if (newer.length === 0) return;
+
+              const mayHaveGap = snapshot.length >= 50 && newer[0]!.seq > lastCursorNum + 1;
+              if (mayHaveGap) {
+                await drainPairGap();
+                return;
+              }
+
+              for (const msg of newer) {
+                if (settled || options.signal.aborted) return;
+                lastCursorNum = Math.max(lastCursorNum, msg.seq);
+                await emitUnique(pairMessageToOccurrence(pairId, msg));
+              }
+            })
+            .catch(handlePairDrainError);
         },
         handleError,
       );
@@ -839,11 +907,14 @@ export async function streamRoomEvents(
           chain = chain.then(async () => {
             if (settled || options.signal.aborted) return;
             for (const run of page.changes) {
+              if (settled || options.signal.aborted) return;
               await emitUnique(runChangeToOccurrence(run));
             }
+            if (settled || options.signal.aborted) return;
             const advanced = Math.max(lastCursorNum, page.cursor);
             if (advanced > lastCursorNum) {
               lastCursorNum = advanced;
+              deliveredCursorNum = Math.max(deliveredCursorNum, advanced);
               startRunWatch(lastCursorNum);
             }
           });

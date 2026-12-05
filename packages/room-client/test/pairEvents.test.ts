@@ -472,4 +472,116 @@ describe("SEP-3415 room.pair.message events and CLI --pair support", () => {
     expect(pTrunc.hasMore).toBe(true);
     expect(pTrunc.events[0]?.data.seq).toBe(51);
   });
+
+  test("uplink wait --pair --after pair:0 with 3 queued messages returns cursor pair:1 and never skips messages 2 and 3", async () => {
+    const { t, admin, key, hub, pairId } = await setupAgentInPair();
+    const env = { UPLINK_URL: SITE_URL, UPLINK_AGENT_KEY: key };
+
+    await admin.mutation(api.pairs.post, { pairId: pairId as never, text: "Queued 1" });
+    await admin.mutation(api.pairs.post, { pairId: pairId as never, text: "Queued 2" });
+    await admin.mutation(api.pairs.post, { pairId: pairId as never, text: "Queued 3" });
+
+    let cursor = "pair:0";
+    const bodies: string[] = [];
+    for (let i = 0; i < 3; i++) {
+      let out = "";
+      const code = await main(["wait", "--pair", pairId, "--after", cursor, "--timeout", "2s", "--json"], {
+        fetch: fetchTo(t),
+        env,
+        watchEvents: hub.watch,
+        stdout: (s) => void (out += s),
+        stderr: () => {},
+      });
+      expect(code).toBe(0);
+      const parsed = JSON.parse(out) as { events: EventOccurrence[]; cursor: string };
+      expect(parsed.events).toHaveLength(1);
+      bodies.push(String(parsed.events[0]!.data.body));
+      cursor = parsed.cursor;
+      expect(cursor).toBe(`pair:${i + 1}`);
+    }
+    expect(bodies).toEqual(["Queued 1", "Queued 2", "Queued 3"]);
+  });
+
+  test("retries Pair gap drain automatically after a transient HTTP 503 failure", async () => {
+    const pairId = "pair_retry";
+    const now = Date.now();
+    const total = 65;
+    const allMessages = Array.from({ length: total }, (_, idx) => ({
+      messageId: `pm_${idx + 1}`,
+      seq: idx + 1,
+      body: `burst ${idx + 1}`,
+      at: now + idx,
+      from: { kind: "person", name: "Sender" },
+    }));
+    let liveCount = 0;
+    let drainAttempts = 0;
+
+    const flakyClient = new RoomClient({
+      url: SITE_URL,
+      key: "urk_test",
+      fetch: async (_input, init) => {
+        const body = JSON.parse(String(init?.body ?? "{}")) as {
+          args: { afterSeq?: number; limit?: number };
+        };
+        if (body.args.afterSeq !== undefined) {
+          drainAttempts++;
+          if (drainAttempts === 1) {
+            return new Response("Temporary Outage", { status: 503 });
+          }
+        }
+        const current = allMessages.slice(0, liveCount);
+        const limit = Math.min(body.args.limit ?? 50, 200);
+        const rows =
+          body.args.afterSeq !== undefined
+            ? current.filter((m) => m.seq > body.args.afterSeq!).slice(0, limit)
+            : current.slice(-limit);
+        return new Response(
+          JSON.stringify({ ok: true, result: { pairId, seq: liveCount, messages: rows } }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      },
+    });
+
+    let pushSnapshot: ((raw: unknown) => void) | undefined;
+    const ac = new AbortController();
+    const receivedSeqs: number[] = [];
+    const transientErrors: number[] = [];
+
+    const streamPromise = streamRoomEvents(
+      flakyClient,
+      {
+        name: "room.pair.message",
+        arguments: { pairId },
+        cursor: null,
+        signal: ac.signal,
+        watch: (_fn, _args, onUpdate) => {
+          pushSnapshot = onUpdate;
+          return () => {};
+        },
+      },
+      {
+        onActive: () => {},
+        onTransientError: (err) => {
+          transientErrors.push(err.code);
+        },
+        onEvent: (ev) => {
+          receivedSeqs.push(Number(ev.data.seq));
+          if (receivedSeqs.length === total) ac.abort();
+        },
+      },
+    );
+
+    await new Promise((r) => setTimeout(r, 20));
+    liveCount = total;
+    // Only one snapshot arrives (newest 50 of 65); first gap-drain HTTP call returns 503, then retry recovers all 65.
+    pushSnapshot?.({ pairId, seq: total, messages: allMessages.slice(-50) });
+
+    const res = await streamPromise;
+    expect(drainAttempts).toBe(2);
+    expect(transientErrors.length).toBeGreaterThanOrEqual(1);
+    expect(receivedSeqs).toHaveLength(total);
+    expect(receivedSeqs[0]).toBe(1);
+    expect(receivedSeqs[receivedSeqs.length - 1]).toBe(total);
+    expect(res.cursor).toBe(`pair:${total}`);
+  });
 });
