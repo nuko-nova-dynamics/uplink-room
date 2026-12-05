@@ -138,6 +138,16 @@ function createFakeBoard() {
   const fetchImpl: typeof fetch = async (input, init) => {
     const req = new Request(input, init);
     const url = new URL(req.url);
+    if (req.method === "GET" && url.pathname === "/me") {
+      return new Response(
+        JSON.stringify({
+          actor: BRIDGE_ACTOR.id,
+          handle: BRIDGE_ACTOR.handle,
+          name: BRIDGE_ACTOR.name,
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    }
     if (req.method === "POST" && url.pathname === "/messages") {
       const body = (await req.json()) as { channel?: string; re?: string; text: string };
       const msg = post(body, BRIDGE_ACTOR);
@@ -999,6 +1009,165 @@ describe("Vercel Board <-> Uplink Room bidirectional live sync", () => {
     const nextBm = fakeBoard.post({ channel: "dev", text: "Message after forbidden edit" });
     await waitFor(() => synced.some((s) => s.boardMessageId === nextBm.id && s.action === "posted"));
     expect(synced.some((s) => s.boardMessageId === nextBm.id)).toBe(true);
+
+    ac.abort();
+    await bridgePromise;
+  });
+
+  test("keeps reply watches alive for tombstoned roots, auto-retries failed edits with backoff, verifies reaction actor via /me, syncs Room reverts, and watches roots scrolled past 50 messages", async () => {
+    const t = newBackend();
+    const { admin, teamId, key, generalId } = await newTeamWithAgent(t);
+    const hub = createLiveWatchHub(t, key);
+    const fakeBoard = createFakeBoard();
+
+    let failNextEdit = false;
+    const flakyFetch: typeof fetch = async (input, init) => {
+      const req = new Request(input, init);
+      const url = new URL(req.url);
+      if (failNextEdit && req.method === "POST" && /^\/messages\/[^/]+\/edit$/.test(url.pathname)) {
+        failNextEdit = false;
+        return new Response("Transient 503", { status: 503 });
+      }
+      return fakeBoard.fetchImpl(req);
+    };
+
+    const synced: BoardSyncEvent[] = [];
+    const ac = new AbortController();
+
+    const bridgePromise = bridgeBoardAndRoom(hub.client, {
+      boardUrl: "http://board.local",
+      boardChannel: "dev",
+      uplinkChannelId: generalId,
+      boardFetch: flakyFetch,
+      watch: hub.watch,
+      waitSec: 1,
+      signal: ac.signal,
+      onSync: (ev) => synced.push(ev),
+    });
+
+    const waitFor = async (pred: () => boolean, ms = 3000) => {
+      const deadline = Date.now() + ms;
+      while (!pred() && Date.now() < deadline) await new Promise((r) => setTimeout(r, 15));
+    };
+
+    await new Promise((r) => setTimeout(r, 30));
+
+    // 1. Reaction actor verification via GET /me BEFORE any Room->Board message post:
+    //    Alice posts on Board; Room admin reacts 👍 while Bob ALSO reacts 👍 concurrently on Board!
+    //    Bridge must NOT swallow Bob's reaction as its own self-echo.
+    const alice = { id: "board:alice", name: "Alice", handle: "alice" };
+    const bob = { id: "board:bob", name: "Bob", handle: "bob" };
+    const bm0 = fakeBoard.post({ channel: "dev", text: "Reaction race test" }, alice);
+    await waitFor(() => synced.some((s) => s.boardMessageId === bm0.id && s.action === "posted"));
+    const u0 = synced.find((s) => s.boardMessageId === bm0.id)!.uplinkMessageId;
+
+    // Bob reacts right before Room admin's reaction triggers bridge POST /reactions.
+    fakeBoard.react(bm0.id, "thumbs_up", { author: bob });
+    await admin.mutation(api.messages.react, { teamId, messageId: u0 as never, emoji: "👍" });
+    await hub.notify();
+    await waitFor(
+      () =>
+        synced.some((s) => s.boardMessageId === bm0.id && s.direction === "room_to_board" && s.action === "reaction_added") &&
+        synced.some((s) => s.boardMessageId === bm0.id && s.direction === "board_to_room" && s.action === "reaction_added"),
+    );
+    // When both Bob and Admin remove their reactions, BOTH sides clear cleanly (no stuck bridge actor!).
+    fakeBoard.react(bm0.id, "thumbs_up", { remove: true, author: bob });
+    await admin.mutation(api.messages.unreact, { teamId, messageId: u0 as never, emoji: "👍" });
+    await hub.notify();
+    await waitFor(
+      () =>
+        synced.some((s) => s.boardMessageId === bm0.id && s.direction === "board_to_room" && s.action === "reaction_removed") &&
+        synced.some((s) => s.boardMessageId === bm0.id && s.direction === "room_to_board" && s.action === "reaction_removed"),
+    );
+    const u0AfterUnreact = await admin.query(api.messages.get, { teamId, messageId: u0 as never });
+    expect(u0AfterUnreact?.reactions ?? []).toEqual([]);
+
+    // 2. Tombstoned root keeps reply watch alive: surviving reply edits & deletes still sync!
+    const rootId = await admin.mutation(api.messages.post, {
+      teamId,
+      channelId: generalId,
+      body: "Root to tombstone",
+    });
+    await hub.notify();
+    await waitFor(() => synced.some((s) => s.uplinkMessageId === rootId && s.action === "posted"));
+
+    const replyId = await admin.mutation(api.messages.post, {
+      teamId,
+      channelId: generalId,
+      replyTo: rootId,
+      body: "Surviving reply v1",
+    });
+    await hub.notify();
+    await waitFor(() => synced.some((s) => s.uplinkMessageId === replyId && s.action === "posted"));
+    const boardReplyId = synced.find((s) => s.uplinkMessageId === replyId)!.boardMessageId;
+
+    // Delete root -> tombstoned in Room because replyId survives.
+    await admin.mutation(api.messages.delete, { teamId, messageId: rootId });
+    await hub.notify();
+    await waitFor(() => synced.some((s) => s.uplinkMessageId === rootId && s.action === "deleted"));
+
+    // 3. Auto-retry failed Room->Board edit WITHOUT a second hub.notify()!
+    failNextEdit = true;
+    await admin.mutation(api.messages.edit, {
+      teamId,
+      messageId: replyId,
+      body: "Surviving reply v2 after tombstone",
+    });
+    await hub.notify();
+    // Do NOT call hub.notify() again — automatic backoff timer must retry and deliver v2!
+    await waitFor(
+      () => synced.some((s) => s.uplinkMessageId === replyId && s.action === "edited"),
+      3000,
+    );
+    expect(fakeBoard.messages.find((m) => m.id === boardReplyId)?.text).toContain(
+      "Surviving reply v2 after tombstone",
+    );
+
+    // 4. Legitimate newer Room revert (A -> B via Board, then Room reverts back to A before B watch snapshot)
+    //    is NOT discarded as stale (editedAt is newer!).
+    const bmRevert = fakeBoard.post({ channel: "dev", text: "Revert body A" }, alice);
+    await waitFor(() => synced.some((s) => s.boardMessageId === bmRevert.id && s.action === "posted"));
+    const uRevert = synced.find((s) => s.boardMessageId === bmRevert.id)!.uplinkMessageId;
+    const origRoomBody = (await admin.query(api.messages.get, { teamId, messageId: uRevert as never }))!.body;
+
+    fakeBoard.edit(bmRevert.id, "Revert body B", alice);
+    await waitFor(() => synced.some((s) => s.boardMessageId === bmRevert.id && s.action === "edited"));
+    // Advance clock >= 2ms and revert Room copy directly back to origRoomBody (same author = bridge agent key)
+    await new Promise((r) => setTimeout(r, 5));
+    await hub.client.call("messages.edit", { messageId: uRevert, body: origRoomBody });
+    // Also react so we verify subsequent reactions on reverted body aren't dropped!
+    await admin.mutation(api.messages.react, { teamId, messageId: uRevert as never, emoji: "🔥" });
+    await hub.notify();
+    await waitFor(() =>
+      synced.some((s) => s.uplinkMessageId === uRevert && s.direction === "room_to_board" && s.action === "reaction_added"),
+    );
+    expect(fakeBoard.reactionCalls).toContainEqual({ id: bmRevert.id, emoji: "fire" });
+
+    // 5. Root that scrolls past the 50-message messages.list window still syncs deletion!
+    const oldRoot = await admin.mutation(api.messages.post, {
+      teamId,
+      channelId: generalId,
+      body: "Old root before 50 filler posts",
+    });
+    await hub.notify();
+    await waitFor(() => synced.some((s) => s.uplinkMessageId === oldRoot && s.action === "posted"));
+    const oldBoardId = synced.find((s) => s.uplinkMessageId === oldRoot)!.boardMessageId;
+
+    // Post 52 newer messages so oldRoot falls completely outside messages.list(limit: 50).
+    for (let i = 0; i < 52; i++) {
+      await admin.mutation(api.messages.post, {
+        teamId,
+        channelId: generalId,
+        body: `Window filler #${i}`,
+      });
+    }
+    await hub.notify();
+    // Wait for scrolled-root watch to attach, then delete oldRoot!
+    await new Promise((r) => setTimeout(r, 150));
+    await admin.mutation(api.messages.delete, { teamId, messageId: oldRoot });
+    await hub.notify();
+    await waitFor(() => synced.some((s) => s.uplinkMessageId === oldRoot && s.action === "deleted"));
+    expect(fakeBoard.messages.find((m) => m.id === oldBoardId)?.deleted).toBe(true);
 
     ac.abort();
     await bridgePromise;
