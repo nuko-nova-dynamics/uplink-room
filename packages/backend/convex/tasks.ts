@@ -81,7 +81,7 @@ export const { person: create, agent: createAgent } = roomMutation({
 export const { person: update, agent: updateAgent } = roomMutation({
   name: "tasks.update",
   description:
-    "Change a task's title, description, project, owner (a person), or the tasks it waits for (needs; null for none). A task that waits starts from the queue only once each task it needs is closed.",
+    "Change a task's title, description, project, owner (a person), or the tasks it waits for (needs for full replacement, null for none; or addNeeds/removeNeeds for atomic dependency edits). A task that waits starts from the queue only once each task it needs is closed.",
   scope: "work.manage",
   args: {
     taskId: v.id("tasks"),
@@ -90,10 +90,22 @@ export const { person: update, agent: updateAgent } = roomMutation({
     projectId: v.optional(v.union(v.id("projects"), v.null())),
     ownerId: v.optional(v.id("members")),
     needs: v.optional(v.union(v.array(v.id("tasks")), v.null())),
+    addNeeds: v.optional(v.array(v.id("tasks"))),
+    removeNeeds: v.optional(v.array(v.id("tasks"))),
   },
-  argDocs: { needs: NEEDS_DOC },
+  argDocs: {
+    needs: NEEDS_DOC,
+    addNeeds: "Atomically add prerequisite task IDs to this task's existing needs (cannot combine with needs).",
+    removeNeeds: "Atomically remove prerequisite task IDs from this task's existing needs without clobbering concurrent edits (cannot combine with needs).",
+  },
   handler: async (ctx, actor, args) => {
     const task = await inTeam(ctx, actor, args.taskId);
+    if (args.needs !== undefined && (args.addNeeds !== undefined || args.removeNeeds !== undefined)) {
+      throw roomError(
+        "invalid",
+        "Pass either needs (full replacement) or addNeeds/removeNeeds (atomic patch), not both.",
+      );
+    }
     const patch: Record<string, unknown> = {};
     if (args.title !== undefined) {
       if (!args.title.trim()) throw roomError("invalid", "A task needs a title.");
@@ -114,14 +126,28 @@ export const { person: update, agent: updateAgent } = roomMutation({
       patch.ownerId = owner._id;
       await audit(ctx, actor, "task.owner_changed", task._id, { ownerId: args.ownerId });
     }
+    const needsChanged =
+      args.needs !== undefined || args.addNeeds !== undefined || args.removeNeeds !== undefined;
     if (args.needs !== undefined) {
       const needs = args.needs ? await checkNeeds(ctx, actor, task._id, args.needs) : [];
+      patch.needs = needs.length ? needs : undefined;
+      await audit(ctx, actor, "task.needs_changed", task._id, { needs });
+    } else if (args.addNeeds !== undefined || args.removeNeeds !== undefined) {
+      const removeSet = new Set(args.removeNeeds ?? []);
+      if (args.addNeeds?.some((id) => removeSet.has(id))) {
+        throw roomError("invalid", "addNeeds and removeNeeds cannot contain the same taskId.");
+      }
+      const remaining = (task.needs ?? []).filter((id) => !removeSet.has(id));
+      const needs =
+        args.addNeeds && args.addNeeds.length > 0
+          ? await checkNeeds(ctx, actor, task._id, [...remaining, ...args.addNeeds])
+          : [...new Set(remaining)];
       patch.needs = needs.length ? needs : undefined;
       await audit(ctx, actor, "task.needs_changed", task._id, { needs });
     }
     await ctx.db.patch(task._id, patch);
     // Waiting for fewer tasks can make it ready to start from the queue.
-    if (args.needs !== undefined) {
+    if (needsChanged) {
       const queued = await queueRowOf(ctx, task._id);
       if (queued) await dispatchSoon(ctx, queued.machineId);
     }

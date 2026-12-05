@@ -1741,13 +1741,15 @@ describe("Vercel Board <-> Uplink Room bidirectional task sync", () => {
   test("preserves provenance marker and user text when importing Board tasks containing status-like lines", async () => {
     const formatted = upsertBoardStatusFooter(
       "Investigate build\n\nBoard status: completed on staging, worker cannot claim jobs",
+      "http://board.local/",
       "work",
       "42",
       "ready",
     );
     expect(formatted).toContain("Board status: completed on staging, worker cannot claim jobs");
-    expect(formatted).toContain("[Vercel Board #work task 42]\nBoard status: ready");
+    expect(formatted).toContain("[Vercel Board http://board.local #work task 42]\nBoard status: ready");
     expect(extractBoardTaskLink(formatted)).toEqual({
+      origin: "http://board.local",
       channel: "work",
       boardTaskId: "42",
       completed: false,
@@ -1794,6 +1796,7 @@ describe("Vercel Board <-> Uplink Room bidirectional task sync", () => {
     const card1 = (await admin.query(api.tasks.board, { teamId })).find((c) => c.taskId === uId)!;
     expect(card1.description).toContain("Board status: worker cannot claim jobs");
     expect(extractBoardTaskLink(card1.description)).toEqual({
+      origin: "http://board.local",
       channel: "work",
       boardTaskId: bStatusLike.id,
       completed: false,
@@ -1830,7 +1833,9 @@ describe("Vercel Board <-> Uplink Room bidirectional task sync", () => {
     );
     const card2 = (await admin.query(api.tasks.board, { teamId })).find((c) => c.taskId === uId)!;
     expect(card2.description).toContain("Board status: worker cannot claim jobs");
-    expect(card2.description).toContain(`[Vercel Board #work task ${bStatusLike.id}]\nBoard status: claimed`);
+    expect(card2.description).toContain(
+      `[Vercel Board http://board.local #work task ${bStatusLike.id}]\nBoard status: claimed`,
+    );
 
     ac2.abort();
     await run2;
@@ -1850,7 +1855,7 @@ describe("Vercel Board <-> Uplink Room bidirectional task sync", () => {
     const uForeign = await admin.mutation(api.tasks.create, {
       teamId,
       title: "Imported from private channel",
-      description: `Notes\n\n[Vercel Board #private task ${bPrivate.id}]\nBoard status: ready`,
+      description: `Notes\n\n[Vercel Board http://board.local #private task ${bPrivate.id}]\nBoard status: ready`,
     });
 
     const client = new RoomClient({ url: SITE_URL, key, fetch: fetchTo(t) });
@@ -1908,6 +1913,286 @@ describe("Vercel Board <-> Uplink Room bidirectional task sync", () => {
     expect(board.messages.filter((m) => m.re === bPrivate.id)).toHaveLength(0);
     expect(board.messages.filter((m) => m.re === bWorkForeign)).toHaveLength(1);
     expect(errors).toEqual([]);
+
+    ac.abort();
+    await run;
+  });
+
+  test("refreshes live Board completion state at startup when a completed task reopens while the bridge is offline", async () => {
+    const t = newBackend();
+    const { teamId, admin, key, generalId } = await newTeamWithAgent(t, [
+      "room.read",
+      "messages.post",
+      "work.manage",
+    ]);
+    const client = new RoomClient({ url: SITE_URL, key, fetch: fetchTo(t) });
+    const board = createFakeTaskBoard();
+
+    // Run 1: import A and complete it on Board, then stop the bridge.
+    const reactive1 = createReactiveWatch(client);
+    const ac1 = new AbortController();
+    const synced1: BoardTaskSyncEvent[] = [];
+    let ready1 = false;
+    const run1 = bridgeBoardAndRoom(client, {
+      boardUrl: "http://board.local",
+      boardChannel: "work",
+      uplinkChannelId: generalId,
+      syncTasks: true,
+      waitSec: 1,
+      signal: ac1.signal,
+      boardFetch: board.fetchImpl,
+      watch: reactive1.watch,
+      onReady: () => {
+        ready1 = true;
+      },
+      onTaskSync: (ev) => synced1.push(ev),
+    });
+    await waitForCondition(() => ready1);
+
+    const bA = board.createTask({ channel: "work", text: "Offline reopenable prerequisite A" });
+    await waitForCondition(() =>
+      synced1.some((e) => e.boardTaskId === bA.id && e.action === "created"),
+    );
+    const uA = synced1.find((e) => e.boardTaskId === bA.id)!.uplinkTaskId;
+    board.transitionTask(bA.id, "task.completed", "completed", { result: "Done before stop" });
+    await waitForCondition(() =>
+      synced1.some((e) => e.boardTaskId === bA.id && e.state === "completed"),
+    );
+    ac1.abort();
+    await run1;
+
+    // While bridge is offline, A reopens on Board (missed by the next run's baselined event cursor!).
+    board.transitionTask(bA.id, "task.reopened", "ready");
+
+    // Run 2: restart bridge -> startup must probe live Board state, clear stale completion, and refresh Room footer!
+    const reactive2 = createReactiveWatch(client);
+    const ac2 = new AbortController();
+    const synced2: BoardTaskSyncEvent[] = [];
+    const errors2: Error[] = [];
+    let ready2 = false;
+    const run2 = bridgeBoardAndRoom(client, {
+      boardUrl: "http://board.local",
+      boardChannel: "work",
+      uplinkChannelId: generalId,
+      syncTasks: true,
+      waitSec: 1,
+      signal: ac2.signal,
+      boardFetch: board.fetchImpl,
+      watch: reactive2.watch,
+      onReady: () => {
+        ready2 = true;
+      },
+      onTaskSync: (ev) => synced2.push(ev),
+      onError: (e) => errors2.push(e),
+    });
+    await waitForCondition(() => ready2);
+
+    // New Board dependent B needing A MUST retain needs: [uA] in Room!
+    const bB = board.createTask({
+      channel: "work",
+      text: "Dependent B created after offline reopen",
+      needs: [bA.id],
+    });
+    await waitForCondition(() =>
+      synced2.some((e) => e.boardTaskId === bB.id && e.action === "created"),
+    );
+    const uB = synced2.find((e) => e.boardTaskId === bB.id)!.uplinkTaskId;
+    const cards = await admin.query(api.tasks.board, { teamId });
+    expect(cards.find((c) => c.taskId === uB)!.needs?.map((n) => n.taskId)).toEqual([uA]);
+    expect(cards.find((c) => c.taskId === uA)!.description).toContain("Board status: ready");
+    expect(errors2).toEqual([]);
+
+    ac2.abort();
+    await run2;
+  });
+
+  test("isolates provenance markers by Board server origin when two servers share channel names and task IDs", async () => {
+    const t = newBackend();
+    const { teamId, admin, key, generalId } = await newTeamWithAgent(t, [
+      "room.read",
+      "messages.post",
+      "work.manage",
+    ]);
+    const boardB = createFakeTaskBoard();
+    const bOnServerB = boardB.createTask({ channel: "work", text: "Server B task #1" });
+
+    // Pre-existing Room task imported from Server A's #work with the SAME task ID (`1`)!
+    const uFromServerA = await admin.mutation(api.tasks.create, {
+      teamId,
+      title: "Server A task #1",
+      description: `From A\n\n[Vercel Board http://board-a.local #work task ${bOnServerB.id}]\nBoard status: ready`,
+    });
+
+    const client = new RoomClient({ url: SITE_URL, key, fetch: fetchTo(t) });
+    const reactive = createReactiveWatch(client);
+    const ac = new AbortController();
+    const syncedTasks: BoardTaskSyncEvent[] = [];
+    const errors: Error[] = [];
+    let ready = false;
+
+    const run = bridgeBoardAndRoom(client, {
+      boardUrl: "http://board-b.local",
+      boardChannel: "work",
+      uplinkChannelId: generalId,
+      syncTasks: true,
+      waitSec: 1,
+      signal: ac.signal,
+      boardFetch: boardB.fetchImpl,
+      watch: reactive.watch,
+      onReady: () => {
+        ready = true;
+      },
+      onTaskSync: (ev) => syncedTasks.push(ev),
+      onError: (e) => errors.push(e),
+    });
+
+    await waitForCondition(() => ready);
+
+    // Server B claiming its task #1 MUST NOT overwrite Server A's Room task footer!
+    boardB.transitionTask(bOnServerB.id, "task.claimed", "claimed");
+    await new Promise((r) => setTimeout(r, 120));
+    const cardA = (await admin.query(api.tasks.board, { teamId })).find(
+      (c) => c.taskId === uFromServerA,
+    )!;
+    expect(cardA.description).toContain("[Vercel Board http://board-a.local #work task 1]\nBoard status: ready");
+    expect(cardA.description).not.toContain("claimed");
+    expect(syncedTasks).toHaveLength(0);
+    expect(errors).toEqual([]);
+
+    ac.abort();
+    await run;
+  });
+
+  test("atomically removes only the completed prerequisite via removeNeeds so concurrent Room needs edits are never lost", async () => {
+    const t = newBackend();
+    const { teamId, admin, key, generalId } = await newTeamWithAgent(t, [
+      "room.read",
+      "messages.post",
+      "work.manage",
+    ]);
+    const board = createFakeTaskBoard();
+    const baseFetch = fetchTo(t);
+    let injectConcurrentNeed: (() => Promise<void>) | undefined;
+    const racingFetch: typeof fetch = async (input, init) => {
+      const req = new Request(input, init);
+      let callFn: string | undefined;
+      let callArgs: Record<string, unknown> | undefined;
+      if (req.method === "POST") {
+        try {
+          const parsed = JSON.parse(await req.clone().text()) as {
+            fn?: string;
+            args?: Record<string, unknown>;
+          };
+          callFn = parsed.fn;
+          callArgs = parsed.args;
+        } catch {}
+      }
+      const res = await baseFetch(req);
+      // Right after `releaseRoomDependentsForCompletedBoardTask` snapshots `tasks.board({ includeClosed: false })`,
+      // simulate another Room client adding prerequisite C to dependent B BEFORE `tasks.update` runs!
+      if (injectConcurrentNeed && callFn === "tasks.board" && callArgs?.includeClosed === false) {
+        const runHook = injectConcurrentNeed;
+        injectConcurrentNeed = undefined;
+        await runHook();
+      }
+      return res;
+    };
+
+    const client = new RoomClient({ url: SITE_URL, key, fetch: racingFetch });
+    const reactive = createReactiveWatch(client);
+    const ac = new AbortController();
+    const syncedTasks: BoardTaskSyncEvent[] = [];
+    const errors: Error[] = [];
+    let ready = false;
+
+    const run = bridgeBoardAndRoom(client, {
+      boardUrl: "http://board.local",
+      boardChannel: "work",
+      uplinkChannelId: generalId,
+      syncTasks: true,
+      waitSec: 1,
+      signal: ac.signal,
+      boardFetch: board.fetchImpl,
+      watch: reactive.watch,
+      onReady: () => {
+        ready = true;
+      },
+      onTaskSync: (ev) => syncedTasks.push(ev),
+      onError: (e) => errors.push(e),
+    });
+
+    await waitForCondition(() => ready);
+
+    const bA = board.createTask({ channel: "work", text: "Atomic Prereq A" });
+    const bC = board.createTask({ channel: "work", text: "Concurrent Prereq C" });
+    const bB = board.createTask({ channel: "work", text: "Dependent B", needs: [bA.id] });
+    await waitForCondition(
+      () =>
+        syncedTasks.some((e) => e.boardTaskId === bA.id && e.action === "created") &&
+        syncedTasks.some((e) => e.boardTaskId === bC.id && e.action === "created") &&
+        syncedTasks.some((e) => e.boardTaskId === bB.id && e.action === "created"),
+    );
+    const uA = syncedTasks.find((e) => e.boardTaskId === bA.id)!.uplinkTaskId;
+    const uC = syncedTasks.find((e) => e.boardTaskId === bC.id)!.uplinkTaskId;
+    const uB = syncedTasks.find((e) => e.boardTaskId === bB.id)!.uplinkTaskId;
+
+    // Arm the concurrent Room edit between `tasks.board` snapshot and `tasks.update({ removeNeeds })`!
+    injectConcurrentNeed = async () => {
+      await admin.mutation(api.tasks.update, {
+        teamId,
+        taskId: uB as never,
+        addNeeds: [uC as never],
+      });
+    };
+
+    board.transitionTask(bA.id, "task.completed", "completed", { result: "A finished" });
+    await waitForCondition(() =>
+      syncedTasks.some(
+        (e) =>
+          e.uplinkTaskId === uB &&
+          e.direction === "board_to_room" &&
+          e.action === "needs_changed",
+      ),
+    );
+    expect(injectConcurrentNeed).toBeUndefined();
+
+    // Room MUST still retain concurrently added uC (only uA was removed atomically)!
+    expect(
+      (await admin.query(api.tasks.board, { teamId })).find((c) => c.taskId === uB)!.needs?.map(
+        (n) => n.taskId,
+      ),
+    ).toEqual([uC]);
+
+    // And when Room watch delivers the updated snapshot, Board receives `[bC]` too!
+    await reactive.notifyAll();
+    await waitForCondition(() =>
+      syncedTasks.some(
+        (e) =>
+          e.uplinkTaskId === uB &&
+          e.direction === "room_to_board" &&
+          e.action === "needs_changed",
+      ),
+    );
+    expect(board.messages.find((m) => m.id === bB.id)!.task?.needs).toEqual([bC.id]);
+    expect(errors).toEqual([]);
+
+    // Also verify invalid combinations on `tasks.update` are rejected cleanly.
+    await expect(
+      admin.mutation(api.tasks.update, {
+        teamId,
+        taskId: uB as never,
+        needs: [],
+        removeNeeds: [uC as never],
+      }),
+    ).rejects.toThrow(/either needs/i);
+    await expect(
+      admin.mutation(api.tasks.update, {
+        teamId,
+        taskId: uB as never,
+        addNeeds: [uA as never],
+        removeNeeds: [uA as never],
+      }),
+    ).rejects.toThrow(/same taskId/i);
 
     ac.abort();
     await run;

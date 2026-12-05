@@ -234,13 +234,24 @@ function escapeRegExp(value: string): string {
   return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 
-const BOARD_TASK_MARKER_RE =
-  /\[Vercel Board #([^\s\]]+) task ([^\s\]]+)\](?:\r?\nBoard status:([^\r\n]*))?/g;
+/** Normalizes a Vercel Board base URL into a stable server identity for provenance markers. */
+export function normalizeBoardOrigin(boardBase: string): string {
+  try {
+    const u = new URL(boardBase);
+    const path = u.pathname.replace(/\/+$/, "");
+    return `${u.origin.toLowerCase()}${path}`;
+  } catch {
+    return boardBase.trim().replace(/\/+$/, "").toLowerCase();
+  }
+}
 
-/** Parses the bridge-owned `[Vercel Board #<channel> task <id>]` provenance marker from a Room task description. */
+const BOARD_TASK_MARKER_RE =
+  /\[Vercel Board ([^\s\]]+) #([^\s\]]+) task ([^\s\]]+)\](?:\r?\nBoard status:([^\r\n]*))?/g;
+
+/** Parses the bridge-owned `[Vercel Board <origin> #<channel> task <id>]` provenance marker from a Room task description. */
 export function extractBoardTaskLink(
   description: string | undefined,
-): { channel: string; boardTaskId: string; completed: boolean } | null {
+): { origin: string; channel: string; boardTaskId: string; completed: boolean } | null {
   if (!description) return null;
   let last: RegExpExecArray | null = null;
   for (const match of description.matchAll(BOARD_TASK_MARKER_RE)) {
@@ -248,24 +259,27 @@ export function extractBoardTaskLink(
   }
   if (!last) return null;
   return {
-    channel: last[1]!,
-    boardTaskId: last[2]!,
-    completed: /^\s*completed\b/.test(last[3] ?? ""),
+    origin: last[1]!,
+    channel: last[2]!,
+    boardTaskId: last[3]!,
+    completed: /^\s*completed\b/.test(last[4] ?? ""),
   };
 }
 
 /**
- * Replaces only the bridge-owned `Board status: ...` line anchored to `[Vercel Board #<channel> task <id>]`,
- * preserving any user-edited notes (including text lines starting with `Board status:`) and always ensuring
- * the provenance marker is present.
+ * Replaces only the bridge-owned `Board status: ...` line anchored to
+ * `[Vercel Board <origin> #<channel> task <id>]`, preserving any user-edited notes (including text
+ * lines starting with `Board status:`) and always ensuring the server-scoped provenance marker is present.
  */
 export function upsertBoardStatusFooter(
   currentDescription: string | undefined,
+  boardBase: string,
   boardChannel: string,
   boardTaskId: string,
   stateLine: string,
 ): string {
-  const marker = `[Vercel Board #${boardChannel} task ${boardTaskId}]`;
+  const origin = normalizeBoardOrigin(boardBase);
+  const marker = `[Vercel Board ${origin} #${boardChannel} task ${boardTaskId}]`;
   const statusLine = `Board status: ${stateLine}`;
   const current = currentDescription ?? "";
 
@@ -292,6 +306,7 @@ export function createBoardTaskBridge(
   client: RoomClient,
   opts: CreateBoardTaskBridgeOptions,
 ): BoardTaskBridge {
+  const boardOrigin = normalizeBoardOrigin(opts.boardBase);
   const projectArg = opts.projectId ? { projectId: opts.projectId } : {};
   const retryBaseMs = Math.max(10, Math.floor(opts.retryBaseMs ?? 100));
   const historicalUplinkTaskIds = new Set<string>();
@@ -569,6 +584,7 @@ export function createBoardTaskBridge(
           const link = extractBoardTaskLink(dep.description);
           if (
             link &&
+            link.origin === boardOrigin &&
             link.channel === opts.boardChannel &&
             !boardToUplinkTask.has(link.boardTaskId)
           ) {
@@ -579,7 +595,6 @@ export function createBoardTaskBridge(
             boardToUplinkTask.set(link.boardTaskId, dep.taskId);
             uplinkToBoardTask.set(dep.taskId, link.boardTaskId);
             boardTaskTitle.set(link.boardTaskId, dep.title);
-            if (link.completed) completedBoardTaskIds.add(link.boardTaskId);
             lastSyncedUplink.set(dep.taskId, {
               column: dep.column,
               closed: dep.closedAt !== undefined,
@@ -658,7 +673,7 @@ export function createBoardTaskBridge(
     // Board-imported task not yet bound in memory, so we never echo it back to Board as a duplicate.
     if (!uplinkToBoardTask.has(task.taskId)) {
       const boardLink = extractBoardTaskLink(task.description);
-      if (boardLink) {
+      if (boardLink && boardLink.origin === boardOrigin) {
         const pendingInbound = pendingInboundCreates.get(boardLink.boardTaskId);
         if (pendingInbound && pendingInbound.sourceChannel === boardLink.channel) {
           registerInboundBoardTask(pendingInbound, task.taskId);
@@ -668,13 +683,14 @@ export function createBoardTaskBridge(
           boardLink.channel === opts.boardChannel &&
           !boardToUplinkTask.has(boardLink.boardTaskId)
         ) {
+          const live = await probeLiveBoardTaskState(boardLink.boardTaskId);
           seenBoardTaskIds.add(boardLink.boardTaskId);
           seenUplinkTaskIds.add(task.taskId);
           opts.seenBoardIds.add(boardLink.boardTaskId);
           boardToUplinkTask.set(boardLink.boardTaskId, task.taskId);
           uplinkToBoardTask.set(task.taskId, boardLink.boardTaskId);
           boardTaskTitle.set(boardLink.boardTaskId, task.title);
-          if (boardLink.completed) completedBoardTaskIds.add(boardLink.boardTaskId);
+          if (live === "completed") completedBoardTaskIds.add(boardLink.boardTaskId);
           lastSyncedUplink.set(task.taskId, {
             column: task.column,
             closed: task.closedAt !== undefined,
@@ -978,6 +994,33 @@ export function createBoardTaskBridge(
     return { ok: true, msg };
   };
 
+  /**
+   * Probes live Board state for a restored provenance mapping without failing on 404, so offline
+   * reopenings/completions never rely on stale Room description footers.
+   */
+  const probeLiveBoardTaskState = async (boardTaskId: string): Promise<string | null> => {
+    const res = await opts.boardFetch(
+      `${opts.boardBase}/messages/${encodeURIComponent(boardTaskId)}?limit=1`,
+      {
+        headers: opts.boardHeaders(false),
+        signal: opts.signal,
+      },
+    );
+    if (res.status === 404) return null;
+    if (!res.ok) {
+      const err = new Error(
+        `Vercel Board GET /messages/${boardTaskId} failed (HTTP ${res.status}): ${await res.text()}`,
+      );
+      if (isPermanentBoardHttpStatus(res.status)) {
+        opts.onError?.(err);
+        return null;
+      }
+      throw err;
+    }
+    const view = (await res.json()) as { message?: BoardTaskEventRow["message"] };
+    return view.message?.task?.state ?? null;
+  };
+
   type ResolveBoardNeedsResult =
     | { ok: true; uplinkNeeds: string[]; bridgedBoardNeeds: string[] }
     | { ok: false; cycle: boolean };
@@ -1100,7 +1143,13 @@ export function createBoardTaskBridge(
         const title = extractTaskTitle(rawText, boardTaskId);
         const state = effectiveMsg.task?.state ?? (boardNeeds.length > 0 ? "waiting" : "ready");
         const sourceChannel = effectiveMsg.channel ?? opts.boardChannel;
-        const description = upsertBoardStatusFooter(rawText, sourceChannel, boardTaskId, state);
+        const description = upsertBoardStatusFooter(
+          rawText,
+          opts.boardBase,
+          sourceChannel,
+          boardTaskId,
+          state,
+        );
         const idempotencyKey = boardTaskIdempotencyKey(
           opts.boardBase,
           sourceChannel,
@@ -1144,6 +1193,7 @@ export function createBoardTaskBridge(
             )) as UplinkTaskCard;
             const updatedDesc = upsertBoardStatusFooter(
               current.description,
+              opts.boardBase,
               pendingInbound.sourceChannel,
               boardTaskId,
               latestState,
@@ -1205,12 +1255,14 @@ export function createBoardTaskBridge(
       try {
         await withBarrier(opts.inFlightBoardToRoom, async () => {
           inboundNeedsVersion++;
+          // Atomically remove only the completed prerequisite so concurrent Room clients adding
+          // other prerequisites between `tasks.board` and `tasks.update` are never clobbered.
           await client.call(
             "tasks.update",
             {
               ...opts.teamArg,
               taskId: dep.taskId,
-              needs: remainingIds.length ? remainingIds : null,
+              removeNeeds: [completedUplinkTaskId],
             },
             { signal: opts.signal },
           );
@@ -1295,12 +1347,14 @@ export function createBoardTaskBridge(
             const nextIds = nextCards.map((n) => n.taskId);
             const nextNeedsKey = canonicalNeedsKey(mapUplinkNeedsToBoard(nextCards));
             inboundNeedsVersion++;
+            // Atomically re-add only the reopened prerequisite so concurrent Room `needs` edits
+            // are preserved.
             await client.call(
               "tasks.update",
               {
                 ...opts.teamArg,
                 taskId: depUplinkId,
-                needs: nextIds,
+                addNeeds: [reopenedUplinkTaskId],
               },
               { signal: opts.signal },
             );
@@ -1356,28 +1410,83 @@ export function createBoardTaskBridge(
       )) as UplinkTaskCard[];
       if (opts.signal.aborted) return;
       const existingList = Array.isArray(existing) ? existing : [];
-      // Pass 1: restore Board <-> Room task mappings for both Board-imported tasks (via provenance
-      // markers) and previously pushed open Room-origin tasks (via GET /posts/:clientId) so every
-      // bridge restart resumes bidirectional sync immediately without duplicates or missed events.
+      // Pass 1: restore Board <-> Room task mappings for both Board-imported tasks (via
+      // server-origin-scoped provenance markers) and previously pushed open Room-origin tasks
+      // (via GET /posts/:clientId) so every bridge restart resumes bidirectional sync without
+      // cross-server/cross-channel collisions or stale completion caches.
+      const restoredBoardOriginTasks: Array<{
+        task: UplinkTaskCard;
+        boardTaskId: string;
+        footerCompleted: boolean;
+      }> = [];
       const roomOriginOpenCandidates: UplinkTaskCard[] = [];
       for (const t of existingList) {
         seenUplinkTaskIds.add(t.taskId);
         const link = extractBoardTaskLink(t.description);
-        if (link && link.channel === opts.boardChannel && !boardToUplinkTask.has(link.boardTaskId)) {
+        if (
+          link &&
+          link.origin === boardOrigin &&
+          link.channel === opts.boardChannel &&
+          !boardToUplinkTask.has(link.boardTaskId)
+        ) {
           seenBoardTaskIds.add(link.boardTaskId);
           opts.seenBoardIds.add(link.boardTaskId);
           boardToUplinkTask.set(link.boardTaskId, t.taskId);
           uplinkToBoardTask.set(t.taskId, link.boardTaskId);
           boardTaskTitle.set(link.boardTaskId, t.title);
-          if (link.completed) completedBoardTaskIds.add(link.boardTaskId);
+          restoredBoardOriginTasks.push({
+            task: t,
+            boardTaskId: link.boardTaskId,
+            footerCompleted: link.completed,
+          });
         } else if (t.closedAt === undefined) {
           roomOriginOpenCandidates.push(t);
         } else {
           historicalUplinkTaskIds.add(t.taskId);
         }
       }
-      // Probe open markerless Room tasks in bounded concurrent batches of 8.
+      // Verify live Board completion state for restored Board-origin mappings in bounded batches
+      // so tasks reopened or completed while the bridge was offline never use a stale cache.
       const PROBE_BATCH_SIZE = 8;
+      for (let i = 0; i < restoredBoardOriginTasks.length; i += PROBE_BATCH_SIZE) {
+        if (opts.signal.aborted) return;
+        const batch = restoredBoardOriginTasks.slice(i, i + PROBE_BATCH_SIZE);
+        const states = await Promise.all(
+          batch.map(async (entry) => ({
+            entry,
+            liveState: await probeLiveBoardTaskState(entry.boardTaskId),
+          })),
+        );
+        for (const { entry, liveState } of states) {
+          if (liveState === "completed") {
+            completedBoardTaskIds.add(entry.boardTaskId);
+          } else if (
+            entry.footerCompleted &&
+            liveState &&
+            entry.task.closedAt === undefined &&
+            !opts.signal.aborted
+          ) {
+            const refreshedDesc = upsertBoardStatusFooter(
+              entry.task.description,
+              opts.boardBase,
+              opts.boardChannel,
+              entry.boardTaskId,
+              liveState,
+            );
+            try {
+              await client.call(
+                "tasks.update",
+                { ...opts.teamArg, taskId: entry.task.taskId, description: refreshedDesc },
+                { signal: opts.signal },
+              );
+            } catch (err) {
+              if (isPermanentRoomError(err)) opts.onError?.(err as Error);
+              else throw err;
+            }
+          }
+        }
+      }
+      // Probe open markerless Room tasks in bounded concurrent batches of 8.
       for (let i = 0; i < roomOriginOpenCandidates.length; i += PROBE_BATCH_SIZE) {
         if (opts.signal.aborted) return;
         const batch = roomOriginOpenCandidates.slice(i, i + PROBE_BATCH_SIZE);
@@ -1569,6 +1678,7 @@ export function createBoardTaskBridge(
             )) as UplinkTaskCard;
             const description = upsertBoardStatusFooter(
               current.description,
+              opts.boardBase,
               opts.boardChannel,
               boardTaskId,
               stateLine,
