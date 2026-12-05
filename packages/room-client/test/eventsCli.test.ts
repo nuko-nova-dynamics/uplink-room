@@ -768,5 +768,370 @@ describe("uplink events CLI subcommands", () => {
       code: 1,
       stderr: expect.stringContaining("--port must be an integer"),
     });
+    expect(
+      await runErr(["events", "subscribe", "e1", "e1", "--url", "https://example.com/mcp"]),
+    ).toMatchObject({
+      code: 1,
+      stderr: expect.stringContaining('Duplicate event name "e1"'),
+    });
+    expect(
+      await runErr(["events", "subscribe", "e1", "e2", "--url", "https://example.com/mcp", "--args", "{}"]),
+    ).toMatchObject({
+      code: 1,
+      stderr: expect.stringContaining("repeatable --arg"),
+    });
+    expect(
+      await runErr([
+        "events",
+        "subscribe",
+        "e1",
+        "e2",
+        "--url",
+        "https://example.com/mcp",
+        "--arg",
+        "other={}",
+      ]),
+    ).toMatchObject({
+      code: 1,
+      stderr: expect.stringContaining('not in the subscribed events'),
+    });
+    expect(
+      await runErr(["events", "subscribe", "e1", "e2", "--url", "https://example.com/mcp", "--cursor", "ev1:1"]),
+    ).toMatchObject({
+      code: 1,
+      stderr: expect.stringContaining("prefix each --cursor"),
+    });
+    expect(
+      await runErr([
+        "events",
+        "subscribe",
+        "e1",
+        "e2",
+        "--url",
+        "https://example.com/mcp",
+        "--state-file",
+        "/tmp/multi.json",
+      ]),
+    ).toMatchObject({
+      code: 1,
+      stderr: expect.stringContaining("single event"),
+    });
+    expect(
+      await runErr([
+        "events",
+        "unsubscribe",
+        "room.message.addressed",
+        "--url",
+        "https://example.com/mcp",
+        "--callback-url",
+        "ftp://bad.example.com/hook",
+      ]),
+    ).toMatchObject({
+      code: 1,
+      stderr: expect.stringContaining("must start with http:// or https://"),
+    });
+  });
+
+  test("uplink events unsubscribe sends SEP-3415 events/unsubscribe with callbackUrl and arguments", async () => {
+    const calls: Array<{ method: string; params: Record<string, unknown> }> = [];
+    let nextUnsubscribed = true;
+    const mockFetch: typeof fetch = async (_input, init) => {
+      const req = JSON.parse(String(init?.body ?? "{}")) as {
+        id: number;
+        method: string;
+        params: Record<string, unknown>;
+      };
+      calls.push({ method: req.method, params: req.params });
+      return Response.json({
+        jsonrpc: "2.0",
+        id: req.id,
+        result: { resultType: "complete", unsubscribed: nextUnsubscribed },
+      });
+    };
+
+    let outJson = "";
+    const code1 = await main(
+      [
+        "--json",
+        "events",
+        "unsubscribe",
+        "room.message.addressed",
+        "--url",
+        "https://room.example.com/mcp",
+        "--token",
+        "tok_1",
+        "--callback-url",
+        "https://hooks.example.com/h1",
+        "--args",
+        '{"channelId":"ch_1"}',
+      ],
+      {
+        env: {},
+        fetch: mockFetch,
+        stdout: (s) => {
+          outJson += s;
+        },
+        stderr: () => {},
+      },
+    );
+    expect(code1).toBe(0);
+    expect(calls[0]).toEqual({
+      method: "events/unsubscribe",
+      params: expect.objectContaining({
+        name: "room.message.addressed",
+        arguments: { channelId: "ch_1" },
+        delivery: { mode: "webhook", url: "https://hooks.example.com/h1" },
+      }),
+    });
+    expect(JSON.parse(outJson)).toMatchObject({
+      url: "https://room.example.com/mcp",
+      name: "room.message.addressed",
+      callbackUrl: "https://hooks.example.com/h1",
+      unsubscribed: true,
+    });
+
+    nextUnsubscribed = false;
+    let outHuman = "";
+    const code2 = await main(
+      [
+        "events",
+        "unsubscribe",
+        "room.run.changed",
+        "--url",
+        "https://room.example.com/mcp",
+        "--callback-url",
+        "https://hooks.example.com/h2",
+      ],
+      {
+        env: {},
+        fetch: mockFetch,
+        stdout: (s) => {
+          outHuman += s;
+        },
+        stderr: () => {},
+      },
+    );
+    expect(code2).toBe(0);
+    expect(outHuman).toContain("No active subscription found for room.run.changed");
+  });
+
+  test("uplink events subscribe multiplexes multiple events over ONE shared receiver with distinct secrets, per-event args/cursors, and full cleanup", async () => {
+    const subscribed = new Map<
+      string,
+      { id: string; url: string; secret: string; args?: Record<string, unknown>; cursor?: string | null }
+    >();
+    const unsubscribed: Array<{ name: string; url: string }> = [];
+    let subSeq = 0;
+
+    const mockFetch: typeof fetch = async (_input, init) => {
+      const req = JSON.parse(String(init?.body ?? "{}")) as {
+        id: number;
+        method: string;
+        params: Record<string, unknown>;
+      };
+      if (req.method === "events/subscribe") {
+        const name = String(req.params.name);
+        const delivery = req.params.delivery as { url: string; secret: string };
+        const id = `sub_multi_${++subSeq}`;
+        // Perform live Standard Webhooks HMAC challenge against the shared receiver!
+        const challengeBody = JSON.stringify({ type: "verification", challenge: `chal_${subSeq}` });
+        const chalRes = await fetch(delivery.url, {
+          method: "POST",
+          headers: makeSignedHeaders(delivery.secret, challengeBody, {
+            id: `wh_chal_${subSeq}`,
+            subscriptionId: id,
+          }),
+          body: challengeBody,
+        });
+        expect(chalRes.status).toBe(200);
+        const chalJson = (await chalRes.json()) as { challenge: string };
+        expect(chalJson.challenge).toBe(`chal_${subSeq}`);
+        subscribed.set(name, {
+          id,
+          url: delivery.url,
+          secret: delivery.secret,
+          ...(req.params.arguments ? { args: req.params.arguments as Record<string, unknown> } : {}),
+          cursor: (req.params.cursor as string | null | undefined) ?? null,
+        });
+        return Response.json({
+          jsonrpc: "2.0",
+          id: req.id,
+          result: { resultType: "complete", id, cursor: req.params.cursor ?? `ev1:${subSeq}` },
+        });
+      }
+      if (req.method === "events/unsubscribe") {
+        const delivery = req.params.delivery as { url: string };
+        unsubscribed.push({ name: String(req.params.name), url: delivery.url });
+        return Response.json({
+          jsonrpc: "2.0",
+          id: req.id,
+          result: { resultType: "complete", unsubscribed: true },
+        });
+      }
+      throw new Error(`Unexpected method ${req.method}`);
+    };
+
+    let stdout = "";
+    const execCmd = `${JSON.stringify(process.execPath)} -e "process.stdout.write(process.env.UPLINK_EVENT_NAME + ':' + process.env.UPLINK_EVENT_ID)"`;
+    const subPromise = main(
+      [
+        "--json",
+        "events",
+        "subscribe",
+        "room.message.addressed",
+        "room.run.changed",
+        "--url",
+        "https://room.example.com/mcp",
+        "--arg",
+        'room.message.addressed={"channelId":"ch_ops"}',
+        "--cursor",
+        "room.message.addressed=ev1:10",
+        "--cursor",
+        "room.run.changed=ev1:20",
+        "--path",
+        "/hooks",
+        "--max-events",
+        "2",
+        "--exec",
+        execCmd,
+      ],
+      {
+        env: {},
+        fetch: mockFetch,
+        stdout: (s) => {
+          stdout += s;
+        },
+        stderr: () => {},
+      },
+    );
+
+    const deadline = Date.now() + 5_000;
+    while (subscribed.size < 2 && Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, 15));
+    }
+    expect(subscribed.size).toBe(2);
+
+    const msgSub = subscribed.get("room.message.addressed")!;
+    const runSub = subscribed.get("room.run.changed")!;
+    // Both share ONE HTTP server port, distinct callback paths, and independent signing secrets!
+    expect(new URL(msgSub.url).port).toBe(new URL(runSub.url).port);
+    expect(new URL(msgSub.url).pathname).toBe("/hooks/1");
+    expect(new URL(runSub.url).pathname).toBe("/hooks/2");
+    expect(msgSub.secret).not.toBe(runSub.secret);
+    expect(msgSub.args).toEqual({ channelId: "ch_ops" });
+    expect(msgSub.cursor).toBe("ev1:10");
+    expect(runSub.cursor).toBe("ev1:20");
+
+    // Deliver one signed webhook event to EACH subscription on the shared receiver!
+    const body1 = JSON.stringify({
+      eventId: "evt_msg_1",
+      name: "room.message.addressed",
+      timestamp: "2026-12-05T13:45:00Z",
+      cursor: "ev1:11",
+      data: { preview: "hello multi" },
+    });
+    const res1 = await fetch(msgSub.url, {
+      method: "POST",
+      headers: makeSignedHeaders(msgSub.secret, body1, { id: "wh_m1", subscriptionId: msgSub.id }),
+      body: body1,
+    });
+    expect(res1.status).toBe(200);
+
+    const body2 = JSON.stringify({
+      eventId: "evt_run_1",
+      name: "room.run.changed",
+      timestamp: "2026-12-05T13:45:01Z",
+      cursor: "ev1:21",
+      data: { runId: "r_1", state: "done" },
+    });
+    const res2 = await fetch(runSub.url, {
+      method: "POST",
+      headers: makeSignedHeaders(runSub.secret, body2, { id: "wh_r1", subscriptionId: runSub.id }),
+      body: body2,
+    });
+    expect(res2.status).toBe(200);
+
+    expect(await subPromise).toBe(0);
+    const lines = stdout
+      .trim()
+      .split("\n")
+      .map((l) => JSON.parse(l) as { type: string; name?: string; stdout?: string });
+    expect(lines.filter((l) => l.type === "subscribed").map((l) => l.name)).toEqual([
+      "room.message.addressed",
+      "room.run.changed",
+    ]);
+    expect(lines.filter((l) => l.type === "handled").map((l) => l.stdout)).toEqual([
+      "room.message.addressed:evt_msg_1",
+      "room.run.changed:evt_run_1",
+    ]);
+    expect(new Set(unsubscribed.map((u) => u.name))).toEqual(
+      new Set(["room.message.addressed", "room.run.changed"]),
+    );
+  });
+
+  test("uplink events subscribe rolls back earlier subscriptions when a later event fails to subscribe", async () => {
+    const unsubscribed: string[] = [];
+    const mockFetch: typeof fetch = async (_input, init) => {
+      const req = JSON.parse(String(init?.body ?? "{}")) as {
+        id: number;
+        method: string;
+        params: Record<string, unknown>;
+      };
+      if (req.method === "events/subscribe") {
+        const name = String(req.params.name);
+        if (name === "room.forbidden") {
+          return Response.json({
+            jsonrpc: "2.0",
+            id: req.id,
+            error: { code: -32024, message: "Forbidden event" },
+          });
+        }
+        const delivery = req.params.delivery as { url: string; secret: string };
+        const challengeBody = JSON.stringify({ type: "verification", challenge: "chal_rb" });
+        const chalRes = await fetch(delivery.url, {
+          method: "POST",
+          headers: makeSignedHeaders(delivery.secret, challengeBody, { id: "wh_rb1", subscriptionId: "sub_rb1" }),
+          body: challengeBody,
+        });
+        expect(chalRes.status).toBe(200);
+        return Response.json({
+          jsonrpc: "2.0",
+          id: req.id,
+          result: { resultType: "complete", id: "sub_rb1", cursor: "ev1:1" },
+        });
+      }
+      if (req.method === "events/unsubscribe") {
+        unsubscribed.push(String(req.params.name));
+        return Response.json({
+          jsonrpc: "2.0",
+          id: req.id,
+          result: { resultType: "complete", unsubscribed: true },
+        });
+      }
+      throw new Error(`Unexpected method ${req.method}`);
+    };
+
+    let stderr = "";
+    const code = await main(
+      [
+        "events",
+        "subscribe",
+        "room.message.addressed",
+        "room.forbidden",
+        "--url",
+        "https://room.example.com/mcp",
+      ],
+      {
+        env: {},
+        fetch: mockFetch,
+        stdout: () => {},
+        stderr: (s) => {
+          stderr += s;
+        },
+      },
+    );
+    expect(code).not.toBe(0);
+    expect(stderr).toContain("Forbidden event");
+    expect(unsubscribed).toEqual(["room.message.addressed"]);
   });
 });
