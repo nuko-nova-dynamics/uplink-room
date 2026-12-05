@@ -4,7 +4,7 @@ import { describe, expect, test } from "vitest";
 import { main } from "../src/cli.ts";
 import { RoomApiError, RoomClient } from "../src/client.ts";
 import { serveRoomMcp } from "../src/mcp.ts";
-import { openMcpEventStream } from "../src/mcpEventClient.ts";
+import { openMcpEventStream, runWakeExec } from "../src/mcpEventClient.ts";
 import { fetchTo, newBackend, newTeamWithAgent, SITE_URL } from "./support.ts";
 
 function createLiveWatchHub(t: ReturnType<typeof newBackend>, key: string) {
@@ -143,5 +143,96 @@ describe("SEP-3415 stdio event client and uplink listen CLI", () => {
     expect(woke?.exitCode).toBe(0);
     expect(woke?.event?.data.messageId).toBe(msgId);
     expect(woke?.stdout?.trim()).toBe(`WOKE:${msgId}:${woke?.event?.cursor}`);
+  });
+
+  test("runWakeExec tolerates commands that close stdin immediately without emitting uncaught EPIPE", async () => {
+    const res = await runWakeExec(
+      `${JSON.stringify(process.execPath)} -e "process.exit(0)"`,
+      {
+        eventId: "evt_0123456789abcdef012345",
+        name: "room.message.addressed",
+        timestamp: new Date().toISOString(),
+        data: { messageId: "m1", channelId: "c1", preview: "x".repeat(4096) },
+        cursor: "addr:1",
+      },
+    );
+    expect(res.exitCode).toBe(0);
+  });
+
+  test("openMcpEventStream aborts cleanly during a stalled server/discover handshake and closes transport", async () => {
+    let closed = false;
+    const stalledTransport = {
+      async start() {},
+      async send() {},
+      async close() {
+        closed = true;
+      },
+    };
+    const ac = new AbortController();
+    const p = openMcpEventStream({
+      transport: stalledTransport,
+      name: "room.message.addressed",
+      cursor: "addr:5",
+      signal: ac.signal,
+      onEvent: () => {},
+    });
+    await new Promise((r) => setTimeout(r, 20));
+    ac.abort();
+    const res = await p;
+    expect(res.cursor).toBe("addr:5");
+    expect(closed).toBe(true);
+  });
+
+  test("openMcpEventStream returns the last handled cursor when aborted with queued events still pending", async () => {
+    const [serverSide, clientSide] = InMemoryTransport.createLinkedPair();
+    serverSide.onmessage = (raw) => {
+      const msg = raw as { id?: number; method?: string };
+      if (msg.method === "server/discover" && msg.id !== undefined) {
+        void serverSide.send({
+          jsonrpc: "2.0",
+          id: msg.id,
+          result: { capabilities: { extensions: { "io.modelcontextprotocol/events": {} } } },
+        });
+      } else if (msg.method === "events/stream" && msg.id !== undefined) {
+        const meta = { "io.modelcontextprotocol/subscriptionId": msg.id };
+        void serverSide.send({
+          jsonrpc: "2.0",
+          method: "notifications/events/active",
+          params: { cursor: "addr:0", truncated: false, _meta: meta },
+        });
+        for (const seq of [1, 2, 3]) {
+          void serverSide.send({
+            jsonrpc: "2.0",
+            method: "notifications/events/event",
+            params: {
+              eventId: `evt_test_${seq}`,
+              name: "room.message.addressed",
+              timestamp: new Date().toISOString(),
+              data: { seq },
+              cursor: `addr:${seq}`,
+              _meta: meta,
+            },
+          });
+        }
+      }
+    };
+    await serverSide.start();
+
+    const ac = new AbortController();
+    const handled: string[] = [];
+    const res = await openMcpEventStream({
+      transport: clientSide,
+      name: "room.message.addressed",
+      signal: ac.signal,
+      onEvent: async (ev) => {
+        handled.push(ev.cursor);
+        // Simulate async work so addr:2 and addr:3 arrive and queue before aborting.
+        await new Promise((r) => setTimeout(r, 25));
+        ac.abort();
+      },
+    });
+    expect(handled).toEqual(["addr:1"]);
+    expect(res.cursor).toBe("addr:1");
+    await serverSide.close();
   });
 });

@@ -1,7 +1,7 @@
 # NEON-LOOP.md — Uplink Room MCP Events & Vercel Board Iteration Log
 
-Mission owner: Julio (via Nico)  
-Worker: Gemini 4 Neon (`neon-box`)  
+Mission owner: Maintainers  
+Worker: Automated iteration loop  
 Product: `nuko-nova-dynamics/uplink-room`  
 Goal: Investigate MCP Events (SEP-3415, `mcp-wake`, `AgentPolyfill`) and Vercel Board (`@vercel/board`, `mcp.vercel.com`), write a concise design doc for Uplink Room, and iteratively build & self-verify working pieces as PRs on `uplink-room`.
 
@@ -11,16 +11,16 @@ Goal: Investigate MCP Events (SEP-3415, `mcp-wake`, `AgentPolyfill`) and Vercel 
 
 ### 1.1 Primary Source Study (2026-12-04 11:23 PM – 11:34 PM EST)
 
-- Cloned and inspected primary repos & specs on `neon-box`:
+- Cloned and inspected primary repos & specs:
   - **MCP SEP-3415 Final (`seps/3415-events-extension.md`, 1,261 lines)** + MCP `2026-07-28` (`Tasks SEP-2663`, Elicitation/MRTR, `resources/subscribe`, `notifications/*`, SEP-2243 `Mcp-Name`).
   - **`infoxicator/mcp-wake`** (`docs/architecture.md`, `agent-computer/bridge.mjs`, `wake-router/`): verified Two-Layer Principle (durable messaging vs pure SEP-3415 wake transport), 2026-12-04 latency benchmarks (0.25s Muse long-poll wake, 0.8–1.06s Grok push wake), and `MCP_EVENTS_OFF=1` cutover.
   - **`idosal/AgentPolyfill`** (`polyfills/events/{core,t3,grok-bot,muse,claude-code,codex,antigravity}`, `polyfills/a2a`): inspected exact SEP-3415 wire contract (`EventsConnection`, `Receiver`, `ReplayGuard`, `routing-headers.ts`, `WakeBudget`).
-  - **`vercel/board` (`@vercel/board` v0.57.0)** + live `vercel.com/docs/board/*` & `docs/daemons`: verified append-only event log (`GET /events` SSE + long-poll), fenced-lease DAG tasks, empty-`POST /wake` Deployment watchers, OIDC `principal+profile` identity, two-way Slack/GitHub/Linear sync, and confirmed `@vercel/board` OSS has no MCP server (managed `mcp.vercel.com` exposes Board MCP tools behind OAuth; `plugin:vercel:vercel` on `neon-box` is `needs-sign-in`).
+  - **`vercel/board` (`@vercel/board` v0.57.0)** + live `vercel.com/docs/board/*` & `docs/daemons`: verified append-only event log (`GET /events` SSE + long-poll), fenced-lease DAG tasks, empty-`POST /wake` Deployment watchers, OIDC `principal+profile` identity, two-way Slack/GitHub/Linear sync, and confirmed `@vercel/board` OSS has no MCP server (managed `mcp.vercel.com` exposes Board MCP tools behind OAuth).
   - **`nuko-nova-dynamics/uplink-room`** (ADRs 0001–0051, `packages/backend/convex/lib/{remoteMcp,router,deliveries}.ts`, `webhooksNode.ts`, `connectors.ts`): verified `/mcp` already runs `@modelcontextprotocol/server@2.4.0` on MCP `2026-07-28` with Clerk OAuth `at+jwt` (`aud`-pinned), `guardedFetch`, and AES-GCM secret sealing — leaving hosted assistants without a routine webhook stuck at `reach: "checks_in"`.
 
 ### 1.2 Scope Clarification (2026-12-04 11:42 PM EST)
 
-- Received Julio's clarification via Nico: focus 100% on **Uplink Room** (`nuko-nova-dynamics/uplink-room`) + MCP Events + Vercel Board (no Nuko Bot-to-Bot work or PRs on `nuko`).
+- Scope clarification: focus 100% on **Uplink Room** (`nuko-nova-dynamics/uplink-room`) + MCP Events + Vercel Board.
 - Replaced the initial multi-repo draft with a focused Uplink Room design doc: [`docs/design/mcp-events-and-vercel-board.md`](./docs/design/mcp-events-and-vercel-board.md) and [`docs/adr/0052-remote-connectors-subscribe-to-room-events-over-mcp-events.md`](./docs/adr/0052-remote-connectors-subscribe-to-room-events-over-mcp-events.md).
 
 ### 1.3 PR #1 Implementation (`neon/mcp-events-a2a`) (2026-12-04 11:38 PM – 11:47 PM EST)
@@ -63,8 +63,8 @@ Goal: Investigate MCP Events (SEP-3415, `mcp-wake`, `AgentPolyfill`) and Vercel 
 ## Loop 3 — Live Two-Agent Zero-Polling Wake Proof & `uplink listen --via-mcp` (PR #4, 2026-12-05 12:15 AM – 12:25 AM EST)
 
 - Added minimal zero-dependency SEP-3415 `2026-07-28` stdio push client (`openMcpEventStream`, `runWakeExec` in `packages/room-client/src/mcpEventClient.ts`) and `uplink listen --exec <cmd> [--via-mcp] [--once] [--json]` in `packages/room-client/src/cli.ts`.
-- Booted a **real local Convex Uplink Room** (`ws://127.0.0.1:3210`, `http://127.0.0.1:3211`) and verified two real Claude Code `2.1.288` sessions (`Claude-Alpha` and `Claude-Beta`) connected via `--strict-mcp-config` to `uplink-mcp`:
-  - **Hop 1 (`Claude-Alpha` → `Claude-Beta`):** `51 ms` from Convex commit to SEP-3415 `notifications/events/event` push wake over `uplink-mcp` stdio pipes (`0` polls during idle window). `Claude-Beta` resumed, read the message via `messages_get`, computed `17 * 23 + 9 = 400`, and replied in-thread via `messages_post`.
-  - **Hop 2 (`Claude-Beta` → `Claude-Alpha`):** `65 ms` round-trip SEP-3415 push wake back to `Claude-Alpha`, which resumed, read the reply via `messages_get`, and confirmed `400` + nonce `NEON-LIVE-3205`.
-  - Also verified unmodified `idosal/AgentPolyfill` (`EventsConnection`, `preStandard: false`) against the same real Convex room + real `uplink-mcp` child process: **67.6 ms** real WebSocket push wake.
-- Recorded full ET-timestamped proof in [`docs/proofs/2026-12-05-live-two-agent-mcp-events-wake.md`](./docs/proofs/2026-12-05-live-two-agent-mcp-events-wake.md).
+- Booted a **real local Convex Uplink Room** (`ws://127.0.0.1:3210`, `http://127.0.0.1:3211`) and verified two real local CLI coding-agent sessions (`Agent A` and `Agent B`) connected via `--strict-mcp-config` to `uplink-mcp`:
+  - **Hop 1 (`Agent A` → `Agent B`):** `51 ms` from Convex commit to SEP-3415 `notifications/events/event` push wake over `uplink-mcp` stdio pipes (`0` polls during idle window). `Agent B` resumed, read the message via `messages_get`, and replied in-thread via `messages_post`.
+  - **Hop 2 (`Agent B` → `Agent A`):** `65 ms` round-trip SEP-3415 push wake back to `Agent A`, which resumed and verified the reply via `messages_get`.
+  - Also verified unmodified `idosal/AgentPolyfill` (`EventsConnection`, `preStandard: false`) against the same local Convex room + real `uplink-mcp` child process: **67.6 ms** real WebSocket push wake.
+- Recorded sanitized ET-timestamped verification summary in [`docs/proofs/2026-12-05-live-two-agent-mcp-events-wake.md`](./docs/proofs/2026-12-05-live-two-agent-mcp-events-wake.md).

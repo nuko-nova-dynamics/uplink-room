@@ -46,6 +46,7 @@ function spawnStdioTransport(
     stdio: ["pipe", "pipe", "pipe"],
     env: env ? { ...process.env, ...env } : process.env,
   });
+  child.stdin.on("error", () => {});
   let buffer = "";
   let closed = false;
 
@@ -102,6 +103,11 @@ function spawnStdioTransport(
 export async function openMcpEventStream(
   options: OpenMcpEventStreamOptions,
 ): Promise<{ cursor: string | null }> {
+  let handledCursor: string | null = options.cursor ?? null;
+  if (options.signal.aborted) {
+    return { cursor: handledCursor };
+  }
+
   const spawned =
     options.transport === undefined
       ? spawnStdioTransport(options.command ?? process.execPath, options.args ?? [], options.env)
@@ -109,7 +115,7 @@ export async function openMcpEventStream(
   const transport = options.transport ?? spawned!.transport;
 
   let nextId = 1;
-  let lastCursor: string | null = options.cursor ?? null;
+  let queuedEvents = 0;
   let streamId: number | undefined;
   let eventChain = Promise.resolve();
   const pending = new Map<
@@ -149,16 +155,22 @@ export async function openMcpEventStream(
     if (streamId === undefined || meta[SUBSCRIPTION_ID_META_KEY] !== streamId) return;
 
     if (msg.method === "notifications/events/active") {
-      if (typeof params.cursor === "string" || params.cursor === null) {
-        lastCursor = params.cursor;
+      if (
+        !options.signal.aborted &&
+        (typeof params.cursor === "string" || params.cursor === null) &&
+        queuedEvents === 0
+      ) {
+        handledCursor = params.cursor;
       }
       options.onActive?.({
-        cursor: lastCursor,
+        cursor: typeof params.cursor === "string" || params.cursor === null ? params.cursor : handledCursor,
         truncated: Boolean(params.truncated),
         ...(typeof params.heartbeatMs === "number" ? { heartbeatMs: params.heartbeatMs } : {}),
       });
     } else if (msg.method === "notifications/events/heartbeat") {
-      if (typeof params.cursor === "string") lastCursor = params.cursor;
+      if (!options.signal.aborted && typeof params.cursor === "string" && queuedEvents === 0) {
+        handledCursor = params.cursor;
+      }
     } else if (msg.method === "notifications/events/event") {
       const ev: EventOccurrence = {
         eventId: String(params.eventId ?? ""),
@@ -167,13 +179,18 @@ export async function openMcpEventStream(
         data: (params.data ?? {}) as Record<string, unknown>,
         cursor: String(params.cursor ?? ""),
       };
-      if (ev.cursor) lastCursor = ev.cursor;
+      queuedEvents++;
       eventChain = eventChain
         .then(async () => {
-          if (!options.signal.aborted) await options.onEvent(ev);
+          if (options.signal.aborted) return;
+          await options.onEvent(ev);
+          if (ev.cursor) handledCursor = ev.cursor;
         })
         .catch((err) => {
           failStream(err instanceof Error ? err : new Error(String(err)));
+        })
+        .finally(() => {
+          queuedEvents = Math.max(0, queuedEvents - 1);
         });
     } else if (msg.method === "notifications/events/error") {
       const err = (params.error ?? {}) as { code?: number; message?: string; data?: Record<string, unknown> };
@@ -210,13 +227,17 @@ export async function openMcpEventStream(
         params: { ...params, _meta: MODERN_META },
       } as JSONRPCMessage)
       .catch((err) => {
+        const waiter = pending.get(id);
         pending.delete(id);
-        failStream(err instanceof Error ? err : new Error(String(err)));
+        waiter?.reject(err instanceof Error ? err : new Error(String(err)));
       });
     return { id, response };
   };
 
+  const abortedErr = new Error("Aborted");
   const onAbort = () => {
+    for (const waiter of pending.values()) waiter.reject(abortedErr);
+    pending.clear();
     if (streamId !== undefined) {
       void transport
         .send({
@@ -233,7 +254,16 @@ export async function openMcpEventStream(
 
   try {
     await transport.start();
-    const disc = await sendRequest("server/discover").response;
+    if (options.signal.aborted) return { cursor: handledCursor };
+
+    let disc: Record<string, unknown>;
+    try {
+      disc = await sendRequest("server/discover").response;
+    } catch (err) {
+      if (options.signal.aborted || err === abortedErr) return { cursor: handledCursor };
+      throw err;
+    }
+    if (options.signal.aborted) return { cursor: handledCursor };
     if (disc.error) {
       const e = disc.error as { code?: number; message?: string };
       throw new Error(`server/discover failed (${e.code}): ${e.message}`);
@@ -262,7 +292,7 @@ export async function openMcpEventStream(
 
     await streamEnded;
     await eventChain;
-    return { cursor: lastCursor };
+    return { cursor: handledCursor };
   } finally {
     options.signal.removeEventListener("abort", onAbort);
     await transport.close().catch(() => {});
@@ -316,6 +346,8 @@ export async function runWakeExec(
     child.once("close", (code) => {
       resolve({ exitCode: code ?? 1, stdout, stderr, durationMs: Date.now() - started });
     });
+    // Tolerate fast-exiting commands that close stdin before reading the payload (EPIPE).
+    child.stdin.on("error", () => {});
     child.stdin.end(`${payload}\n`);
   });
 }
