@@ -22,6 +22,7 @@ import {
   whereLabel,
 } from "./lib/channels";
 import { roomError } from "./lib/errors";
+import { emitRoomTaskChangedEvent } from "./lib/mcpEvents";
 import {
   joinToken,
   liveKitConfig,
@@ -1111,6 +1112,8 @@ export const { person: acceptProposal, agent: acceptProposalAgent } = roomMutati
       createdBy: actor.member._id,
       ...(restricted ? { directChannelId: restricted._id } : {}),
     });
+    const createdTask = (await ctx.db.get(taskId))!;
+    await emitRoomTaskChangedEvent(ctx, createdTask, "created");
     await ctx.db.patch(proposal._id, { status: "accepted", taskId, answeredBy: actor.member._id });
     await audit(ctx, actor, "call.proposal_accepted", proposal._id, { callId: proposal.callId, taskId });
     return taskId;

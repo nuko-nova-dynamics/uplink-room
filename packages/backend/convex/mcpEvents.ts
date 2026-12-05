@@ -9,7 +9,7 @@ import type { Doc, Id } from "./_generated/dataModel";
 import { internal } from "./_generated/api";
 import { internalMutation, internalQuery, type QueryCtx } from "./_generated/server";
 import { accountDeleted } from "./lib/actor";
-import { memberCanSee } from "./lib/channels";
+import { memberCanSee, privateTitle, taskOutsideChannels } from "./lib/channels";
 import { DELETED_ACCOUNT, pairPersonName } from "./lib/pairs";
 import { seesRun } from "./lib/runLabels";
 import {
@@ -72,13 +72,19 @@ async function agentInPair(
 async function eventVisibleToConnector(
   ctx: QueryCtx,
   approved: ApprovedConnector,
-  event: Pick<Doc<"mcpEvents">, "name" | "channelId" | "runId" | "pairId">,
+  event: Pick<Doc<"mcpEvents">, "name" | "channelId" | "runId" | "pairId" | "taskId">,
 ): Promise<boolean> {
   if (event.name === "room.run.changed" || event.name === "room.task.assigned") {
     if (!event.runId) return false;
     const run = await ctx.db.get(event.runId);
     if (!run || run.teamId !== approved.teamId) return false;
     return await seesRun(ctx, run, connectorVisibilityActor(approved));
+  }
+  if (event.name === "room.task.changed") {
+    if (!event.taskId) return false;
+    const task = await ctx.db.get(event.taskId);
+    if (!task || task.teamId !== approved.teamId) return false;
+    return !(await taskOutsideChannels(ctx, connectorVisibilityActor(approved), task));
   }
   if (event.name === "room.pair.message") {
     if (!approved.key.scopes.includes("pairs.join") || !event.pairId) return false;
@@ -93,6 +99,19 @@ async function eventVisibleToConnector(
     return await memberCanSee(ctx, channel, approved.memberId);
   }
   return true;
+}
+
+async function taskHiddenFromConnector(
+  ctx: QueryCtx,
+  approved: ApprovedConnector,
+  taskId: Id<"tasks"> | undefined,
+): Promise<{ hidden: boolean; channel: Doc<"channels"> | null }> {
+  if (!taskId) return { hidden: false, channel: null };
+  const task = await ctx.db.get(taskId);
+  if (!task || !task.directChannelId) return { hidden: false, channel: null };
+  const channel = await ctx.db.get(task.directChannelId);
+  const canSee = channel !== null && (await memberCanSee(ctx, channel, approved.memberId));
+  return { hidden: !canSee, channel };
 }
 
 /** Resolves an active, approved connector for `(subject, clientId)` or returns why it is forbidden. */
@@ -286,11 +305,81 @@ async function checkPairAccess(
   return { ok: true, pairId };
 }
 
+async function checkProjectAccess(
+  ctx: QueryCtx,
+  approved: ApprovedConnector,
+  projectIdStr: string | undefined,
+): Promise<
+  | { ok: true; projectId?: Id<"projects"> }
+  | { ok: false; code: number; message: string; data?: Record<string, unknown> }
+> {
+  if (projectIdStr === undefined) return { ok: true };
+  const projectId = ctx.db.normalizeId("projects", projectIdStr);
+  if (!projectId) {
+    return {
+      ok: false,
+      code: MCP_EVENTS_ERROR.FORBIDDEN,
+      message: "Project is not accessible to this connector.",
+    };
+  }
+  const project = await ctx.db.get(projectId);
+  if (!project || project.teamId !== approved.teamId) {
+    return {
+      ok: false,
+      code: MCP_EVENTS_ERROR.FORBIDDEN,
+      message: "Project is not accessible to this connector.",
+    };
+  }
+  if (approved.key.channelIds && !approved.key.channelIds.includes(project.channelId)) {
+    return {
+      ok: false,
+      code: MCP_EVENTS_ERROR.FORBIDDEN,
+      message: "Project is outside this connector's allowed channels.",
+    };
+  }
+  return { ok: true, projectId };
+}
+
 /**
- * Derives live Pair author metadata so a deleted account's name or run label is immediately
- * anonymized in `events/poll` and webhook replay, even before async cleanup completes (ADR 0035).
+ * Derives live author / task privacy metadata so deleted accounts (ADR 0035) and revoked
+ * private-channel access (ADR 0016) are reflected immediately on poll and webhook delivery.
  */
-async function liveEventData(ctx: QueryCtx, row: Doc<"mcpEvents">): Promise<unknown> {
+async function liveEventData(
+  ctx: QueryCtx,
+  approved: ApprovedConnector,
+  row: Doc<"mcpEvents">,
+): Promise<unknown> {
+  if (row.name === "room.task.changed" && row.taskId) {
+    const { hidden, channel } = await taskHiddenFromConnector(ctx, approved, row.taskId);
+    const data =
+      row.data && typeof row.data === "object" && !Array.isArray(row.data)
+        ? (row.data as Record<string, unknown>)
+        : {};
+    let openNeedIds = data.openNeedIds;
+    if (approved.key.channelIds && Array.isArray(openNeedIds) && openNeedIds.length > 0) {
+      const visActor = connectorVisibilityActor(approved);
+      const filteredNeeds: unknown[] = [];
+      for (const rawId of openNeedIds) {
+        if (typeof rawId !== "string") continue;
+        const needId = ctx.db.normalizeId("tasks", rawId);
+        if (!needId) continue;
+        const need = await ctx.db.get(needId);
+        if (!need || (await taskOutsideChannels(ctx, visActor, need))) continue;
+        filteredNeeds.push(rawId);
+      }
+      openNeedIds = filteredNeeds;
+    }
+    if (!hidden) {
+      return openNeedIds === data.openNeedIds ? row.data : { ...data, openNeedIds };
+    }
+    return {
+      ...data,
+      title: privateTitle(channel, "task"),
+      private: true,
+      ready: false,
+      ...(openNeedIds !== data.openNeedIds ? { openNeedIds } : {}),
+    };
+  }
   if (row.name !== "room.pair.message" || !row.pairMessageId) return row.data;
   const msg = await ctx.db.get(row.pairMessageId);
   const data =
@@ -367,6 +456,8 @@ export const poll = internalQuery({
     if (!runCheck.ok) return runCheck;
     const pairCheck = await checkPairAccess(ctx, approved.value, args.name, parsedArgs.pairId);
     if (!pairCheck.ok) return pairCheck;
+    const projectCheck = await checkProjectAccess(ctx, approved.value, parsedArgs.projectId);
+    if (!projectCheck.ok) return projectCheck;
 
     // Channel-wide events read directly from `messages.by_channel_seq` with `ch1:<seq>` cursors
     // so poll-only clients work without any active webhook subscription and unwatched channels incur zero writes.
@@ -517,6 +608,21 @@ export const poll = internalQuery({
         lastScannedSeq = row.seq;
         continue;
       }
+      if (projectCheck.projectId !== undefined && row.projectId !== projectCheck.projectId) {
+        lastScannedSeq = row.seq;
+        continue;
+      }
+      if (parsedArgs.readyOnly === true) {
+        if (row.taskReady !== true) {
+          lastScannedSeq = row.seq;
+          continue;
+        }
+        const { hidden } = await taskHiddenFromConnector(ctx, approved.value, row.taskId);
+        if (hidden) {
+          lastScannedSeq = row.seq;
+          continue;
+        }
+      }
       if (minTs !== null && row.createdAt < minTs) {
         truncated = true;
         lastScannedSeq = row.seq;
@@ -534,7 +640,7 @@ export const poll = internalQuery({
         eventId: row.eventId,
         name: row.name,
         timestamp: row.timestamp,
-        data: await liveEventData(ctx, row),
+        data: await liveEventData(ctx, approved.value, row),
       });
       lastScannedSeq = row.seq;
     }
@@ -592,6 +698,8 @@ export const prepareSubscribe = internalQuery({
     if (!runCheck.ok) return runCheck;
     const pairCheck = await checkPairAccess(ctx, approved.value, args.name, parsedArgs.pairId);
     if (!pairCheck.ok) return pairCheck;
+    const projectCheck = await checkProjectAccess(ctx, approved.value, parsedArgs.projectId);
+    if (!projectCheck.ok) return projectCheck;
 
     const { keyHash, subscriptionId } = await subscriptionIdentity(
       args.subject,
@@ -641,6 +749,8 @@ export const prepareSubscribe = internalQuery({
       ...(channelCheck.channelId ? { channelId: channelCheck.channelId } : {}),
       ...(runCheck.runId ? { runId: runCheck.runId } : {}),
       ...(pairCheck.pairId ? { pairId: pairCheck.pairId } : {}),
+      ...(projectCheck.projectId ? { projectId: projectCheck.projectId } : {}),
+      ...(parsedArgs.readyOnly ? { readyOnly: true } : {}),
       alreadyVerified,
       ...(existing && existing.expiresAt > now
         ? { existingCiphertext: existing.ciphertext, existingIv: existing.iv }
@@ -657,6 +767,7 @@ export const upsertSubscription = internalMutation({
     name: v.union(
       v.literal("room.message.addressed"),
       v.literal("room.task.assigned"),
+      v.literal("room.task.changed"),
       v.literal("room.run.changed"),
       v.literal("room.pair.message"),
       v.literal("room.channel.message"),
@@ -665,6 +776,8 @@ export const upsertSubscription = internalMutation({
     channelId: v.optional(v.id("channels")),
     runId: v.optional(v.id("runs")),
     pairId: v.optional(v.id("pairs")),
+    projectId: v.optional(v.id("projects")),
+    readyOnly: v.optional(v.boolean()),
     url: v.string(),
     keyHash: v.string(),
     subscriptionId: v.string(),
@@ -682,6 +795,8 @@ export const upsertSubscription = internalMutation({
     if (!channelCheck.ok) return channelCheck;
     const pairCheck = await checkPairAccess(ctx, approved.value, args.name, args.pairId);
     if (!pairCheck.ok) return pairCheck;
+    const projectCheck = await checkProjectAccess(ctx, approved.value, args.projectId);
+    if (!projectCheck.ok) return projectCheck;
     const parsedCursor = parseCursor(args.cursor, args.name);
     if (!parsedCursor.ok) {
       return {
@@ -815,6 +930,8 @@ export const upsertSubscription = internalMutation({
         ...(args.channelId ? { channelId: args.channelId } : {}),
         ...(args.runId ? { runId: args.runId } : {}),
         ...(args.pairId ? { pairId: args.pairId } : {}),
+        ...(args.projectId ? { projectId: args.projectId } : {}),
+        ...(args.readyOnly ? { readyOnly: true } : {}),
         url: args.url,
         ciphertext: args.ciphertext,
         iv: args.iv,
@@ -902,6 +1019,12 @@ export const upsertSubscription = internalMutation({
           if (args.channelId !== undefined && row.channelId !== args.channelId) continue;
           if (args.runId !== undefined && row.runId !== args.runId) continue;
           if (args.pairId !== undefined && row.pairId !== args.pairId) continue;
+          if (args.projectId !== undefined && row.projectId !== args.projectId) continue;
+          if (args.readyOnly === true) {
+            if (row.taskReady !== true) continue;
+            const { hidden } = await taskHiddenFromConnector(ctx, approved.value, row.taskId);
+            if (hidden) continue;
+          }
           if (minTs !== null && row.createdAt < minTs) {
             truncated = true;
             continue;
@@ -1038,11 +1161,22 @@ export const claimDelivery = internalQuery({
       if (!(await eventVisibleToConnector(ctx, approved.value, event))) {
         return { kind: "filtered" as const };
       }
+      if (sub.name === "room.task.changed") {
+        if (sub.projectId !== undefined) {
+          const projectCheck = await checkProjectAccess(ctx, approved.value, sub.projectId);
+          if (!projectCheck.ok) return { kind: "filtered" as const };
+        }
+        if (sub.readyOnly === true) {
+          if (event.taskReady !== true) return { kind: "filtered" as const };
+          const { hidden } = await taskHiddenFromConnector(ctx, approved.value, event.taskId);
+          if (hidden) return { kind: "filtered" as const };
+        }
+      }
       occurrenceBase = {
         eventId: event.eventId,
         name: event.name,
         timestamp: event.timestamp,
-        data: await liveEventData(ctx, event),
+        data: await liveEventData(ctx, approved.value, event),
       };
     }
 
@@ -1107,6 +1241,10 @@ export const claimGap = internalQuery({
     if (sub.runId !== undefined) {
       const runCheck = await checkRunAccess(ctx, approved.value, sub.runId);
       if (!runCheck.ok) return defer;
+    }
+    if (sub.projectId !== undefined) {
+      const projectCheck = await checkProjectAccess(ctx, approved.value, sub.projectId);
+      if (!projectCheck.ok) return defer;
     }
 
     // Never report a gap cursor ahead of any still-pending delivery or behind pendingGapSeq.

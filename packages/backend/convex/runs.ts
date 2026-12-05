@@ -5,7 +5,7 @@ import { internal } from "./_generated/api";
 import { internalMutation, type MutationCtx, type QueryCtx } from "./_generated/server";
 import { actsFor, agentActorForKey, hasScope, memberStillActs, requireScope, type Actor } from "./lib/actor";
 import { roomError } from "./lib/errors";
-import { emitRoomRunChangedEvent } from "./lib/mcpEvents";
+import { emitRoomRunChangedEvent, emitRoomTaskChangedEvent } from "./lib/mcpEvents";
 import {
   commandFor,
   commandWithMode,
@@ -614,6 +614,8 @@ export const { person: file, agent: fileAgent } = roomMutation({
         // A task made for a private run is as private as the run.
         ...(run.directChannelId ? { directChannelId: run.directChannelId } : {}),
       });
+      const createdTask = (await ctx.db.get(taskId))!;
+      await emitRoomTaskChangedEvent(ctx, createdTask, "created");
     } else {
       throw roomError("invalid", "Pass taskId or newTask.");
     }
