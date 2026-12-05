@@ -232,6 +232,15 @@ const roster = [
   },
   {
     kind: "agent",
+    memberId: "m4b",
+    agentId: "a-dot",
+    name: "Dot",
+    state: "idle",
+    runs: 0,
+    reach: "mcp_events",
+  },
+  {
+    kind: "agent",
     memberId: "m5",
     agentId: "a-duet",
     name: "Duet",
@@ -302,16 +311,18 @@ test("Start a run gives the task to any agent in the roster, said by how the roo
   expect(options.map((o) => o.querySelector(":scope > .face + span")?.textContent)).toEqual([
     "Icarus",
     "Grok Bot",
+    "Dot",
     "Duet",
   ]);
   expect(options.map((o) => o.querySelector(".sub")?.textContent)).toEqual([
     "It runs on its own gateway. The room follows its task and shows what it reports. Its gateway can't be asked to stop.",
     "Its routine gets the task. It reports back here.",
+    "The room wakes it over MCP Events with the task. It reports back here.",
     "It sees the task when it checks the room.",
   ]);
   expect(button("Give to an agent")?.disabled).toBe(true);
 
-  act(() => options[2]!.click());
+  act(() => options[3]!.click());
   await act(async () => button("Give to Duet")!.click());
   expect(starts).toEqual([{ teamId: "team1", taskId: "task1", via: "agent", agentId: "a-duet" }]);
   expect(closed()).toBe(true);

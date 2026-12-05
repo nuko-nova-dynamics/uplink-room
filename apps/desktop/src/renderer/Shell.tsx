@@ -18,7 +18,7 @@ import { useAct, useRoomQuery, useSession, useSoftRoomQuery, useToast } from "./
 import { markOnboarded, onboarded, type Preferences } from "./lib/theme";
 import { harnessLabel } from "./lib/format";
 import { STATE_META } from "./lib/states";
-import { CHECKS_IN } from "./lib/chat";
+import { CHECKS_IN, MCP_EVENTS_REACH } from "./lib/chat";
 import { Face, HarnessMark } from "./components/Faces";
 import { Icon } from "./components/Icon";
 import { SettingsOverlay } from "./components/SettingsOverlay";
@@ -482,7 +482,9 @@ export function ShellView({
                           ? `${entry.name}${added ? `, added by ${added.name}. It can do at most what ${added.name} can.` : ""}${
                               entry.reach === "checks_in"
                                 ? " It reads and posts through its connector when it runs, so it sees messages when it next checks."
-                                : ""
+                                : entry.reach === "mcp_events"
+                                  ? " Subscribed over MCP Events, so the room wakes it when messages or tasks arrive."
+                                  : ""
                             }`
                           : joinedOnly(entry)
                             ? `${harnessLabel(entry.name)}, joined by itself with uplink join: it has chat only, no terminal or thread`
@@ -519,7 +521,10 @@ export function ShellView({
                             {/* Its state, then what it's on (its most urgent run's title), as Grok Bot's list shows a bot's latest line. */}
                             {entry.state === "idle" &&
                             !entry.line &&
-                            !(entry.kind === "agent" && entry.reach === "checks_in") ? null : (
+                            !(
+                              entry.kind === "agent" &&
+                              (entry.reach === "checks_in" || entry.reach === "mcp_events")
+                            ) ? null : (
                               <small className="roster-line">
                                 {/* A joined run's Live isn't a state the room tracks: it keeps the text color rather than Unknown's grey. */}
                                 <span
@@ -532,7 +537,9 @@ export function ShellView({
                                   {entry.state === "idle"
                                     ? entry.kind === "agent" && entry.reach === "checks_in"
                                       ? CHECKS_IN
-                                      : "Idle"
+                                      : entry.kind === "agent" && entry.reach === "mcp_events"
+                                        ? MCP_EVENTS_REACH
+                                        : "Idle"
                                     : joinedOnly(entry) && entry.state === "unknown"
                                       ? "Live"
                                       : entry.state === "waiting"

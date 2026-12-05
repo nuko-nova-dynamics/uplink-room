@@ -786,6 +786,7 @@ export function runDetail(run: Pick<LiveRun, "title" | "task" | "hearsYou" | "ac
  */
 /** What an agent that only reads and posts through the connector shows by its name (slice 14 of #139). */
 export const CHECKS_IN = "Checks in on its own schedule";
+export const MCP_EVENTS_REACH = "Wakes via MCP Events";
 
 /**
  * The people and agents who can be mentioned in a place, from its member list (or the team's),
