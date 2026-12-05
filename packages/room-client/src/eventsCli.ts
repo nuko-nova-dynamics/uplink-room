@@ -32,6 +32,14 @@ type ExecEventResult = {
   cancelled?: boolean;
 };
 
+/**
+ * Maximum UTF-8 bytes copied into `UPLINK_EVENT_JSON`. Larger payloads (up to the 256 KiB
+ * webhook receiver cap) are delivered solely on stdin so `spawn` never fails with `E2BIG`
+ * on Linux (128 KiB single-env-var limit) or Windows (32 KiB total environment block).
+ */
+const MAX_ENV_EVENT_JSON_BYTES = 32 * 1024;
+const POSIX_SIGKILL_GRACE_MS = 200;
+
 function isProcessGroupAlive(pid: number): boolean {
   try {
     process.kill(-pid, 0);
@@ -42,13 +50,8 @@ function isProcessGroupAlive(pid: number): boolean {
   }
 }
 
-function killProcessTree(pid: number | undefined, signal: NodeJS.Signals): void {
+function killPosixProcessGroup(pid: number | undefined, signal: NodeJS.Signals): void {
   if (!pid) return;
-  if (process.platform === "win32") {
-    const killer = spawn("taskkill", ["/pid", String(pid), "/t", "/f"], { stdio: "ignore" });
-    killer.on("error", () => {});
-    return;
-  }
   try {
     process.kill(-pid, signal);
   } catch {
@@ -57,6 +60,21 @@ function killProcessTree(pid: number | undefined, signal: NodeJS.Signals): void 
     } catch {
       // Already exited.
     }
+  }
+}
+
+async function waitForPosixGroupTermination(pid: number, deadlineMs: number): Promise<void> {
+  while (isProcessGroupAlive(pid)) {
+    const remaining = deadlineMs - Date.now();
+    if (remaining <= 0) {
+      killPosixProcessGroup(pid, "SIGKILL");
+      const reapDeadline = Date.now() + POSIX_SIGKILL_GRACE_MS;
+      while (isProcessGroupAlive(pid) && Date.now() < reapDeadline) {
+        await new Promise((r) => setTimeout(r, 10));
+      }
+      return;
+    }
+    await new Promise((r) => setTimeout(r, Math.min(20, remaining)));
   }
 }
 
@@ -72,15 +90,23 @@ async function runRemoteEventExec(
     return { exitCode: 130, stdout: "", stderr: "", durationMs: 0, cancelled: true };
   }
   const payload = JSON.stringify(event);
+  const payloadBytes = Buffer.byteLength(payload, "utf8");
   const env: Record<string, string | undefined> = {
     ...baseEnv,
-    UPLINK_EVENT_JSON: payload,
+    UPLINK_EVENT_BYTES: String(payloadBytes),
     UPLINK_EVENT_ID: event.eventId,
     UPLINK_EVENT_NAME: event.name,
     UPLINK_EVENT_SOURCE: meta.source,
     ...(typeof event.cursor === "string" ? { UPLINK_EVENT_CURSOR: event.cursor } : {}),
     ...(meta.subscriptionId ? { UPLINK_SUBSCRIPTION_ID: meta.subscriptionId } : {}),
   };
+  if (payloadBytes <= MAX_ENV_EVENT_JSON_BYTES) {
+    env.UPLINK_EVENT_JSON = payload;
+    delete env.UPLINK_EVENT_JSON_OMITTED;
+  } else {
+    delete env.UPLINK_EVENT_JSON;
+    env.UPLINK_EVENT_JSON_OMITTED = "1";
+  }
 
   return await new Promise<ExecEventResult>((resolve, reject) => {
     const useProcessGroup = process.platform !== "win32";
@@ -94,6 +120,7 @@ async function runRemoteEventExec(
     let stderr = "";
     let settled = false;
     let cancelled = false;
+    let abortDeadlineMs = 0;
     let forceKillTimer: ReturnType<typeof setTimeout> | undefined;
 
     const clearForceKill = () => {
@@ -110,24 +137,41 @@ async function runRemoteEventExec(
     const onAbort = () => {
       if (cancelled) return;
       cancelled = true;
+      abortDeadlineMs = Date.now() + POSIX_SIGKILL_GRACE_MS;
       if (process.platform === "win32") {
-        // Kill the Windows process tree BEFORE child.kill() so cmd.exe does not orphan children.
-        killProcessTree(child.pid, "SIGTERM");
-        try {
-          child.kill();
-        } catch {
-          // Ignore.
+        // Terminate the full Windows process tree via taskkill WITHOUT killing cmd.exe first,
+        // otherwise cmd.exe disappears before taskkill starts and orphans grandchild processes.
+        if (child.pid) {
+          const killer = spawn("taskkill", ["/pid", String(child.pid), "/t", "/f"], { stdio: "ignore" });
+          const fallbackKill = () => {
+            if (child.exitCode === null) {
+              try {
+                child.kill();
+              } catch {
+                // Ignore.
+              }
+            }
+          };
+          killer.once("error", fallbackKill);
+          killer.once("exit", (exitCode) => {
+            if (exitCode) fallbackKill();
+          });
+        } else {
+          try {
+            child.kill();
+          } catch {
+            // Ignore.
+          }
         }
         return;
       }
-      killProcessTree(child.pid, "SIGTERM");
+      killPosixProcessGroup(child.pid, "SIGTERM");
       forceKillTimer = setTimeout(() => {
         forceKillTimer = undefined;
         if (child.pid && isProcessGroupAlive(child.pid)) {
-          killProcessTree(child.pid, "SIGKILL");
+          killPosixProcessGroup(child.pid, "SIGKILL");
         }
-      }, 200);
-      forceKillTimer.unref?.();
+      }, POSIX_SIGKILL_GRACE_MS);
     };
 
     if (signal) {
@@ -153,18 +197,24 @@ async function runRemoteEventExec(
     child.once("close", (code) => {
       if (settled) return;
       settled = true;
-      // Keep the POSIX SIGKILL escalation active if a SIGTERM-ignoring grandchild survived shell exit.
-      if (!cancelled || !useProcessGroup || !child.pid || !isProcessGroupAlive(child.pid)) {
-        clearForceKill();
-      }
+      clearForceKill();
       cleanupListeners();
-      resolve({
-        exitCode: cancelled ? 130 : (code ?? 1),
-        stdout,
-        stderr,
-        durationMs: Date.now() - started,
-        ...(cancelled ? { cancelled: true } : {}),
-      });
+      const finish = () => {
+        resolve({
+          exitCode: cancelled ? 130 : (code ?? 1),
+          stdout,
+          stderr,
+          durationMs: Date.now() - started,
+          ...(cancelled ? { cancelled: true } : {}),
+        });
+      };
+      // If a POSIX SIGTERM-ignoring grandchild with redirected stdio survived shell exit,
+      // await the SIGKILL escalation deadline before resolving so teardown never orphans it.
+      if (cancelled && useProcessGroup && child.pid && isProcessGroupAlive(child.pid)) {
+        void waitForPosixGroupTermination(child.pid, abortDeadlineMs).finally(finish);
+        return;
+      }
+      finish();
     });
     child.stdin.on("error", () => {});
     child.stdin.end(`${payload}\n`);
@@ -299,18 +349,38 @@ export function addEventsCommands(program: Command, ctx: EventsCliContext): void
 
   events
     .command("list")
-    .description("Run SEP-3415 events/list against a remote /mcp endpoint")
+    .description("Run SEP-3415 events/list against a remote /mcp endpoint (supports --cursor and --all pagination)")
     .option("--url <mcpUrl>", "remote MCP endpoint URL (defaults to UPLINK_MCP_URL or <UPLINK_URL>/mcp)")
     .option("--token <token>", "Bearer token for the remote MCP endpoint (defaults to UPLINK_MCP_TOKEN)")
-    .action(async (options: { url?: string; token?: string }) => {
+    .option("--cursor <cursor>", "continuation cursor from an earlier events/list page")
+    .option("--all", "follow nextCursor until all event catalog pages are retrieved")
+    .action(async (options: { url?: string; token?: string; cursor?: string; all?: boolean }) => {
       const { client } = await resolveRemoteMcpClient(ctx, options);
-      const res = await client.listEvents();
+      let res = await client.listEvents(
+        options.cursor !== undefined ? { cursor: options.cursor } : {},
+      );
+      if (options.all && res.nextCursor) {
+        const allEvents = [...res.events];
+        const seenCursors = new Set<string>();
+        if (options.cursor !== undefined) seenCursors.add(options.cursor);
+        let next: string | undefined = res.nextCursor;
+        while (next && !seenCursors.has(next)) {
+          seenCursors.add(next);
+          const page = await client.listEvents({ cursor: next });
+          allEvents.push(...page.events);
+          next = page.nextCursor;
+        }
+        res = { events: allEvents };
+      }
       if (ctx.json()) {
         ctx.out(`${JSON.stringify(res)}\n`);
         return;
       }
       if (res.events.length === 0) {
         ctx.out("(no events advertised)\n");
+        if (res.nextCursor) {
+          ctx.out(`(more events available; pass --cursor ${res.nextCursor} or --all)\n`);
+        }
         return;
       }
       const nameWidth = Math.max(...res.events.map((e) => e.name.length));
@@ -319,6 +389,9 @@ export function addEventsCommands(program: Command, ctx: EventsCliContext): void
         const delivery = ev.delivery?.join(",") ?? "";
         const desc = ev.description ? `  ${ev.description}` : "";
         ctx.out(`${ev.name.padEnd(nameWidth)}  ${delivery.padEnd(deliveryWidth)}${desc}\n`);
+      }
+      if (res.nextCursor) {
+        ctx.out(`(more events available; pass --cursor ${res.nextCursor} or --all)\n`);
       }
     });
 
@@ -402,7 +475,10 @@ export function addEventsCommands(program: Command, ctx: EventsCliContext): void
     .option("--well-known", "serve GET /.well-known/mcp-webhook-receiver.json")
     .option("--no-poll-on-gap", "do not automatically run events/poll on signed gap envelopes")
     .option("--no-rotate-secret", "keep the same Standard Webhooks signing secret across renewals")
-    .option("--exec <command>", "shell command to run sequentially per event (receives UPLINK_EVENT_JSON env + stdin)")
+    .option(
+      "--exec <command>",
+      "shell command to run sequentially per event (full JSON on stdin; UPLINK_EVENT_JSON env set for payloads <= 32 KiB)",
+    )
     .option("--fail-on-exec-error", "return HTTP 503 to trigger remote retry when --exec exits non-zero")
     .option("--once", "exit cleanly after handling one event")
     .option("--max-events <n>", "exit cleanly after handling this many events")
