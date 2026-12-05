@@ -13,6 +13,7 @@ import {
   type RuntimeMode,
 } from "@uplink-room/protocol";
 import type { Doc, Id } from "../_generated/dataModel";
+import { emitRoomRunChangedEvent } from "./mcpEvents";
 import type { MutationCtx } from "../_generated/server";
 import { sendToBridge } from "./outbox";
 
@@ -191,15 +192,17 @@ export async function capLoweringRefused(ctx: MutationCtx, machine: Doc<"machine
   const next = reason === "mode_failed" ? modeUnder(refused, run.runtimeModes, false) : undefined;
   if (next) return await askCapMode(ctx, machine, run, next, loweredFrom);
   const now = Date.now();
-  await ctx.db.patch(run._id, {
-    state: "stopped",
-    stoppedBy: "room",
+  const patch = {
+    state: "stopped" as const,
+    stoppedBy: "room" as const,
     prompt: undefined,
     stateChangedAt: now,
     endedAt: now,
     runtimeModeRequested: undefined,
-    runtimeModeOverCap: true,
-  });
+    runtimeModeOverCap: true as const,
+  };
+  await ctx.db.patch(run._id, patch);
+  await emitRoomRunChangedEvent(ctx, { ...run, ...patch }, run.state);
   await sendToBridge(ctx, machine._id, { v: 1, type: "stop_thread", threadRef: run.threadRef });
   await ctx.db.insert("audit", {
     teamId: machine.teamId,

@@ -159,6 +159,38 @@ async function checkChannelAccess(
   return { ok: true, channelId };
 }
 
+async function checkRunAccess(
+  ctx: QueryCtx,
+  approved: ApprovedConnector,
+  runIdStr: string | undefined,
+): Promise<
+  | { ok: true; runId?: Id<"runs"> }
+  | { ok: false; code: number; message: string; data?: Record<string, unknown> }
+> {
+  if (runIdStr === undefined) return { ok: true };
+  const runId = ctx.db.normalizeId("runs", runIdStr);
+  if (!runId) {
+    return {
+      ok: false,
+      code: MCP_EVENTS_ERROR.FORBIDDEN,
+      message: "Run is not accessible to this connector.",
+    };
+  }
+  const run = await ctx.db.get(runId);
+  if (
+    !run ||
+    run.teamId !== approved.teamId ||
+    (run.driverId !== approved.memberId && run.startedBy !== approved.memberId)
+  ) {
+    return {
+      ok: false,
+      code: MCP_EVENTS_ERROR.FORBIDDEN,
+      message: "Run is not accessible to this connector.",
+    };
+  }
+  return { ok: true, runId };
+}
+
 /** SEP-3415 `events/poll`. */
 export const poll = internalQuery({
   args: {
@@ -213,6 +245,8 @@ export const poll = internalQuery({
     if (!approved.ok) return approved;
     const channelCheck = await checkChannelAccess(ctx, approved.value, parsedArgs.channelId);
     if (!channelCheck.ok) return channelCheck;
+    const runCheck = await checkRunAccess(ctx, approved.value, parsedArgs.runId);
+    if (!runCheck.ok) return runCheck;
 
     const latest = await ctx.db
       .query("mcpEvents")
@@ -264,6 +298,10 @@ export const poll = internalQuery({
         continue;
       }
       if (channelCheck.channelId !== undefined && row.channelId !== channelCheck.channelId) {
+        lastScannedSeq = row.seq;
+        continue;
+      }
+      if (runCheck.runId !== undefined && row.runId !== runCheck.runId) {
         lastScannedSeq = row.seq;
         continue;
       }
@@ -334,6 +372,8 @@ export const prepareSubscribe = internalQuery({
     if (!approved.ok) return approved;
     const channelCheck = await checkChannelAccess(ctx, approved.value, parsedArgs.channelId);
     if (!channelCheck.ok) return channelCheck;
+    const runCheck = await checkRunAccess(ctx, approved.value, parsedArgs.runId);
+    if (!runCheck.ok) return runCheck;
 
     const { keyHash, subscriptionId } = await subscriptionIdentity(
       args.subject,
@@ -381,6 +421,7 @@ export const prepareSubscribe = internalQuery({
       agentId: approved.value.agentId,
       argumentsJson: parsedArgs.canonical,
       ...(channelCheck.channelId ? { channelId: channelCheck.channelId } : {}),
+      ...(runCheck.runId ? { runId: runCheck.runId } : {}),
       alreadyVerified,
       ...(existing && existing.expiresAt > now
         ? { existingCiphertext: existing.ciphertext, existingIv: existing.iv }
@@ -394,9 +435,14 @@ export const upsertSubscription = internalMutation({
   args: {
     subject: v.string(),
     clientId: v.string(),
-    name: v.union(v.literal("room.message.addressed"), v.literal("room.task.assigned")),
+    name: v.union(
+      v.literal("room.message.addressed"),
+      v.literal("room.task.assigned"),
+      v.literal("room.run.changed"),
+    ),
     argumentsJson: v.string(),
     channelId: v.optional(v.id("channels")),
+    runId: v.optional(v.id("runs")),
     url: v.string(),
     keyHash: v.string(),
     subscriptionId: v.string(),
@@ -530,6 +576,7 @@ export const upsertSubscription = internalMutation({
         name: args.name,
         argumentsJson: args.argumentsJson,
         ...(args.channelId ? { channelId: args.channelId } : {}),
+        ...(args.runId ? { runId: args.runId } : {}),
         url: args.url,
         ciphertext: args.ciphertext,
         iv: args.iv,
@@ -556,6 +603,7 @@ export const upsertSubscription = internalMutation({
       for (const row of missed) {
         if (row.name !== args.name) continue;
         if (args.channelId !== undefined && row.channelId !== args.channelId) continue;
+        if (args.runId !== undefined && row.runId !== args.runId) continue;
         if (minTs !== null && row.createdAt < minTs) {
           truncated = true;
           continue;

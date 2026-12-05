@@ -9,6 +9,7 @@ import type { MutationCtx, QueryCtx } from "../../_generated/server";
 import { internal } from "../../_generated/api";
 import { actsFor, hasScope, type Actor } from "../actor";
 import { roomError } from "../errors";
+import { emitRoomRunChangedEvent } from "../mcpEvents";
 import { audit, maybeView, memberView } from "../members";
 import { canSeeId, memberCanSee, privateTitle, whereLabel } from "../channels";
 import { MAX_TEXT, mergeArtifacts, roomStateFor, TERMINAL, type Observation } from "./observe";
@@ -298,17 +299,18 @@ async function setState(
   const same = run.state === next.state && samePrompt && run.failReason === next.failReason;
   if (same) return;
   const now = Date.now();
-  await ctx.db.patch(run._id, {
+  const stateChanged = run.state !== next.state || (next.state === "waiting" && !samePrompt);
+  const patch = {
     state: next.state,
     prompt: next.prompt,
     failReason: next.failReason,
     stoppedBy: next.state === "stopped" ? next.stoppedBy : undefined,
     // A new question while already Waiting is news too: it is what notifies and un-settles.
-    ...(run.state !== next.state || (next.state === "waiting" && !samePrompt)
-      ? { stateChangedAt: now }
-      : {}),
+    ...(stateChanged ? { stateChangedAt: now } : {}),
     endedAt: isFinal(next.state) ? (run.endedAt ?? now) : undefined,
-  });
+  };
+  await ctx.db.patch(run._id, patch);
+  if (stateChanged) await emitRoomRunChangedEvent(ctx, { ...run, ...patch }, run.state);
 }
 
 /**

@@ -13,6 +13,7 @@
  */
 import type { Doc, Id } from "../_generated/dataModel";
 import type { MutationCtx, QueryCtx } from "../_generated/server";
+import { emitRoomRunChangedEvent } from "./mcpEvents";
 import { internal } from "../_generated/api";
 import { postMessage } from "../messages";
 import type { Actor, JoinedRun, TeamJoinedRun } from "./actor";
@@ -64,7 +65,9 @@ export async function endJoinedSession(ctx: MutationCtx, session: Doc<"joinedSes
   await ctx.db.patch(session._id, { endedAt: now, endReason: reason });
   const run = session.runId ? await ctx.db.get(session.runId) : null;
   if (run && run.endedAt === undefined) {
-    await ctx.db.patch(run._id, { state: "done", stateChangedAt: now, endedAt: now });
+    const patch = { state: "done" as const, stateChangedAt: now, endedAt: now };
+    await ctx.db.patch(run._id, patch);
+    await emitRoomRunChangedEvent(ctx, { ...run, ...patch }, run.state);
   }
   // Its token no longer works, so what waits for it, or is claimed, can't reach it: it fails as
   // run_ended, as a bridge terminal's does when it ends. Also when runs.stop ended the run first.

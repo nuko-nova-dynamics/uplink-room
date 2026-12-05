@@ -10,6 +10,7 @@ import type { Doc, Id } from "../_generated/dataModel";
 import type { MutationCtx, QueryCtx } from "../_generated/server";
 import type { Actor } from "./actor";
 import { roomError } from "./errors";
+import { emitRoomRunChangedEvent } from "./mcpEvents";
 import { audit, memberView } from "./members";
 import {
   agentMaySee,
@@ -130,15 +131,17 @@ export async function reportGivenRun(
   const question = report.state === "waiting" ? text : undefined;
   const changed =
     run.state !== report.state || (question !== undefined && question !== run.prompt?.text);
-  await ctx.db.patch(run._id, {
+  const patch = {
     state: report.state,
-    prompt: question !== undefined ? { kind: "question", text: question } : undefined,
+    prompt: question !== undefined ? ({ kind: "question" as const, text: question }) : undefined,
     failReason: report.state === "failed" ? text : undefined,
     // A new question while already Waiting is news too: it is what notifies and un-settles.
     ...(changed ? { stateChangedAt: now } : {}),
     endedAt: isFinal(report.state) ? now : undefined,
     given: { ...run.given!, ...(text ? { lastMessage: { text, at: now } } : {}) },
-  });
+  };
+  await ctx.db.patch(run._id, patch);
+  if (changed) await emitRoomRunChangedEvent(ctx, { ...run, ...patch }, run.state);
   await markRunSeen(ctx, actor.member._id, run._id);
   await audit(ctx, actor, "run.reported", run._id, { state: report.state });
   return { runId: run._id, state: report.state };
@@ -213,14 +216,16 @@ export async function stopGivenRun(ctx: MutationCtx, actor: Actor, run: Doc<"run
   if (!(await canSteer(ctx, actor, run))) throw roomError("forbidden", "You can't stop this run.");
   if (isFinal(run.state)) throw roomError("conflict", "This run is already finished.");
   const now = Date.now();
-  await ctx.db.patch(run._id, {
-    state: "stopped",
-    stoppedBy: "room",
+  const patch = {
+    state: "stopped" as const,
+    stoppedBy: "room" as const,
     prompt: undefined,
     stateChangedAt: now,
     endedAt: now,
     given: { ...run.given!, stoppedBy: actor.member._id },
-  });
+  };
+  await ctx.db.patch(run._id, patch);
+  await emitRoomRunChangedEvent(ctx, { ...run, ...patch }, run.state);
   await audit(ctx, actor, "run.stopped", run._id);
   return { runId: run._id, state: "stopped" as const };
 }

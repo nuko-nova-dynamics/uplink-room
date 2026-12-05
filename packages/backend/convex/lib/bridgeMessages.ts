@@ -3,6 +3,7 @@ import { internal } from "../_generated/api";
 import type { Doc, Id } from "../_generated/dataModel";
 import type { MutationCtx } from "../_generated/server";
 import { handWheelsToOwner } from "./machines";
+import { emitRoomRunChangedEvent } from "./mcpEvents";
 import { sendToBridge } from "./outbox";
 import { harnessOfTool } from "./harnesses";
 import { normalizeRepo } from "./repos";
@@ -591,13 +592,15 @@ export async function setRunState(
   const samePrompt = JSON.stringify(run.prompt ?? null) === JSON.stringify(prompt ?? null);
   if (run.state === state && samePrompt) return;
   const now = Date.now();
-  await ctx.db.patch(run._id, {
+  const patch = {
     state,
     stoppedBy: state === "stopped" ? stoppedBy : undefined,
     prompt,
     stateChangedAt: now,
     ...(isFinal(state) ? { endedAt: now } : { endedAt: undefined }),
-  });
+  };
+  await ctx.db.patch(run._id, patch);
+  await emitRoomRunChangedEvent(ctx, { ...run, ...patch }, run.state);
 }
 
 async function profileCreated(ctx: MutationCtx, machine: Machine, m: BridgeMessageOf<"profile_created">) {
