@@ -2,7 +2,7 @@ import { api } from "@uplink-room/backend/api";
 import { describe, expect, test } from "vitest";
 import { main } from "../src/cli.ts";
 import { RoomApiError, RoomClient } from "../src/client.ts";
-import { resolveAfterMessageAnchor, waitForRoomEvents } from "../src/mcpEvents.ts";
+import { resolveAfterMessageAnchor, tailRoomEvents, waitForRoomEvents } from "../src/mcpEvents.ts";
 import { fetchTo, newBackend, newTeamWithAgent, SITE_URL } from "./support.ts";
 
 function createLiveWatchHub(t: ReturnType<typeof newBackend>, key: string) {
@@ -254,6 +254,182 @@ describe("Board-inspired --after-message anchoring on wait/tail/listen", () => {
     });
     expect(res.stopped).toBe("events");
     expect(res.events.map((e) => e.data.messageId)).toEqual([firstReplyId]);
+  });
+
+  test("delivers a newer reply with a lower alert seq than a delayed anchor fan-out and never re-delivers the anchor", async () => {
+    const t = newBackend();
+    const { teamId, admin, key, generalId } = await newTeamWithAgent(t, [
+      "room.read",
+      "messages.post",
+    ]);
+    const hub = createLiveWatchHub(t, key);
+    const me = (await hub.client.call("members.me")) as { memberId: string };
+
+    // Anchor posted BEFORE reply in channel order (anchor.seq < reply.seq)
+    const anchorId = await admin.mutation(api.messages.post, {
+      teamId,
+      channelId: generalId,
+      body: `Anchor announcement <@${me.memberId}>`,
+    });
+    const replyId = await admin.mutation(api.messages.post, {
+      teamId,
+      channelId: generalId,
+      replyTo: anchorId,
+      body: `Fast reply <@${me.memberId}>`,
+    });
+    const followUpId = await admin.mutation(api.messages.post, {
+      teamId,
+      channelId: generalId,
+      replyTo: anchorId,
+      body: `Second reply <@${me.memberId}>`,
+    });
+
+    // Simulate delayed @everyone fan-out: swap alert seqs so replyId arrived at a LOWER alert seq
+    // than anchorId (reply=1, anchor=2, followUp=3).
+    await t.run(async (ctx) => {
+      const alerts = await ctx.db.query("messageAlerts").collect();
+      const anchorAlert = alerts.find((a) => a.messageId === anchorId)!;
+      const replyAlert = alerts.find((a) => a.messageId === replyId)!;
+      const followUpAlert = alerts.find((a) => a.messageId === followUpId)!;
+      await ctx.db.patch(replyAlert._id, { seq: 1 });
+      await ctx.db.patch(anchorAlert._id, { seq: 2 });
+      await ctx.db.patch(followUpAlert._id, { seq: 3 });
+    });
+
+    // `waitForRoomEvents` MUST deliver replyId (not skipped despite anchorId's higher alert seq!)
+    const res = await waitForRoomEvents(hub.client, {
+      afterMessageId: anchorId,
+      timeoutMs: 2_000,
+      watch: hub.watch,
+    });
+    expect(res.stopped).toBe("events");
+    expect(res.events.map((e) => e.data.messageId)).toEqual([replyId]);
+    expect(res.events.some((e) => e.data.messageId === anchorId)).toBe(false);
+
+    // And `tailRoomEvents` streaming across all 3 alerts MUST deliver [replyId, followUpId] while skipping anchorId!
+    const ac = new AbortController();
+    const seen: string[] = [];
+    await tailRoomEvents(
+      hub.client,
+      {
+        afterMessageId: anchorId,
+        signal: ac.signal,
+        watch: hub.watch,
+      },
+      (ev) => {
+        seen.push(String(ev.data.messageId));
+        if (seen.length >= 2) ac.abort();
+      },
+    );
+    expect(seen).toEqual([replyId, followUpId]);
+  });
+
+  test("returns a conservative cursor instead of headSeq when maxScanPages is reached before finding a reply", async () => {
+    const t = newBackend();
+    const { teamId, admin, key, generalId } = await newTeamWithAgent(t, [
+      "room.read",
+      "messages.post",
+    ]);
+    const otherId = await admin.mutation(api.channels.create, { teamId, name: "noise" });
+    const hub = createLiveWatchHub(t, key);
+    const me = (await hub.client.call("members.me")) as { memberId: string };
+
+    // 1 pre-anchor alert
+    await admin.mutation(api.messages.post, {
+      teamId,
+      channelId: generalId,
+      body: `Pre-anchor <@${me.memberId}>`,
+    });
+    const anchorId = (await hub.client.call("messages.post", {
+      channelId: generalId,
+      body: "Anchor before long noise burst",
+    })) as string;
+
+    // 65 unrelated alerts in #noise followed by a reply in #general (seq > 65)
+    for (let i = 0; i < 65; i++) {
+      await admin.mutation(api.messages.post, {
+        teamId,
+        channelId: otherId,
+        body: `Noise #${i} <@${me.memberId}>`,
+      });
+    }
+    const lateReplyId = await admin.mutation(api.messages.post, {
+      teamId,
+      channelId: generalId,
+      replyTo: anchorId as never,
+      body: `Late reply past page 1 <@${me.memberId}>`,
+    });
+
+    // With maxScanPages=1, resolveAfterMessageAnchor exhausts its 1-page budget BEFORE reaching lateReplyId.
+    // It MUST return a conservative cursor (< lateReply alert seq), NOT headSeq, so the stream finds lateReplyId!
+    const resolved = await resolveAfterMessageAnchor(hub.client, {
+      messageId: anchorId,
+      maxScanPages: 1,
+    });
+    const res = await waitForRoomEvents(hub.client, {
+      channelId: resolved.channelId,
+      after: resolved.cursor,
+      timeoutMs: 2_000,
+      watch: hub.watch,
+    });
+    expect(res.stopped).toBe("events");
+    expect(res.events.map((e) => e.data.messageId)).toEqual([lateReplyId]);
+  });
+
+  test("does not replay obsolete pre-anchor alerts when the newest 50 alerts are hidden in a left private channel", async () => {
+    const t = newBackend();
+    const { teamId, admin, key, generalId } = await newTeamWithAgent(t, [
+      "room.read",
+      "messages.post",
+    ]);
+    const secretId = await admin.mutation(api.channels.createPrivate, { teamId, name: "temp-secret" });
+    const hub = createLiveWatchHub(t, key);
+    const me = (await hub.client.call("members.me")) as { memberId: string };
+    await admin.mutation(api.channels.addMembers, {
+      teamId,
+      channelId: secretId,
+      memberIds: [me.memberId as never],
+    });
+
+    // Pre-anchor visible alert in #general (MUST NOT be replayed!)
+    const obsoleteId = await admin.mutation(api.messages.post, {
+      teamId,
+      channelId: generalId,
+      body: `Obsolete pre-anchor ping <@${me.memberId}>`,
+    });
+    const anchorId = (await hub.client.call("messages.post", {
+      channelId: generalId,
+      body: "Current anchor",
+    })) as string;
+
+    // 52 alerts in #temp-secret, then remove the agent from #temp-secret so messages.addressed({ limit: 50 }) returns []!
+    for (let i = 0; i < 52; i++) {
+      await admin.mutation(api.messages.post, {
+        teamId,
+        channelId: secretId,
+        body: `Secret #${i} <@${me.memberId}>`,
+      });
+    }
+    await admin.mutation(api.channels.removeMember, {
+      teamId,
+      channelId: secretId,
+      memberId: me.memberId as never,
+    });
+
+    const recent = (await hub.client.call("messages.addressed", { limit: 50 })) as unknown[];
+    expect(recent).toEqual([]);
+
+    const resolved = await resolveAfterMessageAnchor(hub.client, { messageId: anchorId });
+    expect(resolved.cursor).not.toBe("addr:0");
+
+    // Waiting with a short timeout MUST time out instead of replaying obsoleteId!
+    const res = await waitForRoomEvents(hub.client, {
+      afterMessageId: anchorId,
+      timeoutMs: 80,
+      watch: hub.watch,
+    });
+    expect(res.stopped).toBe("timeout");
+    expect(res.events.some((e) => e.data.messageId === obsoleteId)).toBe(false);
   });
 
   test("uplink listen --after-message --once wakes and runs --exec on a reply posted after the anchor", async () => {

@@ -917,6 +917,7 @@ export async function main(argv: string[], io: CliIo = {}): Promise<number> {
             }
             let resolvedChannelId = options.channel;
             let resolvedCursor = options.after ?? null;
+            let skipMessageIds: Set<string> | undefined;
             if (options.afterMessage !== undefined) {
               const anchorClient = new RoomClient({ url: creds.url, key: creds.key, fetch: io.fetch });
               try {
@@ -928,6 +929,7 @@ export async function main(argv: string[], io: CliIo = {}): Promise<number> {
                 });
                 resolvedChannelId = resolved.channelId;
                 resolvedCursor = resolved.cursor;
+                skipMessageIds = new Set([options.afterMessage.trim(), resolved.anchorMessageId]);
               } finally {
                 await anchorClient.close();
               }
@@ -957,7 +959,12 @@ export async function main(argv: string[], io: CliIo = {}): Promise<number> {
                   out(`${JSON.stringify({ type: "active", via: "mcp", at: new Date().toISOString(), cursor })}\n`);
                 }
               },
-              onEvent: (ev) => handleEvent(ev),
+              onEvent: (ev) => {
+                if (skipMessageIds && typeof ev.data.messageId === "string" && skipMessageIds.has(ev.data.messageId)) {
+                  return Promise.resolve();
+                }
+                return handleEvent(ev);
+              },
             });
           } else {
             const client = await makeClient();

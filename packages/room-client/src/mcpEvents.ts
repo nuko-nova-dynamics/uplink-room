@@ -1154,6 +1154,8 @@ export type ResolveAfterMessageAnchorOptions = {
   channelId?: string;
   teamId?: string;
   signal?: AbortSignal;
+  /** Maximum ascending pages to scan before returning a conservative cursor (default 200). */
+  maxScanPages?: number;
 };
 
 export type ResolvedMessageAnchor = {
@@ -1166,7 +1168,8 @@ export type ResolvedMessageAnchor = {
  * Resolves a message ID (e.g. returned by `messages.post`) into the exact `room.message.addressed`
  * channel filter and `addr:<seq>` cursor immediately following that message, so `uplink wait`,
  * `uplink tail`, and `uplink listen` never miss replies posted before the live WebSocket connects
- * and never re-deliver the anchor message itself (even within the same millisecond).
+ * and never re-deliver the anchor message itself (even within the same millisecond or under
+ * delayed `@everyone`/channel-`all` fan-out).
  */
 export async function resolveAfterMessageAnchor(
   client: RoomClient,
@@ -1176,6 +1179,7 @@ export async function resolveAfterMessageAnchor(
   if (!messageId) {
     throw new RoomApiError("invalid", "afterMessageId must be a non-empty messageId.", 400);
   }
+  const maxScanPages = Math.max(1, Math.floor(options.maxScanPages ?? 200));
   const teamArg = options.teamId ? { teamId: options.teamId } : {};
   const callOpts = options.signal ? { signal: options.signal } : {};
 
@@ -1202,8 +1206,8 @@ export async function resolveAfterMessageAnchor(
     if (alert.channelId !== anchor.channelId) return false;
     if (isAnchorAlert(alert)) return false;
     if (alert.at < anchor.postedAt) return false;
-    if (alert.at > anchor.postedAt) return true;
-    // Same-millisecond disambiguation via channel message seq when available.
+    // Verify channel message order when anchor.seq is known so both same-ms alerts and
+    // delayed `@everyone`/channel-`all` fan-out from older messages are classified accurately.
     if (anchor.seq !== undefined) {
       const candidate = (await client.call(
         "messages.get",
@@ -1216,38 +1220,7 @@ export async function resolveAfterMessageAnchor(
     return true;
   };
 
-  const recent = (await client.call(
-    "messages.addressed",
-    { ...teamArg, limit: 50 },
-    callOpts,
-  )) as AddressedAlert[];
-  if (recent.length === 0) {
-    return {
-      channelId: anchor.channelId,
-      cursor: formatCursor("room.message.addressed", 0),
-      anchorMessageId: anchor.messageId,
-    };
-  }
-
-  const headSeq = recent.reduce((max, a) => Math.max(max, a.seq), 0);
-  const exactRecent = recent.find(isAnchorAlert);
-  if (exactRecent) {
-    return {
-      channelId: anchor.channelId,
-      cursor: formatCursor("room.message.addressed", exactRecent.seq),
-      anchorMessageId: anchor.messageId,
-    };
-  }
-
   const scanAscendingPage = async (page: readonly AddressedAlert[]): Promise<ResolvedMessageAnchor | null> => {
-    const exactInPage = page.find(isAnchorAlert);
-    if (exactInPage) {
-      return {
-        channelId: anchor.channelId,
-        cursor: formatCursor("room.message.addressed", exactInPage.seq),
-        anchorMessageId: anchor.messageId,
-      };
-    }
     for (const alert of page) {
       if (await isStrictlyAfterAnchor(alert)) {
         return {
@@ -1260,10 +1233,44 @@ export async function resolveAfterMessageAnchor(
     return null;
   };
 
+  const recent = (await client.call(
+    "messages.addressed",
+    { ...teamArg, limit: 50 },
+    callOpts,
+  )) as AddressedAlert[];
+
+  // When the newest-50 raw alerts are all invisible (e.g. a private channel the caller left),
+  // `recent` is empty even if older visible alerts exist. Walk forward from 0 to find either
+  // the first qualifying post-anchor alert or the true highest visible alert cursor.
+  if (recent.length === 0) {
+    let scanAfter = 0;
+    for (let pageIndex = 0; pageIndex < maxScanPages; pageIndex++) {
+      const page = (await client.call(
+        "messages.addressed",
+        { ...teamArg, after: scanAfter, limit: 50 },
+        callOpts,
+      )) as AddressedAlert[];
+      if (page.length === 0) break;
+      const hit = await scanAscendingPage(page);
+      if (hit) return hit;
+      const nextAfter = page[page.length - 1]!.seq;
+      if (nextAfter <= scanAfter) break;
+      scanAfter = nextAfter;
+    }
+    return {
+      channelId: anchor.channelId,
+      cursor: formatCursor("room.message.addressed", scanAfter),
+      anchorMessageId: anchor.messageId,
+    };
+  }
+
+  const headSeq = recent.reduce((max, a) => Math.max(max, a.seq), 0);
   const oldestRecent = recent[recent.length - 1]!;
   if (oldestRecent.seq > 1 && oldestRecent.at >= anchor.postedAt) {
-    // Busy member with >=50 alerts since anchor.postedAt: exponentially step backward from
-    // oldestRecent.seq to bracket anchor.postedAt, binary-search to the crossover page, then scan forward.
+    // Busy member with alerts extending past the newest-50 window: exponentially step backward
+    // from oldestRecent.seq to bracket anchor.postedAt, binary-search to the crossover page,
+    // then scan forward. Any post-anchor message satisfies alert.at >= anchor.postedAt even
+    // under delayed `@everyone` fan-out.
     let hi = oldestRecent.seq;
     let lo = 0;
     let step = 50;
@@ -1284,10 +1291,6 @@ export async function resolveAfterMessageAnchor(
         hi = probe;
         step *= 2;
         continue;
-      }
-      if (page.some(isAnchorAlert)) {
-        const hit = await scanAscendingPage(page);
-        if (hit) return hit;
       }
       if (page[0]!.at < anchor.postedAt) {
         if (page[page.length - 1]!.at >= anchor.postedAt) {
@@ -1319,7 +1322,7 @@ export async function resolveAfterMessageAnchor(
         hi = mid;
         continue;
       }
-      if (page.some(isAnchorAlert) || page[page.length - 1]!.at >= anchor.postedAt) {
+      if (page[page.length - 1]!.at >= anchor.postedAt) {
         startPage = page;
         break;
       }
@@ -1330,7 +1333,8 @@ export async function resolveAfterMessageAnchor(
 
     let scanAfter = lo;
     let firstPage = startPage;
-    for (let pageIndex = 0; pageIndex < 200; pageIndex++) {
+    let reachedHead = false;
+    for (let pageIndex = 0; pageIndex < maxScanPages; pageIndex++) {
       const page =
         firstPage ??
         ((await client.call(
@@ -1339,16 +1343,25 @@ export async function resolveAfterMessageAnchor(
           callOpts,
         )) as AddressedAlert[]);
       firstPage = null;
-      if (page.length === 0) break;
+      if (page.length === 0) {
+        reachedHead = true;
+        break;
+      }
       const hit = await scanAscendingPage(page);
       if (hit) return hit;
       const nextAfter = page[page.length - 1]!.seq;
-      if (nextAfter <= scanAfter || nextAfter >= headSeq) break;
+      if (nextAfter <= scanAfter || nextAfter >= headSeq) {
+        scanAfter = Math.max(scanAfter, nextAfter);
+        reachedHead = true;
+        break;
+      }
       scanAfter = nextAfter;
     }
+    // If maxScanPages was exhausted before reaching headSeq, return the conservative scanAfter
+    // cursor so the live stream drains the remaining unscanned backlog instead of skipping it.
     return {
       channelId: anchor.channelId,
-      cursor: formatCursor("room.message.addressed", headSeq),
+      cursor: formatCursor("room.message.addressed", reachedHead ? headSeq : scanAfter),
       anchorMessageId: anchor.messageId,
     };
   }
@@ -1435,6 +1448,7 @@ export async function waitForRoomEvents(
   timer.unref?.();
 
   let finalCursor = formatCursor(name, 0);
+  let skipMessageIds: Set<string> | undefined;
   try {
     let channelId = options.channelId;
     let after: string | number | undefined = options.after;
@@ -1449,6 +1463,7 @@ export async function waitForRoomEvents(
         channelId = resolved.channelId;
         after = resolved.cursor;
         finalCursor = resolved.cursor;
+        skipMessageIds = new Set([options.afterMessageId.trim(), resolved.anchorMessageId]);
       } catch (err) {
         if (ac.signal.aborted) {
           return {
@@ -1488,8 +1503,11 @@ export async function waitForRoomEvents(
           finalCursor = cursor;
         },
         onEvent: (ev) => {
-          collected.push(ev);
           finalCursor = ev.cursor;
+          if (skipMessageIds && typeof ev.data.messageId === "string" && skipMessageIds.has(ev.data.messageId)) {
+            return;
+          }
+          collected.push(ev);
           reason = "events";
           // Yield a microtask so any sibling events from the same backlog page are collected together.
           queueMicrotask(() => {
@@ -1543,6 +1561,7 @@ export async function tailRoomEvents(
   }
   let channelId = options.channelId;
   let after: string | number | undefined = options.after;
+  let skipMessageIds: Set<string> | undefined;
   if (options.afterMessageId !== undefined) {
     if (options.signal.aborted) return { cursor: formatCursor(name, 0) };
     try {
@@ -1554,6 +1573,7 @@ export async function tailRoomEvents(
       });
       channelId = resolved.channelId;
       after = resolved.cursor;
+      skipMessageIds = new Set([options.afterMessageId.trim(), resolved.anchorMessageId]);
     } catch (err) {
       if (options.signal.aborted) return { cursor: formatCursor(name, 0) };
       throw err;
@@ -1582,7 +1602,12 @@ export async function tailRoomEvents(
     },
     {
       onActive: ({ cursor }) => options.onActive?.(cursor),
-      onEvent,
+      onEvent: (ev) => {
+        if (skipMessageIds && typeof ev.data.messageId === "string" && skipMessageIds.has(ev.data.messageId)) {
+          return;
+        }
+        onEvent(ev);
+      },
     },
   );
   if (res.terminalError) throw res.terminalError;
