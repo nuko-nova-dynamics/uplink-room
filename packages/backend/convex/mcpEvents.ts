@@ -10,6 +10,7 @@ import { internal } from "./_generated/api";
 import { internalMutation, internalQuery, type QueryCtx } from "./_generated/server";
 import { accountDeleted } from "./lib/actor";
 import { memberCanSee } from "./lib/channels";
+import { seesRun } from "./lib/runLabels";
 import {
   DEFAULT_POLL_MAX_EVENTS,
   DEFAULT_POLL_MS,
@@ -36,8 +37,41 @@ type ApprovedConnector = {
   teamId: Id<"teams">;
   agentId: Id<"agents">;
   memberId: Id<"members">;
+  member: Doc<"members">;
+  accountable: Doc<"members">;
   key: Doc<"agentKeys">;
 };
+
+function connectorVisibilityActor(approved: ApprovedConnector) {
+  return {
+    member: approved.member,
+    accountable: approved.accountable,
+    ...(approved.key.channelIds ? { channelIds: new Set(approved.key.channelIds) } : {}),
+  };
+}
+
+/** Verifies whether `approved` is still permitted to view the resource behind `event` right now. */
+async function eventVisibleToConnector(
+  ctx: QueryCtx,
+  approved: ApprovedConnector,
+  event: Pick<Doc<"mcpEvents">, "name" | "channelId" | "runId">,
+): Promise<boolean> {
+  if (event.name === "room.run.changed" || event.name === "room.task.assigned") {
+    if (!event.runId) return false;
+    const run = await ctx.db.get(event.runId);
+    if (!run || run.teamId !== approved.teamId) return false;
+    return await seesRun(ctx, run, connectorVisibilityActor(approved));
+  }
+  if (event.name === "room.message.addressed" && event.channelId) {
+    if (approved.key.channelIds && !approved.key.channelIds.includes(event.channelId)) {
+      return false;
+    }
+    const channel = await ctx.db.get(event.channelId);
+    if (!channel || channel.teamId !== approved.teamId) return false;
+    return await memberCanSee(ctx, channel, approved.memberId);
+  }
+  return true;
+}
 
 /** Resolves an active, approved connector for `(subject, clientId)` or returns why it is forbidden. */
 async function resolveApprovedConnector(
@@ -113,7 +147,15 @@ async function resolveApprovedConnector(
   }
   return {
     ok: true,
-    value: { connector, teamId: connector.teamId, agentId: agent._id, memberId: member._id, key },
+    value: {
+      connector,
+      teamId: connector.teamId,
+      agentId: agent._id,
+      memberId: member._id,
+      member,
+      accountable,
+      key,
+    },
   };
 }
 
@@ -180,7 +222,8 @@ async function checkRunAccess(
   if (
     !run ||
     run.teamId !== approved.teamId ||
-    (run.driverId !== approved.memberId && run.startedBy !== approved.memberId)
+    (run.driverId !== approved.memberId && run.startedBy !== approved.memberId) ||
+    !(await seesRun(ctx, run, connectorVisibilityActor(approved)))
   ) {
     return {
       ok: false,
@@ -307,6 +350,10 @@ export const poll = internalQuery({
       }
       if (minTs !== null && row.createdAt < minTs) {
         truncated = true;
+        lastScannedSeq = row.seq;
+        continue;
+      }
+      if (!(await eventVisibleToConnector(ctx, approved.value, row))) {
         lastScannedSeq = row.seq;
         continue;
       }
@@ -608,6 +655,7 @@ export const upsertSubscription = internalMutation({
           truncated = true;
           continue;
         }
+        if (!(await eventVisibleToConnector(ctx, approved.value, row))) continue;
         const deliveryDocId = await ctx.db.insert("mcpEventDeliveries", {
           subscriptionDocId: subDocId,
           subscriptionId: args.subscriptionId,
@@ -710,6 +758,9 @@ export const claimDelivery = internalQuery({
       .withIndex("by_agent_seq", (q) => q.eq("agentId", sub.agentId).eq("seq", delivery.eventSeq))
       .unique();
     if (!event) return { kind: "skip" as const };
+    if (!(await eventVisibleToConnector(ctx, approved.value, event))) {
+      return { kind: "filtered" as const };
+    }
 
     // Compute safe-to-persist watermark: cannot advance past any earlier still-pending delivery.
     const earlierPending = (
@@ -757,7 +808,12 @@ export const claimDelivery = internalQuery({
 export const recordDeliveryResult = internalMutation({
   args: {
     deliveryDocId: v.id("mcpEventDeliveries"),
-    outcome: v.union(v.literal("acked"), v.literal("retryable"), v.literal("non_retryable")),
+    outcome: v.union(
+      v.literal("acked"),
+      v.literal("filtered"),
+      v.literal("retryable"),
+      v.literal("non_retryable"),
+    ),
     errorCategory: v.optional(v.string()),
   },
   handler: async (ctx, args) => {
@@ -767,6 +823,24 @@ export const recordDeliveryResult = internalMutation({
     const now = Date.now();
     if (!sub) {
       await ctx.db.patch(delivery._id, { status: "abandoned", settledAt: now });
+      return null;
+    }
+
+    if (args.outcome === "filtered") {
+      await ctx.db.patch(delivery._id, {
+        status: "abandoned",
+        settledAt: now,
+      });
+      const stillPending = await ctx.db
+        .query("mcpEventDeliveries")
+        .withIndex("by_sub_status", (q) =>
+          q.eq("subscriptionDocId", sub._id).eq("status", "pending"),
+        )
+        .take(50);
+      const nextWatermark = stillPending.length
+        ? Math.max(sub.cursorSeq, Math.min(...stillPending.map((d) => d.eventSeq)) - 1)
+        : Math.max(sub.cursorSeq, delivery.eventSeq);
+      await ctx.db.patch(sub._id, { cursorSeq: Math.max(0, nextWatermark), updatedAt: now });
       return null;
     }
 

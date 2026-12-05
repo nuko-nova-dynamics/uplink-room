@@ -27,6 +27,7 @@ import { dialectOf, peerDialects, type Dialect } from "./lib/a2a/dialect";
 import { MAX_SAVED_TEXT, PLAIN_REDACTOR, redactor, type Redactor } from "./lib/a2a/redact";
 import { credentialBinding, openSecret } from "./lib/a2a/secrets";
 import { vDialect } from "./schema";
+import { emitRoomRunChangedEvent } from "./lib/mcpEvents";
 import { TERMINAL, vObservation } from "./lib/a2a/observe";
 import { afterRunNews, decideProposal, freshHistory, mayProposeThread, replyTaskEnded as moveEndedReply, whereOf } from "./lib/a2a/conversations";
 import {
@@ -447,13 +448,17 @@ export const sendFailed = internalMutation({
       const run = await ctx.db.get(binding.runId);
       if (run) {
         const now = Date.now();
-        await ctx.db.patch(run._id, {
-          state: "failed",
+        const patch = {
+          state: "failed" as const,
           failReason: args.error,
           prompt: undefined,
           stateChangedAt: now,
           endedAt: now,
-        });
+        };
+        await ctx.db.patch(run._id, patch);
+        if (run.state !== "failed") {
+          await emitRoomRunChangedEvent(ctx, { ...run, ...patch }, run.state);
+        }
       }
       await afterRunNews(ctx, binding._id, { kind: "ended", text: args.error, tone: "warn" });
     } else if (entry) {
