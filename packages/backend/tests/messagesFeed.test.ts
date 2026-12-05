@@ -164,11 +164,12 @@ describe("messages.feed", () => {
     const members = await admin.as.query(api.teams.members, { teamId });
     const authorId = members[0]!.memberId;
 
-    // Insert 120 large messages (~90 KiB each, ~10.8 MiB total) so an eager 200-row take or
-    // unbounded 200-row scan would exceed the 8 MiB per-page byte budget.
-    const bigBody = "x".repeat(90 * 1024);
+    // Insert 40 large multibyte UTF-8 messages (~270 KiB UTF-8 each from 90 KiB UTF-16 code units,
+    // ~10.8 MiB UTF-8 total while only ~3.6M UTF-16 chars) so UTF-8 byte accounting splits the page
+    // well below Convex's 16 MiB read limit in both forward and tail scans.
+    const bigBody = "界".repeat(90 * 1024);
     await t.run(async (ctx) => {
-      for (let i = 1; i <= 120; i++) {
+      for (let i = 1; i <= 40; i++) {
         await ctx.db.insert("messages", {
           teamId,
           channelId,
@@ -180,7 +181,7 @@ describe("messages.feed", () => {
           seq: i,
         });
       }
-      await ctx.db.patch(channelId, { lastSeq: 120 });
+      await ctx.db.patch(channelId, { lastSeq: 40 });
     });
 
     // Small forward page reads lazily (stops right after limit + 1 lookahead)
@@ -189,11 +190,11 @@ describe("messages.feed", () => {
     expect(p1.hasMore).toBe(true);
     expect(p1.nextSeq).toBe(1);
 
-    // Large forward page splits cleanly at the byte budget and resumes losslessly with nextSeq
+    // Large forward page splits cleanly at the 8 MiB UTF-8 byte budget (~30 rows) and resumes losslessly
     const big1 = await admin.as.query(api.messages.feed, { teamId, channelId, afterSeq: 0, limit: 200 });
     expect(big1.hasMore).toBe(true);
     expect(big1.messages.length).toBeGreaterThan(0);
-    expect(big1.messages.length).toBeLessThan(120);
+    expect(big1.messages.length).toBeLessThan(40);
     expect(big1.nextSeq).toBe(big1.messages[big1.messages.length - 1]!.seq);
 
     const big2 = await admin.as.query(api.messages.feed, {
@@ -203,8 +204,15 @@ describe("messages.feed", () => {
       limit: 200,
     });
     expect(big2.hasMore).toBe(false);
-    expect(big1.messages.length + big2.messages.length).toBe(120);
-    expect(big2.nextSeq).toBe(120);
+    expect(big1.messages.length + big2.messages.length).toBe(40);
+    expect(big2.nextSeq).toBe(40);
+
+    // Tail scan also enforces the 8 MiB UTF-8 byte budget
+    const tailBig = await admin.as.query(api.messages.feed, { teamId, channelId, limit: 200 });
+    expect(tailBig.hasMore).toBe(true);
+    expect(tailBig.messages.length).toBeGreaterThan(0);
+    expect(tailBig.messages.length).toBeLessThan(40);
+    expect(tailBig.messages[tailBig.messages.length - 1]!.seq).toBe(40);
   });
 
   test("enforces private channel membership, key channel restrictions, live.query watch, and arg validation", async () => {

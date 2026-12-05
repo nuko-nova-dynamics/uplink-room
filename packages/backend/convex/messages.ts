@@ -17,6 +17,7 @@ import { checkDecider, decideProposal, mayDecide, proposalMessageDeleted } from 
 import { emitRoomChannelMessageEvent } from "./lib/mcpEvents";
 import { resolveAddressedRuns, resolveMentions, routeMessage } from "./lib/router";
 import { directWarnings, requireAcknowledged } from "./lib/runWarnings";
+import { utf8Bytes } from "./lib/terminals";
 import {
   attachmentsOf,
   attachmentView,
@@ -1230,7 +1231,7 @@ export const { person: feed, agent: feedAgent } = roomQuery({
         .withIndex("by_channel_seq", (q) => q.eq("channelId", channel._id).gt("seq", startSeq))
         .order("asc")) {
         scanned++;
-        scannedBytes += row.body.length;
+        scannedBytes += utf8Bytes(row.body);
         if (row.seq === undefined) continue;
         if (row.deletedAt !== undefined || row.system !== undefined || row.echoOf !== undefined) {
           lastScannedSeq = row.seq;
@@ -1261,7 +1262,7 @@ export const { person: feed, agent: feedAgent } = roomQuery({
         if (row.seq === undefined || row.deletedAt !== undefined || row.system !== undefined || row.echoOf !== undefined) {
           continue;
         }
-        scannedBytes += row.body.length;
+        scannedBytes += utf8Bytes(row.body);
         if (picked.length >= limit || (picked.length > 0 && scannedBytes > FEED_SCAN_BYTE_BUDGET)) {
           hasMore = true;
           break;
