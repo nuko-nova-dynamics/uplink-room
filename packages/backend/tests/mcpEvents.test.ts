@@ -721,4 +721,132 @@ describe("SEP-3415 webhook delivery, security, retries, and end-to-end wake-up",
     );
     expect(seenEventIds.size).toBe(N);
   });
+
+  test("connectors.subscriptions redacts secrets and private channels, and connectors.revokeSubscription terminates and downgrades reach", async () => {
+    const { t, teamId, admin, ana, token, agentId: dotAgentId, dotMemberId, general } = await dotTeam();
+    const hook = await fakeMcpHook({ secrets: [SECRET_A] });
+
+    // Private channel that admin + Dot are in, but Ana (regular teammate) is NOT in.
+    const privateChId = await admin.as.mutation(api.channels.createPrivate, {
+      teamId,
+      name: "exec-secret",
+      memberIds: [dotMemberId],
+    });
+
+    // Subscribe to general and to private channel via SEP-3415 webhook.
+    const subPublic = await rpc(t, token, "events/subscribe", {
+      name: "room.message.addressed",
+      arguments: { channelId: general },
+      delivery: { mode: "webhook", url: hook.url, secret: SECRET_A },
+      cursor: null,
+    });
+    expect(subPublic.status).toBe(200);
+    expect(subPublic.body.error).toBeUndefined();
+    const publicSubId = subPublic.body.result.id as string;
+
+    const subPrivate = await rpc(t, token, "events/subscribe", {
+      name: "room.message.addressed",
+      arguments: { channelId: privateChId },
+      delivery: { mode: "webhook", url: hook.url, secret: SECRET_A },
+      cursor: null,
+    });
+    expect(subPrivate.status).toBe(200);
+    expect(subPrivate.body.error).toBeUndefined();
+    const privateSubId = subPrivate.body.result.id as string;
+
+    // Trigger one delivery so lastDeliveryAt is populated.
+    await ana.as.mutation(api.messages.post, {
+      teamId,
+      channelId: general,
+      body: `<@${dotMemberId}> status check`,
+    });
+    await until(
+      t,
+      () => mcpHookCalls(hook),
+      (c) => c.length >= 2,
+    );
+
+    // Admin (member of exec-secret) sees both channels, host only (no webhook path/token or whsec_!).
+    const adminSubs = await admin.as.query(api.connectors.subscriptions, {
+      teamId,
+      agentId: dotAgentId,
+    });
+    expect(adminSubs).toHaveLength(2);
+    const hookPath = new URL(hook.url).pathname;
+    for (const s of adminSubs) {
+      expect(s.host).toBe(new URL(hook.url).host);
+      expect(JSON.stringify(s)).not.toContain(hookPath);
+      expect(JSON.stringify(s)).not.toContain(SECRET_A);
+      expect(s.status).toBe("active");
+    }
+    const adminPriv = adminSubs.find((s) => s.subscriptionId === privateSubId)!;
+    expect(adminPriv).toMatchObject({
+      channelId: privateChId,
+      channelName: "exec-secret",
+      isDirect: false,
+    });
+    const adminPub = adminSubs.find((s) => s.subscriptionId === publicSubId)!;
+    expect(adminPub.lastDeliveryAt).toBeTypeOf("number");
+
+    // Ana (NOT in exec-secret) sees general, but exec-secret's channelId and channelName are REDACTED!
+    const anaSubs = await ana.as.query(api.connectors.subscriptions, {
+      teamId,
+      agentId: dotAgentId,
+    });
+    const anaPriv = anaSubs.find((s) => s.subscriptionId === privateSubId)!;
+    expect(anaPriv).toMatchObject({ privateChannel: true });
+    expect("channelId" in anaPriv).toBe(false);
+    expect("channelName" in anaPriv).toBe(false);
+    expect(JSON.stringify(anaPriv)).not.toContain("exec-secret");
+
+    // Ana (non-admin, did not add Dot) CANNOT revoke Dot's subscription -> forbidden.
+    await expect(
+      ana.as.mutation(api.connectors.revokeSubscription, {
+        teamId,
+        agentId: dotAgentId,
+        subscriptionId: publicSubId,
+      }),
+    ).rejects.toThrow(/accountable|admin/i);
+
+    // Admin revokes public subscription -> signed `terminated` webhook sent, private sub still active!
+    const callsBeforeRevoke = (await mcpHookCalls(hook)).length;
+    await admin.as.mutation(api.connectors.revokeSubscription, {
+      teamId,
+      agentId: dotAgentId,
+      subscriptionId: publicSubId,
+    });
+    const afterFirstRevoke = await until(
+      t,
+      () => mcpHookCalls(hook),
+      (c) => c.length >= callsBeforeRevoke + 1,
+    );
+    expect(afterFirstRevoke.at(-1)!.verified).toBe(true);
+    expect(JSON.parse(afterFirstRevoke.at(-1)!.body)).toMatchObject({
+      type: "terminated",
+      error: { code: -32024, message: "Forbidden" },
+    });
+    expect(
+      (await admin.as.query(api.teams.members, { teamId })).find((m) => m.memberId === dotMemberId)!
+        .reach,
+    ).toBe("mcp_events");
+
+    // Revoking the last active subscription immediately downgrades reach back to checks_in!
+    await admin.as.mutation(api.connectors.revokeSubscription, {
+      teamId,
+      agentId: dotAgentId,
+      subscriptionId: privateSubId,
+    });
+    await until(
+      t,
+      () => mcpHookCalls(hook),
+      (c) => c.length >= callsBeforeRevoke + 2,
+    );
+    expect(
+      await admin.as.query(api.connectors.subscriptions, { teamId, agentId: dotAgentId }),
+    ).toEqual([]);
+    expect(
+      (await admin.as.query(api.teams.members, { teamId })).find((m) => m.memberId === dotMemberId)!
+        .reach,
+    ).toBe("checks_in");
+  });
 });
