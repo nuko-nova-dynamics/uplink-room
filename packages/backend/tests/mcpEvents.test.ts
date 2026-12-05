@@ -223,6 +223,7 @@ describe("SEP-3415 capability discovery and routing headers", () => {
       "room.task.assigned",
       "room.run.changed",
       "room.pair.message",
+      "room.channel.message",
     ]);
     for (const ev of listed.body.result.events) {
       expect(ev.delivery).toEqual(["webhook", "poll"]);

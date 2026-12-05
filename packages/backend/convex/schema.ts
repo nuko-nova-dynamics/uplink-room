@@ -906,6 +906,7 @@ export default defineSchema({
     ),
   })
     .index("by_channel", ["channelId"])
+    .index("by_channel_seq", ["channelId", "seq"])
     .index("by_reply", ["replyTo"])
     .index("by_channel_top", ["channelId", "replyTo"])
     .index("by_channel_pinned", ["channelId", "pinnedAt"])
@@ -1409,6 +1410,7 @@ export default defineSchema({
       v.literal("room.task.assigned"),
       v.literal("room.run.changed"),
       v.literal("room.pair.message"),
+      v.literal("room.channel.message"),
     ),
     channelId: v.optional(v.id("channels")),
     messageId: v.optional(v.id("messages")),
@@ -1443,6 +1445,7 @@ export default defineSchema({
       v.literal("room.task.assigned"),
       v.literal("room.run.changed"),
       v.literal("room.pair.message"),
+      v.literal("room.channel.message"),
     ),
     argumentsJson: v.string(),
     channelId: v.optional(v.id("channels")),
@@ -1469,6 +1472,7 @@ export default defineSchema({
   })
     .index("by_key_hash", ["keyHash"])
     .index("by_agent", ["agentId"])
+    .index("by_channel_name", ["channelId", "name"])
     .index("by_connector", ["connectorId"])
     .index("by_subject_client_url", ["subject", "clientId", "url"])
     .index("by_expires_at", ["expiresAt"]),
@@ -1483,6 +1487,8 @@ export default defineSchema({
     agentId: v.id("agents"),
     eventSeq: v.number(),
     eventId: v.string(),
+    /** Present for `room.channel.message` deliveries backed directly by the `messages` table. */
+    messageId: v.optional(v.id("messages")),
     webhookId: v.string(),
     status: v.union(v.literal("pending"), v.literal("acked"), v.literal("abandoned")),
     attempt: v.number(),

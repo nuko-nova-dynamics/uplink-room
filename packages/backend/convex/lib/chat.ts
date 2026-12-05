@@ -7,6 +7,7 @@ import { internal } from "../_generated/api";
 import type { Doc, Id } from "../_generated/dataModel";
 import type { MutationCtx, QueryCtx } from "../_generated/server";
 import { directMemberIds, directRunIds, isDirect, memberCanSee } from "./channels";
+import { emitRoomChannelMessageEvent } from "./mcpEvents";
 import { isLiveRun, runPerson } from "./runLabels";
 import { addMention, levelOf, markReadUpTo, type NotifyLevel } from "./reads";
 
@@ -275,5 +276,6 @@ export async function postAs(
   await markReadUpTo(ctx, channel, authorId, seq);
   const message = (await ctx.db.get(id))!;
   await address(ctx, channel, message, mentioned, replyAuthor(parent));
+  await emitRoomChannelMessageEvent(ctx, { channel, message });
   return message;
 }
