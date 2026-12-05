@@ -539,8 +539,9 @@ async function fanOutSubscriptions(
 
 /** Truncates untrusted message text to a short triage preview (SEP-3415 § Payload minimality). */
 function shortPreview(text: string): string {
-  const compact = text.replace(/\s+/g, " ").trim();
-  return compact.length <= 240 ? compact : `${compact.slice(0, 239)}…`;
+  const compact = text.replace(/\s+/g, " ").trim().toWellFormed();
+  const chars = Array.from(compact);
+  return chars.length <= 240 ? compact : `${chars.slice(0, 239).join("")}…`;
 }
 
 /**

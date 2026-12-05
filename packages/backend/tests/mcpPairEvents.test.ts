@@ -368,4 +368,30 @@ describe("SEP-3415 room.pair.message on remote /mcp", () => {
     expect(JSON.stringify(polled.body.result.events)).not.toContain("Historical Pair 1 note");
     expect(JSON.stringify(polled.body.result.events)).not.toContain("Confidential Pair 3 pre-queued");
   });
+
+  test("truncates long Unicode Pair messages by code point without creating unpaired surrogates", async () => {
+    const { t, admin, token } = await setupConnector();
+    const pairId = await createAndJoinPair(t, admin, token);
+
+    // 240 code points (241 UTF-16 code units — surrogate pair straddles UTF-16 offset 239)
+    const borderText = `${"a".repeat(238)}😀x`;
+    // 241 code points -> truncates cleanly after 😀 without splitting the surrogate pair
+    const longerText = `${"a".repeat(238)}😀xy`;
+    expect((await admin.as.mutation(api.pairs.post, { pairId: pairId as never, text: borderText })).seq).toBe(1);
+    expect((await admin.as.mutation(api.pairs.post, { pairId: pairId as never, text: longerText })).seq).toBe(2);
+
+    const polled = await mcp(
+      t,
+      "events/poll",
+      { name: "room.pair.message", arguments: { pairId }, cursor: "ev1:0" },
+      token,
+    );
+    expect(polled.body.result.events).toHaveLength(2);
+    const preview1 = polled.body.result.events[0].data.preview as string;
+    const preview2 = polled.body.result.events[1].data.preview as string;
+    expect(preview1.isWellFormed()).toBe(true);
+    expect(preview1).toBe(borderText);
+    expect(preview2.isWellFormed()).toBe(true);
+    expect(preview2).toBe(`${"a".repeat(238)}😀…`);
+  });
 });
