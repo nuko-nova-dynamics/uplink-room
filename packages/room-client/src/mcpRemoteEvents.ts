@@ -821,35 +821,46 @@ export async function subscribeRemoteMcpWebhook(
             let recovered = 0;
             let truncated = false;
             if (pollOnGap && !closed && !terminated) {
-              // Drain all poll pages until recovery finishes so we never acknowledge a partial gap.
-              const drained = await client.pollAll({
-                name: options.name,
-                ...(options.arguments !== undefined ? { arguments: options.arguments } : {}),
-                cursor: effectiveCursor,
-                ...(options.maxAgeMs !== undefined ? { maxAgeMs: options.maxAgeMs } : {}),
-                maxPages: Number.POSITIVE_INFINITY,
-              });
-              truncated = drained.truncated;
-              for (const ev of drained.events) {
-                if (closed) return;
-                if (dedupEventIds && seenEventIds.has(ev.eventId)) {
-                  if (advanceCursor(ev.cursor, false)) {
-                    cursorTouchedByEvent = true;
+              // Drain gap pages one page at a time, advancing and checkpointing the durable cursor
+              // after each completed page so multi-page gaps without per-event cursors never outrun
+              // the bounded `seenEventIds` window if recovery stops mid-gap.
+              const seenPageCursors = new Set<string>();
+              let pageCursor: string | null = effectiveCursor;
+              if (typeof pageCursor === "string") seenPageCursors.add(pageCursor);
+
+              while (!closed && !terminated) {
+                const page = await client.poll({
+                  name: options.name,
+                  ...(options.arguments !== undefined ? { arguments: options.arguments } : {}),
+                  cursor: pageCursor,
+                  ...(options.maxAgeMs !== undefined ? { maxAgeMs: options.maxAgeMs } : {}),
+                });
+                if (page.truncated) truncated = true;
+                for (const ev of page.events) {
+                  if (closed) return;
+                  if (dedupEventIds && seenEventIds.has(ev.eventId)) {
+                    if (advanceCursor(ev.cursor, false)) {
+                      cursorTouchedByEvent = true;
+                    }
+                    continue;
                   }
-                  continue;
+                  await dispatchEvent(ev, "gap_poll", subscriptionId);
+                  recovered++;
+                  await options.onStatePersist?.(exportState);
                 }
-                await dispatchEvent(ev, "gap_poll", subscriptionId);
-                recovered++;
-                await options.onStatePersist?.(exportState);
-              }
-              if (closed) return;
-              if (drained.hasMore) {
-                throw new Error("Incomplete gap recovery: server reported remaining events without advancing cursor.");
-              }
-              if (drained.cursor !== null) {
-                if (advanceCursor(drained.cursor, true)) {
+                if (closed) return;
+                if (page.cursor !== null && advanceCursor(page.cursor, true)) {
                   cursorTouchedByEvent = true;
+                  await options.onStatePersist?.(exportState);
                 }
+                if (!page.hasMore) break;
+                if (page.cursor === null || seenPageCursors.has(page.cursor)) {
+                  throw new Error(
+                    "Incomplete gap recovery: server reported remaining events without advancing cursor.",
+                  );
+                }
+                seenPageCursors.add(page.cursor);
+                pageCursor = page.cursor;
               }
             }
             if (!closed) {

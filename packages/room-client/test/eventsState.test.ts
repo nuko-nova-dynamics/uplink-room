@@ -718,4 +718,210 @@ describe("remote MCP events --state-file durability", () => {
     expect(savedAfterFail.seenEventIds).toEqual([]);
     expect(savedAfterFail.replay.recent).toEqual([]);
   });
+
+  test("checkpoints completed poll-page cursors during multi-page gap recovery without per-event cursors", async () => {
+    const stateFile = await makeTempStateFile("multipage-gap.json");
+    const url = "https://mock-mcp.example.test/mcp";
+    const scope = buildRemoteEventsScope(url, "room.message.addressed");
+
+    // 3 pages of 10 events WITHOUT per-event `cursor` (exact Uplink Room `events/poll` shape),
+    // exceeding `maxDedupEventIds: 16` so stopping mid-page-3 would duplicate event 1 unless
+    // completed page cursors (`ev1:10`, `ev1:20`) were checkpointed durably!
+    const allEvents = Array.from({ length: 30 }, (_, i) => ({
+      eventId: `ev_${i + 1}`,
+      name: "room.message.addressed",
+      timestamp: "2026-12-05T12:00:00Z",
+      data: { n: i + 1 },
+    }));
+
+    let registeredUrl = "";
+    let registeredSecret = "";
+    const fakeFetch: typeof fetch = async (_input, init) => {
+      const req = JSON.parse(String(init?.body ?? "{}")) as {
+        id: number;
+        method: string;
+        params: Record<string, unknown>;
+      };
+      if (req.method === "events/subscribe") {
+        const delivery = req.params.delivery as { url: string; secret: string };
+        registeredUrl = delivery.url;
+        registeredSecret = delivery.secret;
+        return new Response(
+          JSON.stringify({
+            jsonrpc: "2.0",
+            id: req.id,
+            result: { id: "sub_mp", cursor: (req.params.cursor as string | null) ?? "ev1:0" },
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (req.method === "events/poll") {
+        const cur = String(req.params.cursor ?? "ev1:0");
+        const start = Number(cur.replace("ev1:", ""));
+        const slice = allEvents.slice(start, start + 10);
+        const end = start + slice.length;
+        return new Response(
+          JSON.stringify({
+            jsonrpc: "2.0",
+            id: req.id,
+            result: {
+              events: slice,
+              cursor: `ev1:${end}`,
+              truncated: false,
+              hasMore: end < allEvents.length,
+            },
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (req.method === "events/unsubscribe") {
+        return new Response(
+          JSON.stringify({ jsonrpc: "2.0", id: req.id, result: { unsubscribed: true } }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      return new Response("Not found", { status: 404 });
+    };
+
+    const client = new McpRemoteEventsClient({ url, fetch: fakeFetch });
+    const store1 = new RemoteEventsStateStore(stateFile, scope, { maxEventIds: 16 });
+    const handled1: string[] = [];
+
+    // Run 1 stops after event 25 (mid page 3, past maxDedupEventIds = 16)
+    const sub1 = await subscribeRemoteMcpWebhook(client, {
+      name: "room.message.addressed",
+      maxDedupEventIds: 16,
+      onEvent: async (ev) => {
+        handled1.push(ev.eventId);
+        if (handled1.length >= 25) {
+          await sub1.close();
+        }
+      },
+      onStatePersist: (getState) => store1.save(getState),
+    });
+    const gapBody = JSON.stringify({ type: "gap", cursor: "ev1:0" });
+    await fetch(registeredUrl, {
+      method: "POST",
+      headers: makeSignedHeaders(registeredSecret, gapBody, { id: "wh_mp_gap_1" }),
+      body: gapBody,
+    });
+    await sub1.close();
+    await store1.drain();
+
+    expect(handled1).toHaveLength(25);
+    const savedMid = await loadRemoteEventsState(stateFile, scope, 16);
+    // Page 2 cursor `ev1:20` was checkpointed durably; Page 3 cursor `ev1:30` was NOT!
+    expect(savedMid?.cursor).toBe("ev1:20");
+    expect(savedMid?.seenEventIds).toContain("ev_25");
+    expect(savedMid?.seenEventIds).not.toContain("ev_26");
+
+    // Run 2 resumes from `ev1:20`, skips already-handled `ev_21..ev_25`, and delivers ONLY `ev_26..ev_30`!
+    const store2 = new RemoteEventsStateStore(stateFile, scope, { maxEventIds: 16 });
+    const handled2: string[] = [];
+    const sub2 = await subscribeRemoteMcpWebhook(client, {
+      name: "room.message.addressed",
+      cursor: savedMid?.cursor ?? null,
+      maxDedupEventIds: 16,
+      replay: new McpWebhookReplayGuard(savedMid?.replay),
+      initialSeenEventIds: savedMid?.seenEventIds,
+      onEvent: (ev) => {
+        handled2.push(ev.eventId);
+      },
+      onStatePersist: (getState) => store2.save(getState),
+    });
+    const gapBody2 = JSON.stringify({ type: "gap", cursor: savedMid?.cursor ?? "ev1:0" });
+    expect(
+      (
+        await fetch(registeredUrl, {
+          method: "POST",
+          headers: makeSignedHeaders(registeredSecret, gapBody2, { id: "wh_mp_gap_2" }),
+          body: gapBody2,
+        })
+      ).status,
+    ).toBe(200);
+    await sub2.close();
+    await store2.drain();
+
+    expect(handled2).toEqual(["ev_26", "ev_27", "ev_28", "ev_29", "ev_30"]);
+    const savedFinal = await loadRemoteEventsState(stateFile, scope, 16);
+    expect(savedFinal?.cursor).toBe("ev1:30");
+  });
+
+  test("events poll --state-file delivers output before committing state so stdout EPIPE does not skip events", async () => {
+    const stateFile = await makeTempStateFile("poll-epipe.json");
+    const url = "https://mock-mcp.example.test/mcp";
+    const scope = buildRemoteEventsScope(url, "room.message.addressed");
+
+    const seedStore = new RemoteEventsStateStore(stateFile, scope);
+    await seedStore.save(() => ({
+      cursor: "ev1:0",
+      seenEventIds: [],
+      replay: { recent: [] },
+    }));
+
+    const fakeFetch: typeof fetch = async (_input, init) => {
+      const req = JSON.parse(String(init?.body ?? "{}")) as { id: number; method: string };
+      if (req.method === "events/poll") {
+        return new Response(
+          JSON.stringify({
+            jsonrpc: "2.0",
+            id: req.id,
+            result: {
+              events: [
+                {
+                  eventId: "ev_epipe_1",
+                  name: "room.message.addressed",
+                  timestamp: "2026-12-05T12:00:00Z",
+                  data: { preview: "must not be skipped on EPIPE" },
+                },
+              ],
+              cursor: "ev1:1",
+              truncated: false,
+              hasMore: false,
+            },
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      return new Response("Not found", { status: 404 });
+    };
+
+    // Attempt 1: stdout fails with EPIPE -> state file MUST remain at ev1:0 with empty seenEventIds!
+    const failCode = await main(
+      ["--json", "events", "poll", "room.message.addressed", "--url", url, "--state-file", stateFile],
+      {
+        env: {},
+        fetch: fakeFetch,
+        stdout: () => {
+          const err = new Error("write EPIPE") as NodeJS.ErrnoException;
+          err.code = "EPIPE";
+          throw err;
+        },
+        stderr: () => {},
+      },
+    );
+    expect(failCode).not.toBe(0);
+    const afterEpipe = await loadRemoteEventsState(stateFile, scope);
+    expect(afterEpipe?.cursor).toBe("ev1:0");
+    expect(afterEpipe?.seenEventIds).toEqual([]);
+
+    // Attempt 2: stdout succeeds -> event is delivered AND state advances to ev1:1!
+    let out = "";
+    const okCode = await main(
+      ["--json", "events", "poll", "room.message.addressed", "--url", url, "--state-file", stateFile],
+      {
+        env: {},
+        fetch: fakeFetch,
+        stdout: (s) => {
+          out += s;
+        },
+        stderr: () => {},
+      },
+    );
+    expect(okCode).toBe(0);
+    expect(JSON.parse(out).events.map((e: { eventId: string }) => e.eventId)).toEqual(["ev_epipe_1"]);
+    const afterOk = await loadRemoteEventsState(stateFile, scope);
+    expect(afterOk?.cursor).toBe("ev1:1");
+    expect(afterOk?.seenEventIds).toEqual(["ev_epipe_1"]);
+  });
 });

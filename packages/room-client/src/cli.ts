@@ -2836,7 +2836,15 @@ export async function main(argv: string[], io: CliIo = {}): Promise<number> {
 
   const joinContext = { env, io: { ...io, stdin: io.stdin ?? readProcessStdin }, out, err, json, write: { out: writeOut, err: written(process.stderr, io.stderr) } };
   addJoinCommands(program, joinContext);
-  addEventsCommands(program, { env, ...(io.fetch ? { fetch: io.fetch } : {}), out, err, json, makeStopSignal });
+  addEventsCommands(program, {
+    env,
+    ...(io.fetch ? { fetch: io.fetch } : {}),
+    out,
+    writeOut: written(process.stdout, io.stdout),
+    err,
+    json,
+    makeStopSignal,
+  });
 
   // One subcommand per Room API function. Needs the catalog, so skip it for
   // commands that don't, and for `--help` ignore a catalog we can't reach.

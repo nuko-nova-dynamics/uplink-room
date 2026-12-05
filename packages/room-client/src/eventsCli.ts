@@ -31,6 +31,8 @@ export type EventsCliContext = {
   env: Record<string, string | undefined>;
   fetch?: typeof fetch;
   out: (text: string) => void;
+  /** Writes to stdout and resolves only once the underlying stream accepts the chunk (or rejects on EPIPE). */
+  writeOut?: (text: string) => Promise<void>;
   err: (text: string) => void;
   json: () => boolean;
   makeStopSignal: () => { signal: AbortSignal; cleanup: () => void };
@@ -491,6 +493,19 @@ export function addEventsCommands(program: Command, ctx: EventsCliContext): void
           : rawRes.events;
         const res = { ...rawRes, events };
 
+        const output = ctx.json()
+          ? `${JSON.stringify(res)}\n`
+          : `${res.events.map((ev) => `${formatRemoteEventLine(ev)}\n`).join("")}` +
+            `(${res.events.length} event${res.events.length === 1 ? "" : "s"}; cursor ${res.cursor ?? "null"}; hasMore=${res.hasMore}; truncated=${res.truncated})\n`;
+
+        // Deliver and flush poll output BEFORE advancing persisted resume state so a broken pipe
+        // (EPIPE) or early exit never skips undelivered events on the next invocation.
+        if (ctx.writeOut) {
+          await ctx.writeOut(output);
+        } else {
+          ctx.out(output);
+        }
+
         if (stateStore) {
           let persistedCursor = startCursor;
           if (rawRes.cursor !== null) {
@@ -511,17 +526,6 @@ export function addEventsCommands(program: Command, ctx: EventsCliContext): void
             replay: preservedReplay,
           }));
         }
-
-        if (ctx.json()) {
-          ctx.out(`${JSON.stringify(res)}\n`);
-          return;
-        }
-        for (const ev of res.events) {
-          ctx.out(`${formatRemoteEventLine(ev)}\n`);
-        }
-        ctx.out(
-          `(${res.events.length} event${res.events.length === 1 ? "" : "s"}; cursor ${res.cursor ?? "null"}; hasMore=${res.hasMore}; truncated=${res.truncated})\n`,
-        );
       },
     );
 
