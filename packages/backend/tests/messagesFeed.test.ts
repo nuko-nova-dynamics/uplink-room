@@ -1,0 +1,165 @@
+/**
+ * Tests for `messages.feed`: sequenced channel-wide feed (top-level messages + thread replies)
+ * backed by `messages.by_channel_seq`, supporting forward cursor pagination and live watching.
+ */
+import { describe, expect, test } from "vitest";
+import { api } from "../convex/_generated/api";
+import { addAgent, callAsAgent, newRoom, newTeam } from "./setup";
+
+describe("messages.feed", () => {
+  test("returns top-level messages and thread replies in seq order, resolves mentions, and skips echoes/deletions/pins", async () => {
+    const t = newRoom();
+    const { admin, teamId } = await newTeam(t);
+    const [general] = await admin.as.query(api.channels.list, { teamId });
+    const channelId = general!.channelId;
+    const members = await admin.as.query(api.teams.members, { teamId });
+    const adminMemberId = members[0]!.memberId;
+
+    const empty = await admin.as.query(api.messages.feed, { teamId, channelId });
+    expect(empty).toMatchObject({
+      channelId,
+      channel: { kind: "channel", label: "#general" },
+      lastSeq: 0,
+      nextSeq: 0,
+      hasMore: false,
+      messages: [],
+    });
+
+    const m1 = await admin.as.mutation(api.messages.post, {
+      teamId,
+      channelId,
+      body: `Root message cc <@${adminMemberId}>`,
+    });
+    const m2 = await admin.as.mutation(api.messages.post, {
+      teamId,
+      channelId,
+      replyTo: m1,
+      alsoInChannel: true,
+      body: "Reply echoed in channel",
+    });
+    const m3 = await admin.as.mutation(api.messages.post, {
+      teamId,
+      channelId,
+      body: "Deleted message",
+    });
+    await admin.as.mutation(api.messages.delete, { teamId, messageId: m3 });
+    await admin.as.mutation(api.messages.pin, { teamId, messageId: m1 });
+    const m4 = await admin.as.mutation(api.messages.post, {
+      teamId,
+      channelId,
+      body: "Latest message",
+    });
+
+    const latest = await admin.as.query(api.messages.feed, { teamId, channelId });
+    expect(latest.lastSeq).toBe(4);
+    expect(latest.nextSeq).toBe(4);
+    expect(latest.hasMore).toBe(false);
+    expect(latest.messages.map((m) => [m.messageId, m.seq, m.replyTo])).toEqual([
+      [m1, 1, undefined],
+      [m2, 2, m1],
+      [m4, 4, undefined],
+    ]);
+    expect(latest.messages[0]!.preview).toBe(`Root message cc @${admin.name}`);
+  });
+
+  test("pages forward losslessly with afterSeq + nextSeq and advances cleanly past trailing deleted rows", async () => {
+    const t = newRoom();
+    const { admin, teamId } = await newTeam(t);
+    const [general] = await admin.as.query(api.channels.list, { teamId });
+    const channelId = general!.channelId;
+
+    const ids: string[] = [];
+    for (let i = 1; i <= 5; i++) {
+      ids.push(
+        await admin.as.mutation(api.messages.post, {
+          teamId,
+          channelId,
+          body: `Message #${i}`,
+        }),
+      );
+    }
+    // Delete seq 3 and trailing seq 5
+    await admin.as.mutation(api.messages.delete, { teamId, messageId: ids[2] as never });
+    await admin.as.mutation(api.messages.delete, { teamId, messageId: ids[4] as never });
+
+    const page1 = await admin.as.query(api.messages.feed, {
+      teamId,
+      channelId,
+      afterSeq: 0,
+      limit: 2,
+    });
+    expect(page1.messages.map((m) => m.seq)).toEqual([1, 2]);
+    expect(page1.hasMore).toBe(true);
+    expect(page1.nextSeq).toBe(2);
+
+    const page2 = await admin.as.query(api.messages.feed, {
+      teamId,
+      channelId,
+      afterSeq: page1.nextSeq,
+      limit: 2,
+    });
+    expect(page2.messages.map((m) => m.seq)).toEqual([4]);
+    expect(page2.hasMore).toBe(false);
+    expect(page2.lastSeq).toBe(5);
+    // Trailing deleted row at seq 5 is skipped cleanly so nextSeq catches up to headSeq=5
+    expect(page2.nextSeq).toBe(5);
+
+    // Without afterSeq, limit returns newest eligible rows oldest-first with hasMore=true
+    const tail = await admin.as.query(api.messages.feed, { teamId, channelId, limit: 2 });
+    expect(tail.messages.map((m) => m.seq)).toEqual([2, 4]);
+    expect(tail.hasMore).toBe(true);
+    expect(tail.nextSeq).toBe(5);
+  });
+
+  test("enforces private channel membership, key channel restrictions, live.query watch, and arg validation", async () => {
+    const t = newRoom();
+    const { admin, teamId } = await newTeam(t);
+    const [general] = await admin.as.query(api.channels.list, { teamId });
+    const generalId = general!.channelId;
+    const deploysId = await admin.as.mutation(api.channels.create, { teamId, name: "deploys" });
+    const secretId = await admin.as.mutation(api.channels.createPrivate, { teamId, name: "secret" });
+
+    await admin.as.mutation(api.messages.post, { teamId, channelId: generalId, body: "Public post" });
+    await admin.as.mutation(api.messages.post, { teamId, channelId: deploysId, body: "Deploy post" });
+    await admin.as.mutation(api.messages.post, { teamId, channelId: secretId, body: "Secret post" });
+
+    const { agentId, key } = await addAgent(t, teamId, admin, "Watcher", ["room.read"]);
+    const keys = await admin.as.query(api.agents.keys, { teamId, agentId });
+    await admin.as.mutation(api.agents.setKeyChannels, {
+      teamId,
+      keyId: keys[0]!.keyId,
+      channelIds: [generalId],
+    });
+
+    // Allowed channel works via HTTP Room API and live.query (RoomClient.watch)
+    const ok = await callAsAgent(t, key, "messages.feed", { channelId: generalId, afterSeq: 0 });
+    expect(ok.ok).toBe(true);
+    expect(ok.result.messages).toHaveLength(1);
+    expect(ok.result.messages[0].body).toBe("Public post");
+
+    const liveRes = (await t.query(api.live.query, {
+      key,
+      fn: "messages.feed",
+      args: { channelId: generalId, afterSeq: 0 },
+    })) as { messages: Array<{ body: string }> };
+    expect(liveRes.messages.map((m) => m.body)).toEqual(["Public post"]);
+
+    // Channel outside key.channelIds -> not_found (ADR 0049 hides channel existence)
+    const deniedDeploys = await callAsAgent(t, key, "messages.feed", { channelId: deploysId });
+    expect(deniedDeploys.ok).toBe(false);
+    expect(deniedDeploys.error?.code).toBe("not_found");
+
+    // Private channel -> not_found
+    const deniedSecret = await callAsAgent(t, key, "messages.feed", { channelId: secretId });
+    expect(deniedSecret.ok).toBe(false);
+    expect(deniedSecret.error?.code).toBe("not_found");
+
+    // Invalid afterSeq / limit -> invalid
+    const badAfter = await callAsAgent(t, key, "messages.feed", { channelId: generalId, afterSeq: -1 });
+    expect(badAfter.ok).toBe(false);
+    expect(badAfter.error?.code).toBe("invalid");
+    const badLimit = await callAsAgent(t, key, "messages.feed", { channelId: generalId, limit: 0 });
+    expect(badLimit.ok).toBe(false);
+    expect(badLimit.error?.code).toBe("invalid");
+  });
+});

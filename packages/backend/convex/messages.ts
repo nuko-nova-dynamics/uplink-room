@@ -1184,6 +1184,142 @@ export const { person: search, agent: searchAgent } = roomQuery({
   },
 });
 
+/** Maximum messages returned by one `messages.feed` page. */
+const FEED_PAGE_MAX = 200;
+
+export const { person: feed, agent: feedAgent } = roomQuery({
+  name: "messages.feed",
+  description:
+    "A channel or direct message's sequenced message feed (both top-level messages and thread replies, excluding deleted, system, and channel-echo rows), oldest first. Without afterSeq, returns up to limit (default 50, max 200) newest messages plus lastSeq and nextSeq. With afterSeq, returns up to limit messages after that seq so callers can page forward losslessly with nextSeq until hasMore is false, or watch live over WebSocket (RoomClient.watch).",
+  scope: "room.read",
+  args: {
+    channelId: v.id("channels"),
+    afterSeq: v.optional(v.number()),
+    limit: v.optional(v.number()),
+  },
+  argDocs: {
+    channelId: "A channelId, from channels.list",
+    afterSeq: "Only messages with seq strictly greater than this non-negative integer (e.g. 0 to replay from start, or previous nextSeq)",
+    limit: `Maximum messages to return, at most ${FEED_PAGE_MAX} (default 50)`,
+  },
+  handler: async (ctx, actor, args) => {
+    const channel = await channelAccess(ctx, actor, args.channelId);
+    if (args.afterSeq !== undefined && (!Number.isSafeInteger(args.afterSeq) || args.afterSeq < 0)) {
+      throw roomError("invalid", "afterSeq must be a non-negative integer.");
+    }
+    if (args.limit !== undefined && (!Number.isFinite(args.limit) || args.limit < 1)) {
+      throw roomError("invalid", "limit must be a positive number.");
+    }
+    const limit = Math.min(Math.max(1, Math.floor(args.limit ?? 50)), FEED_PAGE_MAX);
+    const scanSize = Math.max(limit * 4, FEED_PAGE_MAX);
+    const headSeq = channel.lastSeq ?? 0;
+
+    const picked: Doc<"messages">[] = [];
+    let hasMore = false;
+    let nextSeq = headSeq;
+
+    if (args.afterSeq !== undefined) {
+      const startSeq = args.afterSeq;
+      const rows = await ctx.db
+        .query("messages")
+        .withIndex("by_channel_seq", (q) => q.eq("channelId", channel._id).gt("seq", startSeq))
+        .order("asc")
+        .take(scanSize);
+      let lastScannedSeq = startSeq;
+      for (const row of rows) {
+        if (row.seq === undefined) continue;
+        if (row.deletedAt !== undefined || row.system !== undefined || row.echoOf !== undefined) {
+          lastScannedSeq = row.seq;
+          continue;
+        }
+        if (picked.length >= limit) {
+          hasMore = true;
+          break;
+        }
+        picked.push(row);
+        lastScannedSeq = row.seq;
+      }
+      if (!hasMore && rows.length === scanSize && lastScannedSeq < headSeq) {
+        hasMore = true;
+      }
+      nextSeq = hasMore ? lastScannedSeq : Math.max(startSeq <= headSeq ? lastScannedSeq : headSeq, headSeq);
+    } else {
+      const rows = await ctx.db
+        .query("messages")
+        .withIndex("by_channel_seq", (q) => q.eq("channelId", channel._id).gt("seq", 0))
+        .order("desc")
+        .take(scanSize);
+      for (const row of rows) {
+        if (row.seq === undefined || row.deletedAt !== undefined || row.system !== undefined || row.echoOf !== undefined) {
+          continue;
+        }
+        if (picked.length >= limit) {
+          hasMore = true;
+          break;
+        }
+        picked.push(row);
+      }
+      if (!hasMore && rows.length === scanSize) {
+        hasMore = true;
+      }
+      picked.reverse();
+    }
+
+    const viewer = await viewerFor(ctx, actor);
+    const direct = isDirect(channel);
+    const others = direct
+      ? await Promise.all(
+          (await directMemberIds(ctx, channel))
+            .filter((id) => id !== actor.member._id)
+            .map((id) => nameOf(ctx, viewer, id)),
+        )
+      : [];
+    const channelInfo = {
+      kind: kindOf(channel),
+      label: direct ? others.join(", ") || "Direct message" : `#${channel.name}`,
+    };
+
+    const memberCache = new Map<Id<"members">, Awaited<ReturnType<typeof memberView>>>();
+    const messages = [];
+    for (const message of picked) {
+      const names = new Map<string, string>();
+      for (const id of mentionTokens(message.body)) {
+        const memberId = ctx.db.normalizeId("members", id);
+        if (memberId) names.set(id, await nameOf(ctx, viewer, memberId));
+      }
+      await runNamesIn(ctx, actor.teamId, message.body, viewer.runName, names);
+      let author = memberCache.get(message.authorId);
+      if (author === undefined) {
+        author = await memberView(ctx, message.authorId);
+        memberCache.set(message.authorId, author);
+      }
+      messages.push({
+        messageId: message._id,
+        channelId: channel._id,
+        seq: message.seq!,
+        author,
+        asRun: message.asRun,
+        body: message.body,
+        preview:
+          plainPreview(message.body, message.format, (id) => names.get(id)) ||
+          (message.attachmentCount ? `${message.attachmentCount} attachment${message.attachmentCount === 1 ? "" : "s"}` : ""),
+        replyTo: message.replyTo,
+        attachmentCount: message.attachmentCount ?? 0,
+        at: message._creationTime,
+      });
+    }
+
+    return {
+      channelId: channel._id,
+      channel: channelInfo,
+      lastSeq: headSeq,
+      nextSeq,
+      hasMore,
+      messages,
+    };
+  },
+});
+
 export const { person: addressed, agent: addressedAgent } = roomQuery({
   name: "messages.addressed",
   description:
