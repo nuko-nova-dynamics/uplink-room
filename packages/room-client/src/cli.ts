@@ -59,15 +59,22 @@ import { CLI_GUIDE } from "./guide.ts";
 import { mcpProgram, shQuote, skillsSource } from "./self.ts";
 import { addInboxCommand, addJoinCommands, HookExit, type JoinIo } from "./joinCommands.ts";
 import {
+  ALERT_REASONS,
   formatEventLine,
+  matchesEventFilter,
   parseDurationMs,
   resolveAfterMessageAnchor,
+  resolveThreadFilter,
   tailRoomEvents,
+  validateEventFilterForStream,
   waitForRoomEvents,
+  type AlertReason,
+  type EventFilter,
   type EventOccurrence,
   type LocalMcpEventName,
   type RoomWatchFn,
 } from "./mcpEvents.ts";
+import { hasEventFilter, isAlertReason } from "./eventFilters.ts";
 import { openMcpEventStream, runWakeExec } from "./mcpEventClient.ts";
 import { bridgeBoardAndRoom } from "./boardSync.ts";
 import { signInFromCli } from "./signIn.ts";
@@ -742,12 +749,79 @@ export async function main(argv: string[], io: CliIo = {}): Promise<number> {
     return "room.message.addressed";
   }
 
+  function collectCsvReasons(value: string, previous: string[] = []): string[] {
+    return [...previous, ...value.split(",").map((part) => part.trim())];
+  }
+
+  function resolveEventFilter(
+    name: LocalMcpEventName,
+    options: {
+      thread?: string;
+      re?: string;
+      from?: string;
+      by?: string;
+      text?: string;
+      reason?: string[];
+    },
+  ): EventFilter | undefined {
+    if (options.thread !== undefined && options.re !== undefined) {
+      throw new CliError("usage", "Pass either --thread or --re, not both.");
+    }
+    if (options.from !== undefined && options.by !== undefined) {
+      throw new CliError("usage", "Pass either --from or --by, not both.");
+    }
+    const threadId = options.thread ?? options.re;
+    const from = options.from ?? options.by;
+    const text = options.text;
+    let reasons: AlertReason[] | undefined;
+    if (options.reason !== undefined) {
+      const normalized: AlertReason[] = [];
+      for (const raw of options.reason) {
+        const lower = raw.toLowerCase();
+        if (!isAlertReason(lower)) {
+          throw new CliError(
+            "usage",
+            `Unknown --reason "${raw}". Expected one of: ${ALERT_REASONS.join(", ")}.`,
+          );
+        }
+        if (!normalized.includes(lower)) normalized.push(lower);
+      }
+      reasons = normalized;
+    }
+    const filter: EventFilter = {
+      ...(threadId !== undefined ? { threadId } : {}),
+      ...(from !== undefined ? { from } : {}),
+      ...(text !== undefined ? { text } : {}),
+      ...(reasons?.length ? { reasons } : {}),
+    };
+    if (!hasEventFilter(filter)) return undefined;
+    try {
+      validateEventFilterForStream(name, filter);
+    } catch (error) {
+      if (error instanceof RoomApiError && error.code === "invalid") {
+        throw new CliError("usage", error.message);
+      }
+      throw error;
+    }
+    return filter;
+  }
+
   program
     .command("wait")
     .description(
       "Wait live (over Convex WebSocket, zero polling) for the next addressed message, Pair message (--pair), run state change (--runs), or task board change (--tasks). Pass the returned cursor as --after next time (or --after-message <messageId> right after messages.post) so events between turns are never missed.",
     )
     .option("--channel <channelId>", "only wake on addressed messages in this channel")
+    .option("--thread <messageId>", "only wake on addressed messages in this thread (root or reply messageId)")
+    .option("--re <messageId>", "alias for --thread")
+    .option("--from <author>", "only wake on events from this exact author name, memberId, or run label (leading @ ignored)")
+    .option("--by <author>", "alias for --from")
+    .option("--text <substring>", "only wake on events whose text, preview, title, or state contains this substring (case-insensitive)")
+    .option(
+      "--reason <reason>",
+      `only wake on addressed messages with this reason (${ALERT_REASONS.join(", ")}); repeatable or comma-separated`,
+      collectCsvReasons,
+    )
     .option("--pair <pairId>", "wait for messages in this Pair (room.pair.message) instead of team messages")
     .option("--runs", "wait for run state changes (room.run.changed) instead of addressed messages")
     .option("--run-id <runId...>", "with --runs, follow only these runIds")
@@ -761,6 +835,12 @@ export async function main(argv: string[], io: CliIo = {}): Promise<number> {
     .action(
       async (options: {
         channel?: string;
+        thread?: string;
+        re?: string;
+        from?: string;
+        by?: string;
+        text?: string;
+        reason?: string[];
         pair?: string;
         runs?: boolean;
         runId?: string[];
@@ -781,6 +861,7 @@ export async function main(argv: string[], io: CliIo = {}): Promise<number> {
           timeoutMs = parsed;
         }
         const name = resolveEventTarget(options);
+        const filter = resolveEventFilter(name, options);
         const client = await makeClient();
         const { signal, cleanup } = makeStopSignal();
         try {
@@ -793,6 +874,7 @@ export async function main(argv: string[], io: CliIo = {}): Promise<number> {
             ...(options.ready ? { readyOnly: true } : {}),
             ...(options.after !== undefined ? { after: options.after } : {}),
             ...(options.afterMessage !== undefined ? { afterMessageId: options.afterMessage } : {}),
+            ...(filter ? { filter } : {}),
             ...(timeoutMs !== undefined ? { timeoutMs } : {}),
             ...teamOption(options.teamId),
             ...(io.watchEvents ? { watch: io.watchEvents } : {}),
@@ -818,6 +900,16 @@ export async function main(argv: string[], io: CliIo = {}): Promise<number> {
       "Stream addressed room messages, Pair messages (--pair), run changes (--runs), or task board changes (--tasks) live over Convex WebSocket until interrupted. With --json, prints one JSON event object per line (NDJSON).",
     )
     .option("--channel <channelId>", "only stream addressed messages in this channel")
+    .option("--thread <messageId>", "only stream addressed messages in this thread (root or reply messageId)")
+    .option("--re <messageId>", "alias for --thread")
+    .option("--from <author>", "only stream events from this exact author name, memberId, or run label (leading @ ignored)")
+    .option("--by <author>", "alias for --from")
+    .option("--text <substring>", "only stream events whose text, preview, title, or state contains this substring (case-insensitive)")
+    .option(
+      "--reason <reason>",
+      `only stream addressed messages with this reason (${ALERT_REASONS.join(", ")}); repeatable or comma-separated`,
+      collectCsvReasons,
+    )
     .option("--pair <pairId>", "stream messages in this Pair (room.pair.message) instead of team messages")
     .option("--runs", "stream run state changes (room.run.changed) instead of addressed messages")
     .option("--run-id <runId...>", "with --runs, follow only these runIds")
@@ -830,6 +922,12 @@ export async function main(argv: string[], io: CliIo = {}): Promise<number> {
     .action(
       async (options: {
         channel?: string;
+        thread?: string;
+        re?: string;
+        from?: string;
+        by?: string;
+        text?: string;
+        reason?: string[];
         pair?: string;
         runs?: boolean;
         runId?: string[];
@@ -841,6 +939,7 @@ export async function main(argv: string[], io: CliIo = {}): Promise<number> {
         teamId?: string;
       }) => {
         const name = resolveEventTarget(options);
+        const filter = resolveEventFilter(name, options);
         const client = await makeClient();
         const { signal, cleanup } = makeStopSignal();
         try {
@@ -855,6 +954,7 @@ export async function main(argv: string[], io: CliIo = {}): Promise<number> {
               ...(options.ready ? { readyOnly: true } : {}),
               ...(options.after !== undefined ? { after: options.after } : {}),
               ...(options.afterMessage !== undefined ? { afterMessageId: options.afterMessage } : {}),
+              ...(filter ? { filter } : {}),
               ...teamOption(options.teamId),
               ...(io.watchEvents ? { watch: io.watchEvents } : {}),
               signal,
@@ -878,6 +978,16 @@ export async function main(argv: string[], io: CliIo = {}): Promise<number> {
     .requiredOption("--exec <command>", "shell command to wake on each event (receives UPLINK_EVENT_JSON env + stdin)")
     .option("--via-mcp", "subscribe through uplink-mcp over SEP-3415 events/stream instead of direct WebSocket")
     .option("--channel <channelId>", "only wake on addressed messages in this channel")
+    .option("--thread <messageId>", "only wake on addressed messages in this thread (root or reply messageId)")
+    .option("--re <messageId>", "alias for --thread")
+    .option("--from <author>", "only wake on events from this exact author name, memberId, or run label (leading @ ignored)")
+    .option("--by <author>", "alias for --from")
+    .option("--text <substring>", "only wake on events whose text, preview, title, or state contains this substring (case-insensitive)")
+    .option(
+      "--reason <reason>",
+      `only wake on addressed messages with this reason (${ALERT_REASONS.join(", ")}); repeatable or comma-separated`,
+      collectCsvReasons,
+    )
     .option("--pair <pairId>", "wake on messages in this Pair (room.pair.message) instead of team messages")
     .option("--runs", "wake on run state changes (room.run.changed) instead of addressed messages")
     .option("--run-id <runId...>", "with --runs, follow only these runIds")
@@ -894,6 +1004,12 @@ export async function main(argv: string[], io: CliIo = {}): Promise<number> {
         exec: string;
         viaMcp?: boolean;
         channel?: string;
+        thread?: string;
+        re?: string;
+        from?: string;
+        by?: string;
+        text?: string;
+        reason?: string[];
         pair?: string;
         runs?: boolean;
         runId?: string[];
@@ -916,6 +1032,7 @@ export async function main(argv: string[], io: CliIo = {}): Promise<number> {
           throw new CliError("usage", "--max-events must be a positive integer.");
         }
         const name = resolveEventTarget(options);
+        const filter = resolveEventFilter(name, options);
         const { signal: outerSignal, cleanup } = makeStopSignal();
         const ac = new AbortController();
         const onOuterAbort = () => ac.abort();
@@ -965,18 +1082,37 @@ export async function main(argv: string[], io: CliIo = {}): Promise<number> {
             let resolvedChannelId = options.channel;
             let resolvedCursor = options.after ?? null;
             let skipMessageIds: Set<string> | undefined;
-            if (options.afterMessage !== undefined) {
+            let effectiveFilter = filter;
+            let channelSource: "--channel" | "--after-message" = "--channel";
+            if (options.afterMessage !== undefined || filter?.threadId !== undefined) {
+              if (ac.signal.aborted) return;
               const anchorClient = new RoomClient({ url: creds.url, key: creds.key, fetch: io.fetch });
               try {
-                const resolved = await resolveAfterMessageAnchor(anchorClient, {
-                  messageId: options.afterMessage,
-                  ...(options.channel ? { channelId: options.channel } : {}),
-                  ...teamOption(options.teamId),
-                  signal: ac.signal,
-                });
-                resolvedChannelId = resolved.channelId;
-                resolvedCursor = resolved.cursor;
-                skipMessageIds = new Set([options.afterMessage.trim(), resolved.anchorMessageId]);
+                if (options.afterMessage !== undefined) {
+                  const resolved = await resolveAfterMessageAnchor(anchorClient, {
+                    messageId: options.afterMessage,
+                    ...(resolvedChannelId ? { channelId: resolvedChannelId } : {}),
+                    ...teamOption(options.teamId),
+                    signal: ac.signal,
+                  });
+                  resolvedChannelId = resolved.channelId;
+                  if (!options.channel) channelSource = "--after-message";
+                  resolvedCursor = resolved.cursor;
+                  skipMessageIds = new Set([options.afterMessage.trim(), resolved.anchorMessageId]);
+                }
+                if (filter?.threadId !== undefined) {
+                  const resolvedThread = await resolveThreadFilter(anchorClient, {
+                    threadId: filter.threadId,
+                    ...(resolvedChannelId ? { channelId: resolvedChannelId, channelSource } : {}),
+                    ...teamOption(options.teamId),
+                    signal: ac.signal,
+                  });
+                  resolvedChannelId = resolvedThread.channelId;
+                  effectiveFilter = { ...filter, threadId: resolvedThread.rootMessageId };
+                }
+              } catch (err) {
+                if (ac.signal.aborted) return;
+                throw err;
               } finally {
                 await anchorClient.close();
               }
@@ -1016,6 +1152,9 @@ export async function main(argv: string[], io: CliIo = {}): Promise<number> {
                 if (skipMessageIds && typeof ev.data.messageId === "string" && skipMessageIds.has(ev.data.messageId)) {
                   return Promise.resolve();
                 }
+                if (effectiveFilter && !matchesEventFilter(ev, effectiveFilter)) {
+                  return Promise.resolve();
+                }
                 return handleEvent(ev);
               },
             });
@@ -1033,6 +1172,7 @@ export async function main(argv: string[], io: CliIo = {}): Promise<number> {
                   ...(options.ready ? { readyOnly: true } : {}),
                   ...(options.after !== undefined ? { after: options.after } : {}),
                   ...(options.afterMessage !== undefined ? { afterMessageId: options.afterMessage } : {}),
+                  ...(filter ? { filter } : {}),
                   ...teamOption(options.teamId),
                   ...(io.watchEvents ? { watch: io.watchEvents } : {}),
                   signal: ac.signal,

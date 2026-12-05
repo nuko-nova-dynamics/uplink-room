@@ -9,6 +9,16 @@
 import { createHash } from "node:crypto";
 import { ProtocolError, type Server } from "@modelcontextprotocol/server";
 import { RoomApiError, type RoomClient } from "./client.ts";
+import {
+  ALERT_REASONS,
+  matchesEventFilter,
+  resolveThreadFilter,
+  validateEventFilterForStream,
+  type AlertReason,
+  type EventFilter,
+} from "./eventFilters.ts";
+
+export { ALERT_REASONS, matchesEventFilter, resolveThreadFilter, validateEventFilterForStream, type AlertReason, type EventFilter };
 
 export const MCP_EVENTS_EXTENSION = "io.modelcontextprotocol/events";
 export const SUBSCRIPTION_ID_META_KEY = "io.modelcontextprotocol/subscriptionId";
@@ -1695,6 +1705,7 @@ export type WaitForRoomEventsOptions = {
   teamId?: string;
   after?: string | number;
   afterMessageId?: string;
+  filter?: EventFilter;
   timeoutMs?: number;
   signal?: AbortSignal;
   watch?: RoomWatchFn;
@@ -1731,6 +1742,7 @@ export async function waitForRoomEvents(
       throw new RoomApiError("invalid", "afterMessageId is only supported for room.message.addressed.", 400);
     }
   }
+  validateEventFilterForStream(name, options.filter);
   const timeoutMs = Math.max(10, Math.min(options.timeoutMs ?? 50_000, 600_000));
   const started = Date.now();
   const ac = new AbortController();
@@ -1769,6 +1781,8 @@ export async function waitForRoomEvents(
   try {
     let channelId = options.channelId;
     let after: string | number | undefined = options.after;
+    let effectiveFilter = options.filter;
+    let channelSource: "--channel" | "--after-message" = "--channel";
     if (options.afterMessageId !== undefined) {
       try {
         const resolved = await resolveAfterMessageAnchor(client, {
@@ -1778,6 +1792,7 @@ export async function waitForRoomEvents(
           signal: ac.signal,
         });
         channelId = resolved.channelId;
+        if (!options.channelId) channelSource = "--after-message";
         after = resolved.cursor;
         finalCursor = resolved.cursor;
         skipMessageIds = new Set([options.afterMessageId.trim(), resolved.anchorMessageId]);
@@ -1793,6 +1808,34 @@ export async function waitForRoomEvents(
           throw new RoomApiError(
             "cancelled",
             `Cancelled while resolving --after-message ${options.afterMessageId}.`,
+            499,
+          );
+        }
+        throw err;
+      }
+    }
+    if (options.filter?.threadId !== undefined) {
+      try {
+        const resolvedThread = await resolveThreadFilter(client, {
+          threadId: options.filter.threadId,
+          ...(channelId ? { channelId, channelSource } : {}),
+          ...(options.teamId ? { teamId: options.teamId } : {}),
+          signal: ac.signal,
+        });
+        channelId = resolvedThread.channelId;
+        effectiveFilter = { ...options.filter, threadId: resolvedThread.rootMessageId };
+      } catch (err) {
+        if (ac.signal.aborted) {
+          if (reason === "timeout") {
+            throw new RoomApiError(
+              "timeout",
+              `Timed out after ${timeoutMs}ms while resolving --thread ${options.filter.threadId}.`,
+              408,
+            );
+          }
+          throw new RoomApiError(
+            "cancelled",
+            `Cancelled while resolving --thread ${options.filter.threadId}.`,
             499,
           );
         }
@@ -1836,6 +1879,9 @@ export async function waitForRoomEvents(
           if (skipMessageIds && typeof ev.data.messageId === "string" && skipMessageIds.has(ev.data.messageId)) {
             return;
           }
+          if (effectiveFilter && !matchesEventFilter(ev, effectiveFilter)) {
+            return;
+          }
           collected.push(ev);
           reason = "events";
           // Yield a microtask so any sibling events from the same backlog page are collected together.
@@ -1870,6 +1916,7 @@ export type TailRoomEventsOptions = {
   teamId?: string;
   after?: string | number;
   afterMessageId?: string;
+  filter?: EventFilter;
   signal: AbortSignal;
   watch?: RoomWatchFn;
   onActive?: (cursor: string) => void;
@@ -1897,11 +1944,16 @@ export async function tailRoomEvents(
       throw new RoomApiError("invalid", "afterMessageId is only supported for room.message.addressed.", 400);
     }
   }
+  validateEventFilterForStream(name, options.filter);
   let channelId = options.channelId;
   let after: string | number | undefined = options.after;
+  let effectiveFilter = options.filter;
   let skipMessageIds: Set<string> | undefined;
-  if (options.afterMessageId !== undefined) {
+  let channelSource: "--channel" | "--after-message" = "--channel";
+  if (options.afterMessageId !== undefined || options.filter?.threadId !== undefined) {
     if (options.signal.aborted) return { cursor: formatCursor(name, 0) };
+  }
+  if (options.afterMessageId !== undefined) {
     try {
       const resolved = await resolveAfterMessageAnchor(client, {
         messageId: options.afterMessageId,
@@ -1910,6 +1962,7 @@ export async function tailRoomEvents(
         signal: options.signal,
       });
       channelId = resolved.channelId;
+      if (!options.channelId) channelSource = "--after-message";
       after = resolved.cursor;
       skipMessageIds = new Set([options.afterMessageId.trim(), resolved.anchorMessageId]);
     } catch (err) {
@@ -1917,6 +1970,27 @@ export async function tailRoomEvents(
         throw new RoomApiError(
           "cancelled",
           `Cancelled while resolving --after-message ${options.afterMessageId}.`,
+          499,
+        );
+      }
+      throw err;
+    }
+  }
+  if (options.filter?.threadId !== undefined) {
+    try {
+      const resolvedThread = await resolveThreadFilter(client, {
+        threadId: options.filter.threadId,
+        ...(channelId ? { channelId, channelSource } : {}),
+        ...(options.teamId ? { teamId: options.teamId } : {}),
+        signal: options.signal,
+      });
+      channelId = resolvedThread.channelId;
+      effectiveFilter = { ...options.filter, threadId: resolvedThread.rootMessageId };
+    } catch (err) {
+      if (options.signal.aborted) {
+        throw new RoomApiError(
+          "cancelled",
+          `Cancelled while resolving --thread ${options.filter.threadId}.`,
           499,
         );
       }
@@ -1954,6 +2028,9 @@ export async function tailRoomEvents(
       onActive: ({ cursor }) => options.onActive?.(cursor),
       onEvent: (ev) => {
         if (skipMessageIds && typeof ev.data.messageId === "string" && skipMessageIds.has(ev.data.messageId)) {
+          return;
+        }
+        if (effectiveFilter && !matchesEventFilter(ev, effectiveFilter)) {
           return;
         }
         onEvent(ev);
