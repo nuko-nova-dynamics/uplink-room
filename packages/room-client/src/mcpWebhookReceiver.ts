@@ -63,7 +63,7 @@ export type McpWebhookHook = {
   /** Optional replay guard (recommended; persists deduplication across restarts). */
   replay?: McpWebhookReplayGuard;
   /** Called right after replay commit to persist updated state; throwing rolls back commit and returns 503. */
-  onAccepted?: () => Promise<void> | void;
+  onAccepted?: (kind: "event" | "gap" | "terminated") => Promise<void> | void;
 };
 
 export type WebhookDeliveryOutcome = {
@@ -395,15 +395,18 @@ export async function handleMcpWebhookDelivery(
   if (refused) return { status: 410, reason: refused };
 
   const subscriptionId = getHeader(headers, "x-mcp-subscription-id");
+  let deliveryKind: "event" | "gap" | "terminated" = "event";
   try {
     if (typeof body.type === "string") {
       if (body.type === "gap") {
+        deliveryKind = "gap";
         const cursor =
           typeof body.cursor === "string" && Buffer.byteLength(body.cursor, "utf8") <= MAX_GAP_CURSOR_BYTES
             ? body.cursor
             : null;
         await hook.onGap?.(cursor, subscriptionId);
       } else if (body.type === "terminated") {
+        deliveryKind = "terminated";
         const rawErr =
           body.error && typeof body.error === "object" && !Array.isArray(body.error)
             ? (body.error as Record<string, unknown>)
@@ -443,10 +446,11 @@ export async function handleMcpWebhookDelivery(
       await hook.onEvent(occurrence, subscriptionId);
     }
 
+    const persist = hook.onAccepted ? () => hook.onAccepted!(deliveryKind) : undefined;
     if (hook.replay) {
-      await hook.replay.commitWith(verdict.id, verdict.timestampSec, hook.onAccepted, options.nowSec);
+      await hook.replay.commitWith(verdict.id, verdict.timestampSec, persist, options.nowSec);
     } else {
-      await hook.onAccepted?.();
+      await persist?.();
     }
     return { status: 200 };
   } catch {
@@ -519,6 +523,7 @@ export async function startMcpWebhookReceiver(
   const host = options.host ?? "127.0.0.1";
   const maxBodyBytes = options.maxBodyBytes ?? MAX_WEBHOOK_BODY_BYTES;
   const hooks = new Map<string, McpWebhookHook>();
+  let closing = false;
 
   const sendJson = (
     res: ServerResponse,
@@ -527,8 +532,12 @@ export async function startMcpWebhookReceiver(
     extraHeaders: Record<string, string> = {},
   ) => {
     if (res.headersSent) return;
+    const headers: Record<string, string> = {
+      ...(closing ? { connection: "close" } : {}),
+      ...extraHeaders,
+    };
     if (body === undefined) {
-      res.writeHead(status, extraHeaders);
+      res.writeHead(status, headers);
       res.end();
       return;
     }
@@ -536,7 +545,7 @@ export async function startMcpWebhookReceiver(
     res.writeHead(status, {
       "content-type": "application/json",
       "content-length": String(Buffer.byteLength(text, "utf8")),
-      ...extraHeaders,
+      ...headers,
     });
     res.end(text);
   };
@@ -629,8 +638,15 @@ export async function startMcpWebhookReceiver(
       hooks.delete(path);
     },
     async close() {
+      closing = true;
+      const done = new Promise<void>((resolve) => server.close(() => resolve()));
       server.closeIdleConnections?.();
-      await new Promise<void>((resolve) => server.close(() => resolve()));
+      const sweep = setInterval(() => server.closeIdleConnections?.(), 25);
+      try {
+        await done;
+      } finally {
+        clearInterval(sweep);
+      }
     },
   };
 }

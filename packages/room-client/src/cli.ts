@@ -70,6 +70,7 @@ import {
 import { openMcpEventStream, runWakeExec } from "./mcpEventClient.ts";
 import { bridgeBoardAndRoom } from "./boardSync.ts";
 import { signInFromCli } from "./signIn.ts";
+import { runWebhookReceiverCli } from "./webhookReceiverCli.ts";
 
 export { configPath } from "./config.ts";
 
@@ -150,6 +151,7 @@ const BUILTIN_COMMANDS = new Set([
   "tail",
   "listen",
   "bridge-board",
+  "webhook-receiver",
   "guide",
   "help",
   // A session that joins the room by itself (ADR 0032; joinCommands.ts).
@@ -427,6 +429,64 @@ export async function main(argv: string[], io: CliIo = {}): Promise<number> {
     }
     return path;
   }
+
+  program
+    .command("webhook-receiver")
+    .description(
+      "Run a verified SEP-3415 Standard Webhooks HTTP receiver for Uplink Room remote /mcp subscriptions (with replay protection, rotation, /.well-known discovery, and optional --exec wake).",
+    )
+    .option("--host <host>", "bind host (default 127.0.0.1)", "127.0.0.1")
+    .option("--port <port>", "bind port (default 0 for ephemeral)", "0")
+    .option("--path <path>", "webhook path (default random /hooks/<token>)")
+    .option("--secret <whsec>", "primary whsec_ signing secret (or UPLINK_WEBHOOK_SECRET; auto-generated if omitted)")
+    .option("--secret-file <path>", "read primary whsec_ signing secret from a file")
+    .option("--old-secret <whsec...>", "additional prior whsec_ signing secret(s) accepted during key rotation")
+    .option("--state-file <path>", "persist replay-guard deduplication state atomically across restarts")
+    .option("--well-known", "serve GET /.well-known/mcp-webhook-receiver.json")
+    .option("--exec <command>", "shell command to wake sequentially on each verified event (non-zero exit returns HTTP 503 for retry)")
+    .option("--once", "exit cleanly after handling one verified event")
+    .option("--max-events <n>", "exit cleanly after handling this many verified events")
+    .action(
+      async (options: {
+        host: string;
+        port: string;
+        path?: string;
+        secret?: string;
+        secretFile?: string;
+        oldSecret?: string[];
+        stateFile?: string;
+        wellKnown?: boolean;
+        exec?: string;
+        once?: boolean;
+        maxEvents?: string;
+      }) => {
+        const portNum = Number(options.port);
+        const maxEvents =
+          options.maxEvents !== undefined ? Number(options.maxEvents) : options.once ? 1 : undefined;
+        const { signal, cleanup } = makeStopSignal();
+        try {
+          await runWebhookReceiverCli({
+            host: options.host,
+            port: portNum,
+            ...(options.path ? { path: options.path } : {}),
+            ...(options.secret ? { secret: options.secret } : {}),
+            ...(options.secretFile ? { secretFile: options.secretFile } : {}),
+            ...(options.oldSecret?.length ? { oldSecrets: options.oldSecret } : {}),
+            ...(options.stateFile ? { stateFile: options.stateFile } : {}),
+            ...(options.wellKnown ? { wellKnown: true } : {}),
+            ...(options.exec ? { exec: options.exec } : {}),
+            ...(maxEvents !== undefined ? { maxEvents } : {}),
+            json: json(),
+            signal,
+            env,
+            stdout: out,
+            stderr: err,
+          });
+        } finally {
+          cleanup();
+        }
+      },
+    );
 
   program
     .command("guide")
