@@ -1,0 +1,834 @@
+/**
+ * Convex internal queries and mutations backing SEP-3415 MCP Events on `/mcp` (ADR 0052).
+ *
+ * `lib/remoteMcp.ts` calls these from the HTTP action after Clerk access-token verification;
+ * `mcpEventsNode.ts` calls them from its Node.js delivery actions.
+ */
+import { v } from "convex/values";
+import type { Doc, Id } from "./_generated/dataModel";
+import { internal } from "./_generated/api";
+import { internalMutation, internalQuery, type QueryCtx } from "./_generated/server";
+import { accountDeleted } from "./lib/actor";
+import { memberCanSee } from "./lib/channels";
+import {
+  DEFAULT_POLL_MAX_EVENTS,
+  DEFAULT_POLL_MS,
+  EVENT_RETENTION_MS,
+  MAX_DELIVERY_ATTEMPTS,
+  MAX_POLL_EVENTS,
+  MAX_SUBSCRIPTIONS_PER_CONNECTOR,
+  MCP_EVENTS_ERROR,
+  ROTATION_GRACE_MS,
+  SUSPENSION_CONSECUTIVE_FAILURES,
+  canonicalizeArguments,
+  encodeCursor,
+  grantTtlMs,
+  isMcpEventName,
+  makeWebhookId,
+  parseCursor,
+  retryDelayForAttempt,
+  subscriptionIdentity,
+  type McpEventName,
+} from "./lib/mcpEvents";
+
+type ApprovedConnector = {
+  connector: Doc<"connectors">;
+  teamId: Id<"teams">;
+  agentId: Id<"agents">;
+  memberId: Id<"members">;
+  key: Doc<"agentKeys">;
+};
+
+/** Resolves an active, approved connector for `(subject, clientId)` or returns why it is forbidden. */
+async function resolveApprovedConnector(
+  ctx: QueryCtx,
+  subject: string,
+  clientId: string,
+): Promise<
+  | { ok: true; value: ApprovedConnector }
+  | { ok: false; code: number; message: string; data?: Record<string, unknown> }
+> {
+  const connector = await ctx.db
+    .query("connectors")
+    .withIndex("by_subject_client", (q) => q.eq("subject", subject).eq("clientId", clientId))
+    .unique();
+  if (!connector || !connector.agentKeyId || !connector.agentId || !connector.teamId) {
+    return {
+      ok: false,
+      code: MCP_EVENTS_ERROR.FORBIDDEN,
+      message: "This connection must be approved in Uplink Room before subscribing to events.",
+      data: { reason: "connector_not_approved" },
+    };
+  }
+  const key = await ctx.db.get(connector.agentKeyId);
+  if (!key || key.revokedAt !== undefined) {
+    return {
+      ok: false,
+      code: MCP_EVENTS_ERROR.FORBIDDEN,
+      message: "Access revoked",
+      data: { reason: "Access revoked" },
+    };
+  }
+  const agent = await ctx.db.get(connector.agentId);
+  if (!agent) {
+    return {
+      ok: false,
+      code: MCP_EVENTS_ERROR.FORBIDDEN,
+      message: "Access revoked",
+      data: { reason: "Access revoked" },
+    };
+  }
+  const member = await ctx.db
+    .query("members")
+    .withIndex("by_agent", (q) => q.eq("agentId", agent._id))
+    .unique();
+  if (!member || member.removedAt !== undefined) {
+    return {
+      ok: false,
+      code: MCP_EVENTS_ERROR.FORBIDDEN,
+      message: "Access revoked",
+      data: { reason: "Access revoked" },
+    };
+  }
+  const accountable = await ctx.db.get(agent.addedBy);
+  if (
+    !accountable ||
+    accountable.removedAt !== undefined ||
+    (await accountDeleted(ctx, accountable._id))
+  ) {
+    return {
+      ok: false,
+      code: MCP_EVENTS_ERROR.FORBIDDEN,
+      message: "Access revoked",
+      data: { reason: "Access revoked" },
+    };
+  }
+  if (!key.scopes.includes("room.read")) {
+    return {
+      ok: false,
+      code: MCP_EVENTS_ERROR.FORBIDDEN,
+      message: "This connector lacks the room.read scope required for events.",
+      data: { reason: "missing_scope", scope: "room.read" },
+    };
+  }
+  return {
+    ok: true,
+    value: { connector, teamId: connector.teamId, agentId: agent._id, memberId: member._id, key },
+  };
+}
+
+async function checkChannelAccess(
+  ctx: QueryCtx,
+  approved: ApprovedConnector,
+  channelIdStr: string | undefined,
+): Promise<
+  | { ok: true; channelId?: Id<"channels"> }
+  | { ok: false; code: number; message: string; data?: Record<string, unknown> }
+> {
+  if (channelIdStr === undefined) return { ok: true };
+  const channelId = ctx.db.normalizeId("channels", channelIdStr);
+  if (!channelId) {
+    return {
+      ok: false,
+      code: MCP_EVENTS_ERROR.FORBIDDEN,
+      message: "Channel is not accessible to this connector.",
+    };
+  }
+  const channel = await ctx.db.get(channelId);
+  if (!channel || channel.teamId !== approved.teamId) {
+    return {
+      ok: false,
+      code: MCP_EVENTS_ERROR.FORBIDDEN,
+      message: "Channel is not accessible to this connector.",
+    };
+  }
+  if (approved.key.channelIds && !approved.key.channelIds.includes(channelId)) {
+    return {
+      ok: false,
+      code: MCP_EVENTS_ERROR.FORBIDDEN,
+      message: "Channel is outside this connector's allowed channels.",
+    };
+  }
+  if (!(await memberCanSee(ctx, channel, approved.memberId))) {
+    return {
+      ok: false,
+      code: MCP_EVENTS_ERROR.FORBIDDEN,
+      message: "Channel is not accessible to this connector.",
+    };
+  }
+  return { ok: true, channelId };
+}
+
+/** SEP-3415 `events/poll`. */
+export const poll = internalQuery({
+  args: {
+    subject: v.string(),
+    clientId: v.string(),
+    name: v.string(),
+    arguments: v.optional(v.any()),
+    cursor: v.optional(v.union(v.string(), v.null())),
+    maxAgeMs: v.optional(v.number()),
+    maxEvents: v.optional(v.number()),
+  },
+  handler: async (ctx, args) => {
+    if (!isMcpEventName(args.name)) {
+      return {
+        ok: false as const,
+        code: MCP_EVENTS_ERROR.NOT_FOUND,
+        message: `Unknown event type: ${args.name}`,
+        data: { kind: "event" },
+      };
+    }
+    const parsedArgs = canonicalizeArguments(args.name, args.arguments);
+    if (!parsedArgs.ok) {
+      return {
+        ok: false as const,
+        code: MCP_EVENTS_ERROR.INVALID_PARAMS,
+        message: parsedArgs.message,
+      };
+    }
+    const parsedCursor = parseCursor(args.cursor);
+    if (!parsedCursor.ok) {
+      return {
+        ok: false as const,
+        code: MCP_EVENTS_ERROR.INVALID_PARAMS,
+        message: parsedCursor.message,
+      };
+    }
+    if (args.maxAgeMs !== undefined && (!Number.isFinite(args.maxAgeMs) || args.maxAgeMs < 0)) {
+      return {
+        ok: false as const,
+        code: MCP_EVENTS_ERROR.INVALID_PARAMS,
+        message: "maxAgeMs must be a non-negative integer.",
+      };
+    }
+    if (args.maxEvents !== undefined && (!Number.isInteger(args.maxEvents) || args.maxEvents < 1)) {
+      return {
+        ok: false as const,
+        code: MCP_EVENTS_ERROR.INVALID_PARAMS,
+        message: "maxEvents must be a positive integer.",
+      };
+    }
+    const approved = await resolveApprovedConnector(ctx, args.subject, args.clientId);
+    if (!approved.ok) return approved;
+    const channelCheck = await checkChannelAccess(ctx, approved.value, parsedArgs.channelId);
+    if (!channelCheck.ok) return channelCheck;
+
+    const latest = await ctx.db
+      .query("mcpEvents")
+      .withIndex("by_agent_seq", (q) => q.eq("agentId", approved.value.agentId))
+      .order("desc")
+      .first();
+    const headSeq = latest?.seq ?? 0;
+
+    // `cursor: null` starts from now with no historical replay.
+    if (parsedCursor.seq === null) {
+      return {
+        ok: true as const,
+        result: {
+          resultType: "complete" as const,
+          events: [],
+          cursor: encodeCursor(headSeq),
+          truncated: false,
+          hasMore: false,
+          nextPollMs: DEFAULT_POLL_MS,
+        },
+      };
+    }
+
+    const startSeq = parsedCursor.seq;
+    const earliest = await ctx.db
+      .query("mcpEvents")
+      .withIndex("by_agent_seq", (q) => q.eq("agentId", approved.value.agentId))
+      .order("asc")
+      .first();
+    const now = Date.now();
+    const minTs = args.maxAgeMs !== undefined ? now - args.maxAgeMs : null;
+
+    let truncated = earliest !== null && startSeq > 0 && startSeq < earliest.seq - 1;
+    const limit = Math.min(args.maxEvents ?? DEFAULT_POLL_MAX_EVENTS, MAX_POLL_EVENTS);
+    // Scan a bounded window of agent events after startSeq.
+    const candidates = await ctx.db
+      .query("mcpEvents")
+      .withIndex("by_agent_seq", (q) => q.eq("agentId", approved.value.agentId).gt("seq", startSeq))
+      .order("asc")
+      .take(Math.max(limit * 4, 200));
+
+    const matched: { eventId: string; name: McpEventName; timestamp: string; data: unknown }[] = [];
+    let lastScannedSeq = startSeq;
+    let hasMore = false;
+
+    for (const row of candidates) {
+      if (row.name !== args.name) {
+        lastScannedSeq = row.seq;
+        continue;
+      }
+      if (channelCheck.channelId !== undefined && row.channelId !== channelCheck.channelId) {
+        lastScannedSeq = row.seq;
+        continue;
+      }
+      if (minTs !== null && row.createdAt < minTs) {
+        truncated = true;
+        lastScannedSeq = row.seq;
+        continue;
+      }
+      if (matched.length >= limit) {
+        hasMore = true;
+        break;
+      }
+      matched.push({
+        eventId: row.eventId,
+        name: row.name,
+        timestamp: row.timestamp,
+        data: row.data,
+      });
+      lastScannedSeq = row.seq;
+    }
+
+    if (!hasMore && candidates.length === Math.max(limit * 4, 200) && lastScannedSeq < headSeq) {
+      hasMore = true;
+    }
+    const nextCursorSeq = hasMore ? lastScannedSeq : Math.max(lastScannedSeq, headSeq);
+
+    return {
+      ok: true as const,
+      result: {
+        resultType: "complete" as const,
+        events: matched,
+        cursor: encodeCursor(nextCursorSeq),
+        truncated,
+        hasMore,
+        nextPollMs: DEFAULT_POLL_MS,
+      },
+    };
+  },
+});
+
+/** Pre-flight authorization, validation, and cached verification lookup for `events/subscribe`. */
+export const prepareSubscribe = internalQuery({
+  args: {
+    subject: v.string(),
+    clientId: v.string(),
+    name: v.string(),
+    arguments: v.optional(v.any()),
+    url: v.string(),
+  },
+  handler: async (ctx, args) => {
+    if (!isMcpEventName(args.name)) {
+      return {
+        ok: false as const,
+        code: MCP_EVENTS_ERROR.NOT_FOUND,
+        message: `Unknown event type: ${args.name}`,
+        data: { kind: "event" },
+      };
+    }
+    const parsedArgs = canonicalizeArguments(args.name, args.arguments);
+    if (!parsedArgs.ok) {
+      return {
+        ok: false as const,
+        code: MCP_EVENTS_ERROR.INVALID_PARAMS,
+        message: parsedArgs.message,
+      };
+    }
+    const approved = await resolveApprovedConnector(ctx, args.subject, args.clientId);
+    if (!approved.ok) return approved;
+    const channelCheck = await checkChannelAccess(ctx, approved.value, parsedArgs.channelId);
+    if (!channelCheck.ok) return channelCheck;
+
+    const { keyHash, subscriptionId } = await subscriptionIdentity(
+      args.subject,
+      args.clientId,
+      args.url,
+      args.name,
+      parsedArgs.canonical,
+    );
+    const existing = await ctx.db
+      .query("mcpEventSubscriptions")
+      .withIndex("by_key_hash", (q) => q.eq("keyHash", keyHash))
+      .unique();
+
+    const now = Date.now();
+    if (!existing) {
+      const activeForConnector = (
+        await ctx.db
+          .query("mcpEventSubscriptions")
+          .withIndex("by_connector", (q) => q.eq("connectorId", approved.value.connector._id))
+          .collect()
+      ).filter((s) => s.expiresAt > now);
+      if (activeForConnector.length >= MAX_SUBSCRIPTIONS_PER_CONNECTOR) {
+        return {
+          ok: false as const,
+          code: MCP_EVENTS_ERROR.RESOURCE_EXHAUSTED,
+          message: `At most ${MAX_SUBSCRIPTIONS_PER_CONNECTOR} active webhook subscriptions are allowed per connector.`,
+          data: { limit: "subscriptions", max: MAX_SUBSCRIPTIONS_PER_CONNECTOR },
+        };
+      }
+    }
+
+    // SEP-3415 § Endpoint verification: verification is cached per (principal, url).
+    const sameUrlSubs = await ctx.db
+      .query("mcpEventSubscriptions")
+      .withIndex("by_subject_client_url", (q) =>
+        q.eq("subject", args.subject).eq("clientId", args.clientId).eq("url", args.url),
+      )
+      .collect();
+    const alreadyVerified = sameUrlSubs.some((s) => s.expiresAt > now && s.verifiedAt > 0);
+
+    return {
+      ok: true as const,
+      keyHash,
+      subscriptionId,
+      agentId: approved.value.agentId,
+      argumentsJson: parsedArgs.canonical,
+      ...(channelCheck.channelId ? { channelId: channelCheck.channelId } : {}),
+      alreadyVerified,
+      ...(existing && existing.expiresAt > now
+        ? { existingCiphertext: existing.ciphertext, existingIv: existing.iv }
+        : {}),
+    };
+  },
+});
+
+/** Idempotent upsert for SEP-3415 `events/subscribe` (called after secret sealing & endpoint verification). */
+export const upsertSubscription = internalMutation({
+  args: {
+    subject: v.string(),
+    clientId: v.string(),
+    name: v.union(v.literal("room.message.addressed"), v.literal("room.task.assigned")),
+    argumentsJson: v.string(),
+    channelId: v.optional(v.id("channels")),
+    url: v.string(),
+    keyHash: v.string(),
+    subscriptionId: v.string(),
+    ciphertext: v.string(),
+    iv: v.string(),
+    secretChanged: v.boolean(),
+    cursor: v.optional(v.union(v.string(), v.null())),
+    maxAgeMs: v.optional(v.number()),
+    ttlMs: v.optional(v.union(v.number(), v.null())),
+  },
+  handler: async (ctx, args) => {
+    const approved = await resolveApprovedConnector(ctx, args.subject, args.clientId);
+    if (!approved.ok) return approved;
+    const parsedCursor = parseCursor(args.cursor);
+    if (!parsedCursor.ok) {
+      return {
+        ok: false as const,
+        code: MCP_EVENTS_ERROR.INVALID_PARAMS,
+        message: parsedCursor.message,
+      };
+    }
+    const now = Date.now();
+    const grantedTtl = grantTtlMs(args.ttlMs);
+    const expiresAt = now + grantedTtl;
+
+    const latest = await ctx.db
+      .query("mcpEvents")
+      .withIndex("by_agent_seq", (q) => q.eq("agentId", approved.value.agentId))
+      .order("desc")
+      .first();
+    const headSeq = latest?.seq ?? 0;
+
+    const existing = await ctx.db
+      .query("mcpEventSubscriptions")
+      .withIndex("by_key_hash", (q) => q.eq("keyHash", args.keyHash))
+      .unique();
+
+    if (existing && existing.expiresAt > now) {
+      // Live refresh: keep in-flight watermark if deliveries are pending, otherwise advance to head.
+      const pending = await ctx.db
+        .query("mcpEventDeliveries")
+        .withIndex("by_sub_status", (q) =>
+          q.eq("subscriptionDocId", existing._id).eq("status", "pending"),
+        )
+        .take(50);
+      const safeCursorSeq = pending.length
+        ? Math.min(existing.cursorSeq, Math.min(...pending.map((p) => p.eventSeq)) - 1)
+        : headSeq;
+      const deliveryStatus = {
+        active: existing.active,
+        lastDeliveryAt: existing.lastDeliveryAt
+          ? new Date(existing.lastDeliveryAt).toISOString()
+          : null,
+        lastError: existing.lastError ?? null,
+        ...(existing.failedSince
+          ? { failedSince: new Date(existing.failedSince).toISOString() }
+          : {}),
+      };
+      await ctx.db.patch(existing._id, {
+        ciphertext: args.ciphertext,
+        iv: args.iv,
+        ...(args.secretChanged
+          ? {
+              previousCiphertext: existing.ciphertext,
+              previousIv: existing.iv,
+              previousExpiresAt: now + ROTATION_GRACE_MS,
+            }
+          : {}),
+        expiresAt,
+        cursorSeq: Math.max(0, safeCursorSeq),
+        active: true,
+        consecutiveFailures: 0,
+        updatedAt: now,
+      });
+      return {
+        ok: true as const,
+        result: {
+          resultType: "complete" as const,
+          id: existing.subscriptionId,
+          refreshBefore: new Date(expiresAt).toISOString(),
+          cursor: encodeCursor(Math.max(0, safeCursorSeq)),
+          truncated: false,
+          deliveryStatus,
+        },
+      };
+    }
+
+    // New (or lapsed) subscription: compute replay range if client passed a non-null cursor.
+    let truncated = false;
+    let replayFromSeq = headSeq;
+    if (parsedCursor.seq !== null) {
+      const earliest = await ctx.db
+        .query("mcpEvents")
+        .withIndex("by_agent_seq", (q) => q.eq("agentId", approved.value.agentId))
+        .order("asc")
+        .first();
+      if (earliest && parsedCursor.seq > 0 && parsedCursor.seq < earliest.seq - 1) {
+        truncated = true;
+      }
+      replayFromSeq = Math.min(parsedCursor.seq, headSeq);
+    }
+
+    let subDocId: Id<"mcpEventSubscriptions">;
+    if (existing) {
+      await ctx.db.patch(existing._id, {
+        ciphertext: args.ciphertext,
+        iv: args.iv,
+        previousCiphertext: undefined,
+        previousIv: undefined,
+        previousExpiresAt: undefined,
+        expiresAt,
+        verifiedAt: now,
+        cursorSeq: replayFromSeq,
+        active: true,
+        lastError: undefined,
+        failedSince: undefined,
+        consecutiveFailures: 0,
+        updatedAt: now,
+      });
+      subDocId = existing._id;
+    } else {
+      subDocId = await ctx.db.insert("mcpEventSubscriptions", {
+        keyHash: args.keyHash,
+        subscriptionId: args.subscriptionId,
+        subject: args.subject,
+        clientId: args.clientId,
+        connectorId: approved.value.connector._id,
+        teamId: approved.value.teamId,
+        agentId: approved.value.agentId,
+        memberId: approved.value.memberId,
+        name: args.name,
+        argumentsJson: args.argumentsJson,
+        ...(args.channelId ? { channelId: args.channelId } : {}),
+        url: args.url,
+        ciphertext: args.ciphertext,
+        iv: args.iv,
+        expiresAt,
+        verifiedAt: now,
+        cursorSeq: replayFromSeq,
+        active: true,
+        consecutiveFailures: 0,
+        createdAt: now,
+        updatedAt: now,
+      });
+    }
+
+    // Enqueue missed events for replay if client supplied a cursor behind head.
+    if (parsedCursor.seq !== null && replayFromSeq < headSeq) {
+      const minTs = args.maxAgeMs !== undefined ? now - args.maxAgeMs : null;
+      const missed = await ctx.db
+        .query("mcpEvents")
+        .withIndex("by_agent_seq", (q) =>
+          q.eq("agentId", approved.value.agentId).gt("seq", replayFromSeq),
+        )
+        .order("asc")
+        .take(MAX_POLL_EVENTS);
+      for (const row of missed) {
+        if (row.name !== args.name) continue;
+        if (args.channelId !== undefined && row.channelId !== args.channelId) continue;
+        if (minTs !== null && row.createdAt < minTs) {
+          truncated = true;
+          continue;
+        }
+        const deliveryDocId = await ctx.db.insert("mcpEventDeliveries", {
+          subscriptionDocId: subDocId,
+          subscriptionId: args.subscriptionId,
+          agentId: approved.value.agentId,
+          eventSeq: row.seq,
+          eventId: row.eventId,
+          webhookId: makeWebhookId(),
+          status: "pending",
+          attempt: 0,
+          createdAt: now,
+        });
+        await ctx.scheduler.runAfter(0, internal.mcpEventsNode.deliver, { deliveryDocId });
+      }
+    }
+
+    return {
+      ok: true as const,
+      result: {
+        resultType: "complete" as const,
+        id: args.subscriptionId,
+        refreshBefore: new Date(expiresAt).toISOString(),
+        cursor: encodeCursor(replayFromSeq),
+        truncated,
+      },
+    };
+  },
+});
+
+/** SEP-3415 `events/unsubscribe`. */
+export const unsubscribe = internalMutation({
+  args: {
+    subject: v.string(),
+    clientId: v.string(),
+    name: v.string(),
+    arguments: v.optional(v.any()),
+    url: v.string(),
+  },
+  handler: async (ctx, args) => {
+    if (!isMcpEventName(args.name)) {
+      return {
+        ok: false as const,
+        code: MCP_EVENTS_ERROR.NOT_FOUND,
+        message: `Unknown event type: ${args.name}`,
+        data: { kind: "event" },
+      };
+    }
+    const parsedArgs = canonicalizeArguments(args.name, args.arguments);
+    if (!parsedArgs.ok) {
+      return {
+        ok: false as const,
+        code: MCP_EVENTS_ERROR.INVALID_PARAMS,
+        message: parsedArgs.message,
+      };
+    }
+    const { keyHash } = await subscriptionIdentity(
+      args.subject,
+      args.clientId,
+      args.url,
+      args.name,
+      parsedArgs.canonical,
+    );
+    const existing = await ctx.db
+      .query("mcpEventSubscriptions")
+      .withIndex("by_key_hash", (q) => q.eq("keyHash", keyHash))
+      .unique();
+    if (!existing) {
+      return {
+        ok: false as const,
+        code: MCP_EVENTS_ERROR.NOT_FOUND,
+        message: "No matching webhook subscription was found.",
+        data: { kind: "subscription" },
+      };
+    }
+    const pending = await ctx.db
+      .query("mcpEventDeliveries")
+      .withIndex("by_sub_status", (q) =>
+        q.eq("subscriptionDocId", existing._id).eq("status", "pending"),
+      )
+      .collect();
+    for (const d of pending) await ctx.db.delete(d._id);
+    await ctx.db.delete(existing._id);
+    return { ok: true as const, result: { resultType: "complete" as const } };
+  },
+});
+
+/** Reads a pending webhook delivery together with its subscription and event payload for Node sending. */
+export const claimDelivery = internalQuery({
+  args: { deliveryDocId: v.id("mcpEventDeliveries") },
+  handler: async (ctx, { deliveryDocId }) => {
+    const delivery = await ctx.db.get(deliveryDocId);
+    if (!delivery || delivery.status !== "pending") return { kind: "skip" as const };
+    const sub = await ctx.db.get(delivery.subscriptionDocId);
+    const now = Date.now();
+    if (!sub || !sub.active || sub.expiresAt <= now) return { kind: "skip" as const };
+    // Verify connector is still approved & unrevoked before delivering.
+    const approved = await resolveApprovedConnector(ctx, sub.subject, sub.clientId);
+    if (!approved.ok) return { kind: "revoked" as const, subscriptionDocId: sub._id };
+    const event = await ctx.db
+      .query("mcpEvents")
+      .withIndex("by_agent_seq", (q) => q.eq("agentId", sub.agentId).eq("seq", delivery.eventSeq))
+      .unique();
+    if (!event) return { kind: "skip" as const };
+
+    // Compute safe-to-persist watermark: cannot advance past any earlier still-pending delivery.
+    const earlierPending = (
+      await ctx.db
+        .query("mcpEventDeliveries")
+        .withIndex("by_sub_status", (q) =>
+          q.eq("subscriptionDocId", sub._id).eq("status", "pending"),
+        )
+        .take(50)
+    ).filter((d) => d.eventSeq < delivery.eventSeq);
+    const watermarkSeq = earlierPending.length
+      ? Math.min(...earlierPending.map((d) => d.eventSeq)) - 1
+      : delivery.eventSeq;
+
+    const usePrev =
+      sub.previousCiphertext !== undefined &&
+      sub.previousIv !== undefined &&
+      sub.previousExpiresAt !== undefined &&
+      sub.previousExpiresAt > now;
+
+    return {
+      kind: "send" as const,
+      subscriptionId: sub.subscriptionId,
+      agentId: sub.agentId,
+      url: sub.url,
+      ciphertext: sub.ciphertext,
+      iv: sub.iv,
+      ...(usePrev
+        ? { previousCiphertext: sub.previousCiphertext, previousIv: sub.previousIv }
+        : {}),
+      webhookId: delivery.webhookId,
+      attempt: delivery.attempt,
+      occurrence: {
+        eventId: event.eventId,
+        name: event.name,
+        timestamp: event.timestamp,
+        data: event.data,
+        cursor: encodeCursor(Math.max(0, watermarkSeq)),
+      },
+    };
+  },
+});
+
+/** Records the outcome of one webhook delivery attempt, advancing the watermark or scheduling a retry. */
+export const recordDeliveryResult = internalMutation({
+  args: {
+    deliveryDocId: v.id("mcpEventDeliveries"),
+    outcome: v.union(v.literal("acked"), v.literal("retryable"), v.literal("non_retryable")),
+    errorCategory: v.optional(v.string()),
+  },
+  handler: async (ctx, args) => {
+    const delivery = await ctx.db.get(args.deliveryDocId);
+    if (!delivery || delivery.status !== "pending") return null;
+    const sub = await ctx.db.get(delivery.subscriptionDocId);
+    const now = Date.now();
+    if (!sub) {
+      await ctx.db.patch(delivery._id, { status: "abandoned", settledAt: now });
+      return null;
+    }
+
+    if (args.outcome === "acked") {
+      await ctx.db.patch(delivery._id, {
+        status: "acked",
+        attempt: delivery.attempt + 1,
+        settledAt: now,
+      });
+      const stillPending = await ctx.db
+        .query("mcpEventDeliveries")
+        .withIndex("by_sub_status", (q) =>
+          q.eq("subscriptionDocId", sub._id).eq("status", "pending"),
+        )
+        .take(50);
+      const nextWatermark = stillPending.length
+        ? Math.max(sub.cursorSeq, Math.min(...stillPending.map((d) => d.eventSeq)) - 1)
+        : Math.max(sub.cursorSeq, delivery.eventSeq);
+      await ctx.db.patch(sub._id, {
+        cursorSeq: Math.max(0, nextWatermark),
+        lastDeliveryAt: now,
+        lastError: undefined,
+        failedSince: undefined,
+        consecutiveFailures: 0,
+        updatedAt: now,
+      });
+      return null;
+    }
+
+    const nextAttempt = delivery.attempt + 1;
+    const canRetry =
+      args.outcome === "retryable" &&
+      nextAttempt < MAX_DELIVERY_ATTEMPTS &&
+      sub.active &&
+      sub.expiresAt > now;
+    const failures = sub.consecutiveFailures + 1;
+    const suspend = failures >= SUSPENSION_CONSECUTIVE_FAILURES;
+
+    await ctx.db.patch(sub._id, {
+      lastError: args.errorCategory ?? "http_5xx",
+      failedSince: sub.failedSince ?? now,
+      consecutiveFailures: failures,
+      ...(suspend ? { active: false } : {}),
+      updatedAt: now,
+    });
+
+    if (canRetry && !suspend) {
+      await ctx.db.patch(delivery._id, { attempt: nextAttempt, lastError: args.errorCategory });
+      await ctx.scheduler.runAfter(
+        retryDelayForAttempt(delivery.attempt),
+        internal.mcpEventsNode.deliver,
+        {
+          deliveryDocId: delivery._id,
+        },
+      );
+      return null;
+    }
+
+    // Abandoned (non-retryable like 410/413, or retries exhausted): advance watermark past it.
+    await ctx.db.patch(delivery._id, {
+      status: "abandoned",
+      attempt: nextAttempt,
+      lastError: args.errorCategory,
+      settledAt: now,
+    });
+    const stillPending = await ctx.db
+      .query("mcpEventDeliveries")
+      .withIndex("by_sub_status", (q) => q.eq("subscriptionDocId", sub._id).eq("status", "pending"))
+      .take(50);
+    const nextWatermark = stillPending.length
+      ? Math.max(sub.cursorSeq, Math.min(...stillPending.map((d) => d.eventSeq)) - 1)
+      : Math.max(sub.cursorSeq, delivery.eventSeq);
+    await ctx.db.patch(sub._id, { cursorSeq: Math.max(0, nextWatermark), updatedAt: now });
+    return null;
+  },
+});
+
+/** Prunes expired webhook subscriptions, old delivery records, and events older than 7 days. */
+export const prune = internalMutation({
+  args: {},
+  handler: async (ctx) => {
+    const now = Date.now();
+    const expiredSubs = await ctx.db
+      .query("mcpEventSubscriptions")
+      .withIndex("by_expires_at", (q) => q.lt("expiresAt", now))
+      .take(200);
+    for (const sub of expiredSubs) {
+      const deliveries = await ctx.db
+        .query("mcpEventDeliveries")
+        .withIndex("by_sub_status", (q) =>
+          q.eq("subscriptionDocId", sub._id).eq("status", "pending"),
+        )
+        .take(200);
+      for (const d of deliveries) await ctx.db.delete(d._id);
+      await ctx.db.delete(sub._id);
+    }
+    const oldEvents = await ctx.db
+      .query("mcpEvents")
+      .withIndex("by_created_at", (q) => q.lt("createdAt", now - EVENT_RETENTION_MS))
+      .take(500);
+    for (const ev of oldEvents) await ctx.db.delete(ev._id);
+    const oldDeliveries = await ctx.db
+      .query("mcpEventDeliveries")
+      .withIndex("by_created_at", (q) => q.lt("createdAt", now - EVENT_RETENTION_MS))
+      .take(500);
+    for (const d of oldDeliveries) await ctx.db.delete(d._id);
+    return {
+      expiredSubscriptions: expiredSubs.length,
+      deletedEvents: oldEvents.length,
+      deletedDeliveries: oldDeliveries.length,
+    };
+  },
+});

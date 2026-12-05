@@ -29,7 +29,7 @@ export type LinkInfo = {
   agentId: Id<"agents">;
   name: string;
   channelId: Id<"channels">;
-  reach: "a2a" | "webhook" | "checks_in" | null;
+  reach: "a2a" | "webhook" | "mcp_events" | "checks_in" | null;
 };
 
 /** How many of the conversation's latest messages the Inbox shows above what needs you. */

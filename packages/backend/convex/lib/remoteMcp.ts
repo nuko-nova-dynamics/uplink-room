@@ -24,6 +24,7 @@
 import {
   createMcpHandler,
   isLegacyRequest,
+  ProtocolError,
   Server,
   WebStandardStreamableHTTPServerTransport,
   type CallToolResult,
@@ -40,6 +41,15 @@ import { agentFunctionPath, argsJsonSchema, catalog, type CatalogEntry } from ".
 import { isRoomRefusal } from "./errors";
 import { TokenRejected, trustedIssuers, verifyAccessToken, type AccessTokenGrant } from "./clerkTokens";
 import { sha256 } from "./crypto";
+import {
+  isMcpEventName,
+  MCP_EVENT_DESCRIPTORS,
+  MCP_EVENTS_ERROR,
+  MCP_EVENTS_EXTENSION,
+  mcpEventNameHeaderError,
+  validateCallbackUrl,
+  validateWhsecSecret,
+} from "./mcpEvents";
 import { readText } from "./requestBody";
 
 export const MCP_PATH = "/mcp";
@@ -260,15 +270,51 @@ async function runAsAgent(
   }
 }
 
+/** Standard Schema v1 pass-through for custom SEP-3415 request handlers (validated in handlers). */
+const recordParamsSchema: {
+  readonly "~standard": {
+    readonly version: 1;
+    readonly vendor: string;
+    readonly types?: {
+      readonly input: unknown;
+      readonly output: Record<string, unknown>;
+    };
+    readonly validate: (
+      value: unknown,
+    ) => { readonly value: Record<string, unknown> } | { readonly issues: readonly { readonly message: string }[] };
+  };
+} = {
+  "~standard": {
+    version: 1 as const,
+    vendor: "uplink-room",
+    validate(value: unknown) {
+      if (value !== null && typeof value === "object" && !Array.isArray(value)) {
+        return { value: value as Record<string, unknown> };
+      }
+      return { issues: [{ message: "params must be a JSON object." }] };
+    },
+  },
+};
+
+function throwEventsError(err: { code: number; message: string; data?: Record<string, unknown> }): never {
+  throw new ProtocolError(err.code, err.message, err.data);
+}
+
 /** One MCP server instance for one HTTP exchange, bound to this call's connection. */
-function serverFor(ctx: ActionCtx, call: ConnectorCall, label: string): Server {
+function serverFor(ctx: ActionCtx, grant: AccessTokenGrant, call: ConnectorCall, label: string): Server {
   const preface =
     call.status === "approved"
       ? ""
       : `${call.status === "ended" ? ENDED(call.why) : call.status === "too_many" ? TOO_MANY : WAITING(label)}\n\n`;
   const server = new Server(
     { name: "uplink-room", title: "Uplink Room", version: "0.1.0" },
-    { capabilities: { tools: {} }, instructions: `${preface}${CONNECTOR_INSTRUCTIONS}` },
+    {
+      capabilities: {
+        tools: {},
+        extensions: { [MCP_EVENTS_EXTENSION]: {} },
+      },
+      instructions: `${preface}${CONNECTOR_INSTRUCTIONS}`,
+    },
   );
   server.setRequestHandler("tools/list", async () => ({ tools: teamFunctions().map((entry) => toolFor(entry, call)) }));
   server.setRequestHandler("tools/call", async (request) => {
@@ -280,6 +326,137 @@ function serverFor(ctx: ActionCtx, call: ConnectorCall, label: string): Server {
     if (call.status === "too_many") return toolError(TOO_MANY);
     return toolError(WAITING(label));
   });
+
+  // SEP-3415 MCP Events (ADR 0052): discovery, poll, and signed Standard Webhooks.
+  server.setRequestHandler("events/list", { params: recordParamsSchema }, async () => ({
+    resultType: "complete",
+    events: MCP_EVENT_DESCRIPTORS.map((e) => ({
+      name: e.name,
+      description: e.description,
+      delivery: [...e.delivery],
+      inputSchema: e.inputSchema,
+      payloadSchema: e.payloadSchema,
+    })),
+  }));
+
+  server.setRequestHandler("events/poll", { params: recordParamsSchema }, async (params) => {
+    if (typeof params.name !== "string" || !params.name.trim()) {
+      throw new ProtocolError(MCP_EVENTS_ERROR.INVALID_PARAMS, "params.name must be a non-empty string.");
+    }
+    const res = await ctx.runQuery(internal.mcpEvents.poll, {
+      subject: grant.subject,
+      clientId: grant.clientId,
+      name: params.name,
+      ...(params.arguments !== undefined ? { arguments: params.arguments } : {}),
+      ...(params.cursor !== undefined ? { cursor: params.cursor as string | null } : {}),
+      ...(params.maxAgeMs !== undefined ? { maxAgeMs: params.maxAgeMs as number } : {}),
+      ...(params.maxEvents !== undefined ? { maxEvents: params.maxEvents as number } : {}),
+    });
+    if (!res.ok) throwEventsError(res);
+    return res.result;
+  });
+
+  server.setRequestHandler("events/stream", { params: recordParamsSchema }, async () => {
+    throw new ProtocolError(
+      MCP_EVENTS_ERROR.UNSUPPORTED,
+      "Push streaming is not supported on this stateless endpoint; use webhook or poll delivery.",
+      { feature: "deliveryMode", value: "push" },
+    );
+  });
+
+  server.setRequestHandler("events/subscribe", { params: recordParamsSchema }, async (params) => {
+    if (typeof params.name !== "string" || !params.name.trim()) {
+      throw new ProtocolError(MCP_EVENTS_ERROR.INVALID_PARAMS, "params.name must be a non-empty string.");
+    }
+    const delivery =
+      params.delivery && typeof params.delivery === "object" && !Array.isArray(params.delivery)
+        ? (params.delivery as Record<string, unknown>)
+        : null;
+    if (!delivery || (delivery.mode !== undefined && delivery.mode !== "webhook")) {
+      throw new ProtocolError(MCP_EVENTS_ERROR.INVALID_PARAMS, "delivery.mode must be 'webhook'.");
+    }
+    const urlCheck = validateCallbackUrl(delivery.url);
+    if (!urlCheck.ok) throw new ProtocolError(MCP_EVENTS_ERROR.INVALID_PARAMS, urlCheck.message);
+    const secretCheck = validateWhsecSecret(delivery.secret);
+    if (!secretCheck.ok) throw new ProtocolError(MCP_EVENTS_ERROR.INVALID_PARAMS, secretCheck.message);
+    if (params.ttlMs !== undefined && params.ttlMs !== null && (typeof params.ttlMs !== "number" || !Number.isFinite(params.ttlMs) || params.ttlMs <= 0)) {
+      throw new ProtocolError(MCP_EVENTS_ERROR.INVALID_PARAMS, "ttlMs must be a positive integer or null.");
+    }
+    if (params.maxAgeMs !== undefined && (typeof params.maxAgeMs !== "number" || !Number.isFinite(params.maxAgeMs) || params.maxAgeMs < 0)) {
+      throw new ProtocolError(MCP_EVENTS_ERROR.INVALID_PARAMS, "maxAgeMs must be a non-negative integer.");
+    }
+
+    const prep = await ctx.runQuery(internal.mcpEvents.prepareSubscribe, {
+      subject: grant.subject,
+      clientId: grant.clientId,
+      name: params.name,
+      ...(params.arguments !== undefined ? { arguments: params.arguments } : {}),
+      url: urlCheck.url,
+    });
+    if (!prep.ok) throwEventsError(prep);
+
+    const verified = await ctx.runAction(internal.mcpEventsNode.verifyAndSeal, {
+      agentId: prep.agentId,
+      subscriptionId: prep.subscriptionId,
+      url: urlCheck.url,
+      secret: secretCheck.secret,
+      alreadyVerified: prep.alreadyVerified,
+      ...(prep.existingCiphertext && prep.existingIv
+        ? { existingCiphertext: prep.existingCiphertext, existingIv: prep.existingIv }
+        : {}),
+    });
+    if (!verified.ok) {
+      throw new ProtocolError(
+        MCP_EVENTS_ERROR.CALLBACK_ENDPOINT_ERROR,
+        `Webhook endpoint verification failed (${verified.reason}).`,
+        { reason: verified.reason },
+      );
+    }
+
+    if (!isMcpEventName(params.name)) {
+      throw new ProtocolError(MCP_EVENTS_ERROR.NOT_FOUND, `Unknown event type: ${params.name}`, { kind: "event" });
+    }
+    const upserted = await ctx.runMutation(internal.mcpEvents.upsertSubscription, {
+      subject: grant.subject,
+      clientId: grant.clientId,
+      name: params.name,
+      argumentsJson: prep.argumentsJson,
+      ...(prep.channelId ? { channelId: prep.channelId } : {}),
+      url: urlCheck.url,
+      keyHash: prep.keyHash,
+      subscriptionId: prep.subscriptionId,
+      ciphertext: verified.ciphertext,
+      iv: verified.iv,
+      secretChanged: verified.secretChanged,
+      ...(params.cursor !== undefined ? { cursor: params.cursor as string | null } : {}),
+      ...(params.maxAgeMs !== undefined ? { maxAgeMs: params.maxAgeMs as number } : {}),
+      ...(params.ttlMs !== undefined ? { ttlMs: params.ttlMs as number | null } : {}),
+    });
+    if (!upserted.ok) throwEventsError(upserted);
+    return upserted.result;
+  });
+
+  server.setRequestHandler("events/unsubscribe", { params: recordParamsSchema }, async (params) => {
+    if (typeof params.name !== "string" || !params.name.trim()) {
+      throw new ProtocolError(MCP_EVENTS_ERROR.INVALID_PARAMS, "params.name must be a non-empty string.");
+    }
+    const delivery =
+      params.delivery && typeof params.delivery === "object" && !Array.isArray(params.delivery)
+        ? (params.delivery as Record<string, unknown>)
+        : null;
+    const urlCheck = validateCallbackUrl(delivery?.url);
+    if (!urlCheck.ok) throw new ProtocolError(MCP_EVENTS_ERROR.INVALID_PARAMS, urlCheck.message);
+    const res = await ctx.runMutation(internal.mcpEvents.unsubscribe, {
+      subject: grant.subject,
+      clientId: grant.clientId,
+      name: params.name,
+      ...(params.arguments !== undefined ? { arguments: params.arguments } : {}),
+      url: urlCheck.url,
+    });
+    if (!res.ok) throwEventsError(res);
+    return res.result;
+  });
+
   return server;
 }
 
@@ -348,9 +525,21 @@ export async function handleMcp(ctx: ActionCtx, request: Request): Promise<Respo
   const clientName = clientNameOf(parsedBody);
   const call = await connectionFor(ctx, grant, clientName);
   const label = (call.status === "pending" && call.clientName) || clientName || grant.clientId;
-  const factory = () => serverFor(ctx, call, label);
+  const factory = () => serverFor(ctx, grant, call, label);
 
   if (await isLegacyRequest(forward, parsedBody)) return serveLegacy(factory(), forward, parsedBody);
+  const headerErr = mcpEventNameHeaderError(forward, parsedBody);
+  if (headerErr) {
+    const id =
+      parsedBody && typeof parsedBody === "object" && !Array.isArray(parsedBody) && "id" in parsedBody
+        ? (parsedBody as { id?: unknown }).id ?? null
+        : null;
+    return json(400, {
+      jsonrpc: "2.0",
+      id,
+      error: { code: MCP_EVENTS_ERROR.HEADER_MISMATCH, message: headerErr },
+    });
+  }
   const modern = createMcpHandler(factory, { legacy: "reject", responseMode: "json", keepAliveMs: 0 });
   try {
     return await modern.fetch(forward, parsedBody === undefined ? undefined : { parsedBody });

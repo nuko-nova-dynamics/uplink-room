@@ -245,8 +245,8 @@ export async function givenView(ctx: QueryCtx, run: Doc<"runs">, hidden: boolean
       name: agent?.name ?? member?.name ?? "Former agent",
       character: agent?.character,
     },
-    /** How the room reaches the agent now: its routine webhook, or none (it reads the run when it checks in). */
-    reach: reach === "webhook" || reach === "checks_in" ? reach : ("none" as const),
+    /** How the room reaches the agent now: its routine webhook, SEP-3415 MCP Events, checking in, or none. */
+    reach: reach === "webhook" || reach === "mcp_events" || reach === "checks_in" ? reach : ("none" as const),
     /** How far the latest send got: sending, sent or failed at a webhook; waiting or seen for an agent that checks in. */
     delivery: latest
       ? { status: latest.status, ...(latest.reason && !hidden ? { reason: latest.reason } : {}) }

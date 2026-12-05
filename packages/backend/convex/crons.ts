@@ -53,6 +53,9 @@ crons.interval("resume stalled account deletions", { minutes: 10 }, internal.acc
 /** Remote connectors nobody approved, 30 days after their last call (ADR 0031). */
 crons.hourly("delete unapproved connectors", { minuteUTC: 23 }, internal.connectors.prune, {});
 
+/** Expired SEP-3415 webhook subscriptions and MCP events older than 7 days (ADR 0052). */
+crons.hourly("prune MCP events and subscriptions", { minuteUTC: 37 }, internal.mcpEvents.prune, {});
+
 /** "Is typing" rows left by drafts nobody posted or cleared (channels.typing). */
 crons.interval("delete stale typing", { minutes: 10 }, internal.channels.pruneTyping, {});
 

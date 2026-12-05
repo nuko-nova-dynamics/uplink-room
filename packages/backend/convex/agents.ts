@@ -11,6 +11,7 @@ import { startTeamMember } from "./lib/reads";
 import { DEFAULT_AGENT_SCOPES, isScope, type Scope } from "./lib/scopes";
 import { revokeBrowserAccess } from "./browsers";
 import { removeFromCalls } from "./calls";
+import { terminateAgentSubscriptions } from "./lib/mcpEvents";
 import { vCharacter } from "./schema";
 
 export const vConnection = v.union(v.literal("mcp"), v.literal("http"), v.literal("a2a"), v.literal("cli"), v.literal("webhook"));
@@ -215,6 +216,7 @@ export async function revokeAgentKey(ctx: MutationCtx, actor: Actor, key: Doc<"a
   if (key.revokedAt === undefined) await ctx.db.patch(key._id, { revokedAt: Date.now() });
   await revokeBrowserAccess(ctx, actor, { agentKeyId: key._id });
   await removeAgentFromCalls(ctx, key.agentId);
+  await terminateAgentSubscriptions(ctx, key.agentId, "Access revoked");
   await audit(ctx, actor, "agent_key.revoked", key._id);
 }
 
