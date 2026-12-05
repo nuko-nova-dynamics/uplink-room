@@ -140,15 +140,15 @@ function createFakeEditableTaskBoard() {
       pushEvent("message.posted", msg, { id: msg.id, by: { actor: BRIDGE_ACTOR } }, msg.author);
       return Response.json({ message: msg, id: msg.id }, { status: 201 });
     }
-    const patchMatch = /^\/messages\/([^/]+)$/.exec(url.pathname);
-    if (req.method === "PATCH" && patchMatch) {
+    const editMatch = /^\/messages\/([^/]+)\/edit$/.exec(url.pathname);
+    if (req.method === "POST" && editMatch) {
       patchCalls++;
       if (failNextPatchStatus !== null) {
         const status = failNextPatchStatus;
         failNextPatchStatus = null;
         return new Response(`injected ${status}`, { status });
       }
-      const id = decodeURIComponent(patchMatch[1]!);
+      const id = decodeURIComponent(editMatch[1]!);
       const msg = messages.find((m) => m.id === id);
       if (!msg) return new Response("not found", { status: 404 });
       if (msg.author.id !== BRIDGE_ACTOR) {
@@ -156,10 +156,11 @@ function createFakeEditableTaskBoard() {
       }
       const body = (await req.json()) as { text: string };
       editMessage(id, body.text, { id: BRIDGE_ACTOR, name: "Bridge", handle: "bridge" });
-      return Response.json({ message: msg });
+      return Response.json({ ok: true });
     }
-    if (req.method === "GET" && patchMatch) {
-      const id = decodeURIComponent(patchMatch[1]!);
+    const getMatch = /^\/messages\/([^/]+)$/.exec(url.pathname);
+    if (req.method === "GET" && getMatch) {
+      const id = decodeURIComponent(getMatch[1]!);
       const msg = messages.find((m) => m.id === id);
       if (!msg) return new Response("not found", { status: 404 });
       return Response.json({ message: msg, replies: messages.filter((m) => m.re === id) });
@@ -307,7 +308,7 @@ describe("bidirectional Vercel Board <-> Uplink Room task title & description ed
     expect(replacedCross).toContain("Board status: ready");
   });
 
-  test("syncs Board -> Room task edits preserving status footer, Room -> Board PATCH with 429 retry, and 403 thread fallback with zero echoes", async () => {
+  test("syncs Board -> Room task edits preserving status footer, Room -> Board POST /messages/:id/edit with 429 retry, and 403 thread fallback with zero echoes", async () => {
     const t = newBackend();
     const { teamId, admin, key, generalId } = await newTeamWithAgent(t, [
       "room.read",
@@ -320,6 +321,10 @@ describe("bidirectional Vercel Board <-> Uplink Room task title & description ed
     const errors: Error[] = [];
     const ac = new AbortController();
 
+    let markReady!: () => void;
+    const ready = new Promise<void>((r) => {
+      markReady = r;
+    });
     const bridgePromise = bridgeBoardAndRoom(hub.client, {
       boardUrl: "http://127.0.0.1:4100",
       boardChannel: "dev",
@@ -328,11 +333,12 @@ describe("bidirectional Vercel Board <-> Uplink Room task title & description ed
       boardFetch: board.fetch,
       watch: hub.watch,
       signal: ac.signal,
+      onReady: () => markReady(),
       onTaskSync: (ev) => taskEvents.push(ev),
       onError: (err) => errors.push(err),
     });
 
-    await new Promise((r) => setTimeout(r, 80));
+    await ready;
 
     // 1. Board -> Room: Alice creates task, Worker claims it, Alice edits text -> Room updates title + body, keeps status!
     const bTask = board.createTask({ channel: "dev", text: "Ship v1\nInitial checklist" });
@@ -470,6 +476,10 @@ describe("bidirectional Vercel Board <-> Uplink Room task title & description ed
       // Run 1: create 1 Room-origin task and 1 Board-origin task, flush state, and shut down.
       const events1: BoardTaskSyncEvent[] = [];
       const ac1 = new AbortController();
+      let markReady1!: () => void;
+      const ready1 = new Promise<void>((r) => {
+        markReady1 = r;
+      });
       const p1 = bridgeBoardAndRoom(hub.client, {
         boardUrl: "http://127.0.0.1:4100",
         boardChannel: "dev",
@@ -479,9 +489,10 @@ describe("bidirectional Vercel Board <-> Uplink Room task title & description ed
         boardFetch: board.fetch,
         watch: hub.watch,
         signal: ac1.signal,
+        onReady: () => markReady1(),
         onTaskSync: (ev) => events1.push(ev),
       });
-      await new Promise((r) => setTimeout(r, 80));
+      await ready1;
 
       const roomTaskId = await admin.mutation(api.tasks.create, {
         teamId,
@@ -570,6 +581,10 @@ describe("bidirectional Vercel Board <-> Uplink Room task title & description ed
       // Run 1: create Room-origin task + Board-origin task and flush state.
       const events1: BoardTaskSyncEvent[] = [];
       const ac1 = new AbortController();
+      let markReady1!: () => void;
+      const ready1 = new Promise<void>((r) => {
+        markReady1 = r;
+      });
       const p1 = bridgeBoardAndRoom(hub.client, {
         boardUrl: "http://127.0.0.1:4100",
         boardChannel: "dev",
@@ -579,9 +594,10 @@ describe("bidirectional Vercel Board <-> Uplink Room task title & description ed
         boardFetch: board.fetch,
         watch: hub.watch,
         signal: ac1.signal,
+        onReady: () => markReady1(),
         onTaskSync: (ev) => events1.push(ev),
       });
-      await new Promise((r) => setTimeout(r, 80));
+      await ready1;
 
       const roomTaskId = await admin.mutation(api.tasks.create, {
         teamId,

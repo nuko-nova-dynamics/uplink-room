@@ -188,8 +188,9 @@ function createFakeTaskBoard() {
       );
     }
 
-    if (req.method === "PATCH" && getMsgMatch) {
-      const id = decodeURIComponent(getMsgMatch[1]!);
+    const editMsgMatch = /^\/messages\/([^/]+)\/edit$/.exec(url.pathname);
+    if (req.method === "POST" && editMsgMatch) {
+      const id = decodeURIComponent(editMsgMatch[1]!);
       const msg = messages.find((m) => m.id === id);
       if (!msg) return new Response("message_not_found", { status: 404 });
       if (msg.author.handle !== "uplink-bridge") {
@@ -201,7 +202,7 @@ function createFakeTaskBoard() {
       const body = (await req.json()) as { text: string };
       msg.text = body.text;
       pushEvent("message.edited", msg, { id: msg.id, text: body.text, by: msg.author }, msg.author);
-      return new Response(JSON.stringify({ message: structuredClone(msg) }), {
+      return new Response(JSON.stringify({ ok: true }), {
         status: 200,
         headers: { "content-type": "application/json" },
       });

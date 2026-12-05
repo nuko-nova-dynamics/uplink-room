@@ -377,7 +377,7 @@ export function replaceBoardTaskBodyPreservingFooter(
 
 /**
  * Formats an Uplink Room task's title and user-authored description (excluding bridge status footers)
- * into the canonical text used for Vercel Board `POST /tasks` and `PATCH /messages/:id`.
+ * into the canonical text used for Vercel Board `POST /tasks` and `POST /messages/:id/edit`.
  */
 export function formatUplinkTaskTextForBoard(
   task: Pick<UplinkTaskCard, "title" | "description">,
@@ -439,7 +439,7 @@ export function createBoardTaskBridge(
     string,
     { column: string; closed: boolean; needsKey: string; textKey?: string }
   >();
-  // Tracks bridge-authored `PATCH /messages/:id` task edits (`${boardTaskId}|${text}`) so the
+  // Tracks bridge-authored `POST /messages/:id/edit` task edits (`${boardTaskId}|${text}`) so the
   // companion `message.edited` event on Vercel Board never echoes back into Room.
   const pendingSelfTaskEdits = new Map<string, number>();
   const ambiguousSelfTaskEdits = new Set<string>();
@@ -1240,9 +1240,9 @@ export function createBoardTaskBridge(
           let res: Response;
           try {
             res = await opts.boardFetch(
-              `${opts.boardBase}/messages/${encodeURIComponent(existingBoardId)}`,
+              `${opts.boardBase}/messages/${encodeURIComponent(existingBoardId)}/edit`,
               {
-                method: "PATCH",
+                method: "POST",
                 headers: opts.boardHeaders(true),
                 body: JSON.stringify({ text: nextTextKey }),
                 signal: opts.signal,
@@ -1269,7 +1269,7 @@ export function createBoardTaskBridge(
           }
           if (res.status === 403) {
             // Board task was authored by another user (e.g. Board-origin task), so Vercel Board
-            // forbids non-author PATCH; post a concise thread update note instead.
+            // forbids non-author edits; post a concise thread update note instead.
             consumePendingSelfTaskEdit(editKey);
             ambiguousSelfTaskEdits.delete(editKey);
             const fallbackRes = await opts.boardFetch(`${opts.boardBase}/messages`, {
@@ -1315,7 +1315,7 @@ export function createBoardTaskBridge(
             return;
           }
           const err = new Error(
-            `Vercel Board PATCH /messages/${existingBoardId} (task edit) failed (HTTP ${res.status}): ${await res.text()}`,
+            `Vercel Board POST /messages/${existingBoardId}/edit (task edit) failed (HTTP ${res.status}): ${await res.text()}`,
           );
           if (isPermanentBoardHttpStatus(res.status)) {
             consumePendingSelfTaskEdit(editKey);
