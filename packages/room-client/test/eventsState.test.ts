@@ -4,8 +4,10 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { api } from "@uplink-room/backend/api";
 import { afterEach, describe, expect, test, vi } from "vitest";
+import { Command } from "commander";
 import { fakeClerk } from "../../backend/tests/fakeClerk.ts";
 import { main } from "../src/cli.ts";
+import { addEventsCommands } from "../src/eventsCli.ts";
 import {
   buildRemoteEventsScope,
   loadRemoteEventsState,
@@ -923,5 +925,131 @@ describe("remote MCP events --state-file durability", () => {
     const afterOk = await loadRemoteEventsState(stateFile, scope);
     expect(afterOk?.cursor).toBe("ev1:1");
     expect(afterOk?.seenEventIds).toEqual(["ev_epipe_1"]);
+  });
+
+  test("events subscribe --state-file awaits writeOut flush before acknowledging webhook or committing state", async () => {
+    const stateFile = await makeTempStateFile("subscribe-flush.json");
+    const url = "https://mock-mcp.example.test/mcp";
+    const scope = buildRemoteEventsScope(url, "room.message.addressed");
+
+    let registeredUrl = "";
+    let registeredSecret = "";
+    const fakeFetch: typeof fetch = async (_input, init) => {
+      const req = JSON.parse(String(init?.body ?? "{}")) as {
+        id: number;
+        method: string;
+        params: Record<string, unknown>;
+      };
+      if (req.method === "events/subscribe") {
+        const delivery = req.params.delivery as { url: string; secret: string };
+        registeredUrl = delivery.url;
+        registeredSecret = delivery.secret;
+        return new Response(
+          JSON.stringify({ jsonrpc: "2.0", id: req.id, result: { id: "sub_flush", cursor: "ev1:0" } }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (req.method === "events/unsubscribe") {
+        return new Response(
+          JSON.stringify({ jsonrpc: "2.0", id: req.id, result: { unsubscribed: true } }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      return new Response("Not found", { status: 404 });
+    };
+
+    const ac = new AbortController();
+    let subscribedOut = "";
+    let writeCall = 0;
+    let releaseFirstWrite!: (ok: boolean) => void;
+    let firstWriteStarted!: () => void;
+    const firstWriteStartedP = new Promise<void>((r) => {
+      firstWriteStarted = r;
+    });
+
+    const program = new Command("uplink").option("--json");
+    addEventsCommands(program, {
+      env: {},
+      fetch: fakeFetch,
+      out: (s) => {
+        subscribedOut += s;
+      },
+      writeOut: async (text) => {
+        writeCall++;
+        if (writeCall === 1) {
+          firstWriteStarted();
+          await new Promise<void>((resolve, reject) => {
+            releaseFirstWrite = (ok) => {
+              if (ok) {
+                subscribedOut += text;
+                resolve();
+              } else {
+                const err = new Error("write EPIPE") as NodeJS.ErrnoException;
+                err.code = "EPIPE";
+                reject(err);
+              }
+            };
+          });
+          return;
+        }
+        subscribedOut += text;
+      },
+      err: () => {},
+      json: () => true,
+      makeStopSignal: () => ({ signal: ac.signal, cleanup: () => {} }),
+    });
+
+    const runP = program.parseAsync(
+      ["node", "uplink", "--json", "events", "subscribe", "room.message.addressed", "--url", url, "--state-file", stateFile],
+    );
+    await vi.waitFor(() => expect(subscribedOut).toContain('"type":"subscribed"'), { timeout: 10_000 });
+
+    const evBody = JSON.stringify({
+      eventId: "ev_flush_1",
+      name: "room.message.addressed",
+      timestamp: "2026-12-05T12:00:00Z",
+      data: { preview: "slow consumer" },
+      cursor: "ev1:1",
+    });
+
+    // Attempt 1: hold writeOut open -> webhook MUST NOT ACK or advance state while write is pending!
+    let settled1 = false;
+    const req1 = fetch(registeredUrl, {
+      method: "POST",
+      headers: makeSignedHeaders(registeredSecret, evBody, { id: "wh_flush_1" }),
+      body: evBody,
+    }).then((r) => {
+      settled1 = true;
+      return r;
+    });
+    await firstWriteStartedP;
+    await new Promise((r) => setTimeout(r, 40));
+    expect(settled1).toBe(false);
+    const duringBlocked = await loadRemoteEventsState(stateFile, scope);
+    expect(duringBlocked?.cursor).toBe("ev1:0");
+    expect(duringBlocked?.seenEventIds).toEqual([]);
+
+    // Fail the blocked write with EPIPE -> webhook MUST return 503 and NOT commit state!
+    releaseFirstWrite(false);
+    expect((await req1).status).toBe(503);
+    const afterFailedWrite = await loadRemoteEventsState(stateFile, scope);
+    expect(afterFailedWrite?.cursor).toBe("ev1:0");
+    expect(afterFailedWrite?.seenEventIds).toEqual([]);
+    expect(afterFailedWrite?.replay.recent).toEqual([]);
+
+    // Attempt 2: retry same webhook-id -> writeOut succeeds -> HTTP 200 and state advances to ev1:1!
+    const req2 = await fetch(registeredUrl, {
+      method: "POST",
+      headers: makeSignedHeaders(registeredSecret, evBody, { id: "wh_flush_1" }),
+      body: evBody,
+    });
+    expect(req2.status).toBe(200);
+    const afterOkWrite = await loadRemoteEventsState(stateFile, scope);
+    expect(afterOkWrite?.cursor).toBe("ev1:1");
+    expect(afterOkWrite?.seenEventIds).toEqual(["ev_flush_1"]);
+    expect(afterOkWrite?.replay.recent).toHaveLength(1);
+
+    ac.abort();
+    await runP;
   });
 });

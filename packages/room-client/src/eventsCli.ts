@@ -660,6 +660,14 @@ export function addEventsCommands(program: Command, ctx: EventsCliContext): void
         if (stopAc.signal.aborted) triggerStop();
         else stopAc.signal.addEventListener("abort", onStopAbort, { once: true });
 
+        const writeStdout = async (text: string): Promise<void> => {
+          if (ctx.writeOut) {
+            await ctx.writeOut(text);
+          } else {
+            ctx.out(text);
+          }
+        };
+
         let sub: RemoteMcpWebhookSubscription | undefined;
         let lastPersistError: Error | undefined;
         try {
@@ -698,7 +706,7 @@ export function addEventsCommands(program: Command, ctx: EventsCliContext): void
                   throw new Error("Subscription is stopping; refusing late delivery so it is not falsely acknowledged.");
                 }
                 if (ctx.json()) {
-                  ctx.out(
+                  await writeStdout(
                     `${JSON.stringify({
                       type: "event",
                       at: new Date().toISOString(),
@@ -708,12 +716,12 @@ export function addEventsCommands(program: Command, ctx: EventsCliContext): void
                     })}\n`,
                   );
                 } else {
-                  ctx.out(`${formatRemoteEventLine(ev, meta.source)}\n`);
+                  await writeStdout(`${formatRemoteEventLine(ev, meta.source)}\n`);
                 }
                 if (options.exec) {
                   const res = await runRemoteEventExec(options.exec, ev, meta, ctx.env, stopAc.signal);
                   if (ctx.json()) {
-                    ctx.out(
+                    await writeStdout(
                       `${JSON.stringify({
                         type: "handled",
                         at: new Date().toISOString(),
@@ -727,7 +735,7 @@ export function addEventsCommands(program: Command, ctx: EventsCliContext): void
                       })}\n`,
                     );
                   } else {
-                    if (res.stdout) ctx.out(res.stdout);
+                    if (res.stdout) await writeStdout(res.stdout);
                     if (res.stderr) ctx.err(res.stderr);
                   }
                   if (res.cancelled) {
