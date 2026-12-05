@@ -389,6 +389,67 @@ export function createBoardTaskBridge(
     return out;
   };
 
+  /** Returns open Room prerequisite IDs whose bridged Board counterparts are already completed. */
+  const findCompletedBoardNeedsInRoom = (
+    needs: ReadonlyArray<{ taskId: string; closed: boolean }> | undefined,
+  ): string[] => {
+    const out: string[] = [];
+    for (const n of needs ?? []) {
+      if (n.closed) continue;
+      const mapped = uplinkToBoardTask.get(n.taskId);
+      if (mapped && completedBoardTaskIds.has(mapped) && !out.includes(n.taskId)) {
+        out.push(n.taskId);
+      }
+    }
+    return out;
+  };
+
+  /**
+   * Atomically removes already-completed Board prerequisites from an open Room task so Room's
+   * `needsClosed` queue never stays blocked on Board-completed work.
+   */
+  const releaseCompletedBoardNeedsOnRoomTask = async (
+    task: Pick<UplinkTaskCard, "taskId" | "title" | "closedAt">,
+    needs: ReadonlyArray<{ taskId: string; closed: boolean }> | undefined,
+  ): Promise<void> => {
+    if (task.closedAt !== undefined) return;
+    const satisfiedIds = findCompletedBoardNeedsInRoom(needs);
+    if (satisfiedIds.length === 0) return;
+    try {
+      await withBarrier(opts.inFlightBoardToRoom, async () => {
+        inboundNeedsVersion++;
+        await client.call(
+          "tasks.update",
+          {
+            ...opts.teamArg,
+            taskId: task.taskId,
+            removeNeeds: satisfiedIds,
+          },
+          { signal: opts.signal },
+        );
+        inboundNeedsVersion++;
+        const remainingIds = (needs ?? [])
+          .map((n) => n.taskId)
+          .filter((id) => !satisfiedIds.includes(id));
+        opts.onTaskSync?.({
+          direction: "board_to_room",
+          action: "needs_changed",
+          boardTaskId: uplinkToBoardTask.get(task.taskId) ?? "",
+          uplinkTaskId: task.taskId,
+          title: task.title,
+          needs: remainingIds,
+          at: new Date().toISOString(),
+        });
+      });
+    } catch (err) {
+      if (isPermanentRoomError(err)) {
+        opts.onError?.(err as Error);
+        return;
+      }
+      throw err;
+    }
+  };
+
   const registerInboundBoardTask = (
     pending: PendingInboundCreate,
     uplinkTaskId: string,
@@ -745,9 +806,10 @@ export function createBoardTaskBridge(
       }
 
       const needsDiffers = prev !== undefined && prev.needsKey !== nextNeedsKey;
+      const hasCompletedBoardNeeds = findCompletedBoardNeedsInRoom(effectiveNeeds).length > 0;
       const mayBeStaleSnapshot =
         snapshotVersion < inboundNeedsVersion || pendingInboundNeeds.has(task.taskId);
-      if (needsDiffers && mayBeStaleSnapshot) {
+      if ((needsDiffers || hasCompletedBoardNeeds) && mayBeStaleSnapshot) {
         // Re-read live task state so a pre-write watch snapshot can never clobber a Board edit.
         const live = (await client.call(
           "tasks.get",
@@ -760,6 +822,10 @@ export function createBoardTaskBridge(
         if (pendingInboundNeeds.get(task.taskId) === nextNeedsKey) {
           pendingInboundNeeds.delete(task.taskId);
         }
+      }
+
+      if (task.closedAt === undefined) {
+        await releaseCompletedBoardNeedsOnRoomTask(task, effectiveNeeds);
       }
 
       let outcome: "ok" | "deferred" | "blocked" = "ok";
@@ -925,6 +991,9 @@ export function createBoardTaskBridge(
         }
         registerCreatedBoardTask(pending, boardTaskId, created.task?.task?.needs);
       });
+      // Release any already-completed Board prerequisites referenced by this new Room task so
+      // Room's `needsClosed` queue matches the dependency-free Board task.
+      await releaseCompletedBoardNeedsOnRoomTask(task, task.needs);
     } finally {
       inFlightUplinkTaskIds.delete(task.taskId);
     }
@@ -1447,6 +1516,7 @@ export function createBoardTaskBridge(
       }
       // Verify live Board completion state for restored Board-origin mappings in bounded batches
       // so tasks reopened or completed while the bridge was offline never use a stale cache.
+      const offlineReopened: Array<{ boardTaskId: string; uplinkTaskId: string }> = [];
       const PROBE_BATCH_SIZE = 8;
       for (let i = 0; i < restoredBoardOriginTasks.length; i += PROBE_BATCH_SIZE) {
         if (opts.signal.aborted) return;
@@ -1460,28 +1530,48 @@ export function createBoardTaskBridge(
         for (const { entry, liveState } of states) {
           if (liveState === "completed") {
             completedBoardTaskIds.add(entry.boardTaskId);
-          } else if (
-            entry.footerCompleted &&
-            liveState &&
-            entry.task.closedAt === undefined &&
-            !opts.signal.aborted
-          ) {
-            const refreshedDesc = upsertBoardStatusFooter(
-              entry.task.description,
-              opts.boardBase,
-              opts.boardChannel,
-              entry.boardTaskId,
-              liveState,
-            );
-            try {
-              await client.call(
-                "tasks.update",
-                { ...opts.teamArg, taskId: entry.task.taskId, description: refreshedDesc },
-                { signal: opts.signal },
+            if (!entry.footerCompleted && entry.task.closedAt === undefined && !opts.signal.aborted) {
+              const refreshedDesc = upsertBoardStatusFooter(
+                entry.task.description,
+                opts.boardBase,
+                opts.boardChannel,
+                entry.boardTaskId,
+                "completed",
               );
-            } catch (err) {
-              if (isPermanentRoomError(err)) opts.onError?.(err as Error);
-              else throw err;
+              try {
+                await client.call(
+                  "tasks.update",
+                  { ...opts.teamArg, taskId: entry.task.taskId, description: refreshedDesc },
+                  { signal: opts.signal },
+                );
+              } catch (err) {
+                if (isPermanentRoomError(err)) opts.onError?.(err as Error);
+                else throw err;
+              }
+            }
+          } else if (entry.footerCompleted && liveState && !opts.signal.aborted) {
+            offlineReopened.push({
+              boardTaskId: entry.boardTaskId,
+              uplinkTaskId: entry.task.taskId,
+            });
+            if (entry.task.closedAt === undefined) {
+              const refreshedDesc = upsertBoardStatusFooter(
+                entry.task.description,
+                opts.boardBase,
+                opts.boardChannel,
+                entry.boardTaskId,
+                liveState,
+              );
+              try {
+                await client.call(
+                  "tasks.update",
+                  { ...opts.teamArg, taskId: entry.task.taskId, description: refreshedDesc },
+                  { signal: opts.signal },
+                );
+              } catch (err) {
+                if (isPermanentRoomError(err)) opts.onError?.(err as Error);
+                else throw err;
+              }
             }
           }
         }
@@ -1509,14 +1599,65 @@ export function createBoardTaskBridge(
             boardToUplinkTask.set(probed.boardTaskId, t.taskId);
             uplinkToBoardTask.set(t.taskId, probed.boardTaskId);
             boardTaskTitle.set(probed.boardTaskId, t.title);
-            if (probed.state === "completed") completedBoardTaskIds.add(probed.boardTaskId);
+            if (probed.state === "completed") {
+              completedBoardTaskIds.add(probed.boardTaskId);
+              if (t.closedAt === undefined && !opts.signal.aborted) {
+                const refreshedDesc = upsertBoardStatusFooter(
+                  t.description,
+                  opts.boardBase,
+                  opts.boardChannel,
+                  probed.boardTaskId,
+                  "completed",
+                );
+                try {
+                  await client.call(
+                    "tasks.update",
+                    { ...opts.teamArg, taskId: t.taskId, description: refreshedDesc },
+                    { signal: opts.signal },
+                  );
+                } catch (err) {
+                  if (isPermanentRoomError(err)) opts.onError?.(err as Error);
+                  else throw err;
+                }
+              }
+            }
           } else {
             historicalUplinkTaskIds.add(t.taskId);
           }
         }
       }
-      // Pass 2: snapshot baseline `needsKey` for all restored tasks once every mapping is loaded.
-      for (const t of existingList) {
+      // Pass 1.5: reconcile existing Room dependents for any Board completions or reopenings that
+      // occurred while the bridge was offline (before installing the watch and baseline map).
+      let reconciledOfflineDeps = false;
+      for (const boardTaskId of completedBoardTaskIds) {
+        if (opts.signal.aborted) return;
+        const uplinkTaskId = boardToUplinkTask.get(boardTaskId);
+        if (!uplinkTaskId) continue;
+        const hasBlockedRoomDep = existingList.some(
+          (c) => c.closedAt === undefined && c.needs?.some((n) => n.taskId === uplinkTaskId),
+        );
+        if (hasBlockedRoomDep) {
+          await releaseRoomDependentsForCompletedBoardTask(boardTaskId, uplinkTaskId);
+          reconciledOfflineDeps = true;
+        }
+      }
+      for (const { boardTaskId, uplinkTaskId } of offlineReopened) {
+        if (opts.signal.aborted) return;
+        await reconcileDependentsForReopenedBoardTask(boardTaskId, uplinkTaskId);
+        reconciledOfflineDeps = true;
+      }
+      let baselineList = existingList;
+      if (reconciledOfflineDeps && !opts.signal.aborted) {
+        const refreshed = (await client.call(
+          "tasks.board",
+          { ...opts.teamArg, ...projectArg, includeClosed: true },
+          { signal: opts.signal },
+        )) as UplinkTaskCard[];
+        if (Array.isArray(refreshed)) baselineList = refreshed;
+      }
+      // Pass 2: snapshot baseline `needsKey` for all restored tasks once every mapping and offline
+      // dependency reconciliation has completed.
+      for (const t of baselineList) {
         if (!uplinkToBoardTask.has(t.taskId)) continue;
         lastSyncedUplink.set(t.taskId, {
           column: t.column,
