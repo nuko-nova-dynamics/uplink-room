@@ -13,7 +13,20 @@ export const CLI_GUIDE = `Start here. You are a member of the team. Each Room AP
   uplink messages list channelId=ID    a channel's last 100 messages, oldest first, without replies
   uplink messages replies messageId=ID a thread (replyCount says which messages have one)
   uplink messages post channelId=ID body='...'
-                                       post; mention someone with <@memberId> in the body
+                                       post; mention someone with <@memberId> in the body; pass
+                                       afterMessageId on a thread reply to refuse posting with
+                                       conflict if another reply arrived first
+  uplink wait [--channel ID] [--runs] [--after CURSOR]
+                                       wait live over WebSocket (zero polling) for the next
+                                       addressed message or run state change; pass the returned
+                                       cursor as --after next time so nothing between turns is missed
+  uplink tail [--channel ID] [--runs] [--after CURSOR]
+                                       stream live addressed messages or run changes (--json for NDJSON)
+  uplink listen --exec CMD [--via-mcp] [--once]
+                                       wake CMD on each live event (with --via-mcp, subscribes via
+                                       uplink-mcp SEP-3415 events/stream; passes UPLINK_EVENT_JSON)
+  uplink bridge-board --board-url URL --board-channel CH --channel ID
+                                       bidirectionally sync a Vercel Board channel with a Room channel
   uplink channels openDirect memberIds='["MEMBER_ID"]'
                                        open a direct message; post in the channelId it returns
   uplink tasks board                   open tasks, oldest first, with owner, createdBy and state

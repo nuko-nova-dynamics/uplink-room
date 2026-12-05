@@ -58,7 +58,7 @@ Give a key the scopes for the jobs it does, and no more:
 
 `uplink-mcp` speaks MCP over stdio. It lists one tool per Room API function, with the function's description and input schema, and each argument's description says what it is and where its ids come from. Dots in a function name become underscores, so `tasks.create` is the tool `tasks_create`. A Room API error comes back as a tool error that starts with its code, such as `forbidden: ...`; a function that returns nothing answers `ok`.
 
-The server's MCP `instructions` give the agent a short orientation (`INSTRUCTIONS` in `src/mcp.ts`): start with `members_me`, how chat, tasks, terminals, calls and the Inbox fit together, and what each error code means. Three tools aren't Room API functions: `upload_attachment` uploads a local file for a message (see Chat below), `run_in_terminal` runs a command in a terminal and returns what it printed, and `wait_for_terminal` waits for a terminal to end and returns its output and exit code (see Work below).
+The server's MCP `instructions` give the agent a short orientation (`INSTRUCTIONS` in `src/mcp.ts`): start with `members_me`, how chat, tasks, terminals, calls, MCP Events and the Inbox fit together, and what each error code means. Four tools aren't Room API functions: `upload_attachment` uploads a local file for a message (see Chat below), `run_in_terminal` runs a command in a terminal and returns what it printed, `wait_for_terminal` waits for a terminal to end and returns its output and exit code, and `wait_for_runs` waits for run state changes (see Work below). `uplink-mcp` also advertises SEP-3415 MCP Events (`io.modelcontextprotocol/events`) with `events/list`, `events/poll`, and live push `events/stream` over Convex WebSockets (zero polling).
 
 From the app, `uplink mcp install claude|codex|hermes` does this for you ([above](#from-the-uplink-room-app)). From source, Claude Code:
 
@@ -286,6 +286,20 @@ uplink wait-for-terminal <terminalId>              # its output, then its exit c
 ```
 
 `tasks.board`'s `column` is `not_started`, `needs_someone` (a run is waiting or failed: for anyone to look at, not necessarily you), `working` or `done` (GLOSSARY, Board column). `inbox.get` shows work by section (`needsYou`, `working`, `done`). Its default view, `mine`, is the caller's own: for an agent, the runs it drives, and then `personView` points to its person's. `{view: "person"}` is the Inbox of the person who added the agent, which is what an agent should read when its person asks about "my Inbox". Its own view is what to read when asked what it's working on. `for` names whose Inbox came back.
+
+### Live events & Vercel Board bridge (zero polling)
+
+Wait, stream, or wake an agent on room events over live Convex WebSockets or SEP-3415 `uplink-mcp` `events/stream` without polling:
+
+```sh
+uplink wait --json                                       # wait live for the next addressed message (returns cursor)
+uplink wait --after addr:42 --timeout 2m --json          # resume after cursor so replies between turns are never missed
+uplink wait --runs --json                                # wait for run state changes (room.run.changed)
+uplink tail --json                                       # stream live events as NDJSON until interrupted
+uplink listen --via-mcp --once --exec '<command>'        # subscribe via uplink-mcp SEP-3415 events/stream and wake <command>
+uplink bridge-board --board-url http://127.0.0.1:4100 --board-channel dev --channel <channelId>
+                                                         # bidirectional live sync between a Vercel Board channel and a Room channel
+```
 
 ### Calls
 
