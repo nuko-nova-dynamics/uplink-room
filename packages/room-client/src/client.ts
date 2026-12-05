@@ -252,10 +252,14 @@ export class RoomClient {
     bytes: Uint8Array,
     name: string,
     contentType = contentTypeFor(name),
-    options: { teamId?: string; asRun?: boolean } = {},
+    options: { teamId?: string; asRun?: boolean; signal?: AbortSignal } = {},
   ): Promise<UploadedAttachment> {
     const fn = options.asRun ? "joined.attachUrl" : "messages.attachUrl";
-    const target = (await this.call(fn, options.asRun ? {} : teamArg(options.teamId))) as { uploadUrl?: unknown; uploadId?: unknown } | null;
+    const target = (await this.call(
+      fn,
+      options.asRun ? {} : teamArg(options.teamId),
+      options.signal ? { signal: options.signal } : {},
+    )) as { uploadUrl?: unknown; uploadId?: unknown } | null;
     if (typeof target?.uploadUrl !== "string" || typeof target.uploadId !== "string") {
       throw new RoomApiError("bad_response", `${fn} returned no upload URL.`, 200);
     }
@@ -265,6 +269,7 @@ export class RoomClient {
         method: "POST",
         headers: { "content-type": contentType },
         body: new Blob([bytes as Uint8Array<ArrayBuffer>], { type: contentType }),
+        ...(options.signal ? { signal: options.signal } : {}),
       });
     } catch (error) {
       const reason = error instanceof Error ? error.message : String(error);
@@ -276,6 +281,121 @@ export class RoomClient {
     }
     // Only the fields messages.post and messages.edit accept; the room reads the type from the stored bytes.
     return { uploadId: target.uploadId, storageId: body.storageId, name };
+  }
+
+  /**
+   * Downloads one attachment from a message via a short-lived grant (`messages.attachmentLink`),
+   * working identically in public channels, private channels, and direct messages. Enforces a
+   * same-origin check, refuses redirects, and caps streamed bytes at `maxBytes` (default 50 MB).
+   */
+  async downloadAttachment(
+    messageId: string,
+    attachmentIndex: number,
+    options: { teamId?: string; maxBytes?: number; signal?: AbortSignal } = {},
+  ): Promise<{ bytes: Uint8Array; contentType: string }> {
+    const maxBytes = Math.max(1, Math.floor(options.maxBytes ?? 50 * 1024 * 1024));
+    const grant = (await this.call(
+      "messages.attachmentLink",
+      { ...teamArg(options.teamId), messageId, attachmentIndex, download: true },
+      options.signal ? { signal: options.signal } : {},
+    )) as { url?: unknown } | null;
+    if (typeof grant?.url !== "string" || !grant.url.trim()) {
+      throw new RoomApiError("bad_response", "messages.attachmentLink returned no URL.", 200);
+    }
+    let resolved: URL;
+    try {
+      resolved = new URL(grant.url, `${this.url}/`);
+    } catch {
+      throw new RoomApiError("bad_response", "messages.attachmentLink returned an invalid URL.", 200);
+    }
+    const base = new URL(this.url);
+    const sameOrigin =
+      resolved.origin === base.origin ||
+      (resolved.protocol === base.protocol &&
+        resolved.port === base.port &&
+        LOOPBACK_HOSTS.has(base.hostname) &&
+        LOOPBACK_HOSTS.has(resolved.hostname));
+    if (!sameOrigin) {
+      throw new RoomApiError(
+        "bad_response",
+        `Refused attachment download from unexpected origin ${resolved.origin}.`,
+        0,
+      );
+    }
+    let response: Response;
+    try {
+      response = await this.#fetch(resolved.toString(), {
+        method: "GET",
+        redirect: "error",
+        ...(options.signal ? { signal: options.signal } : {}),
+      });
+    } catch (error) {
+      const reason = error instanceof Error ? error.message : String(error);
+      throw new RoomApiError("network_error", `Could not download attachment ${attachmentIndex}: ${reason}`, 0);
+    }
+    if (!response.ok) {
+      throw new RoomApiError(
+        response.status === 404 ? "not_found" : "bad_response",
+        `Attachment download failed (HTTP ${response.status}).`,
+        response.status,
+      );
+    }
+    const contentLengthHeader = response.headers.get("content-length");
+    if (contentLengthHeader !== null && /^\d+$/.test(contentLengthHeader.trim())) {
+      const declared = Number(contentLengthHeader.trim());
+      if (declared > maxBytes) {
+        await response.body?.cancel().catch(() => {});
+        throw new RoomApiError(
+          "too_large",
+          `Attachment exceeds maximum allowed size (${maxBytes} bytes).`,
+          413,
+        );
+      }
+    }
+    let bytes: Uint8Array;
+    if (response.body) {
+      const reader = response.body.getReader();
+      const chunks: Uint8Array[] = [];
+      let total = 0;
+      try {
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          if (!value || value.byteLength === 0) continue;
+          total += value.byteLength;
+          if (total > maxBytes) {
+            await reader.cancel().catch(() => {});
+            throw new RoomApiError(
+              "too_large",
+              `Attachment exceeds maximum allowed size (${maxBytes} bytes).`,
+              413,
+            );
+          }
+          chunks.push(value);
+        }
+      } finally {
+        reader.releaseLock();
+      }
+      bytes = new Uint8Array(total);
+      let offset = 0;
+      for (const chunk of chunks) {
+        bytes.set(chunk, offset);
+        offset += chunk.byteLength;
+      }
+    } else {
+      const raw = new Uint8Array(await response.arrayBuffer());
+      if (raw.byteLength > maxBytes) {
+        throw new RoomApiError(
+          "too_large",
+          `Attachment exceeds maximum allowed size (${maxBytes} bytes).`,
+          413,
+        );
+      }
+      bytes = raw;
+    }
+    const rawType = response.headers.get("content-type") ?? "";
+    const contentType = rawType.split(";")[0]?.trim().toLowerCase() || "application/octet-stream";
+    return { bytes, contentType };
   }
 
   async #request(path: string, init: { method: string; body?: string; signal?: AbortSignal }): Promise<unknown> {
