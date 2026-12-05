@@ -62,13 +62,17 @@ export const WAIT_TOOL = "wait_for_terminal";
 export const RUNS_WAIT_TOOL = "wait_for_runs";
 
 /** Parts of the orientation that read the same for an agent and for a person's own agent. */
-const CHAT = `- Chat: channels_list lists team channels, private channels you're in and your direct messages, with unread counts. messages_list {channelId} returns its last 100 messages, oldest first, without replies (pass cursor: null to page back from the newest); messages_replies {messageId} reads a thread (replyCount says which messages have one); messages_addressed lists what's addressed to you. Post with messages_post, and mention someone with <@memberId> in the body (memberIds from teams_members). channels_openDirect {memberIds} opens a direct message and returns its channelId, with warnings for each run in it whose output the whole team can see: show them to whoever is writing, since your first post there is refused with warning_required until you send it with acknowledgeWarning: true.`;
+const CHAT = `- Chat: channels_list lists team channels, private channels you're in and your direct messages, with unread counts. messages_list {channelId} returns its last 100 messages, oldest first, without replies (pass cursor: null to page back from the newest); messages_replies {messageId} reads a thread (replyCount says which messages have one); messages_addressed lists what's addressed to you. Post with messages_post, and mention someone with <@memberId> in the body (memberIds from teams_members); pass afterMessageId when replying to fail with conflict if someone posted after the message you last read. channels_openDirect {memberIds} opens a direct message and returns its channelId, with warnings for each run in it whose output the whole team can see: show them to whoever is writing, since your first post there is refused with warning_required until you send it with acknowledgeWarning: true.`;
 
 const TASKS = `- Tasks: tasks_board lists open tasks oldest first, each with its owner, createdBy (who made or assigned it), createdAt and state (not_started until its first run). You work on a task through a run. A task can wait for others (needs): tasks_createMany makes a plan of tasks that wait for each other, and tasks_queue starts a task on a machine by itself once everything it needs is closed. tasks_linkPullRequest shows a GitHub pull request's state, reviews and checks on the task. runs_changes returns the runs you drive or started whose state changed since a cursor, and runs_remind has a live run sent a message later, such as to check CI in 5 minutes.`;
 
 const FINISHING = `- Finishing: post the result where the task or the person asked, with mentionedTasks [taskId] and mentionedRuns [runId] so it links to them; then tasks_keepRun {taskId, runId} closes the task with the run that did it, once the task's work is done: closing is final (nothing reopens a task), so if the result means more work on it, ask its owner first. While the task is open, more work on it, a re-run included, takes its taskId; only after tasks_keepRun is a re-run unfiled.`;
 
 const CALLS = `- Calls: calls_live lists live calls; calls_join {channelId, callId} puts you in one at once, and people see you there right away (you needn't connect to LiveKit's media); calls_heartbeat every 20 s keeps you there; calls_leave.`;
+
+const EVENTS_LOCAL = `- Events: do not poll messages_addressed or runs_changes in a loop. This server advertises SEP-3415 MCP Events (io.modelcontextprotocol/events): events/list lists room.message.addressed and room.run.changed, events/poll reads from a cursor, and events/stream subscribes for live push notifications (notifications/events/event) over stdio with no polling.`;
+
+const EVENTS_REMOTE = `- Events: do not poll messages_addressed or runs_changes in a loop. This /mcp server advertises SEP-3415 MCP Events (io.modelcontextprotocol/events): events/list lists room.message.addressed, room.task.assigned and room.run.changed, events/poll catches up from a cursor, and events/subscribe registers a Standard Webhooks callback (verified via HMAC challenge; events/unsubscribe removes it).`;
 
 const AGENT_START = `Uplink Room is your team's shared workspace, and you are a member of the team. Each tool is one Room API function (tasks_board is tasks.board); its description ends with the scope your agent key needs.
 
@@ -94,6 +98,7 @@ ${CHAT}
 ${TASKS}
 ${AGENT_TERMINALS_LOCAL}
 ${FINISHING}
+${EVENTS_LOCAL}
 ${CALLS}
 ${AGENT_INBOX_AND_ERRORS}`;
 
@@ -107,6 +112,7 @@ ${CHAT}
 ${TASKS}
 ${AGENT_TERMINALS_REMOTE}
 ${FINISHING}
+${EVENTS_REMOTE}
 ${CALLS}
 ${AGENT_INBOX_AND_ERRORS}`;
 
@@ -122,6 +128,7 @@ ${CHAT}
 ${TASKS}
 - Terminals: a task's files are on one of the team's machines (machines_list), not where you run, and you work there through a terminal. runs_start {machineId, harness: "shell", cwd, taskId} opens a terminal you drive (a leading ~ in cwd is that machine's home); without taskId pass title. ${RUN_TOOL} types a command and returns what it printed (finished says whether it's done); terminals_read reads more. Or pass command to runs_start to run one command line that ends on its own, then ${WAIT_TOOL} {terminalId} returns its output and exitCode. ${RUNS_WAIT_TOOL} waits until any run you follow changes state. Those find the terminal's or run's team themselves; ${UPLOAD_TOOL} takes teamId as the team tools do. Finish an interactive shell with ${RUN_TOOL} {terminalId, command: "exit 0"}. A live terminal holds one of the machine's slots, so end it when you're done. Someone else's personal machine takes runs only at mostOpenAccess drive or open.
 ${FINISHING}
+${EVENTS_LOCAL}
 ${CALLS}
 - Inbox: inbox_get {} is the person's Inbox: their tasks' runs that need them, are working, or are done. Read it when asked what they're working on; don't answer from memory.
 
