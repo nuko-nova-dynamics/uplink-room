@@ -227,6 +227,7 @@ export async function bridgeBoardAndRoom(
   const seenBoardIds = new Set<string>();
   const seenUplinkIds = new Set<string>();
   const baselineUplinkIds = new Set<string>();
+  const evictedUplinkIds = new Set<string>();
   const inFlightUplinkIds = new Set<string>();
   const boardToUplink = new Map<string, string>();
   const uplinkToBoard = new Map<string, string>();
@@ -458,6 +459,7 @@ export async function bridgeBoardAndRoom(
       ...(roomHighWaterAt !== undefined ? { roomHighWaterAt } : {}),
       ...(roomHighWaterId ? { roomHighWaterId } : {}),
       baselineUplinkIds: Array.from(baselineUplinkIds),
+      evictedUplinkIds: Array.from(evictedUplinkIds),
       seenBoardIds: Array.from(seenBoardIds),
       seenUplinkIds: Array.from(seenUplinkIds),
       pendingBoardSelfEdits: Array.from(pendingBoardSelfEdits.entries()),
@@ -497,6 +499,7 @@ export async function bridgeBoardAndRoom(
       maxObservedTopLevel = { postedAt: roomHighWaterAt, messageId: roomHighWaterId };
     }
     for (const id of loadedState.baselineUplinkIds) baselineUplinkIds.add(id);
+    for (const id of loadedState.evictedUplinkIds) evictedUplinkIds.add(id);
     for (const id of loadedState.seenBoardIds) seenBoardIds.add(id);
     for (const id of loadedState.seenUplinkIds) seenUplinkIds.add(id);
     for (const [key, count] of loadedState.pendingBoardSelfEdits) pendingBoardSelfEdits.set(key, count);
@@ -1043,12 +1046,15 @@ export async function bridgeBoardAndRoom(
       await reconcileExistingRoomMessage(msg);
       return;
     }
-    // Preserve pre-bridge historical baseline suppression independently of maxSeenIds pruning.
+    // Preserve suppression for evicted bridged records (both roots and thread replies) AND
+    // pre-bridge historical roots independently of maxSeenIds pruning, without ever suppressing
+    // post-bridge undelivered messages.
     if (
-      !msg.replyTo &&
       !byUplinkId.has(msg.messageId) &&
-      (baselineUplinkIds.has(msg.messageId) ||
-        (roomBaselineAt !== undefined && msg.postedAt !== undefined && msg.postedAt < roomBaselineAt))
+      (evictedUplinkIds.has(msg.messageId) ||
+        (!msg.replyTo &&
+          (baselineUplinkIds.has(msg.messageId) ||
+            (roomBaselineAt !== undefined && msg.postedAt !== undefined && msg.postedAt < roomBaselineAt))))
     ) {
       seenUplinkIds.add(msg.messageId);
       return;
@@ -2277,6 +2283,7 @@ export async function bridgeBoardAndRoom(
         (m) =>
           !byUplinkId.has(m.messageId) &&
           !baselineUplinkIds.has(m.messageId) &&
+          !evictedUplinkIds.has(m.messageId) &&
           m.deletedAt === undefined &&
           (m.replyTo ?? undefined) === pending.uplinkParentId &&
           m.body === pending.roomBody,

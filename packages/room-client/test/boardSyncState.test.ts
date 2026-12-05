@@ -243,6 +243,7 @@ describe("boardSyncState persistence", () => {
       roomHighWaterAt: 2000,
       roomHighWaterId: "u3",
       baselineUplinkIds: ["u0"],
+      evictedUplinkIds: [],
       seenBoardIds: ["b0", "b1", "b2", "b3"],
       seenUplinkIds: ["u0", "u1", "u2", "u3"],
       pendingBoardSelfEdits: [["b2|**Julio** (via Uplink Room): active 1", 1]],
@@ -305,7 +306,8 @@ describe("boardSyncState persistence", () => {
     expect(pruned.records.map((r) => r.boardMessageId)).toEqual(["b2", "b3"]);
     expect(pruned.seenBoardIds).toEqual(["b2", "b3"]);
     expect(pruned.seenUplinkIds).toEqual(["u2", "u3"]);
-    expect(pruned.baselineUplinkIds).toEqual(["u0", "u1"]);
+    expect(pruned.baselineUplinkIds).toEqual(["u0"]);
+    expect(pruned.evictedUplinkIds).toEqual(["u1"]);
     expect(pruned.roomBaselineAt).toBe(1000);
     expect(pruned.pendingBoardSelfEdits).toEqual([["b2|**Julio** (via Uplink Room): active 1", 1]]);
 
@@ -977,6 +979,7 @@ describe("boardSyncState persistence", () => {
       boardCursor: "0",
       knownExternalBoardActors: [],
       baselineUplinkIds: [],
+      evictedUplinkIds: [],
       seenBoardIds: [],
       seenUplinkIds: [],
       pendingBoardSelfEdits: [],
@@ -1021,6 +1024,7 @@ describe("boardSyncState persistence", () => {
       roomHighWaterAt: 1000,
       roomHighWaterId: "u_root",
       baselineUplinkIds: [],
+      evictedUplinkIds: [],
       seenBoardIds: [b1.id],
       seenUplinkIds: ["u_root"],
       pendingBoardSelfEdits: [[`${b1.id}|${editText}`, 1]],
@@ -1135,6 +1139,7 @@ describe("boardSyncState persistence", () => {
       knownExternalBoardActors: [],
       roomBaselineAt: 1000,
       baselineUplinkIds: ["u_hist"],
+      evictedUplinkIds: [],
       seenBoardIds: ["b_root", "b_r1", "b_r2", "b_r3", "b_r4"],
       seenUplinkIds: ["u_root", "u_r1", "u_r2", "u_r3", "u_r4"],
       pendingBoardSelfEdits: [],
@@ -1155,9 +1160,12 @@ describe("boardSyncState persistence", () => {
     const prunedThread = pruneBoardSyncState(busyThread, { maxRecords: 3, maxSeenIds: 3 });
     expect(prunedThread.records.map((r) => r.uplinkMessageId)).toEqual(["u_root", "u_r3", "u_r4"]);
     expect(prunedThread.seenUplinkIds).toContain("u_root");
+    // Evicted replies u_r1 and u_r2 MUST stay suppressed in evictedUplinkIds without moving roomBaselineAt!
+    expect(prunedThread.evictedUplinkIds).toEqual(expect.arrayContaining(["u_r1", "u_r2"]));
+    expect(prunedThread.roomBaselineAt).toBe(1000);
 
-    // Case 2: 4 active roots pruned to maxRecords=2 retains 2 newest roots and preserves the 2
-    // evicted roots in baselineUplinkIds + roomBaselineAt so they are never recreated on Board!
+    // Case 2: 4 active roots pruned to maxRecords=2 retains 2 newest roots and suppresses evicted
+    // roots by exact ID in evictedUplinkIds WITHOUT advancing roomBaselineAt past undelivered messages!
     const manyRoots: PersistedBoardSyncState = {
       ...busyThread,
       records: [
@@ -1171,10 +1179,121 @@ describe("boardSyncState persistence", () => {
     };
     const prunedRoots = pruneBoardSyncState(manyRoots, { maxRecords: 2, maxSeenIds: 2 });
     expect(prunedRoots.records.map((r) => r.uplinkMessageId)).toEqual(["u3", "u4"]);
-    // u1 (postedAt 2001 < 2002) is covered by roomBaselineAt=2002; tie u2 (2002) stays in baselineUplinkIds!
-    expect(prunedRoots.roomBaselineAt).toBe(2002);
-    expect(prunedRoots.baselineUplinkIds).toEqual(expect.arrayContaining(["u_hist", "u2"]));
-    expect(prunedRoots.baselineUplinkIds).not.toContain("u1");
+    expect(prunedRoots.roomBaselineAt).toBe(1000);
+    expect(prunedRoots.evictedUplinkIds).toEqual(expect.arrayContaining(["u1", "u2"]));
+  });
+
+  test("suppresses evicted thread replies on restart while still delivering older undelivered roots", async () => {
+    const dir = await tempDir("board-state-evicted-reply-");
+    const stateFile = join(dir, "evicted-reply.json");
+    const fakeBoard = createRestartableFakeBoard();
+    const scope = { boardBase: "http://board.local", boardChannel: "dev", uplinkChannelId: "ch_mock" };
+
+    // Root u_root (2000) is retained; its oldest reply u_r1 (2001) and another bridged root u_evicted (2005)
+    // were evicted into evictedUplinkIds. Meanwhile, an older post-bridge root u_failed (2002, > roomBaselineAt=1000)
+    // failed before restart and is NOT in evictedUplinkIds or records!
+    await saveBoardSyncStateAtomic(stateFile, {
+      version: BOARD_SYNC_STATE_VERSION,
+      ...scope,
+      boardCursor: "0",
+      knownExternalBoardActors: [],
+      roomBaselineAt: 1000,
+      roomHighWaterAt: 2000,
+      baselineUplinkIds: ["u_hist"],
+      evictedUplinkIds: ["u_r1", "u_evicted"],
+      seenBoardIds: ["b_root"],
+      seenUplinkIds: ["u_root"],
+      pendingBoardSelfEdits: [],
+      ambiguousSelfEdits: [],
+      pendingBoardSelfReactions: [],
+      ambiguousSelfReactions: [],
+      pendingRoomCreates: [],
+      pendingBoardCreates: [],
+      records: [
+        {
+          boardMessageId: "b_root",
+          uplinkMessageId: "u_root",
+          postedAt: 2000,
+          hasEditedInRoom: false,
+          origin: "room",
+          author: "Alice",
+          lastRoomBody: "Root msg",
+          lastBoardText: "**Alice** (via Uplink Room): Root msg",
+          deleted: false,
+          boardToRoomReactions: [],
+          roomToBoardReactions: [],
+          userOwnedRoomReactions: [],
+          boardActorsByEmoji: [],
+        },
+      ],
+      updatedAt: "2026-12-05T10:00:00.000Z",
+    });
+
+    const channelList = [
+      { messageId: "u_hist", body: "Historical", postedAt: 900, author: { name: "Alice" } },
+      { messageId: "u_root", body: "Root msg", postedAt: 2000, author: { name: "Alice" } },
+      { messageId: "u_failed", body: "Previously failed root", postedAt: 2002, author: { name: "Alice" } },
+      { messageId: "u_evicted", body: "Already bridged evicted root", postedAt: 2005, author: { name: "Alice" } },
+    ];
+    const repliesList = [
+      { messageId: "u_r1", replyTo: "u_root", body: "Evicted old reply", postedAt: 2001, author: { name: "Alice" } },
+      { messageId: "u_r_new", replyTo: "u_root", body: "Brand new offline reply", postedAt: 2010, author: { name: "Alice" } },
+    ];
+
+    const mockClient = {
+      call: async (fn: string, args: Record<string, unknown>) => {
+        if (fn === "messages.list") {
+          if (args.cursor !== undefined) {
+            return { page: [...channelList].reverse(), continueCursor: "", isDone: true };
+          }
+          return channelList;
+        }
+        if (fn === "messages.replies") return repliesList;
+        return null;
+      },
+      watch: (fn: string, _args: Record<string, unknown>, onUpdate: (v: unknown) => void) => {
+        if (fn === "messages.list") queueMicrotask(() => onUpdate(channelList));
+        if (fn === "messages.replies") queueMicrotask(() => onUpdate(repliesList));
+        return () => {};
+      },
+    } as unknown as RoomClient;
+
+    const ac = new AbortController();
+    const synced: BoardSyncEvent[] = [];
+    const p = bridgeBoardAndRoom(mockClient, {
+      boardUrl: "http://board.local",
+      boardChannel: "dev",
+      uplinkChannelId: "ch_mock",
+      stateFile,
+      boardFetch: fakeBoard.fetchImpl,
+      watch: mockClient.watch as unknown as RoomWatchFn,
+      waitSec: 1,
+      signal: ac.signal,
+      onSync: (ev) => synced.push(ev),
+    });
+
+    const deadline = Date.now() + 3000;
+    while (
+      !(
+        synced.some((e) => e.uplinkMessageId === "u_failed" && e.action === "posted") &&
+        synced.some((e) => e.uplinkMessageId === "u_r_new" && e.action === "posted")
+      ) &&
+      Date.now() < deadline
+    ) {
+      await new Promise((r) => setTimeout(r, 15));
+    }
+    await new Promise((r) => setTimeout(r, 80));
+    ac.abort();
+    await p;
+
+    // Evicted reply u_r1, evicted root u_evicted, and historical u_hist MUST NOT be posted to Board!
+    // Undelivered earlier root u_failed AND brand-new reply u_r_new MUST be posted once!
+    expect(fakeBoard.messages.some((m) => m.text.includes("Evicted old reply"))).toBe(false);
+    expect(fakeBoard.messages.some((m) => m.text.includes("Already bridged evicted root"))).toBe(false);
+    expect(fakeBoard.messages.some((m) => m.text.includes("Historical"))).toBe(false);
+    expect(fakeBoard.messages.filter((m) => m.text.includes("Previously failed root"))).toHaveLength(1);
+    const newReply = fakeBoard.messages.find((m) => m.text.includes("Brand new offline reply"));
+    expect(newReply?.re).toBe("b_root");
   });
 
   test("recovers crashed inbound Board->Room create via WAL even after 24h idempotencyKey expiry", async () => {
@@ -1196,6 +1315,7 @@ describe("boardSyncState persistence", () => {
       roomBaselineAt: 1000,
       roomHighWaterAt: 1000,
       baselineUplinkIds: [],
+      evictedUplinkIds: [],
       seenBoardIds: [],
       seenUplinkIds: [],
       pendingBoardSelfEdits: [],

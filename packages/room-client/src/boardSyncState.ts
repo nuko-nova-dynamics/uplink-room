@@ -65,6 +65,7 @@ export type PersistedBoardSyncState = {
   roomHighWaterAt?: number;
   roomHighWaterId?: string;
   baselineUplinkIds: string[];
+  evictedUplinkIds: string[];
   seenBoardIds: string[];
   seenUplinkIds: string[];
   pendingBoardSelfEdits: Array<[key: string, count: number]>;
@@ -311,6 +312,7 @@ export async function loadBoardSyncState(
       ? { roomHighWaterId: obj.roomHighWaterId }
       : {}),
     baselineUplinkIds: isStringArray(obj.baselineUplinkIds) ? [...obj.baselineUplinkIds] : [],
+    evictedUplinkIds: isStringArray(obj.evictedUplinkIds) ? [...obj.evictedUplinkIds] : [],
     seenBoardIds: isStringArray(obj.seenBoardIds) ? [...obj.seenBoardIds] : [],
     seenUplinkIds: isStringArray(obj.seenUplinkIds) ? [...obj.seenUplinkIds] : [],
     pendingBoardSelfEdits,
@@ -333,8 +335,7 @@ export function pruneBoardSyncState(
   const maxSeenIds = Math.max(maxRecords, Math.floor(options.maxSeenIds ?? DEFAULT_MAX_PERSISTED_SEEN_IDS));
 
   let records = state.records;
-  let roomBaselineAt = state.roomBaselineAt;
-  const baselineSet = new Set(state.baselineUplinkIds);
+  const evictedSet = new Set(state.evictedUplinkIds);
   if (records.length > maxRecords) {
     const active = records.filter((r) => !r.deleted);
     const deleted = records.filter((r) => r.deleted);
@@ -360,30 +361,13 @@ export function pruneBoardSyncState(
       records = [...retainedDeleted, ...active];
     }
 
-    // Preserve suppression for any evicted top-level root so restarting never treats an
-    // already-delivered root in the channel's latest-50 window as unseen outbound traffic.
+    // Preserve exact ID suppression for EVERY evicted record (both roots AND thread replies)
+    // without advancing roomBaselineAt, so evicted messages are never re-created on Board AND
+    // older undelivered/failed messages are never accidentally suppressed!
     const retainedUplinkIds = new Set(records.map((r) => r.uplinkMessageId));
-    const retainedRootTimestamps = records
-      .filter((r) => r.uplinkParentId === undefined && typeof r.postedAt === "number")
-      .map((r) => r.postedAt as number);
-    const minRetainedRootAt = retainedRootTimestamps.length
-      ? Math.min(...retainedRootTimestamps)
-      : Number.POSITIVE_INFINITY;
-    const evictedRoots = state.records.filter(
-      (r) => r.uplinkParentId === undefined && !retainedUplinkIds.has(r.uplinkMessageId),
-    );
-    for (const rec of evictedRoots) {
-      if (typeof rec.postedAt === "number" && rec.postedAt < minRetainedRootAt) {
-        roomBaselineAt = roomBaselineAt === undefined ? rec.postedAt : Math.max(roomBaselineAt, rec.postedAt);
-      }
-    }
-    for (const rec of evictedRoots) {
-      if (
-        typeof rec.postedAt !== "number" ||
-        roomBaselineAt === undefined ||
-        rec.postedAt >= roomBaselineAt
-      ) {
-        baselineSet.add(rec.uplinkMessageId);
+    for (const rec of state.records) {
+      if (!retainedUplinkIds.has(rec.uplinkMessageId)) {
+        evictedSet.add(rec.uplinkMessageId);
       }
     }
   }
@@ -416,8 +400,7 @@ export function pruneBoardSyncState(
 
   return {
     ...state,
-    ...(roomBaselineAt !== undefined ? { roomBaselineAt } : {}),
-    baselineUplinkIds: Array.from(baselineSet),
+    evictedUplinkIds: Array.from(evictedSet),
     records,
     seenBoardIds: boundSeen(state.seenBoardIds, pinnedBoard),
     seenUplinkIds: boundSeen(state.seenUplinkIds, pinnedUplink),
