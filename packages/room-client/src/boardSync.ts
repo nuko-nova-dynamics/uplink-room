@@ -26,6 +26,7 @@ import {
   boardTaskIdempotencyKey,
   createBoardTaskBridge,
   uplinkTaskBoardClientId,
+  type BoardTaskBridge,
   type BoardTaskEventRow,
   type BoardTaskSyncEvent,
 } from "./boardTaskSync.ts";
@@ -419,6 +420,8 @@ export async function bridgeBoardAndRoom(
 
   let boardCursor = "0";
   let stateWriter: BoardSyncStateWriter | undefined;
+  let taskBridge: BoardTaskBridge | null = null;
+  let preservedLoadedTasks: PersistedBoardSyncState["tasks"];
 
   const serializeState = (): PersistedBoardSyncState => {
     const records: PersistedMessageRecord[] = [];
@@ -447,6 +450,7 @@ export async function bridgeBoardAndRoom(
         ]),
       });
     }
+    const persistedTasks = taskBridge ? taskBridge.exportState() : preservedLoadedTasks;
     return {
       version: BOARD_SYNC_STATE_VERSION,
       boardBase,
@@ -469,6 +473,7 @@ export async function bridgeBoardAndRoom(
       pendingRoomCreates: Array.from(pendingRoomCreates.values()),
       pendingBoardCreates: Array.from(pendingBoardCreates.values()),
       records,
+      ...(persistedTasks ? { tasks: persistedTasks } : {}),
       updatedAt: new Date().toISOString(),
     };
   };
@@ -484,9 +489,12 @@ export async function bridgeBoardAndRoom(
         boardBase,
         boardChannel: options.boardChannel,
         uplinkChannelId: options.uplinkChannelId,
+        ...(options.syncTasks ? { syncTasks: true } : {}),
+        ...(options.projectId ? { projectId: options.projectId } : {}),
       })
     : null;
   if (options.signal.aborted) return { syncedCount: 0 };
+  preservedLoadedTasks = loadedState?.tasks;
 
   if (loadedState) {
     boardCursor = loadedState.boardCursor;
@@ -1554,8 +1562,10 @@ export async function bridgeBoardAndRoom(
     replyUnwatches.set(rootUplinkId, unwatch);
   };
 
-  // 3. Watch Uplink Room channel (and optionally tasks board) live via Convex WebSocket.
-  const taskBridge = options.syncTasks
+  // 3. Initialize task bridge Phase 1 (hydrate persisted mappings or baseline existing tasks).
+  //    Phase 2 (`startLive()`) runs AFTER offline Board `/events` drain so offline Board task
+  //    events never race with outbound Room task catch-up.
+  taskBridge = options.syncTasks
     ? createBoardTaskBridge(client, {
         boardBase,
         boardChannel: options.boardChannel,
@@ -1568,13 +1578,18 @@ export async function bridgeBoardAndRoom(
         seenBoardIds,
         inFlightBoardToRoom,
         inFlightRoomToBoard,
+        ...(loadedState?.tasks ? { initialState: loadedState.tasks } : {}),
+        onStateChanged: () => stateWriter?.schedule(),
         ...(options.onTaskSync ? { onTaskSync: options.onTaskSync } : {}),
         ...(options.onError ? { onError: options.onError } : {}),
       })
     : null;
   if (taskBridge) {
     try {
-      await taskBridge.start();
+      await taskBridge.restore();
+      if (!loadedState?.tasks && stateWriter && !options.signal.aborted) {
+        await stateWriter.flush();
+      }
     } catch (err) {
       if (options.signal.aborted) return { syncedCount: 0 };
       throw err;
@@ -1698,6 +1713,7 @@ export async function bridgeBoardAndRoom(
         try {
           await taskBridge.handleBoardEvent(row);
           if (row.cursor) boardCursor = row.cursor;
+          stateWriter?.schedule();
         } catch (err) {
           if (options.signal.aborted) break;
           options.onError?.(err instanceof Error ? err : new Error(String(err)));
@@ -2397,6 +2413,19 @@ export async function bridgeBoardAndRoom(
       if (isStopped()) return { syncedCount };
     }
 
+    if (taskBridge) {
+      try {
+        await taskBridge.startLive();
+        if (loadedState?.tasks && stateWriter && !isStopped()) {
+          await stateWriter.flush();
+        }
+      } catch (err) {
+        if (isStopped()) return { syncedCount };
+        throw err;
+      }
+      if (isStopped()) return { syncedCount };
+    }
+
     unwatchChannel = watchFn(
       "messages.list",
       { ...teamArg, channelId: options.uplinkChannelId, limit: 50 },
@@ -2473,6 +2502,7 @@ export async function bridgeBoardAndRoom(
     for (const stop of scrolledRootUnwatches.values()) stop();
     scrolledRootUnwatches.clear();
     await roomChain.catch(() => {});
+    await taskBridge?.drain().catch(() => {});
     await stateWriter
       ?.flush()
       .catch((err) => options.onError?.(err instanceof Error ? err : new Error(String(err))));
