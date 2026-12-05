@@ -798,6 +798,8 @@ export default defineSchema({
     /** Its place in the channel, from 1, counting replies. Absent on messages from before unread counts. */
     seq: v.optional(v.number()),
     editedAt: v.optional(v.number()),
+    /** Monotonic edit counter (0 on unedited messages, +1 per messages.edit) for optimistic concurrency. */
+    revision: v.optional(v.number()),
     /** Deleted while it had replies: kept as a "message deleted" line, with no body, attachments or reactions. */
     deletedAt: v.optional(v.number()),
     deletedBy: v.optional(v.id("members")),
