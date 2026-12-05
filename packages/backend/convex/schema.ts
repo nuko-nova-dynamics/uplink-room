@@ -1389,6 +1389,95 @@ export default defineSchema({
     .index("by_run", ["runId"]),
 
   /**
+   * Ordered per-agent SEP-3415 MCP Events log (ADR 0052). Every message addressed to an approved
+   * remote connector agent (`room.message.addressed`) and every run given to it
+   * (`room.task.assigned`) appends one minimal triage event here for `events/poll` and webhook
+   * delivery. Pruned after 7 days.
+   */
+  mcpEvents: defineTable({
+    teamId: v.id("teams"),
+    agentId: v.id("agents"),
+    memberId: v.id("members"),
+    /** Monotonic per-agent sequence number encoded inside opaque SEP-3415 cursors. */
+    seq: v.number(),
+    /** Header-safe eventId (`evt_<22-char-b64url>`) for deduplication across poll and webhook. */
+    eventId: v.string(),
+    name: v.union(v.literal("room.message.addressed"), v.literal("room.task.assigned")),
+    channelId: v.optional(v.id("channels")),
+    messageId: v.optional(v.id("messages")),
+    runId: v.optional(v.id("runs")),
+    timestamp: v.string(),
+    data: v.any(),
+    createdAt: v.number(),
+  })
+    .index("by_agent_seq", ["agentId", "seq"])
+    .index("by_created_at", ["createdAt"]),
+
+  /**
+   * Active SEP-3415 webhook subscriptions registered via `events/subscribe` on `/mcp` (ADR 0052).
+   * Keyed by `(subject, clientId, url, name, canonical(arguments))` so subscribe is idempotent.
+   * Signing secrets (`whsec_...`) are AES-GCM sealed under `A2A_CREDENTIALS_KEY`.
+   */
+  mcpEventSubscriptions: defineTable({
+    keyHash: v.string(),
+    /** Server-derived routing handle `sub_<16-hex>` sent in `X-MCP-Subscription-Id`. */
+    subscriptionId: v.string(),
+    subject: v.string(),
+    clientId: v.string(),
+    connectorId: v.id("connectors"),
+    teamId: v.id("teams"),
+    agentId: v.id("agents"),
+    memberId: v.id("members"),
+    name: v.union(v.literal("room.message.addressed"), v.literal("room.task.assigned")),
+    argumentsJson: v.string(),
+    channelId: v.optional(v.id("channels")),
+    url: v.string(),
+    ciphertext: v.string(),
+    iv: v.string(),
+    /** Prior sealed secret retained briefly for Standard Webhooks dual-signing during rotation. */
+    previousCiphertext: v.optional(v.string()),
+    previousIv: v.optional(v.string()),
+    previousExpiresAt: v.optional(v.number()),
+    expiresAt: v.number(),
+    verifiedAt: v.number(),
+    /** Safe-to-persist watermark seq: every event <= cursorSeq is acked or abandoned. */
+    cursorSeq: v.number(),
+    active: v.boolean(),
+    lastDeliveryAt: v.optional(v.number()),
+    lastError: v.optional(v.string()),
+    failedSince: v.optional(v.number()),
+    consecutiveFailures: v.number(),
+    createdAt: v.number(),
+    updatedAt: v.number(),
+  })
+    .index("by_key_hash", ["keyHash"])
+    .index("by_agent", ["agentId"])
+    .index("by_connector", ["connectorId"])
+    .index("by_subject_client_url", ["subject", "clientId", "url"])
+    .index("by_expires_at", ["expiresAt"]),
+
+  /**
+   * Per-subscription webhook delivery queue (ADR 0052): tracks transport-level `webhook-id`
+   * (`msg_...`), bounded retries, and safe-watermark advancement.
+   */
+  mcpEventDeliveries: defineTable({
+    subscriptionDocId: v.id("mcpEventSubscriptions"),
+    subscriptionId: v.string(),
+    agentId: v.id("agents"),
+    eventSeq: v.number(),
+    eventId: v.string(),
+    webhookId: v.string(),
+    status: v.union(v.literal("pending"), v.literal("acked"), v.literal("abandoned")),
+    attempt: v.number(),
+    lastError: v.optional(v.string()),
+    createdAt: v.number(),
+    settledAt: v.optional(v.number()),
+  })
+    .index("by_sub_status", ["subscriptionDocId", "status"])
+    .index("by_sub_seq", ["subscriptionDocId", "eventSeq"])
+    .index("by_created_at", ["createdAt"]),
+
+  /**
    * An agent's A2A endpoint (ADR 0012): where the room sends it work. Only the room
    * calls out; nothing comes in this way. Its token is in a2aCredentials.
    */

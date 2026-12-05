@@ -1,0 +1,590 @@
+/**
+ * SEP-3415 MCP Events (`io.modelcontextprotocol/events`) protocol helpers and event emission
+ * primitives for Uplink Room's remote MCP connector (`/mcp`, ADR 0052).
+ *
+ * Pure Web Crypto + edge-runtime safe so both Convex mutations/queries and Node actions share one
+ * source of truth for event schemas, cursors, Standard Webhooks HMAC-SHA256 signing, SEP-2243
+ * `Mcp-Name` header validation, and SSRF-safe callback URL rules.
+ */
+import { internal } from "../_generated/api";
+import type { Doc, Id } from "../_generated/dataModel";
+import type { MutationCtx, QueryCtx } from "../_generated/server";
+import { allowInsecurePeers, isDeploymentHost, isPrivateHost } from "./a2a/peerUrl";
+import { sha256 } from "./crypto";
+import { withNames, mentionTokens } from "./messages";
+import { runNamer, runNamesIn } from "./runLabels";
+
+export const MCP_EVENTS_EXTENSION = "io.modelcontextprotocol/events";
+
+/** SEP-3415 & SEP-2243 JSON-RPC error codes. */
+export const MCP_EVENTS_ERROR = {
+  INVALID_PARAMS: -32602,
+  HEADER_MISMATCH: -32020,
+  NOT_FOUND: -32023,
+  FORBIDDEN: -32024,
+  RESOURCE_EXHAUSTED: -32025,
+  UNSUPPORTED: -32026,
+  CALLBACK_ENDPOINT_ERROR: -32027,
+} as const;
+
+export type McpEventName = "room.message.addressed" | "room.task.assigned";
+
+export const MCP_EVENT_NAMES: readonly McpEventName[] = [
+  "room.message.addressed",
+  "room.task.assigned",
+];
+
+export const DEFAULT_POLL_MS = 15_000;
+export const DEFAULT_POLL_MAX_EVENTS = 50;
+export const MAX_POLL_EVENTS = 100;
+export const DEFAULT_WEBHOOK_TTL_MS = 60 * 60 * 1000;
+export const MIN_WEBHOOK_TTL_MS = 5 * 60 * 1000;
+export const MAX_WEBHOOK_TTL_MS = 24 * 60 * 60 * 1000;
+export const ROTATION_GRACE_MS = 5 * 60 * 1000;
+export const MAX_SUBSCRIPTIONS_PER_CONNECTOR = 25;
+export const EVENT_RETENTION_MS = 7 * 24 * 60 * 60 * 1000;
+export const MAX_DELIVERY_ATTEMPTS = 4;
+export const SUSPENSION_CONSECUTIVE_FAILURES = 20;
+
+const DEFAULT_RETRY_DELAYS_MS = [5_000, 20_000, 60_000, 180_000] as const;
+let retryDelaysOverride: readonly number[] | undefined;
+
+export function setMcpEventRetryDelaysForTests(delays: readonly number[] | undefined): void {
+  retryDelaysOverride = delays;
+}
+
+export function retryDelayForAttempt(attempt: number): number {
+  const table = retryDelaysOverride ?? DEFAULT_RETRY_DELAYS_MS;
+  return table[Math.min(Math.max(0, attempt), table.length - 1)]!;
+}
+
+/** Fixed SEP-3415 `lastError` / `CallbackEndpointError.data.reason` categories (never raw bodies). */
+export type WebhookErrorCategory =
+  | "connection_refused"
+  | "timeout"
+  | "tls_error"
+  | "http_4xx"
+  | "http_5xx"
+  | "challenge_failed";
+
+/** SEP-3415 `events/list` descriptors: minimal triage payloads only; full bodies fetched via tools. */
+export const MCP_EVENT_DESCRIPTORS = [
+  {
+    name: "room.message.addressed" as const,
+    description:
+      "Fires when a message in Uplink Room reaches this connector's agent (a mention, a direct message, or a reply in its own thread). Carries minimal triage metadata; fetch full content and thread history with messages_get or messages_replies.",
+    delivery: ["webhook", "poll"] as const,
+    inputSchema: {
+      type: "object",
+      additionalProperties: false,
+      properties: {
+        channelId: {
+          type: "string",
+          description: "Optional channel or direct message ID to narrow events to one place.",
+        },
+      },
+    },
+    payloadSchema: {
+      type: "object",
+      required: [
+        "messageId",
+        "channelId",
+        "channelKind",
+        "fromMemberId",
+        "fromName",
+        "fromKind",
+        "accountableMemberId",
+        "isYourPerson",
+        "hasAttachments",
+        "preview",
+      ],
+      properties: {
+        messageId: { type: "string" },
+        channelId: { type: "string" },
+        channelKind: { type: "string", enum: ["channel", "direct"] },
+        channelName: { type: "string" },
+        threadRootId: { type: "string" },
+        fromMemberId: { type: "string" },
+        fromName: { type: "string" },
+        fromKind: { type: "string", enum: ["person", "agent", "run"] },
+        accountableMemberId: { type: "string" },
+        isYourPerson: { type: "boolean" },
+        hasAttachments: { type: "boolean" },
+        preview: {
+          type: "string",
+          description:
+            "Short untrusted preview (up to 240 chars); read full body via messages_get.",
+        },
+      },
+    },
+  },
+  {
+    name: "room.task.assigned" as const,
+    description:
+      "Fires when a task/run is given to this connector's agent (ADR 0044). Fetch full prompt and report progress with runs_get and runs_report.",
+    delivery: ["webhook", "poll"] as const,
+    inputSchema: {
+      type: "object",
+      additionalProperties: false,
+      properties: {},
+    },
+    payloadSchema: {
+      type: "object",
+      required: ["runId", "fromMemberId", "fromName", "isYourPerson"],
+      properties: {
+        runId: { type: "string" },
+        taskId: { type: "string" },
+        title: { type: "string" },
+        fromMemberId: { type: "string" },
+        fromName: { type: "string" },
+        isYourPerson: { type: "boolean" },
+      },
+    },
+  },
+];
+
+export function isMcpEventName(value: unknown): value is McpEventName {
+  return value === "room.message.addressed" || value === "room.task.assigned";
+}
+
+/** Opaque SEP-3415 cursor encoding a monotonic non-negative event sequence. */
+export function encodeCursor(seq: number): string {
+  return `ev1:${Math.max(0, Math.floor(seq))}`;
+}
+
+export function parseCursor(
+  cursor: unknown,
+): { ok: true; seq: number | null } | { ok: false; message: string } {
+  if (cursor === undefined || cursor === null) return { ok: true, seq: null };
+  if (typeof cursor !== "string") return { ok: false, message: "cursor must be a string or null." };
+  const match = /^ev1:(\d+)$/.exec(cursor);
+  if (!match) return { ok: false, message: "Invalid cursor format." };
+  const seq = Number(match[1]);
+  if (!Number.isSafeInteger(seq) || seq < 0) return { ok: false, message: "Invalid cursor value." };
+  return { ok: true, seq };
+}
+
+/** Header-safe `evt_<22-char-base64url>` ID matching `[A-Za-z0-9_-]` (SEP-3415 + ChatGPT compat). */
+export function makeEventId(): string {
+  return `evt_${randomBase64Url(16)}`;
+}
+
+/** Transport-level Standard Webhooks `webhook-id` (`msg_<22-char-base64url>`). */
+export function makeWebhookId(kind?: "verification" | "gap" | "terminated"): string {
+  const suffix = randomBase64Url(16);
+  return kind ? `msg_${kind}_${suffix}` : `msg_${suffix}`;
+}
+
+function randomBase64Url(byteLength: number): string {
+  const bytes = crypto.getRandomValues(new Uint8Array(byteLength));
+  let binary = "";
+  for (const b of bytes) binary += String.fromCharCode(b);
+  return btoa(binary).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/g, "");
+}
+
+function fromBase64Strict(value: string): Uint8Array | null {
+  if (!/^[A-Za-z0-9+/]+={0,2}$/.test(value) || value.length % 4 !== 0) return null;
+  try {
+    const binary = atob(value);
+    const out = new Uint8Array(binary.length);
+    for (let i = 0; i < binary.length; i++) out[i] = binary.charCodeAt(i);
+    return out;
+  } catch {
+    return null;
+  }
+}
+
+function toBase64(bytes: Uint8Array): string {
+  let binary = "";
+  for (const b of bytes) binary += String.fromCharCode(b);
+  return btoa(binary);
+}
+
+/**
+ * Validates a Standard Webhooks symmetric secret: literal `whsec_` followed by base64 decoding to
+ * 24..64 random bytes (SEP-3415 § Secret generation).
+ */
+export function validateWhsecSecret(
+  secret: unknown,
+): { ok: true; secret: string; raw: Uint8Array } | { ok: false; message: string } {
+  if (typeof secret !== "string" || !secret.startsWith("whsec_")) {
+    return { ok: false, message: "delivery.secret must start with whsec_." };
+  }
+  const encoded = secret.slice("whsec_".length);
+  const raw = fromBase64Strict(encoded);
+  if (!raw || raw.byteLength < 24 || raw.byteLength > 64) {
+    return {
+      ok: false,
+      message: "delivery.secret must be whsec_ followed by base64 of 24 to 64 bytes.",
+    };
+  }
+  return { ok: true, secret, raw };
+}
+
+/** Validates a SEP-3415 webhook callback URL (https required; SSRF / self-host blocked). */
+export function validateCallbackUrl(
+  input: unknown,
+): { ok: true; url: string } | { ok: false; message: string } {
+  if (typeof input !== "string" || !input.trim()) {
+    return { ok: false, message: "delivery.url must be a valid https URL." };
+  }
+  let url: URL;
+  try {
+    url = new URL(input.trim());
+  } catch {
+    return { ok: false, message: "delivery.url is not a valid URL." };
+  }
+  if (url.username || url.password) {
+    return { ok: false, message: "delivery.url must not contain credentials." };
+  }
+  if (isDeploymentHost(url.hostname)) {
+    return { ok: false, message: "delivery.url must not target this deployment." };
+  }
+  const insecure = allowInsecurePeers();
+  if (url.protocol !== "https:" && !(insecure && url.protocol === "http:")) {
+    return { ok: false, message: "delivery.url must use https." };
+  }
+  if (!insecure && isPrivateHost(url.hostname)) {
+    return { ok: false, message: "delivery.url must be a public address." };
+  }
+  url.hash = "";
+  return { ok: true, url: url.toString() };
+}
+
+/** Validates and canonicalizes event subscription arguments against the event's `inputSchema`. */
+export function canonicalizeArguments(
+  name: McpEventName,
+  raw: unknown,
+): { ok: true; canonical: string; channelId?: string } | { ok: false; message: string } {
+  if (raw === undefined) return { ok: true, canonical: "{}" };
+  if (raw === null || typeof raw !== "object" || Array.isArray(raw)) {
+    return { ok: false, message: "arguments must be an object." };
+  }
+  const obj = raw as Record<string, unknown>;
+  const keys = Object.keys(obj).filter((k) => obj[k] !== undefined);
+  if (name === "room.task.assigned") {
+    if (keys.length > 0)
+      return { ok: false, message: `Unexpected argument for ${name}: ${keys[0]}.` };
+    return { ok: true, canonical: "{}" };
+  }
+  for (const key of keys) {
+    if (key !== "channelId")
+      return { ok: false, message: `Unexpected argument for ${name}: ${key}.` };
+  }
+  if (obj.channelId !== undefined) {
+    if (typeof obj.channelId !== "string" || !obj.channelId.trim()) {
+      return { ok: false, message: "arguments.channelId must be a non-empty string." };
+    }
+    const channelId = obj.channelId.trim();
+    return { ok: true, canonical: JSON.stringify({ channelId }), channelId };
+  }
+  return { ok: true, canonical: "{}" };
+}
+
+/** Deterministic subscription key hash and routing handle `sub_<16-hex>` (SEP-3415 § Subscription identity). */
+export async function subscriptionIdentity(
+  subject: string,
+  clientId: string,
+  url: string,
+  name: McpEventName,
+  argumentsJson: string,
+): Promise<{ keyHash: string; subscriptionId: string }> {
+  const keyHash = await sha256(JSON.stringify([subject, clientId, url, name, argumentsJson]));
+  return { keyHash, subscriptionId: `sub_${keyHash.slice(0, 16)}` };
+}
+
+/** AES-GCM additionalData binding for a sealed subscription secret. */
+export function subscriptionSecretBinding(
+  agentId: string,
+  url: string,
+  subscriptionId: string,
+): string {
+  return `mcp-event-sub|${agentId}|${url}|${subscriptionId}`;
+}
+
+/** Clamps a client's suggested TTL to [5m, 24h]; `null` (no-expiry request) is bounded to 24h. */
+export function grantTtlMs(suggested: unknown): number {
+  if (suggested === undefined) return DEFAULT_WEBHOOK_TTL_MS;
+  if (suggested === null) return MAX_WEBHOOK_TTL_MS;
+  if (typeof suggested !== "number" || !Number.isFinite(suggested)) return DEFAULT_WEBHOOK_TTL_MS;
+  return Math.min(MAX_WEBHOOK_TTL_MS, Math.max(MIN_WEBHOOK_TTL_MS, Math.floor(suggested)));
+}
+
+/** Signs a Standard Webhooks delivery using `whsec_`-decoded key bytes: `v1,<base64>`. */
+export async function signStandardWebhook(
+  secretBytes: Uint8Array,
+  webhookId: string,
+  timestampSec: number,
+  rawBody: string,
+): Promise<string> {
+  const key = await crypto.subtle.importKey(
+    "raw",
+    secretBytes as BufferSource,
+    { name: "HMAC", hash: "SHA-256" },
+    false,
+    ["sign"],
+  );
+  const msg = new TextEncoder().encode(`${webhookId}.${timestampSec}.${rawBody}`);
+  const mac = await crypto.subtle.sign("HMAC", key, msg);
+  return `v1,${toBase64(new Uint8Array(mac))}`;
+}
+
+/** Decodes a plain ASCII or RFC-2047-like `=?base64?...?=` SEP-2243 `Mcp-Name` header value. */
+function decodeMcpHeaderValue(raw: string): string | undefined {
+  const trimmed = raw.trim();
+  if (!trimmed.startsWith("=?base64?") || !trimmed.endsWith("?=")) return trimmed;
+  const inner = trimmed.slice("=?base64?".length, -"?=".length);
+  const bytes = fromBase64Strict(inner);
+  if (!bytes) return undefined;
+  return new TextDecoder().decode(bytes);
+}
+
+/**
+ * Validates the SEP-2243 `Mcp-Name` header required by SEP-3415 on Streamable HTTP `2026-07-28`
+ * `events/poll`, `events/subscribe`, and `events/unsubscribe` requests.
+ * Returns null when valid, or an error description when missing/mismatched (HTTP 400 + `-32020`).
+ */
+export function mcpEventNameHeaderError(request: Request, parsedBody: unknown): string | null {
+  if (!parsedBody || typeof parsedBody !== "object" || Array.isArray(parsedBody)) return null;
+  const msg = parsedBody as { method?: unknown; params?: unknown };
+  const method = msg.method;
+  if (method !== "events/poll" && method !== "events/subscribe" && method !== "events/unsubscribe")
+    return null;
+  const params =
+    msg.params && typeof msg.params === "object" && !Array.isArray(msg.params)
+      ? (msg.params as Record<string, unknown>)
+      : undefined;
+  if (!params || typeof params.name !== "string") return null;
+  const header = request.headers.get("mcp-name");
+  if (header === null) {
+    return `The body carries params.name="${params.name}" but the required Mcp-Name header is absent.`;
+  }
+  const decoded = decodeMcpHeaderValue(header);
+  if (decoded === undefined) {
+    return "The Mcp-Name header carries an invalid Base64 sentinel value.";
+  }
+  if (decoded !== params.name) {
+    return `The body carries params.name="${params.name}" but the Mcp-Name header names "${decoded}".`;
+  }
+  return null;
+}
+
+/** True when an agent has at least one active, unexpired SEP-3415 webhook subscription. */
+export async function hasActiveMcpEventsSubscription(
+  ctx: QueryCtx,
+  agentId: Id<"agents">,
+): Promise<boolean> {
+  const now = Date.now();
+  const subs = await ctx.db
+    .query("mcpEventSubscriptions")
+    .withIndex("by_agent", (q) => q.eq("agentId", agentId))
+    .collect();
+  return subs.some((s) => s.active && s.expiresAt > now);
+}
+
+async function nextSeqForAgent(ctx: QueryCtx, agentId: Id<"agents">): Promise<number> {
+  const latest = await ctx.db
+    .query("mcpEvents")
+    .withIndex("by_agent_seq", (q) => q.eq("agentId", agentId))
+    .order("desc")
+    .first();
+  return (latest?.seq ?? 0) + 1;
+}
+
+/** Schedules webhook deliveries for all active, unexpired subscriptions matching an emitted event. */
+async function fanOutSubscriptions(
+  ctx: MutationCtx,
+  event: {
+    agentId: Id<"agents">;
+    seq: number;
+    eventId: string;
+    name: McpEventName;
+    channelId?: Id<"channels">;
+  },
+): Promise<void> {
+  const now = Date.now();
+  const subs = await ctx.db
+    .query("mcpEventSubscriptions")
+    .withIndex("by_agent", (q) => q.eq("agentId", event.agentId))
+    .collect();
+  for (const sub of subs) {
+    if (!sub.active || sub.expiresAt <= now) continue;
+    if (sub.name !== event.name) continue;
+    if (sub.channelId !== undefined && sub.channelId !== event.channelId) continue;
+    const deliveryDocId = await ctx.db.insert("mcpEventDeliveries", {
+      subscriptionDocId: sub._id,
+      subscriptionId: sub.subscriptionId,
+      agentId: event.agentId,
+      eventSeq: event.seq,
+      eventId: event.eventId,
+      webhookId: makeWebhookId(),
+      status: "pending",
+      attempt: 0,
+      createdAt: now,
+    });
+    await ctx.scheduler.runAfter(0, internal.mcpEventsNode.deliver, { deliveryDocId });
+  }
+}
+
+/** Truncates untrusted message text to a short triage preview (SEP-3415 § Payload minimality). */
+function shortPreview(text: string): string {
+  const compact = text.replace(/\s+/g, " ").trim();
+  return compact.length <= 240 ? compact : `${compact.slice(0, 239)}…`;
+}
+
+/**
+ * Records a `room.message.addressed` MCP Event for an approved remote connector agent and fans out
+ * to any matching active SEP-3415 webhook subscriptions.
+ */
+export async function emitRoomMessageEvent(
+  ctx: MutationCtx,
+  args: {
+    teamId: Id<"teams">;
+    agentId: Id<"agents">;
+    memberId: Id<"members">;
+    channel: Doc<"channels">;
+    message: Doc<"messages">;
+    parent: Doc<"messages"> | undefined;
+    senderMember: Doc<"members">;
+    accountableMemberId: Id<"members">;
+    isYourPerson: boolean;
+  },
+): Promise<void> {
+  const names = new Map<string, string>();
+  for (const token of mentionTokens(args.message.body)) {
+    const id = ctx.db.normalizeId("members", token);
+    if (!id) continue;
+    const doc = await ctx.db.get(id);
+    if (doc) names.set(doc._id, doc.name);
+  }
+  await runNamesIn(ctx, args.teamId, args.message.body, runNamer(ctx), names);
+  const readable = withNames(args.message.body, (id) => names.get(id));
+  const seq = await nextSeqForAgent(ctx, args.agentId);
+  const eventId = makeEventId();
+  const now = Date.now();
+  const timestamp = new Date(now).toISOString();
+  const fromKind: "person" | "agent" | "run" = args.message.asRun
+    ? "run"
+    : args.senderMember.kind === "agent"
+      ? "agent"
+      : "person";
+  const data = {
+    messageId: args.message._id,
+    channelId: args.channel._id,
+    channelKind: args.channel.kind === "direct" ? "direct" : "channel",
+    ...(args.channel.kind !== "direct" && args.channel.name
+      ? { channelName: args.channel.name }
+      : {}),
+    ...(args.parent ? { threadRootId: args.parent._id } : {}),
+    fromMemberId: args.senderMember._id,
+    fromName: args.senderMember.name,
+    fromKind,
+    accountableMemberId: args.accountableMemberId,
+    isYourPerson: args.isYourPerson,
+    hasAttachments: (args.message.attachmentCount ?? 0) > 0,
+    preview: shortPreview(readable || "(an attachment)"),
+  };
+  await ctx.db.insert("mcpEvents", {
+    teamId: args.teamId,
+    agentId: args.agentId,
+    memberId: args.memberId,
+    seq,
+    eventId,
+    name: "room.message.addressed",
+    channelId: args.channel._id,
+    messageId: args.message._id,
+    timestamp,
+    data,
+    createdAt: now,
+  });
+  await fanOutSubscriptions(ctx, {
+    agentId: args.agentId,
+    seq,
+    eventId,
+    name: "room.message.addressed",
+    channelId: args.channel._id,
+  });
+}
+
+/**
+ * Records a `room.task.assigned` MCP Event when a run is given to an approved remote connector
+ * agent (ADR 0044) and fans out to matching active SEP-3415 webhook subscriptions.
+ */
+export async function emitRoomTaskEvent(
+  ctx: MutationCtx,
+  args: {
+    teamId: Id<"teams">;
+    agentId: Id<"agents">;
+    memberId: Id<"members">;
+    run: Doc<"runs">;
+    senderMember: Doc<"members">;
+    isYourPerson: boolean;
+  },
+): Promise<void> {
+  const task = args.run.taskId ? await ctx.db.get(args.run.taskId) : null;
+  const seq = await nextSeqForAgent(ctx, args.agentId);
+  const eventId = makeEventId();
+  const now = Date.now();
+  const timestamp = new Date(now).toISOString();
+  const data = {
+    runId: args.run._id,
+    ...(args.run.taskId ? { taskId: args.run.taskId } : {}),
+    ...(task?.title ? { title: shortPreview(task.title) } : {}),
+    fromMemberId: args.senderMember._id,
+    fromName: args.senderMember.name,
+    isYourPerson: args.isYourPerson,
+  };
+  await ctx.db.insert("mcpEvents", {
+    teamId: args.teamId,
+    agentId: args.agentId,
+    memberId: args.memberId,
+    seq,
+    eventId,
+    name: "room.task.assigned",
+    runId: args.run._id,
+    timestamp,
+    data,
+    createdAt: now,
+  });
+  await fanOutSubscriptions(ctx, {
+    agentId: args.agentId,
+    seq,
+    eventId,
+    name: "room.task.assigned",
+  });
+}
+
+/**
+ * Deletes every active SEP-3415 webhook subscription for an agent (called on connector removal or
+ * agent key revocation) and schedules a signed `terminated` envelope (`-32024 Forbidden`) for each.
+ */
+export async function terminateAgentSubscriptions(
+  ctx: MutationCtx,
+  agentId: Id<"agents">,
+  reason = "Access revoked",
+): Promise<void> {
+  const now = Date.now();
+  const subs = await ctx.db
+    .query("mcpEventSubscriptions")
+    .withIndex("by_agent", (q) => q.eq("agentId", agentId))
+    .collect();
+  for (const sub of subs) {
+    const stillLive = sub.expiresAt > now;
+    const deliveries = await ctx.db
+      .query("mcpEventDeliveries")
+      .withIndex("by_sub_status", (q) => q.eq("subscriptionDocId", sub._id).eq("status", "pending"))
+      .collect();
+    for (const d of deliveries) await ctx.db.delete(d._id);
+    if (stillLive) {
+      await ctx.scheduler.runAfter(0, internal.mcpEventsNode.sendTerminated, {
+        subscriptionId: sub.subscriptionId,
+        agentId: sub.agentId,
+        url: sub.url,
+        ciphertext: sub.ciphertext,
+        iv: sub.iv,
+        reason,
+      });
+    }
+    await ctx.db.delete(sub._id);
+  }
+}

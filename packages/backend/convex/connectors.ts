@@ -18,6 +18,7 @@ import { audit } from "./lib/members";
 import { accountMutation, accountQuery, roomMutation } from "./lib/room";
 import { DEFAULT_AGENT_SCOPES } from "./lib/scopes";
 import { hasWaiting, markRunSeen, markSeenMessages } from "./lib/deliveries";
+import { terminateAgentSubscriptions } from "./lib/mcpEvents";
 import { vCharacter } from "./schema";
 
 const HOUR = 60 * 60 * 1000;
@@ -166,7 +167,12 @@ export const { person: remove, signIn: removeBySignIn } = accountMutation({
       // Revoked as the person, in the team, so the team's record of actions shows it.
       const teamActor = await teamActorForPerson(ctx, actor.person, key.teamId).catch(() => null);
       if (teamActor) await revokeAgentKey(ctx, teamActor, key);
-      else await ctx.db.patch(key._id, { revokedAt: Date.now() });
+      else {
+        await ctx.db.patch(key._id, { revokedAt: Date.now() });
+        await terminateAgentSubscriptions(ctx, key.agentId, "Connector removed");
+      }
+    } else if (connector.agentId) {
+      await terminateAgentSubscriptions(ctx, connector.agentId, "Connector removed");
     }
     await ctx.db.delete(connector._id);
     return null;

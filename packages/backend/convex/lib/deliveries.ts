@@ -22,10 +22,11 @@ import { memberCanSee } from "./channels";
 import { roomError } from "./errors";
 import { maySendWork, peerForAgent } from "./a2a/runs";
 import { allowInsecurePeers, isDeploymentHost, isPrivateHost } from "./a2a/peerUrl";
+import { emitRoomMessageEvent, emitRoomTaskEvent, hasActiveMcpEventsSubscription } from "./mcpEvents";
 import { WEBHOOK_DEADLINE_MS } from "./webhookTiming";
 
-/** How the room reaches an agent, when it can: over A2A, at a routine webhook, or not at all (it checks in). */
-export type Reach = "a2a" | "webhook" | "checks_in";
+/** How the room reaches an agent, when it can: over A2A, at a routine webhook, over SEP-3415 MCP Events, or checking in. */
+export type Reach = "a2a" | "webhook" | "mcp_events" | "checks_in";
 
 /** At most this many delivery rows (or, for a read, messages) are marked seen at a time. */
 const SEEN_BATCH = 100;
@@ -56,7 +57,9 @@ async function viaConnector(ctx: QueryCtx, agentId: Id<"agents">): Promise<boole
 export async function reachOf(ctx: QueryCtx, agentId: Id<"agents">): Promise<Reach | undefined> {
   if (await peerForAgent(ctx, agentId)) return "a2a";
   if (await webhookFor(ctx, agentId)) return "webhook";
-  if (await viaConnector(ctx, agentId)) return "checks_in";
+  if (await viaConnector(ctx, agentId)) {
+    return (await hasActiveMcpEventsSubscription(ctx, agentId)) ? "mcp_events" : "checks_in";
+  }
   return undefined;
 }
 
@@ -112,9 +115,10 @@ export async function deliverToHosted(
     if (!message.asRun && (member._id === message.authorId || member.agentId === sender.member.agentId)) continue;
     if (!(await memberCanSee(ctx, channel, member._id))) continue;
     const reach = await reachOf(ctx, member.agentId);
-    if (reach !== "webhook" && reach !== "checks_in") continue;
+    if (reach !== "webhook" && reach !== "mcp_events" && reach !== "checks_in") continue;
     const webhook = reach === "webhook" ? await webhookFor(ctx, member.agentId) : null;
     if (reach === "webhook" && !maySendWork(sender)) continue;
+    const accId = accountableId(sender);
     const deliveryId = await ctx.db.insert("agentDeliveries", {
       teamId: channel.teamId,
       messageId: message._id,
@@ -125,7 +129,7 @@ export async function deliverToHosted(
       via: reach === "webhook" ? "webhook" : "check_in",
       status: reach === "webhook" ? "sending" : "waiting",
       senderId: sender.member._id,
-      accountableId: accountableId(sender),
+      accountableId: accId,
       ...(webhook ? { webhookId: webhook._id } : {}),
       at: Date.now(),
     });
@@ -133,6 +137,21 @@ export async function deliverToHosted(
       await ctx.scheduler.runAfter(0, internal.webhooksNode.send, { deliveryId });
       // A scheduled action that fails isn't retried; a scheduled mutation runs exactly once.
       await ctx.scheduler.runAfter(WEBHOOK_DEADLINE_MS, internal.webhooks.checkSending, { deliveryId });
+    }
+    // Emit a SEP-3415 event for every approved remote connector agent (supports both poll & webhook).
+    if (await viaConnector(ctx, member.agentId)) {
+      const agent = await ctx.db.get(member.agentId);
+      await emitRoomMessageEvent(ctx, {
+        teamId: channel.teamId,
+        agentId: member.agentId,
+        memberId: member._id,
+        channel,
+        message,
+        parent,
+        senderMember: sender.member,
+        accountableMemberId: accId,
+        isYourPerson: agent !== null && agent.addedBy === accId,
+      });
     }
     count++;
   }
@@ -158,6 +177,7 @@ export async function deliverRunToHosted(
     const open = (await runDeliveries(ctx, run._id)).some((d) => d.status === "waiting");
     if (open) return;
   }
+  const accId = accountableId(sender);
   const deliveryId = await ctx.db.insert("agentDeliveries", {
     teamId: run.teamId,
     runId: run._id,
@@ -166,13 +186,24 @@ export async function deliverRunToHosted(
     via: webhook ? "webhook" : "check_in",
     status: webhook ? "sending" : "waiting",
     senderId: sender.member._id,
-    accountableId: accountableId(sender),
+    accountableId: accId,
     ...(webhook ? { webhookId: webhook._id } : {}),
     at: Date.now(),
   });
   if (webhook) {
     await ctx.scheduler.runAfter(0, internal.webhooksNode.send, { deliveryId });
     await ctx.scheduler.runAfter(WEBHOOK_DEADLINE_MS, internal.webhooks.checkSending, { deliveryId });
+  }
+  if (await viaConnector(ctx, member.agentId)) {
+    const agent = await ctx.db.get(member.agentId);
+    await emitRoomTaskEvent(ctx, {
+      teamId: run.teamId,
+      agentId: member.agentId,
+      memberId: member._id,
+      run,
+      senderMember: sender.member,
+      isYourPerson: agent !== null && agent.addedBy === accId,
+    });
   }
 }
 
