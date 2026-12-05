@@ -279,17 +279,19 @@ export const prune = internalMutation({
 });
 
 /** The Room API reads that count as an agent reading the messages they return. */
-export const READS = ["messages.list", "messages.replies", "messages.get", "messages.addressed"] as const;
+export const READS = ["messages.list", "messages.feed", "messages.replies", "messages.get", "messages.addressed"] as const;
 
-/** The ids of the messages a read returned: a list, a page of one, or one message (null when none). */
+/** The ids of the messages a read returned: a list, a page/feed of one, or one message (null when none). */
 export function returnedIds(result: unknown): string[] {
   const rows = Array.isArray(result)
     ? result
     : result && typeof result === "object" && Array.isArray((result as { page?: unknown }).page)
       ? (result as { page: unknown[] }).page
-      : result && typeof result === "object"
-        ? [result]
-        : [];
+      : result && typeof result === "object" && Array.isArray((result as { messages?: unknown }).messages)
+        ? (result as { messages: unknown[] }).messages
+        : result && typeof result === "object"
+          ? [result]
+          : [];
   return rows.flatMap((row) =>
     row && typeof row === "object" && typeof (row as { messageId?: unknown }).messageId === "string"
       ? [(row as { messageId: string }).messageId]
