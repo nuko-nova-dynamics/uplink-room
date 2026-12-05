@@ -450,6 +450,131 @@ describe("McpRemoteEventsClient unit behavior", () => {
 
     await sub.close();
   });
+
+  test("forwards maxAgeMs during gap recovery and allows await sub.close() inside onEvent and onTerminated without deadlocking", async () => {
+    const secrets = new Map<string, string>();
+    const pollParams: Array<Record<string, unknown>> = [];
+    let unsubCalls = 0;
+
+    const fakeFetch: typeof fetch = async (_input, init) => {
+      const body = JSON.parse(String(init?.body ?? "{}")) as {
+        id: number;
+        method: string;
+        params: Record<string, unknown>;
+      };
+      if (body.method === "events/subscribe") {
+        const delivery = body.params.delivery as { url: string; secret: string };
+        secrets.set(delivery.url, delivery.secret);
+        return new Response(
+          JSON.stringify({
+            jsonrpc: "2.0",
+            id: body.id,
+            result: {
+              id: `sub_${secrets.size}`,
+              cursor: "cur:1",
+              refreshBefore: new Date(Date.now() + 3_600_000).toISOString(),
+            },
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (body.method === "events/poll") {
+        pollParams.push(body.params);
+        return new Response(
+          JSON.stringify({
+            jsonrpc: "2.0",
+            id: body.id,
+            result: { events: [], cursor: "cur:2", hasMore: false, truncated: false },
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (body.method === "events/unsubscribe") {
+        unsubCalls++;
+        return new Response(
+          JSON.stringify({ jsonrpc: "2.0", id: body.id, result: { unsubscribed: true } }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      return new Response("Not found", { status: 404 });
+    };
+
+    const client = new McpRemoteEventsClient({ url: "https://remote.example.test/mcp", fetch: fakeFetch });
+
+    // 1. Default owned receiver: gap forwards maxAgeMs, then onEvent calls `await sub1.close()`!
+    let sub1!: RemoteMcpWebhookSubscription;
+    sub1 = await subscribeRemoteMcpWebhook(client, {
+      name: "room.message.addressed",
+      maxAgeMs: 45_000,
+      onEvent: async () => {
+        await sub1.close();
+      },
+    });
+    activeSubs.push(sub1);
+
+    const gapBody = JSON.stringify({ type: "gap", cursor: "cur:1" });
+    const gapRes = await fetch(sub1.callbackUrl, {
+      method: "POST",
+      headers: makeSignedHeaders(secrets.get(sub1.callbackUrl)!, gapBody, {
+        id: "wh_gap_age",
+        subscriptionId: sub1.id,
+      }),
+      body: gapBody,
+    });
+    expect(gapRes.status).toBe(200);
+    expect(pollParams).toHaveLength(1);
+    expect(pollParams[0]!.maxAgeMs).toBe(45_000);
+
+    const evBody = JSON.stringify({
+      eventId: "evt_close_in_cb",
+      name: "room.message.addressed",
+      timestamp: "2026-12-05T11:00:00Z",
+      data: { done: true },
+    });
+    const evRes = await fetch(sub1.callbackUrl, {
+      method: "POST",
+      headers: makeSignedHeaders(secrets.get(sub1.callbackUrl)!, evBody, {
+        id: "wh_close_in_ev",
+        subscriptionId: sub1.id,
+      }),
+      body: evBody,
+      signal: AbortSignal.timeout(2_000),
+    });
+    expect(evRes.status).toBe(200);
+    expect(unsubCalls).toBe(1);
+    // External close() awaits full HTTP server shutdown cleanly after the response ended.
+    await sub1.close();
+    await expect(fetch(sub1.callbackUrl, { method: "POST", body: "{}" })).rejects.toThrow();
+
+    // 2. Default owned receiver: onTerminated calls `await sub2.close()` without deadlocking!
+    let sub2!: RemoteMcpWebhookSubscription;
+    sub2 = await subscribeRemoteMcpWebhook(client, {
+      name: "room.message.addressed",
+      onEvent: () => {},
+      onTerminated: async () => {
+        await sub2.close();
+      },
+    });
+    activeSubs.push(sub2);
+
+    const termBody = JSON.stringify({
+      type: "terminated",
+      error: { code: -32024, message: "Key revoked" },
+    });
+    const termRes = await fetch(sub2.callbackUrl, {
+      method: "POST",
+      headers: makeSignedHeaders(secrets.get(sub2.callbackUrl)!, termBody, {
+        id: "wh_close_in_term",
+        subscriptionId: sub2.id,
+      }),
+      body: termBody,
+      signal: AbortSignal.timeout(2_000),
+    });
+    expect(termRes.status).toBe(200);
+    expect(unsubCalls).toBe(1); // Skips events/unsubscribe when already terminated
+    await sub2.close();
+    await expect(fetch(sub2.callbackUrl, { method: "POST", body: "{}" })).rejects.toThrow();
+  });
 });
 
 describe("McpRemoteEventsClient real end-to-end interop with Uplink Room /mcp", () => {

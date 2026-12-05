@@ -10,6 +10,7 @@
  *    `events/poll` recovery on signed `{ type: "gap", cursor }` envelopes with `eventId` dedup,
  *    and clean `events/unsubscribe` + server teardown on close/abort.
  */
+import { AsyncLocalStorage } from "node:async_hooks";
 import {
   McpWebhookReplayGuard,
   generateWhsecSecret,
@@ -704,6 +705,18 @@ export async function subscribeRemoteMcpWebhook(
     }
   };
 
+  const webhookContext = new AsyncLocalStorage<{ active: boolean }>();
+  const runInWebhookContext = async <T>(fn: () => Promise<T>): Promise<T> => {
+    const ctx = { active: true };
+    return await webhookContext.run(ctx, async () => {
+      try {
+        return await fn();
+      } finally {
+        ctx.active = false;
+      }
+    });
+  };
+
   const hook = receiver.add(
     {
       get secret() {
@@ -711,54 +724,62 @@ export async function subscribeRemoteMcpWebhook(
       },
       replay,
       onEvent: async (event, subscriptionId) => {
-        await dispatchEvent(event, "webhook", subscriptionId);
+        await runInWebhookContext(async () => {
+          await dispatchEvent(event, "webhook", subscriptionId);
+        });
       },
       onGap: async (cursor, subscriptionId) => {
-        const effectiveCursor = cursor ?? currentCursor;
-        const runGap = gapChain.then(async () => {
-          let recovered = 0;
-          let truncated = false;
-          if (pollOnGap && !closed && !terminated) {
-            // Drain all poll pages until recovery finishes so we never acknowledge a partial gap.
-            const drained = await client.pollAll({
-              name: options.name,
-              ...(options.arguments !== undefined ? { arguments: options.arguments } : {}),
-              cursor: effectiveCursor,
-              maxPages: Number.POSITIVE_INFINITY,
-            });
-            truncated = drained.truncated;
-            for (const ev of drained.events) {
-              if (closed) throw new Error("Subscription closed during gap recovery.");
-              if (dedupEventIds && seenEventIds.has(ev.eventId)) continue;
-              await dispatchEvent(ev, "gap_poll", subscriptionId);
-              recovered++;
+        await runInWebhookContext(async () => {
+          const effectiveCursor = cursor ?? currentCursor;
+          const runGap = gapChain.then(async () => {
+            let recovered = 0;
+            let truncated = false;
+            if (pollOnGap && !closed && !terminated) {
+              // Drain all poll pages until recovery finishes so we never acknowledge a partial gap.
+              const drained = await client.pollAll({
+                name: options.name,
+                ...(options.arguments !== undefined ? { arguments: options.arguments } : {}),
+                cursor: effectiveCursor,
+                ...(options.maxAgeMs !== undefined ? { maxAgeMs: options.maxAgeMs } : {}),
+                maxPages: Number.POSITIVE_INFINITY,
+              });
+              truncated = drained.truncated;
+              for (const ev of drained.events) {
+                if (closed) return;
+                if (dedupEventIds && seenEventIds.has(ev.eventId)) continue;
+                await dispatchEvent(ev, "gap_poll", subscriptionId);
+                recovered++;
+              }
+              if (closed) return;
+              if (drained.hasMore) {
+                throw new Error("Incomplete gap recovery: server reported remaining events without advancing cursor.");
+              }
+              if (drained.cursor !== null) {
+                currentCursor = drained.cursor;
+              }
             }
-            if (drained.hasMore) {
-              throw new Error("Incomplete gap recovery: server reported remaining events without advancing cursor.");
+            if (!closed) {
+              await options.onGap?.({
+                cursor: effectiveCursor,
+                recovered,
+                truncated,
+                ...(subscriptionId ? { subscriptionId } : {}),
+              });
             }
-            if (!closed && drained.cursor !== null) {
-              currentCursor = drained.cursor;
-            }
-          }
-          if (!closed) {
-            await options.onGap?.({
-              cursor: effectiveCursor,
-              recovered,
-              truncated,
-              ...(subscriptionId ? { subscriptionId } : {}),
-            });
-          }
+          });
+          gapChain = runGap.catch(() => {});
+          await runGap;
         });
-        gapChain = runGap.catch(() => {});
-        await runGap;
       },
       onTerminated: async (error, subscriptionId) => {
-        terminated = true;
-        if (renewTimer !== undefined) {
-          clearTimeout(renewTimer);
-          renewTimer = undefined;
-        }
-        await options.onTerminated?.(error, subscriptionId);
+        await runInWebhookContext(async () => {
+          terminated = true;
+          if (renewTimer !== undefined) {
+            clearTimeout(renewTimer);
+            renewTimer = undefined;
+          }
+          await options.onTerminated?.(error, subscriptionId);
+        });
       },
     },
     options.path,
@@ -897,32 +918,42 @@ export async function subscribeRemoteMcpWebhook(
     throw err;
   }
 
-  let closePromise: Promise<void> | null = null;
+  let closeCorePromise: Promise<void> | null = null;
+  let ownedReceiverClosePromise: Promise<void> | null = null;
   const close = async (): Promise<void> => {
-    if (closePromise) return await closePromise;
-    closed = true;
-    clearTimers();
-    options.signal?.removeEventListener("abort", onSignalAbort);
-    closePromise = (async () => {
-      // Wait for any in-flight renewal so events/unsubscribe always runs after it (no ghost subscription).
-      await activeRenew?.catch(() => {});
-      if (!terminated) {
-        try {
-          await client.unsubscribe({
-            name: options.name,
-            ...(options.arguments !== undefined ? { arguments: options.arguments } : {}),
-            url: callbackUrl,
-          });
-        } catch (err) {
-          options.onError?.(err instanceof Error ? err : new Error(String(err)));
+    if (!closeCorePromise) {
+      closed = true;
+      clearTimers();
+      options.signal?.removeEventListener("abort", onSignalAbort);
+      closeCorePromise = (async () => {
+        // Wait for any in-flight renewal so events/unsubscribe always runs after it (no ghost subscription).
+        await activeRenew?.catch(() => {});
+        if (!terminated) {
+          try {
+            await client.unsubscribe({
+              name: options.name,
+              ...(options.arguments !== undefined ? { arguments: options.arguments } : {}),
+              url: callbackUrl,
+            });
+          } catch (err) {
+            options.onError?.(err instanceof Error ? err : new Error(String(err)));
+          }
         }
-      }
-      receiver.remove(hook.path);
-      if (ownedReceiver) {
-        await ownedReceiver.close();
-      }
-    })();
-    return await closePromise;
+        receiver.remove(hook.path);
+        if (ownedReceiver && !ownedReceiverClosePromise) {
+          // Stop accepting new connections immediately; any in-flight webhook response finishes
+          // with Connection: close and then the owned server closes cleanly.
+          ownedReceiverClosePromise = ownedReceiver.close();
+          ownedReceiverClosePromise.catch(() => {});
+        }
+      })();
+    }
+    await closeCorePromise;
+    // Never await server.close() from inside an active webhook callback on the same owned
+    // receiver, or the callback and HTTP response would deadlock waiting on each other.
+    if (ownedReceiverClosePromise && webhookContext.getStore()?.active !== true) {
+      await ownedReceiverClosePromise;
+    }
   };
 
   const onSignalAbort = () => {
