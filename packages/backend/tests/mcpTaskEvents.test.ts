@@ -377,6 +377,63 @@ describe("SEP-3415 room.task.changed on remote /mcp", () => {
     expect(afterMultiClose.body.result.events.map((e: any) => [e.data.taskId, e.data.change])).toEqual([
       [taskC, "ready"],
     ]);
+
+    // 9. Updating a dependent's title after its prerequisite closes but BEFORE the background
+    //    cascade runs MUST emit `"ready"` when claiming the pending transition (never silently
+    //    swallowing the transition as `"updated"` and never double-emitting when cascade runs)!
+    const racePlan = await admin.as.mutation(api.tasks.createMany, {
+      teamId,
+      tasks: [
+        { key: "rPre", title: "Race prereq", projectId: projectA.projectId },
+        { key: "rDep", title: "Race dependent v1", projectId: projectA.projectId, needs: ["rPre"] },
+      ],
+    });
+    const rPre = racePlan.tasks[0]!.taskId;
+    const rDep = racePlan.tasks[1]!.taskId;
+    await t.finishInProgressScheduledFunctions();
+    const beforeRaceCursor = (
+      await mcp(
+        t,
+        "events/poll",
+        { name: "room.task.changed", arguments: { projectId: projectA.projectId, readyOnly: true }, cursor: null },
+        token,
+      )
+    ).body.result.cursor as string;
+
+    const rPreRun = await t.run(async (ctx) =>
+      ctx.db.insert("runs", {
+        teamId,
+        taskId: rPre,
+        title: "Race prereq run",
+        harness: "codex",
+        state: "done",
+        stateChangedAt: Date.now(),
+        driverId: adminMemberId,
+        startedBy: adminMemberId,
+      }),
+    );
+    // Close rPre, then IMMEDIATELY update rDep's title BEFORE scheduled cascadeReadyDependents runs!
+    await admin.as.mutation(api.tasks.keepRun, { teamId, taskId: rPre, runId: rPreRun });
+    await admin.as.mutation(api.tasks.update, {
+      teamId,
+      taskId: rDep,
+      title: "Race dependent v2",
+    });
+    await t.finishInProgressScheduledFunctions();
+
+    const afterRacePoll = await mcp(
+      t,
+      "events/poll",
+      {
+        name: "room.task.changed",
+        arguments: { projectId: projectA.projectId, readyOnly: true },
+        cursor: beforeRaceCursor,
+      },
+      token,
+    );
+    expect(
+      afterRacePoll.body.result.events.map((e: any) => [e.data.taskId, e.data.change, e.data.title]),
+    ).toEqual([[rDep, "ready", "Race dependent v2"]]);
   });
 
   test("enforces ADR 0049 channel-limited keys and ADR 0016 private-channel task redaction live on poll and webhook", async () => {

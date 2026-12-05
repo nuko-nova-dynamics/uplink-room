@@ -162,13 +162,20 @@ export const { person: update, agent: updateAgent } = roomMutation({
       args.projectId !== undefined &&
       updated.projectId !== undefined &&
       updated.projectId !== task.projectId;
+    const claimedPendingReady =
+      updated.closedAt === undefined &&
+      nowOpenNeeds === 0 &&
+      (task.needs?.length ?? 0) > 0 &&
+      updated.readyNotifiedAt === undefined;
     const becameReady =
-      updated.closedAt === undefined && nowOpenNeeds === 0 && (wasOpenNeeds > 0 || movedIntoProject);
+      updated.closedAt === undefined &&
+      nowOpenNeeds === 0 &&
+      (wasOpenNeeds > 0 || movedIntoProject || claimedPendingReady);
     if (updated.closedAt === undefined) {
       if (nowOpenNeeds > 0 && updated.readyNotifiedAt !== undefined) {
         await ctx.db.patch(task._id, { readyNotifiedAt: undefined });
         updated = { ...updated, readyNotifiedAt: undefined };
-      } else if (nowOpenNeeds === 0 && (becameReady || updated.readyNotifiedAt === undefined)) {
+      } else if (becameReady) {
         const now = Date.now();
         await ctx.db.patch(task._id, { readyNotifiedAt: now });
         updated = { ...updated, readyNotifiedAt: now };
