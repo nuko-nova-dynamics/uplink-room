@@ -774,14 +774,34 @@ async function removeMessage(ctx: MutationCtx, message: Doc<"messages">, by: Id<
 const deleteFns = roomMutation({
   name: "messages.delete",
   description:
-    "Delete a message: yours, one your agent posted, or (admins) anyone's. A message with replies stays as a \"message deleted\" line so the replies keep their place; one without replies is removed. Its attachments' stored bytes are deleted either way (a copy saved into a project's files stays), and so are its reactions, pin and link previews. Deleting an agent's pending thread proposal, or the message it would open its thread under, cancels the proposal: no thread opens, and the agent is told to answer where it is.",
+    "Delete a message: yours, one your agent posted, or (admins) anyone's. Pass expectedRevision (from messages.get/list/replies) for optimistic concurrency: if the message was edited since that revision, fails with conflict (HTTP 409) instead of deleting it. A message with replies stays as a \"message deleted\" line so the replies keep their place; one without replies is removed. Its attachments' stored bytes are deleted either way (a copy saved into a project's files stays), and so are its reactions, pin and link previews. Deleting an agent's pending thread proposal, or the message it would open its thread under, cancels the proposal: no thread opens, and the agent is told to answer where it is.",
   scope: "messages.post",
-  args: { messageId: v.id("messages") },
+  args: {
+    messageId: v.id("messages"),
+    expectedRevision: v.optional(v.number()),
+  },
+  argDocs: {
+    expectedRevision:
+      "Optional optimistic concurrency guard: pass the message's current revision (0 before first edit). Fails with conflict (HTTP 409) if an edit already landed.",
+  },
   handler: async (ctx, actor, args) => {
     const { message } = await messageAccess(ctx, actor, args.messageId);
+    if (
+      args.expectedRevision !== undefined &&
+      (!Number.isInteger(args.expectedRevision) || args.expectedRevision < 0)
+    ) {
+      throw roomError("invalid", "expectedRevision must be a non-negative integer.");
+    }
     if (message.deletedAt !== undefined) return null;
     if (!(await mayDelete(ctx, actor, message))) {
       throw roomError("forbidden", "Only its author, the person who added the agent that posted it, or an admin can delete a message.");
+    }
+    const currentRevision = message.revision ?? 0;
+    if (args.expectedRevision !== undefined && args.expectedRevision !== currentRevision) {
+      throw roomError(
+        "conflict",
+        `This message changed since revision ${args.expectedRevision} (now revision ${currentRevision}). Read it again with messages.get before deleting.`,
+      );
     }
     // An agent's thread proposal, or the message its thread would open under: no thread opens (ADR 0024).
     await proposalMessageDeleted(ctx, message);
