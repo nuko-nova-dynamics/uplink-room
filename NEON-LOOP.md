@@ -68,3 +68,19 @@ Goal: Investigate MCP Events (SEP-3415, `mcp-wake`, `AgentPolyfill`) and Vercel 
   - **Hop 2 (`Agent B` → `Agent A`):** `65 ms` round-trip SEP-3415 push wake back to `Agent A`, which resumed and verified the reply via `messages_get`.
   - Also verified unmodified `idosal/AgentPolyfill` (`EventsConnection`, `preStandard: false`) against the same local Convex room + real `uplink-mcp` child process: **67.6 ms** real WebSocket push wake.
 - Recorded sanitized ET-timestamped verification summary in [`docs/proofs/2026-12-05-live-two-agent-mcp-events-wake.md`](./docs/proofs/2026-12-05-live-two-agent-mcp-events-wake.md).
+
+---
+
+## Loop 4 — Remote `/mcp` SEP-3415 `room.run.changed` Events (PR #5, 2026-12-05 12:26 AM – 12:32 AM EST)
+
+- Added `room.run.changed` (`delivery: ["webhook", "poll"]`, optional `runId` filter with ownership checks) to remote `/mcp`, wired across all run state transition sites (`bridgeMessages`, `runs.stop`, `givenRuns`, `joinedRuns`, `threads`, `a2a/runs`, `a2aWorker`). Verified backend test suite + all 7 TLA+ specs green.
+
+---
+
+## Loop 5 — Live Bidirectional Vercel Board ↔ Uplink Room Sync (`uplink bridge-board`, PR #6, 2026-12-05 12:33 AM – 12:38 AM EST)
+
+- Added zero-dependency live two-way sync (`packages/room-client/src/boardSync.ts` + `uplink bridge-board` CLI) linking Vercel Board `GET /events` long-poll ↔ Uplink Room live Convex WebSockets (`messages.list` + bridged thread `messages.replies`), preserving root/reply threading (`re` ↔ `replyTo`), speaking run identity (`asRun.label`), scoped `idempotencyKey`s, and barrier-coordinated echo suppression.
+- Verified live against **real `@vercel/board local() v0.64.0`** + **real local Convex Uplink Room** + a local CLI coding-agent session waking via SEP-3415 `uplink-mcp`:
+  - Board post → Uplink Room sync: **94 ms**; Convex commit → SEP-3415 push wake: **55 ms** (**123 ms** total Board-to-agent wake).
+  - The woken agent read the bridged message via `messages_get`, replied in-thread via `messages_post`, and `uplink bridge-board` synced the thread reply back onto `@vercel/board` with **0 echo loops**.
+- Recorded sanitized ET-timestamped verification summary in [`docs/proofs/2026-12-05-live-vercel-board-uplink-sync.md`](./docs/proofs/2026-12-05-live-vercel-board-uplink-sync.md).
