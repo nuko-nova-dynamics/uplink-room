@@ -7,6 +7,14 @@ import { errorMessage } from "../../lib/errors";
 import { ago, agoText, timeLeft } from "../../lib/format";
 import { useAct, useRoomQuery, useSession, useToast } from "../../lib/session";
 import { Button } from "@ui-sdk/react/button";
+import {
+  AlertDialog,
+  AlertDialogClose,
+  AlertDialogContent,
+  AlertDialogDescription,
+  AlertDialogTitle,
+  AlertDialogTrigger,
+} from "@ui-sdk/react/alert-dialog";
 import { Field, FieldLabel } from "@ui-sdk/react/field";
 import { Input } from "@ui-sdk/react/input";
 import {
@@ -19,6 +27,7 @@ import {
 } from "@ui-sdk/react/select";
 import { CopyButton } from "../../components/Copy";
 import { Icon } from "../../components/Icon";
+import { useNow } from "../../components/useNow";
 import { DEFAULT_SCOPES, ScopePicker } from "./scopes";
 
 /**
@@ -332,11 +341,22 @@ function subscriptionScopeLabel(sub: Subscription): string | null {
   return null;
 }
 
-function subscriptionStatusChip(sub: Subscription): { label: string; amber: boolean } {
-  if (sub.status === "expired") {
+function effectiveSubscriptionStatus(
+  sub: Subscription,
+  now: number,
+): "active" | "suspended" | "expired" {
+  return sub.expiresAt <= now ? "expired" : sub.status;
+}
+
+function subscriptionStatusChip(
+  sub: Subscription,
+  status: "active" | "suspended" | "expired",
+  now: number,
+): { label: string; amber: boolean } {
+  if (status === "expired") {
     return { label: "Expired", amber: false };
   }
-  if (sub.status === "suspended") {
+  if (status === "suspended") {
     return {
       label: sub.lastError ? `Suspended · ${sub.lastError}` : "Suspended",
       amber: true,
@@ -349,13 +369,13 @@ function subscriptionStatusChip(sub: Subscription): { label: string; amber: bool
       amber: true,
     };
   }
-  return { label: `Active · ${timeLeft(sub.expiresAt)}`, amber: false };
+  return { label: `Active · ${timeLeft(sub.expiresAt, now)}`, amber: false };
 }
 
 /**
  * SEP-3415 MCP Events webhook subscriptions for a connector agent (ADR 0052): shows subscribed
  * events, destination host (never secrets or URL paths/query tokens), delivery health, and expiry,
- * with revoke controls for the agent's accountable person or admins.
+ * with Alert Dialog revoke controls for the agent's accountable person or admins.
  */
 export function McpEventsSection({ agent, canManage }: { agent: MemberRow; canManage: boolean }) {
   const agentId = agent.agentId as Id<"agents">;
@@ -363,12 +383,15 @@ export function McpEventsSection({ agent, canManage }: { agent: MemberRow; canMa
   const revoke = useAct(api.connectors.revokeSubscription, {
     success: "MCP Events subscription revoked",
   });
-  const [confirmingId, setConfirmingId] = useState<string | null>(null);
+  // Derive expiry on a ticking clock because Convex queries do not rerun solely when Date.now() advances.
+  const now = useNow(30_000);
 
   if (subscriptions === undefined) return null;
   if (subscriptions.length === 0 && agent.reach !== "mcp_events") return null;
 
-  const activeCount = subscriptions.filter((s) => s.status === "active").length;
+  const activeCount = subscriptions.filter(
+    (s) => effectiveSubscriptionStatus(s, now) === "active",
+  ).length;
 
   return (
     <div
@@ -385,8 +408,8 @@ export function McpEventsSection({ agent, canManage }: { agent: MemberRow; canMa
       ) : (
         subscriptions.map((sub) => {
           const scope = subscriptionScopeLabel(sub);
-          const chip = subscriptionStatusChip(sub);
-          const confirming = confirmingId === sub.subscriptionId;
+          const status = effectiveSubscriptionStatus(sub, now);
+          const chip = subscriptionStatusChip(sub, status, now);
           return (
             <div key={sub.subscriptionId} className="key-row">
               <div className="row-flex" style={{ flexWrap: "wrap" }}>
@@ -398,50 +421,47 @@ export function McpEventsSection({ agent, canManage }: { agent: MemberRow; canMa
               <div className="muted">
                 {sub.host ? `Host ${sub.host} · ` : ""}
                 {sub.lastDeliveryAt !== undefined
-                  ? `Last delivered ${agoText(sub.lastDeliveryAt)}`
+                  ? `Last delivered ${agoText(sub.lastDeliveryAt, now)}`
                   : "No deliveries yet"}
-                {sub.status === "active" && sub.consecutiveFailures > 0
-                  ? ` · ${timeLeft(sub.expiresAt)}`
+                {status === "active" && sub.consecutiveFailures > 0
+                  ? ` · ${timeLeft(sub.expiresAt, now)}`
                   : ""}
               </div>
               {canManage ? (
-                confirming ? (
-                  <div className="key-confirm work-ui">
-                    <p>
-                      Revoke this subscription? The room will notify the connector and stop pushing{" "}
-                      <code>{sub.name}</code> events.
-                    </p>
-                    <div className="row-flex">
-                      <button
-                        className="btn danger"
-                        type="button"
-                        onClick={() => {
-                          setConfirmingId(null);
-                          void revoke({ agentId, subscriptionId: sub.subscriptionId });
-                        }}
-                      >
-                        <span className="control-label">Revoke subscription</span>
-                      </button>
-                      <button
-                        className="btn"
-                        type="button"
-                        onClick={() => setConfirmingId(null)}
-                      >
-                        <span className="control-label">Cancel</span>
-                      </button>
-                    </div>
-                  </div>
-                ) : (
-                  <div className="row-flex key-actions work-ui">
-                    <button
-                      className="btn"
-                      type="button"
-                      onClick={() => setConfirmingId(sub.subscriptionId)}
-                    >
+                <div className="row-flex key-actions work-ui">
+                  <AlertDialog pendingAnnouncement="Revoking subscription">
+                    <AlertDialogTrigger className="btn">
                       <span className="control-label">Revoke</span>
-                    </button>
-                  </div>
-                )
+                    </AlertDialogTrigger>
+                    <AlertDialogContent className="overlay">
+                      <div className="dialog">
+                        <div className="dialog-head">
+                          <AlertDialogTitle>Revoke this subscription?</AlertDialogTitle>
+                        </div>
+                        <div className="dialog-body">
+                          <AlertDialogDescription>
+                            The room will notify the connector and stop pushing{" "}
+                            <code>{sub.name}</code> events.
+                          </AlertDialogDescription>
+                        </div>
+                        <div className="dialog-foot">
+                          <AlertDialogClose className="btn">
+                            <span className="control-label">Cancel</span>
+                          </AlertDialogClose>
+                          <AlertDialogClose
+                            className="btn danger"
+                            value="confirm"
+                            action={() =>
+                              revoke({ agentId, subscriptionId: sub.subscriptionId })
+                            }
+                          >
+                            <span className="control-label">Revoke subscription</span>
+                          </AlertDialogClose>
+                        </div>
+                      </div>
+                    </AlertDialogContent>
+                  </AlertDialog>
+                </div>
               ) : null}
             </div>
           );

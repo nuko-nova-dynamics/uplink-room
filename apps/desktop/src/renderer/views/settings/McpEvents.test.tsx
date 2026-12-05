@@ -1,8 +1,10 @@
 // @vitest-environment happy-dom
 /**
  * Settings, Agents -> MCP Events: renders SEP-3415 webhook subscriptions with delivery health,
- * channel/private scopes, host-only metadata, and revoke confirmation for managers.
+ * channel/private scopes, host-only metadata, live expiry tracking, and UI SDK Alert Dialog
+ * revoke confirmation for managers.
  */
+import { settle } from "@ui-sdk/core/testing";
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { getFunctionName } from "convex/server";
@@ -56,6 +58,7 @@ beforeEach(() => {
 });
 
 afterEach(async () => {
+  vi.useRealTimers();
   await act(async () => {
     root.unmount();
   });
@@ -70,7 +73,7 @@ test("renders nothing when agent has no subscriptions and reach is not mcp_event
   expect(host.textContent).toBe("");
 });
 
-test("renders active, failing, suspended, expired, and private-channel subscriptions and confirms revoke for managers", async () => {
+test("renders active, failing, suspended, and private-channel subscriptions and confirms revoke via Alert Dialog", async () => {
   const now = Date.now();
   mocks.subscriptions = [
     {
@@ -125,7 +128,7 @@ test("renders active, failing, suspended, expired, and private-channel subscript
   expect(host.textContent).toContain("Private channel");
   expect(host.textContent).toContain("Suspended · timeout");
 
-  // Clicking Revoke opens confirmation; confirming invokes connectors:revokeSubscription!
+  // Clicking Revoke opens a modal UI SDK Alert Dialog portaled to document.body.
   const revokeButtons = Array.from(host.querySelectorAll("button")).filter(
     (b) => b.textContent?.trim() === "Revoke",
   );
@@ -134,16 +137,73 @@ test("renders active, failing, suspended, expired, and private-channel subscript
   await act(async () => {
     revokeButtons[0]!.click();
   });
-  expect(host.textContent).toContain("Revoke this subscription?");
+  await act(() => settle());
 
-  const confirmBtn = Array.from(host.querySelectorAll("button")).find(
-    (b) => b.textContent?.trim() === "Revoke subscription",
+  const dialog = document.querySelector('[role="alertdialog"]');
+  expect(dialog).not.toBeNull();
+  expect(dialog?.textContent).toContain("Revoke this subscription?");
+  expect(dialog?.textContent).toContain("room.message.addressed");
+
+  // Canceling closes the Alert Dialog without revoking.
+  const cancelBtn = Array.from(dialog!.querySelectorAll("button")).find(
+    (b) => b.textContent?.trim() === "Cancel",
   );
+  expect(cancelBtn).toBeDefined();
+  await act(async () => {
+    cancelBtn!.click();
+  });
+  await act(() => settle());
+  expect(document.querySelector('[role="alertdialog"]')).toBeNull();
+  expect(mocks.revoked).toEqual([]);
+
+  // Reopening and confirming invokes connectors:revokeSubscription.
+  await act(async () => {
+    revokeButtons[0]!.click();
+  });
+  await act(() => settle());
+
+  const confirmBtn = Array.from(
+    document.querySelector('[role="alertdialog"]')!.querySelectorAll("button"),
+  ).find((b) => b.textContent?.trim() === "Revoke subscription");
   expect(confirmBtn).toBeDefined();
   await act(async () => {
     confirmBtn!.click();
   });
+  await act(() => settle());
   expect(mocks.revoked).toEqual([{ agentId: "a_dot", subscriptionId: "sub_active01" }]);
+  expect(document.querySelector('[role="alertdialog"]')).toBeNull();
+});
+
+test("flips cached active subscription to Expired as the client clock passes expiresAt", async () => {
+  vi.useFakeTimers();
+  const base = Date.UTC(2026, 11, 5, 8, 0, 0);
+  vi.setSystemTime(base);
+
+  mocks.subscriptions = [
+    {
+      subscriptionId: "sub_expiring01",
+      name: "room.message.addressed",
+      host: "hooks.example.com",
+      status: "active",
+      expiresAt: base + 20_000,
+      createdAt: base - 600_000,
+      updatedAt: base - 60_000,
+      consecutiveFailures: 0,
+    },
+  ];
+
+  await act(async () => {
+    root.render(<McpEventsSection agent={DOT_AGENT} canManage={false} />);
+  });
+  expect(host.textContent).toContain("1 active");
+  expect(host.textContent).toContain("Active ·");
+
+  // Advance clock past expiresAt without changing the cached Convex query result.
+  await act(async () => {
+    vi.advanceTimersByTime(30_000);
+  });
+  expect(host.textContent).not.toContain("1 active");
+  expect(host.textContent).toContain("Expired");
 });
 
 test("hides revoke controls for teammates who cannot manage the agent", async () => {
