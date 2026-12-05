@@ -1689,6 +1689,7 @@ export async function bridgeBoardAndRoom(
         seenBoardIds,
         inFlightBoardToRoom,
         inFlightRoomToBoard,
+        getBridgeBoardActor: () => bridgeBoardActor,
         ...(loadedState?.tasks ? { initialState: loadedState.tasks } : {}),
         onStateChanged: () => stateWriter?.schedule(),
         ...(options.onTaskSync ? { onTaskSync: options.onTaskSync } : {}),
@@ -1840,6 +1841,25 @@ export async function bridgeBoardAndRoom(
         continue;
       }
       if (row.type === "message.edited") {
+        if (taskBridge) {
+          let handledByTaskBridge = false;
+          try {
+            handledByTaskBridge = await taskBridge.handleBoardEvent(row);
+          } catch (err) {
+            if (options.signal.aborted) break;
+            options.onError?.(err instanceof Error ? err : new Error(String(err)));
+            failedRow = true;
+            break;
+          }
+          if (handledByTaskBridge) {
+            if (row.cursor) {
+              boardCursor = row.cursor;
+              taskBoardCursor = row.cursor;
+            }
+            stateWriter?.schedule();
+            continue;
+          }
+        }
         await waitForBarrier(inFlightRoomToBoard);
         if (options.signal.aborted) break;
         const boardMessageId = String(row.payload?.id ?? row.message?.id ?? "");
@@ -2571,7 +2591,7 @@ export async function bridgeBoardAndRoom(
           reachedTarget = true;
           break;
         }
-        if (row.type.startsWith("task.")) {
+        if (row.type.startsWith("task.") || row.type === "message.edited") {
           await taskBridge.handleBoardEvent(row);
         }
         if (row.cursor) {

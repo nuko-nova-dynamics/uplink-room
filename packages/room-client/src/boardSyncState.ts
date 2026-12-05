@@ -67,6 +67,8 @@ export type PersistedTaskMapping = {
   column: string;
   closed: boolean;
   needsKey: string;
+  /** Canonical user-facing task text (stripped of bridge status footer) last synced between Room and Board. */
+  textKey?: string;
   /** True while an adopted pre-flush task still awaits offline Board dependency replay before `startLive()`. */
   needsReconcile?: boolean;
 };
@@ -77,6 +79,8 @@ export type PersistedTaskSyncState = {
   taskBoardCursor?: string;
   /** 32-byte base64url HMAC key for deriving idempotent `@vercel/board` claim tokens across restarts. */
   claimKey?: string;
+  /** Pending bridge-authored Board task edits (`${boardTaskId}|${text}`) awaiting echo suppression across restarts. */
+  pendingSelfTaskEdits?: Array<[key: string, count: number]>;
   historicalUplinkTaskIds: string[];
   permanentlyFailedUplinkTaskIds: string[];
   completedBoardTaskIds: string[];
@@ -232,6 +236,8 @@ function parseTaskSyncState(raw: unknown): PersistedTaskSyncState | null {
   if (o.claimKey !== undefined && (typeof o.claimKey !== "string" || !/^[A-Za-z0-9_-]{43}$/.test(o.claimKey))) {
     return null;
   }
+  const pendingSelfTaskEdits = parseCounterEntries(o.pendingSelfTaskEdits);
+  if (!pendingSelfTaskEdits) return null;
   if (
     !isStringArray(o.historicalUplinkTaskIds) ||
     !isStringArray(o.permanentlyFailedUplinkTaskIds) ||
@@ -255,6 +261,7 @@ function parseTaskSyncState(raw: unknown): PersistedTaskSyncState | null {
       typeof m.column !== "string" ||
       typeof m.closed !== "boolean" ||
       typeof m.needsKey !== "string" ||
+      (m.textKey !== undefined && typeof m.textKey !== "string") ||
       (m.needsReconcile !== undefined && typeof m.needsReconcile !== "boolean")
     ) {
       return null;
@@ -266,6 +273,7 @@ function parseTaskSyncState(raw: unknown): PersistedTaskSyncState | null {
       column: m.column,
       closed: m.closed,
       needsKey: m.needsKey,
+      ...(typeof m.textKey === "string" ? { textKey: m.textKey } : {}),
       ...(m.needsReconcile === true ? { needsReconcile: true } : {}),
     });
   }
@@ -273,6 +281,7 @@ function parseTaskSyncState(raw: unknown): PersistedTaskSyncState | null {
     ...(typeof o.projectId === "string" ? { projectId: o.projectId } : {}),
     ...(typeof o.taskBoardCursor === "string" ? { taskBoardCursor: o.taskBoardCursor } : {}),
     ...(typeof o.claimKey === "string" ? { claimKey: o.claimKey } : {}),
+    ...(pendingSelfTaskEdits.length > 0 ? { pendingSelfTaskEdits } : {}),
     historicalUplinkTaskIds: [...o.historicalUplinkTaskIds],
     permanentlyFailedUplinkTaskIds: [...o.permanentlyFailedUplinkTaskIds],
     completedBoardTaskIds: [...o.completedBoardTaskIds],
