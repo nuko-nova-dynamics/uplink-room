@@ -17,6 +17,7 @@ import {
   createBoardSyncStateWriter,
   loadBoardSyncState,
   type BoardSyncStateWriter,
+  type PendingBoardCreate,
   type PendingRoomCreate,
   type PersistedBoardSyncState,
   type PersistedMessageRecord,
@@ -236,6 +237,7 @@ export async function bridgeBoardAndRoom(
   const pendingBoardSelfReactions = new Map<string, number>();
   const ambiguousSelfReactions = new Set<string>();
   const pendingRoomCreates = new Map<string, PendingRoomCreate>();
+  const pendingBoardCreates = new Map<string, PendingBoardCreate>();
   const knownExternalBoardActors = new Set<string>();
   let roomBaselineAt: number | undefined;
   let roomHighWaterAt: number | undefined;
@@ -463,6 +465,7 @@ export async function bridgeBoardAndRoom(
       pendingBoardSelfReactions: Array.from(pendingBoardSelfReactions.entries()),
       ambiguousSelfReactions: Array.from(ambiguousSelfReactions),
       pendingRoomCreates: Array.from(pendingRoomCreates.values()),
+      pendingBoardCreates: Array.from(pendingBoardCreates.values()),
       records,
       updatedAt: new Date().toISOString(),
     };
@@ -504,6 +507,9 @@ export async function bridgeBoardAndRoom(
     for (const key of loadedState.ambiguousSelfReactions) ambiguousSelfReactions.add(key);
     for (const pending of loadedState.pendingRoomCreates) {
       pendingRoomCreates.set(pending.uplinkMessageId, pending);
+    }
+    for (const pending of loadedState.pendingBoardCreates) {
+      pendingBoardCreates.set(pending.boardMessageId, pending);
     }
     for (const rec of loadedState.records) {
       seenBoardIds.add(rec.boardMessageId);
@@ -2056,7 +2062,32 @@ export async function bridgeBoardAndRoom(
 
       const { promise: done, resolve: finish } = createDeferred();
       inFlightBoardToRoom.add(done);
+      let committed = false;
+      let confirmedNotCommitted = false;
       try {
+        // Write-ahead pending inbound create flushed BEFORE messages.post so recovery works
+        // even after the backend's 24-hour idempotency key retention window expires.
+        pendingBoardCreates.set(bm.id, {
+          boardMessageId: bm.id,
+          ...(boardParentId ? { boardParentId } : {}),
+          ...(uplinkParentId ? { uplinkParentId } : {}),
+          author,
+          boardText: bm.text,
+          roomBody: body,
+          ...(row.cursor ? { cursor: row.cursor } : {}),
+        });
+        if (stateWriter) {
+          try {
+            await stateWriter.flush();
+          } catch (err) {
+            confirmedNotCommitted = true;
+            throw err;
+          }
+        }
+        if (options.signal.aborted) {
+          confirmedNotCommitted = true;
+          break;
+        }
         const uplinkMessageId = (await client.call(
           "messages.post",
           {
@@ -2069,6 +2100,8 @@ export async function bridgeBoardAndRoom(
           { signal: options.signal },
         )) as string;
 
+        committed = true;
+        pendingBoardCreates.delete(bm.id);
         seenBoardIds.add(bm.id);
         seenUplinkIds.add(uplinkMessageId);
         registerRecord({
@@ -2102,11 +2135,23 @@ export async function bridgeBoardAndRoom(
           at: new Date().toISOString(),
         });
       } catch (err) {
+        if (
+          err instanceof RoomApiError &&
+          (err.code === "invalid" || err.code === "forbidden" || err.code === "not_found")
+        ) {
+          confirmedNotCommitted = true;
+        }
         if (options.signal.aborted) break;
         options.onError?.(err instanceof Error ? err : new Error(String(err)));
         failedRow = true;
         break;
       } finally {
+        if (confirmedNotCommitted) {
+          pendingBoardCreates.delete(bm.id);
+          stateWriter?.schedule();
+        } else if (!committed) {
+          stateWriter?.schedule();
+        }
         inFlightBoardToRoom.delete(done);
         finish();
       }
@@ -2121,6 +2166,148 @@ export async function bridgeBoardAndRoom(
       stateWriter?.schedule();
     }
     return { failedRow: false };
+  };
+
+  /**
+   * Reconciles write-ahead inbound Board->Room creates against live Uplink Room history before
+   * Board replay or outbound Room catch-up runs, so crash recovery remains duplicate-free even
+   * after the backend's 24-hour idempotency retention window expires.
+   */
+  const reconcilePendingBoardCreates = async (): Promise<void> => {
+    if (pendingBoardCreates.size === 0 || isStopped()) return;
+    const pendingList = Array.from(pendingBoardCreates.values());
+    const needsRoots = pendingList.some((p) => !p.uplinkParentId);
+    const parentIds = new Set(
+      pendingList.map((p) => p.uplinkParentId).filter((id): id is string => Boolean(id)),
+    );
+
+    const rootCandidates: UplinkMessageView[] = [];
+    if (needsRoots) {
+      const boundaryAt = roomHighWaterAt ?? roomBaselineAt;
+      const seenIds = new Set<string>();
+      const seenCursors = new Set<string>();
+      let cursor: string | null = null;
+      let wasPaginated = false;
+      while (!isStopped()) {
+        const raw = await client.call(
+          "messages.list",
+          { ...teamArg, channelId: options.uplinkChannelId, cursor, limit: 50 },
+          { signal: loopAc.signal },
+        );
+        if (isStopped()) return;
+        if (Array.isArray(raw)) {
+          for (const item of raw as UplinkMessageView[]) {
+            if (!seenIds.has(item.messageId)) {
+              seenIds.add(item.messageId);
+              rootCandidates.push(item);
+            }
+          }
+          break;
+        }
+        const pageObj = raw as {
+          page?: UplinkMessageView[];
+          continueCursor?: string;
+          isDone?: boolean;
+        };
+        wasPaginated = true;
+        const pageItems = Array.isArray(pageObj.page) ? pageObj.page : [];
+        let hitBoundary = false;
+        for (const item of pageItems) {
+          if (!seenIds.has(item.messageId)) {
+            seenIds.add(item.messageId);
+            rootCandidates.push(item);
+          }
+          if (
+            (roomHighWaterId !== undefined && item.messageId === roomHighWaterId) ||
+            (boundaryAt !== undefined && item.postedAt !== undefined && item.postedAt < boundaryAt)
+          ) {
+            hitBoundary = true;
+          }
+        }
+        if (
+          pageObj.isDone ||
+          hitBoundary ||
+          pageItems.length === 0 ||
+          typeof pageObj.continueCursor !== "string" ||
+          !pageObj.continueCursor ||
+          seenCursors.has(pageObj.continueCursor)
+        ) {
+          break;
+        }
+        seenCursors.add(pageObj.continueCursor);
+        cursor = pageObj.continueCursor;
+      }
+      if (isStopped()) return;
+      if (wasPaginated) rootCandidates.reverse();
+    }
+
+    const repliesByParent = new Map<string, UplinkMessageView[]>();
+    for (const parentId of parentIds) {
+      if (isStopped()) return;
+      try {
+        const raw = await client.call(
+          "messages.replies",
+          { ...teamArg, messageId: parentId },
+          { signal: loopAc.signal },
+        );
+        if (Array.isArray(raw)) {
+          repliesByParent.set(parentId, raw as UplinkMessageView[]);
+        }
+      } catch (err) {
+        if (err instanceof RoomApiError && err.code === "not_found") {
+          repliesByParent.set(parentId, []);
+        } else {
+          throw err;
+        }
+      }
+    }
+    if (isStopped()) return;
+
+    let changed = false;
+    for (const pending of pendingList) {
+      if (seenBoardIds.has(pending.boardMessageId) || byBoardId.has(pending.boardMessageId)) {
+        pendingBoardCreates.delete(pending.boardMessageId);
+        changed = true;
+        continue;
+      }
+      const pool = pending.uplinkParentId
+        ? (repliesByParent.get(pending.uplinkParentId) ?? [])
+        : rootCandidates;
+      const match = pool.find(
+        (m) =>
+          !byUplinkId.has(m.messageId) &&
+          !baselineUplinkIds.has(m.messageId) &&
+          m.deletedAt === undefined &&
+          (m.replyTo ?? undefined) === pending.uplinkParentId &&
+          m.body === pending.roomBody,
+      );
+      if (match) {
+        seenBoardIds.add(pending.boardMessageId);
+        seenUplinkIds.add(match.messageId);
+        registerRecord({
+          boardMessageId: pending.boardMessageId,
+          uplinkMessageId: match.messageId,
+          ...(pending.uplinkParentId ? { uplinkParentId: pending.uplinkParentId } : {}),
+          ...(match.postedAt !== undefined ? { postedAt: match.postedAt } : {}),
+          hasEditedInRoom: false,
+          ...(match.editedAt !== undefined ? { lastObservedRoomEditedAt: match.editedAt } : {}),
+          origin: "board",
+          author: pending.author,
+          lastRoomBody: pending.roomBody,
+          lastBoardText: pending.boardText,
+          deleted: false,
+          boardToRoomReactions: new Set(),
+          roomToBoardReactions: new Set(),
+          userOwnedRoomReactions: new Set(),
+          boardActorsByEmoji: new Map(),
+        });
+      }
+      pendingBoardCreates.delete(pending.boardMessageId);
+      changed = true;
+    }
+    if (changed && stateWriter) {
+      await stateWriter.flush();
+    }
   };
 
   const drainOfflineBoardEvents = async () => {
@@ -2170,6 +2357,15 @@ export async function bridgeBoardAndRoom(
       if (pendingRoomCreates.size > 0) {
         try {
           await reconcilePendingRoomCreates(false);
+        } catch (err) {
+          if (isStopped()) return { syncedCount };
+          throw err;
+        }
+      }
+      if (isStopped()) return { syncedCount };
+      if (pendingBoardCreates.size > 0) {
+        try {
+          await reconcilePendingBoardCreates();
         } catch (err) {
           if (isStopped()) return { syncedCount };
           throw err;

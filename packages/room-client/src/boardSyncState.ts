@@ -43,6 +43,16 @@ export type PendingRoomCreate = {
   editedAt?: number;
 };
 
+export type PendingBoardCreate = {
+  boardMessageId: string;
+  boardParentId?: string;
+  uplinkParentId?: string;
+  author: string;
+  boardText: string;
+  roomBody: string;
+  cursor?: string;
+};
+
 export type PersistedBoardSyncState = {
   version: typeof BOARD_SYNC_STATE_VERSION;
   boardBase: string;
@@ -62,6 +72,7 @@ export type PersistedBoardSyncState = {
   pendingBoardSelfReactions: Array<[key: string, count: number]>;
   ambiguousSelfReactions: string[];
   pendingRoomCreates: PendingRoomCreate[];
+  pendingBoardCreates: PendingBoardCreate[];
   records: PersistedMessageRecord[];
   updatedAt: string;
 };
@@ -120,6 +131,35 @@ function parsePendingRoomCreates(raw: unknown): PendingRoomCreate[] | null {
       boardText: o.boardText,
       ...(typeof o.postedAt === "number" && Number.isFinite(o.postedAt) ? { postedAt: o.postedAt } : {}),
       ...(typeof o.editedAt === "number" && Number.isFinite(o.editedAt) ? { editedAt: o.editedAt } : {}),
+    });
+  }
+  return out;
+}
+
+function parsePendingBoardCreates(raw: unknown): PendingBoardCreate[] | null {
+  if (raw === undefined) return [];
+  if (!Array.isArray(raw)) return null;
+  const out: PendingBoardCreate[] = [];
+  for (const item of raw) {
+    if (!item || typeof item !== "object" || Array.isArray(item)) return null;
+    const o = item as Record<string, unknown>;
+    if (
+      typeof o.boardMessageId !== "string" ||
+      !o.boardMessageId ||
+      typeof o.author !== "string" ||
+      typeof o.boardText !== "string" ||
+      typeof o.roomBody !== "string"
+    ) {
+      return null;
+    }
+    out.push({
+      boardMessageId: o.boardMessageId,
+      ...(typeof o.boardParentId === "string" ? { boardParentId: o.boardParentId } : {}),
+      ...(typeof o.uplinkParentId === "string" ? { uplinkParentId: o.uplinkParentId } : {}),
+      author: o.author,
+      boardText: o.boardText,
+      roomBody: o.roomBody,
+      ...(typeof o.cursor === "string" && o.cursor ? { cursor: o.cursor } : {}),
     });
   }
   return out;
@@ -241,7 +281,13 @@ export async function loadBoardSyncState(
   const pendingBoardSelfEdits = parseCounterEntries(obj.pendingBoardSelfEdits);
   const pendingBoardSelfReactions = parseCounterEntries(obj.pendingBoardSelfReactions);
   const pendingRoomCreates = parsePendingRoomCreates(obj.pendingRoomCreates);
-  if (!pendingBoardSelfEdits || !pendingBoardSelfReactions || !pendingRoomCreates) {
+  const pendingBoardCreates = parsePendingBoardCreates(obj.pendingBoardCreates);
+  if (
+    !pendingBoardSelfEdits ||
+    !pendingBoardSelfReactions ||
+    !pendingRoomCreates ||
+    !pendingBoardCreates
+  ) {
     throw new Error(`Invalid bridge state file ${filePath}: malformed pending sync metadata.`);
   }
 
@@ -272,6 +318,7 @@ export async function loadBoardSyncState(
     pendingBoardSelfReactions,
     ambiguousSelfReactions: isStringArray(obj.ambiguousSelfReactions) ? [...obj.ambiguousSelfReactions] : [],
     pendingRoomCreates,
+    pendingBoardCreates,
     records,
     updatedAt: typeof obj.updatedAt === "string" ? obj.updatedAt : new Date().toISOString(),
   };
@@ -286,14 +333,58 @@ export function pruneBoardSyncState(
   const maxSeenIds = Math.max(maxRecords, Math.floor(options.maxSeenIds ?? DEFAULT_MAX_PERSISTED_SEEN_IDS));
 
   let records = state.records;
+  let roomBaselineAt = state.roomBaselineAt;
+  const baselineSet = new Set(state.baselineUplinkIds);
   if (records.length > maxRecords) {
     const active = records.filter((r) => !r.deleted);
     const deleted = records.filter((r) => r.deleted);
     if (active.length >= maxRecords) {
-      records = active.slice(active.length - maxRecords);
+      // Retain active root mappings ahead of replies so a busy thread never evicts its own
+      // root mapping (or exposes an already-bridged root in the latest-50 window for duplication).
+      const activeRoots = active.filter((r) => r.uplinkParentId === undefined);
+      const activeReplies = active.filter((r) => r.uplinkParentId !== undefined);
+      if (activeRoots.length >= maxRecords) {
+        records = activeRoots.slice(activeRoots.length - maxRecords);
+      } else {
+        const keepReplies = maxRecords - activeRoots.length;
+        records = [...activeRoots, ...activeReplies.slice(activeReplies.length - keepReplies)];
+      }
     } else {
       const keepDeleted = maxRecords - active.length;
-      records = [...deleted.slice(deleted.length - keepDeleted), ...active];
+      const deletedRoots = deleted.filter((r) => r.uplinkParentId === undefined);
+      const deletedReplies = deleted.filter((r) => r.uplinkParentId !== undefined);
+      const retainedDeleted =
+        deletedRoots.length >= keepDeleted
+          ? deletedRoots.slice(deletedRoots.length - keepDeleted)
+          : [...deletedRoots, ...deletedReplies.slice(deletedReplies.length - (keepDeleted - deletedRoots.length))];
+      records = [...retainedDeleted, ...active];
+    }
+
+    // Preserve suppression for any evicted top-level root so restarting never treats an
+    // already-delivered root in the channel's latest-50 window as unseen outbound traffic.
+    const retainedUplinkIds = new Set(records.map((r) => r.uplinkMessageId));
+    const retainedRootTimestamps = records
+      .filter((r) => r.uplinkParentId === undefined && typeof r.postedAt === "number")
+      .map((r) => r.postedAt as number);
+    const minRetainedRootAt = retainedRootTimestamps.length
+      ? Math.min(...retainedRootTimestamps)
+      : Number.POSITIVE_INFINITY;
+    const evictedRoots = state.records.filter(
+      (r) => r.uplinkParentId === undefined && !retainedUplinkIds.has(r.uplinkMessageId),
+    );
+    for (const rec of evictedRoots) {
+      if (typeof rec.postedAt === "number" && rec.postedAt < minRetainedRootAt) {
+        roomBaselineAt = roomBaselineAt === undefined ? rec.postedAt : Math.max(roomBaselineAt, rec.postedAt);
+      }
+    }
+    for (const rec of evictedRoots) {
+      if (
+        typeof rec.postedAt !== "number" ||
+        roomBaselineAt === undefined ||
+        rec.postedAt >= roomBaselineAt
+      ) {
+        baselineSet.add(rec.uplinkMessageId);
+      }
     }
   }
 
@@ -325,6 +416,8 @@ export function pruneBoardSyncState(
 
   return {
     ...state,
+    ...(roomBaselineAt !== undefined ? { roomBaselineAt } : {}),
+    baselineUplinkIds: Array.from(baselineSet),
     records,
     seenBoardIds: boundSeen(state.seenBoardIds, pinnedBoard),
     seenUplinkIds: boundSeen(state.seenUplinkIds, pinnedUplink),

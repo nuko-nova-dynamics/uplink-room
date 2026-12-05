@@ -250,6 +250,7 @@ describe("boardSyncState persistence", () => {
       pendingBoardSelfReactions: [],
       ambiguousSelfReactions: [],
       pendingRoomCreates: [],
+      pendingBoardCreates: [],
       records: [
         {
           boardMessageId: "b1",
@@ -304,7 +305,7 @@ describe("boardSyncState persistence", () => {
     expect(pruned.records.map((r) => r.boardMessageId)).toEqual(["b2", "b3"]);
     expect(pruned.seenBoardIds).toEqual(["b2", "b3"]);
     expect(pruned.seenUplinkIds).toEqual(["u2", "u3"]);
-    expect(pruned.baselineUplinkIds).toEqual(["u0"]);
+    expect(pruned.baselineUplinkIds).toEqual(["u0", "u1"]);
     expect(pruned.roomBaselineAt).toBe(1000);
     expect(pruned.pendingBoardSelfEdits).toEqual([["b2|**Julio** (via Uplink Room): active 1", 1]]);
 
@@ -983,6 +984,7 @@ describe("boardSyncState persistence", () => {
       pendingBoardSelfReactions: [],
       ambiguousSelfReactions: [],
       pendingRoomCreates: [],
+      pendingBoardCreates: [],
       records: [],
       updatedAt: "2026-12-05T10:00:00.000Z",
     };
@@ -1026,6 +1028,7 @@ describe("boardSyncState persistence", () => {
       pendingBoardSelfReactions: [],
       ambiguousSelfReactions: [],
       pendingRoomCreates: [],
+      pendingBoardCreates: [],
       records: [
         {
           boardMessageId: b1.id,
@@ -1103,5 +1106,163 @@ describe("boardSyncState persistence", () => {
     expect(syncedOffline).toHaveLength(105);
     expect(syncedOffline[0]?.text).toContain("Page msg 1");
     expect(syncedOffline[104]?.text).toContain("Page msg 105");
+  });
+
+  test("retains active root mappings over replies and suppresses evicted roots when pruning", () => {
+    const scope = { boardBase: "http://board.local", boardChannel: "dev", uplinkChannelId: "ch_1" };
+    const mkRec = (boardMessageId: string, uplinkMessageId: string, opts: { parent?: string; postedAt?: number } = {}) => ({
+      boardMessageId,
+      uplinkMessageId,
+      ...(opts.parent ? { uplinkParentId: opts.parent } : {}),
+      ...(opts.postedAt !== undefined ? { postedAt: opts.postedAt } : {}),
+      hasEditedInRoom: false,
+      origin: "room" as const,
+      author: "Alice",
+      lastRoomBody: uplinkMessageId,
+      lastBoardText: uplinkMessageId,
+      deleted: false,
+      boardToRoomReactions: [],
+      roomToBoardReactions: [],
+      userOwnedRoomReactions: [],
+      boardActorsByEmoji: [],
+    });
+
+    // Case 1: 1 active root + 4 active replies pruned to maxRecords=3 MUST retain the root + 2 newest replies!
+    const busyThread: PersistedBoardSyncState = {
+      version: BOARD_SYNC_STATE_VERSION,
+      ...scope,
+      boardCursor: "10",
+      knownExternalBoardActors: [],
+      roomBaselineAt: 1000,
+      baselineUplinkIds: ["u_hist"],
+      seenBoardIds: ["b_root", "b_r1", "b_r2", "b_r3", "b_r4"],
+      seenUplinkIds: ["u_root", "u_r1", "u_r2", "u_r3", "u_r4"],
+      pendingBoardSelfEdits: [],
+      ambiguousSelfEdits: [],
+      pendingBoardSelfReactions: [],
+      ambiguousSelfReactions: [],
+      pendingRoomCreates: [],
+      pendingBoardCreates: [],
+      records: [
+        mkRec("b_root", "u_root", { postedAt: 2000 }),
+        mkRec("b_r1", "u_r1", { parent: "u_root", postedAt: 2001 }),
+        mkRec("b_r2", "u_r2", { parent: "u_root", postedAt: 2002 }),
+        mkRec("b_r3", "u_r3", { parent: "u_root", postedAt: 2003 }),
+        mkRec("b_r4", "u_r4", { parent: "u_root", postedAt: 2004 }),
+      ],
+      updatedAt: "2026-12-05T10:00:00.000Z",
+    };
+    const prunedThread = pruneBoardSyncState(busyThread, { maxRecords: 3, maxSeenIds: 3 });
+    expect(prunedThread.records.map((r) => r.uplinkMessageId)).toEqual(["u_root", "u_r3", "u_r4"]);
+    expect(prunedThread.seenUplinkIds).toContain("u_root");
+
+    // Case 2: 4 active roots pruned to maxRecords=2 retains 2 newest roots and preserves the 2
+    // evicted roots in baselineUplinkIds + roomBaselineAt so they are never recreated on Board!
+    const manyRoots: PersistedBoardSyncState = {
+      ...busyThread,
+      records: [
+        mkRec("b1", "u1", { postedAt: 2001 }),
+        mkRec("b2", "u2", { postedAt: 2002 }),
+        mkRec("b3", "u3", { postedAt: 2003 }),
+        mkRec("b4", "u4", { postedAt: 2004 }),
+      ],
+      seenBoardIds: ["b1", "b2", "b3", "b4"],
+      seenUplinkIds: ["u1", "u2", "u3", "u4"],
+    };
+    const prunedRoots = pruneBoardSyncState(manyRoots, { maxRecords: 2, maxSeenIds: 2 });
+    expect(prunedRoots.records.map((r) => r.uplinkMessageId)).toEqual(["u3", "u4"]);
+    // u1 (postedAt 2001 < 2002) is covered by roomBaselineAt=2002; tie u2 (2002) stays in baselineUplinkIds!
+    expect(prunedRoots.roomBaselineAt).toBe(2002);
+    expect(prunedRoots.baselineUplinkIds).toEqual(expect.arrayContaining(["u_hist", "u2"]));
+    expect(prunedRoots.baselineUplinkIds).not.toContain("u1");
+  });
+
+  test("recovers crashed inbound Board->Room create via WAL even after 24h idempotencyKey expiry", async () => {
+    const dir = await tempDir("board-state-inbound-wal-");
+    const stateFile = join(dir, "inbound-wal-bridge.json");
+    const fakeBoard = createRestartableFakeBoard();
+
+    // Board message b1 already exists at cursor 1; simulate Room already having committed u_existing
+    // right before crash AND >24h elapsing so idempotencyKey no longer deduplicates on messages.post!
+    const b1 = fakeBoard.post({ channel: "dev", text: "Inbound beyond 24h" });
+    const expectedRoomBody = "**Alice** (via Vercel Board #dev): Inbound beyond 24h";
+    const scope = { boardBase: "http://board.local", boardChannel: "dev", uplinkChannelId: "ch_mock" };
+
+    await saveBoardSyncStateAtomic(stateFile, {
+      version: BOARD_SYNC_STATE_VERSION,
+      ...scope,
+      boardCursor: "0",
+      knownExternalBoardActors: [],
+      roomBaselineAt: 1000,
+      roomHighWaterAt: 1000,
+      baselineUplinkIds: [],
+      seenBoardIds: [],
+      seenUplinkIds: [],
+      pendingBoardSelfEdits: [],
+      ambiguousSelfEdits: [],
+      pendingBoardSelfReactions: [],
+      ambiguousSelfReactions: [],
+      pendingRoomCreates: [],
+      pendingBoardCreates: [
+        {
+          boardMessageId: b1.id,
+          author: "Alice",
+          boardText: b1.text,
+          roomBody: expectedRoomBody,
+          cursor: "1",
+        },
+      ],
+      records: [],
+      updatedAt: "2026-12-05T10:00:00.000Z",
+    });
+
+    const roomMessages = [
+      { messageId: "u_existing", body: expectedRoomBody, postedAt: 1500, author: { name: "Bridge" } },
+    ];
+    let roomPostCalls = 0;
+    const mockClient = {
+      call: async (fn: string, args: Record<string, unknown>) => {
+        if (fn === "messages.list") {
+          if (args.cursor !== undefined) {
+            return { page: [...roomMessages].reverse(), continueCursor: "", isDone: true };
+          }
+          return roomMessages;
+        }
+        if (fn === "messages.post") {
+          // Simulate expired idempotency cache (>24h): calling messages.post WOULD create a duplicate!
+          roomPostCalls++;
+          const dupId = `u_dup_${roomPostCalls}`;
+          roomMessages.push({ messageId: dupId, body: String(args.body), postedAt: 2000, author: { name: "Bridge" } });
+          return dupId;
+        }
+        return null;
+      },
+      watch: () => () => {},
+    } as unknown as RoomClient;
+
+    const ac = new AbortController();
+    const errors: Error[] = [];
+    const p = bridgeBoardAndRoom(mockClient, {
+      boardUrl: "http://board.local",
+      boardChannel: "dev",
+      uplinkChannelId: "ch_mock",
+      stateFile,
+      boardFetch: fakeBoard.fetchImpl,
+      watch: () => () => {},
+      waitSec: 1,
+      signal: ac.signal,
+      onReady: () => ac.abort(),
+      onError: (e) => errors.push(e),
+    });
+    await p;
+
+    // WAL reconciliation adopted u_existing without calling messages.post AND without echoing to Board!
+    expect(roomPostCalls).toBe(0);
+    expect(roomMessages).toHaveLength(1);
+    expect(fakeBoard.messages).toHaveLength(1);
+    const saved = (await loadBoardSyncState(stateFile, scope))!;
+    expect(saved.pendingBoardCreates).toEqual([]);
+    expect(saved.records.map((r) => [r.boardMessageId, r.uplinkMessageId])).toEqual([[b1.id, "u_existing"]]);
+    expect(errors).toEqual([]);
   });
 });
