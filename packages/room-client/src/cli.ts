@@ -1064,18 +1064,74 @@ export async function main(argv: string[], io: CliIo = {}): Promise<number> {
         const client = await makeClient();
         const { signal, cleanup } = makeStopSignal();
         try {
-          const setup = await prepareLocalEventStream(client, {
-            name,
-            ...(options.stateFile !== undefined ? { stateFile: options.stateFile } : {}),
-            ...(options.teamId ? { teamId: options.teamId } : {}),
-            ...(options.channel ? { channel: options.channel } : {}),
-            ...(options.pair ? { pair: options.pair } : {}),
-            ...(options.runId?.length ? { runIds: options.runId } : {}),
-            ...(options.after !== undefined ? { after: options.after } : {}),
-            ...(options.afterMessage !== undefined ? { afterMessage: options.afterMessage } : {}),
-            ...(filter ? { filter } : {}),
-            signal,
-          });
+          const effectiveWaitMs = Math.max(10, Math.min(timeoutMs ?? 50_000, 600_000));
+          const waitDeadline = Date.now() + effectiveWaitMs;
+          let setup: LocalEventStreamSetup;
+          let streamTimeoutMs = timeoutMs;
+          if (options.stateFile !== undefined) {
+            const setupAc = new AbortController();
+            let setupTimedOut = false;
+            const onOuterAbort = () => setupAc.abort();
+            if (signal.aborted) setupAc.abort();
+            else signal.addEventListener("abort", onOuterAbort, { once: true });
+            const setupTimer = setTimeout(() => {
+              if (!setupAc.signal.aborted) {
+                setupTimedOut = true;
+                setupAc.abort();
+              }
+            }, effectiveWaitMs);
+            setupTimer.unref?.();
+            try {
+              setup = await prepareLocalEventStream(client, {
+                name,
+                stateFile: options.stateFile,
+                ...(options.teamId ? { teamId: options.teamId } : {}),
+                ...(options.channel ? { channel: options.channel } : {}),
+                ...(options.pair ? { pair: options.pair } : {}),
+                ...(options.runId?.length ? { runIds: options.runId } : {}),
+                ...(options.after !== undefined ? { after: options.after } : {}),
+                ...(options.afterMessage !== undefined ? { afterMessage: options.afterMessage } : {}),
+                ...(filter ? { filter } : {}),
+                signal: setupAc.signal,
+              });
+            } catch (error) {
+              if (setupTimedOut) {
+                throw new RoomApiError(
+                  "timeout",
+                  `Timed out after ${effectiveWaitMs}ms while preparing wait --state-file.`,
+                  408,
+                );
+              }
+              if (signal.aborted) {
+                throw new RoomApiError("cancelled", "Cancelled while preparing wait --state-file.", 499);
+              }
+              throw error;
+            } finally {
+              clearTimeout(setupTimer);
+              signal.removeEventListener("abort", onOuterAbort);
+            }
+            const remainingMs = waitDeadline - Date.now();
+            if (remainingMs <= 0) {
+              throw new RoomApiError(
+                "timeout",
+                `Timed out after ${effectiveWaitMs}ms while preparing wait --state-file.`,
+                408,
+              );
+            }
+            streamTimeoutMs = remainingMs;
+          } else {
+            setup = await prepareLocalEventStream(client, {
+              name,
+              ...(options.teamId ? { teamId: options.teamId } : {}),
+              ...(options.channel ? { channel: options.channel } : {}),
+              ...(options.pair ? { pair: options.pair } : {}),
+              ...(options.runId?.length ? { runIds: options.runId } : {}),
+              ...(options.after !== undefined ? { after: options.after } : {}),
+              ...(options.afterMessage !== undefined ? { afterMessage: options.afterMessage } : {}),
+              ...(filter ? { filter } : {}),
+              signal,
+            });
+          }
           const result = await waitForRoomEvents(client, {
             name,
             ...(setup.channelId ? { channelId: setup.channelId } : {}),
@@ -1089,7 +1145,7 @@ export async function main(argv: string[], io: CliIo = {}): Promise<number> {
             ...(setup.filter ? { filter: setup.filter } : {}),
             ...(setup.threadResolved ? { threadResolved: true } : {}),
             ...(setup.reuseSavedSeen ? { seenEventIds: new Set(setup.savedState!.seenEventIds) } : {}),
-            ...(timeoutMs !== undefined ? { timeoutMs } : {}),
+            ...(streamTimeoutMs !== undefined ? { timeoutMs: streamTimeoutMs } : {}),
             ...teamOption(options.teamId),
             ...(io.watchEvents ? { watch: io.watchEvents } : {}),
             signal,

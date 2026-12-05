@@ -892,4 +892,38 @@ describe("local events --state-file persistence (wait, tail, listen)", () => {
     expect(seen.size).toBe(20);
     expect(Array.from(seen)[19]).toBe("evt_31");
   });
+
+  test("uplink wait --state-file enforces --timeout deadline during pre-stream setup requests", async () => {
+    const stateFile = await makeTempStateFile("wait-setup-timeout.json");
+    let aborted = false;
+    const stalledFetch: typeof fetch = (_input, init) =>
+      new Promise((_resolve, reject) => {
+        const sig = init?.signal;
+        const onAbort = () => {
+          aborted = true;
+          reject(Object.assign(new Error("aborted"), { name: "AbortError" }));
+        };
+        if (sig?.aborted) onAbort();
+        else sig?.addEventListener("abort", onAbort, { once: true });
+      });
+
+    let stderr = "";
+    const started = Date.now();
+    const code = await main(
+      ["wait", "--state-file", stateFile, "--timeout", "60ms"],
+      {
+        env: { UPLINK_URL: SITE_URL, UPLINK_AGENT_KEY: "uk_test" },
+        fetch: stalledFetch,
+        stdout: () => {},
+        stderr: (s) => {
+          stderr += s;
+        },
+      },
+    );
+    const elapsedMs = Date.now() - started;
+    expect(code).not.toBe(0);
+    expect(aborted).toBe(true);
+    expect(stderr).toContain("Timed out after 60ms");
+    expect(elapsedMs).toBeLessThan(1_500);
+  });
 });
