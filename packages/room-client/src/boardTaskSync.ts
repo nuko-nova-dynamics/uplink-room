@@ -68,6 +68,8 @@ export type CreateBoardTaskBridgeOptions = {
   /** Shared bidirectional write barriers preventing Board <-> Room echo races. */
   inFlightBoardToRoom: Set<Promise<void>>;
   inFlightRoomToBoard: Set<Promise<void>>;
+  /** Base backoff delay (ms) for retrying failed/deferred Room -> Board writes (default 100). */
+  retryBaseMs?: number;
   onTaskSync?: (event: BoardTaskSyncEvent) => void;
   onError?: (error: Error) => void;
 };
@@ -189,6 +191,41 @@ function orderTasksForSync(list: readonly UplinkTaskCard[]): UplinkTaskCard[] {
   return ordered;
 }
 
+function escapeRegExp(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+/**
+ * Replaces only the bridge-owned `Board status: ...` line in a Room task's current description,
+ * preserving any user-edited notes above or below it.
+ */
+export function upsertBoardStatusFooter(
+  currentDescription: string | undefined,
+  boardChannel: string,
+  boardTaskId: string,
+  stateLine: string,
+): string {
+  const marker = `[Vercel Board #${boardChannel} task ${boardTaskId}]`;
+  const statusLine = `Board status: ${stateLine}`;
+  const current = currentDescription ?? "";
+
+  const markerWithStatus = new RegExp(
+    `(${escapeRegExp(marker)})\\r?\\nBoard status:[^\\r\\n]*`,
+  );
+  if (markerWithStatus.test(current)) {
+    return current.replace(markerWithStatus, `$1\n${statusLine}`);
+  }
+  const markerOnly = new RegExp(`(${escapeRegExp(marker)})`);
+  if (markerOnly.test(current)) {
+    return current.replace(markerOnly, `$1\n${statusLine}`);
+  }
+  if (/^Board status:[^\r\n]*$/m.test(current)) {
+    return current.replace(/^Board status:[^\r\n]*$/m, statusLine);
+  }
+  const trimmed = current.trimEnd();
+  return trimmed ? `${trimmed}\n\n${marker}\n${statusLine}` : `${marker}\n${statusLine}`;
+}
+
 function formatUplinkTaskText(task: UplinkTaskCard): string {
   const desc = task.description?.trim();
   return desc ? `${task.title}\n\n${desc}` : task.title;
@@ -199,20 +236,40 @@ export function createBoardTaskBridge(
   opts: CreateBoardTaskBridgeOptions,
 ): BoardTaskBridge {
   const projectArg = opts.projectId ? { projectId: opts.projectId } : {};
+  const retryBaseMs = Math.max(10, Math.floor(opts.retryBaseMs ?? 100));
+  const historicalUplinkTaskIds = new Set<string>();
   const seenBoardTaskIds = new Set<string>();
   const seenUplinkTaskIds = new Set<string>();
   const inFlightUplinkTaskIds = new Set<string>();
   const boardToUplinkTask = new Map<string, string>();
   const uplinkToBoardTask = new Map<string, string>();
   const boardTaskTitle = new Map<string, string>();
-  const boardTaskBaseDesc = new Map<string, string>();
   const lastSyncedUplink = new Map<
     string,
     { column: string; closed: boolean; needsKey: string }
   >();
+  // Tracks inbound Board -> Room dependency writes so pre-write Room watch snapshots
+  // cannot clobber newly applied Board dependencies.
+  let inboundNeedsVersion = 0;
+  const pendingInboundNeeds = new Map<string, string>();
 
   let unwatchBoard: (() => void) | undefined;
+  let retryTimer: ReturnType<typeof setTimeout> | undefined;
+  let retryAttempt = 0;
+  let stopped = false;
   let taskChain = Promise.resolve();
+
+  const clearRetry = () => {
+    if (retryTimer !== undefined) {
+      clearTimeout(retryTimer);
+      retryTimer = undefined;
+    }
+  };
+  const onAbort = () => {
+    stopped = true;
+    clearRetry();
+  };
+  opts.signal.addEventListener("abort", onAbort, { once: true });
 
   const waitForBarrier = async (set: Set<Promise<void>>) => {
     while (set.size > 0 && !opts.signal.aborted) {
@@ -240,6 +297,18 @@ export function createBoardTaskBridge(
     return out;
   };
 
+  const hasUnmappedPrerequisite = (
+    needs: ReadonlyArray<{ taskId: string; closed: boolean }> | undefined,
+    currentBoardTaskIds: ReadonlySet<string>,
+  ): boolean =>
+    (needs ?? []).some(
+      (need) =>
+        currentBoardTaskIds.has(need.taskId) &&
+        !need.closed &&
+        !historicalUplinkTaskIds.has(need.taskId) &&
+        !uplinkToBoardTask.has(need.taskId),
+    );
+
   const withBarrier = async <T>(set: Set<Promise<void>>, fn: () => Promise<T>): Promise<T> => {
     const { promise: done, resolve: finish } = createDeferred();
     set.add(done);
@@ -251,55 +320,121 @@ export function createBoardTaskBridge(
     }
   };
 
-  const forwardRoomTask = async (task: UplinkTaskCard) => {
+  const scheduleRoomRetry = () => {
+    if (stopped || opts.signal.aborted || retryTimer !== undefined) return;
+    const delayMs = Math.min(retryBaseMs * 2 ** retryAttempt, 5_000);
+    retryAttempt = Math.min(retryAttempt + 1, 6);
+    retryTimer = setTimeout(() => {
+      retryTimer = undefined;
+      if (stopped || opts.signal.aborted) return;
+      taskChain = taskChain.then(async () => {
+        if (stopped || opts.signal.aborted) return;
+        const fetchedAtVersion = inboundNeedsVersion;
+        let fresh: UplinkTaskCard[];
+        try {
+          const res = await client.call(
+            "tasks.board",
+            { ...opts.teamArg, ...projectArg, includeClosed: true },
+            { signal: opts.signal },
+          );
+          fresh = Array.isArray(res) ? (res as UplinkTaskCard[]) : [];
+        } catch (err) {
+          if (!opts.signal.aborted) {
+            opts.onError?.(err instanceof Error ? err : new Error(String(err)));
+            scheduleRoomRetry();
+          }
+          return;
+        }
+        await processTasksSnapshot(fresh, fetchedAtVersion);
+      });
+    }, delayMs);
+    retryTimer.unref?.();
+  };
+
+  const forwardRoomTask = async (
+    task: UplinkTaskCard,
+    snapshotVersion: number,
+    currentBoardTaskIds: ReadonlySet<string>,
+  ): Promise<"ok" | "deferred"> => {
     await waitForBarrier(opts.inFlightBoardToRoom);
-    if (opts.signal.aborted) return;
+    if (opts.signal.aborted) return "ok";
 
     // 1. Existing bridged task: propagate DAG needs changes and status transitions to Board.
     const existingBoardId = uplinkToBoardTask.get(task.taskId);
     if (existingBoardId) {
       const prev = lastSyncedUplink.get(task.taskId);
-      const boardNeeds = mapUplinkNeedsToBoard(task.needs);
-      const nextNeedsKey = canonicalNeedsKey(boardNeeds);
-      const closed = task.closedAt !== undefined;
+      let effectiveNeeds = task.needs;
+      let boardNeeds = mapUplinkNeedsToBoard(effectiveNeeds);
+      let nextNeedsKey = canonicalNeedsKey(boardNeeds);
 
-      if (prev && prev.needsKey !== nextNeedsKey) {
-        await withBarrier(opts.inFlightRoomToBoard, async () => {
-          const res = await opts.boardFetch(
-            `${opts.boardBase}/tasks/${encodeURIComponent(existingBoardId)}/needs`,
-            {
-              method: "POST",
-              headers: opts.boardHeaders(true),
-              body: JSON.stringify({ needs: boardNeeds }),
-              signal: opts.signal,
-            },
-          );
-          if (res.ok) {
-            prev.needsKey = nextNeedsKey;
-            opts.onTaskSync?.({
-              direction: "room_to_board",
-              action: "needs_changed",
-              boardTaskId: existingBoardId,
-              uplinkTaskId: task.taskId,
-              title: task.title,
-              needs: boardNeeds,
-              at: new Date().toISOString(),
-            });
-          } else {
-            const err = new Error(
-              `Vercel Board POST /tasks/${existingBoardId}/needs failed (HTTP ${res.status}): ${await res.text()}`,
-            );
-            // Do not loop forever on permanent 4xx rejections (e.g. task already claimed/finished).
-            if (res.status >= 400 && res.status < 500) {
-              prev.needsKey = nextNeedsKey;
-              opts.onError?.(err);
-              return;
-            }
-            throw err;
-          }
-        });
+      // Clear pending marker if this snapshot already reflects the inbound Board write.
+      const pendingKey = pendingInboundNeeds.get(task.taskId);
+      if (pendingKey !== undefined && pendingKey === nextNeedsKey) {
+        pendingInboundNeeds.delete(task.taskId);
       }
 
+      const needsDiffers = prev !== undefined && prev.needsKey !== nextNeedsKey;
+      const mayBeStaleSnapshot =
+        snapshotVersion < inboundNeedsVersion || pendingInboundNeeds.has(task.taskId);
+      if (needsDiffers && mayBeStaleSnapshot) {
+        // Re-read live task state so a pre-write watch snapshot can never clobber a Board edit.
+        const live = (await client.call(
+          "tasks.get",
+          { ...opts.teamArg, taskId: task.taskId },
+          { signal: opts.signal },
+        )) as UplinkTaskCard;
+        effectiveNeeds = live.needs;
+        boardNeeds = mapUplinkNeedsToBoard(effectiveNeeds);
+        nextNeedsKey = canonicalNeedsKey(boardNeeds);
+        if (pendingInboundNeeds.get(task.taskId) === nextNeedsKey) {
+          pendingInboundNeeds.delete(task.taskId);
+        }
+      }
+
+      let deferred = false;
+      if (prev && prev.needsKey !== nextNeedsKey) {
+        if (hasUnmappedPrerequisite(effectiveNeeds, currentBoardTaskIds)) {
+          deferred = true;
+        } else {
+          pendingInboundNeeds.delete(task.taskId);
+          await withBarrier(opts.inFlightRoomToBoard, async () => {
+            const res = await opts.boardFetch(
+              `${opts.boardBase}/tasks/${encodeURIComponent(existingBoardId)}/needs`,
+              {
+                method: "POST",
+                headers: opts.boardHeaders(true),
+                body: JSON.stringify({ needs: boardNeeds }),
+                signal: opts.signal,
+              },
+            );
+            if (res.ok) {
+              prev.needsKey = nextNeedsKey;
+              opts.onTaskSync?.({
+                direction: "room_to_board",
+                action: "needs_changed",
+                boardTaskId: existingBoardId,
+                uplinkTaskId: task.taskId,
+                title: task.title,
+                needs: boardNeeds,
+                at: new Date().toISOString(),
+              });
+            } else {
+              const err = new Error(
+                `Vercel Board POST /tasks/${existingBoardId}/needs failed (HTTP ${res.status}): ${await res.text()}`,
+              );
+              // Do not loop forever on permanent 4xx rejections (e.g. task already claimed/finished).
+              if (res.status >= 400 && res.status < 500) {
+                prev.needsKey = nextNeedsKey;
+                opts.onError?.(err);
+                return;
+              }
+              throw err;
+            }
+          });
+        }
+      }
+
+      const closed = task.closedAt !== undefined;
       if (prev && (prev.column !== task.column || prev.closed !== closed)) {
         const stateLabel = closed ? "closed" : task.column;
         await withBarrier(opts.inFlightRoomToBoard, async () => {
@@ -340,14 +475,18 @@ export function createBoardTaskBridge(
           });
         });
       }
-      return;
+      return deferred ? "deferred" : "ok";
     }
 
     // 2. Newly created Uplink Room task -> create matching Vercel Board task.
-    if (seenUplinkTaskIds.has(task.taskId) || inFlightUplinkTaskIds.has(task.taskId)) return;
+    if (seenUplinkTaskIds.has(task.taskId) || inFlightUplinkTaskIds.has(task.taskId)) return "ok";
     if (task.closedAt !== undefined) {
       seenUplinkTaskIds.add(task.taskId);
-      return;
+      return "ok";
+    }
+    // Never publish a dependent before its active prerequisites have Board IDs.
+    if (hasUnmappedPrerequisite(task.needs, currentBoardTaskIds)) {
+      return "deferred";
     }
 
     inFlightUplinkTaskIds.add(task.taskId);
@@ -380,10 +519,6 @@ export function createBoardTaskBridge(
         boardToUplinkTask.set(boardTaskId, task.taskId);
         uplinkToBoardTask.set(task.taskId, boardTaskId);
         boardTaskTitle.set(boardTaskId, task.title);
-        boardTaskBaseDesc.set(
-          boardTaskId,
-          `${task.description?.trim() ? `${task.description.trim()}\n\n` : ""}[Vercel Board #${opts.boardChannel} task ${boardTaskId}]`,
-        );
         lastSyncedUplink.set(task.taskId, {
           column: task.column,
           closed: false,
@@ -404,22 +539,36 @@ export function createBoardTaskBridge(
     } finally {
       inFlightUplinkTaskIds.delete(task.taskId);
     }
+    return "ok";
+  };
+
+  const processTasksSnapshot = async (list: UplinkTaskCard[], snapshotVersion: number) => {
+    const ordered = orderTasksForSync(list);
+    const currentBoardTaskIds = new Set(list.map((t) => t.taskId));
+    let needsRetry = false;
+    for (const task of ordered) {
+      if (stopped || opts.signal.aborted) break;
+      try {
+        const outcome = await forwardRoomTask(task, snapshotVersion, currentBoardTaskIds);
+        if (outcome === "deferred") needsRetry = true;
+      } catch (err) {
+        if (!opts.signal.aborted) {
+          opts.onError?.(err instanceof Error ? err : new Error(String(err)));
+          needsRetry = true;
+        }
+      }
+    }
+    if (needsRetry) {
+      scheduleRoomRetry();
+    } else {
+      retryAttempt = 0;
+      clearRetry();
+    }
   };
 
   const enqueueTasksSnapshot = (list: UplinkTaskCard[]) => {
-    const ordered = orderTasksForSync(list);
-    taskChain = taskChain.then(async () => {
-      for (const task of ordered) {
-        if (opts.signal.aborted) break;
-        try {
-          await forwardRoomTask(task);
-        } catch (err) {
-          if (!opts.signal.aborted) {
-            opts.onError?.(err instanceof Error ? err : new Error(String(err)));
-          }
-        }
-      }
-    });
+    const snapshotVersion = inboundNeedsVersion;
+    taskChain = taskChain.then(() => processTasksSnapshot(list, snapshotVersion));
   };
 
   return {
@@ -432,6 +581,7 @@ export function createBoardTaskBridge(
       if (opts.signal.aborted) return;
       for (const t of Array.isArray(existing) ? existing : []) {
         seenUplinkTaskIds.add(t.taskId);
+        historicalUplinkTaskIds.add(t.taskId);
       }
 
       unwatchBoard = opts.watchFn(
@@ -463,8 +613,7 @@ export function createBoardTaskBridge(
         const boardNeeds = row.payload?.needs ?? row.message?.task?.needs ?? [];
         const uplinkNeeds = mapBoardNeedsToUplink(boardNeeds);
         const state = row.message?.task?.state ?? (boardNeeds.length > 0 ? "waiting" : "ready");
-        const baseDesc = `${rawText ? `${rawText}\n\n` : ""}[Vercel Board #${opts.boardChannel} task ${boardTaskId}]`;
-        const description = `${baseDesc}\nBoard status: ${state}`;
+        const description = upsertBoardStatusFooter(rawText, opts.boardChannel, boardTaskId, state);
         const idempotencyKey = boardTaskIdempotencyKey(
           opts.boardBase,
           opts.boardChannel,
@@ -474,6 +623,7 @@ export function createBoardTaskBridge(
 
         try {
           await withBarrier(opts.inFlightBoardToRoom, async () => {
+            inboundNeedsVersion++;
             const uplinkTaskId = (await client.call(
               "tasks.create",
               {
@@ -492,13 +642,15 @@ export function createBoardTaskBridge(
             boardToUplinkTask.set(boardTaskId, uplinkTaskId);
             uplinkToBoardTask.set(uplinkTaskId, boardTaskId);
             boardTaskTitle.set(boardTaskId, title);
-            boardTaskBaseDesc.set(boardTaskId, baseDesc);
             const bridgedBoardNeeds = boardNeeds.filter((id) => boardToUplinkTask.has(id));
+            const needsKey = canonicalNeedsKey(bridgedBoardNeeds);
             lastSyncedUplink.set(uplinkTaskId, {
               column: "not_started",
               closed: false,
-              needsKey: canonicalNeedsKey(bridgedBoardNeeds),
+              needsKey,
             });
+            pendingInboundNeeds.set(uplinkTaskId, needsKey);
+            inboundNeedsVersion++;
 
             opts.onTaskSync?.({
               direction: "board_to_room",
@@ -534,6 +686,7 @@ export function createBoardTaskBridge(
         const uplinkNeeds = mapBoardNeedsToUplink(boardNeeds);
         try {
           await withBarrier(opts.inFlightBoardToRoom, async () => {
+            inboundNeedsVersion++;
             await client.call(
               "tasks.update",
               {
@@ -544,6 +697,8 @@ export function createBoardTaskBridge(
               { signal: opts.signal },
             );
             if (prev) prev.needsKey = nextNeedsKey;
+            pendingInboundNeeds.set(uplinkTaskId, nextNeedsKey);
+            inboundNeedsVersion++;
             opts.onTaskSync?.({
               direction: "board_to_room",
               action: "needs_changed",
@@ -567,17 +722,25 @@ export function createBoardTaskBridge(
       if (TASK_STATE_EVENTS.has(row.type)) {
         const state = row.message?.task?.state ?? row.type.slice("task.".length);
         const stateLine = formatBoardStateLine(row, state);
-        const baseDesc =
-          boardTaskBaseDesc.get(boardTaskId) ??
-          `[Vercel Board #${opts.boardChannel} task ${boardTaskId}]`;
         try {
           await withBarrier(opts.inFlightBoardToRoom, async () => {
+            const current = (await client.call(
+              "tasks.get",
+              { ...opts.teamArg, taskId: uplinkTaskId },
+              { signal: opts.signal },
+            )) as UplinkTaskCard;
+            const description = upsertBoardStatusFooter(
+              current.description,
+              opts.boardChannel,
+              boardTaskId,
+              stateLine,
+            );
             await client.call(
               "tasks.update",
               {
                 ...opts.teamArg,
                 taskId: uplinkTaskId,
-                description: `${baseDesc}\nBoard status: ${stateLine}`,
+                description,
               },
               { signal: opts.signal },
             );
@@ -586,7 +749,7 @@ export function createBoardTaskBridge(
               action: "state_changed",
               boardTaskId,
               uplinkTaskId,
-              title: boardTaskTitle.get(boardTaskId) ?? `Vercel Board task #${boardTaskId}`,
+              title: current.title || (boardTaskTitle.get(boardTaskId) ?? `Vercel Board task #${boardTaskId}`),
               state,
               at: new Date().toISOString(),
             });
@@ -609,6 +772,9 @@ export function createBoardTaskBridge(
     },
 
     stop() {
+      stopped = true;
+      clearRetry();
+      opts.signal.removeEventListener("abort", onAbort);
       unwatchBoard?.();
       unwatchBoard = undefined;
     },

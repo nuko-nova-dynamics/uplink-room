@@ -260,7 +260,12 @@ function createReactiveWatch(client: RoomClient) {
       sub.onUpdate(res);
     }
   };
-  return { watch, notifyAll };
+  const pushStaleTasksSnapshot = (snapshot: unknown) => {
+    for (const sub of subs) {
+      if (sub.fn === "tasks.board") sub.onUpdate(snapshot);
+    }
+  };
+  return { watch, notifyAll, pushStaleTasksSnapshot };
 }
 
 async function waitForCondition(pred: () => boolean, timeoutMs = 4_000): Promise<void> {
@@ -457,23 +462,37 @@ describe("Vercel Board <-> Uplink Room bidirectional task sync", () => {
 
     await waitForCondition(() => ready);
 
-    // Fail first POST /tasks with 503, then succeed on next snapshot
+    // Fail first POST /tasks with 503 on a 2-task DAG (t1 -> t2):
+    // t2 MUST be deferred (not published without t1), and backoff retry MUST recover automatically WITHOUT another notifyAll()!
     board.setFailNextPostTasks(1);
-    const t1 = await admin.mutation(api.tasks.create, { teamId, title: "Flaky task" });
+    const t1 = await admin.mutation(api.tasks.create, { teamId, title: "Prerequisite task" });
+    const t2 = await admin.mutation(api.tasks.create, {
+      teamId,
+      title: "Dependent task",
+      needs: [t1],
+    });
     await reactive.notifyAll();
     await waitForCondition(() => errors.some((e) => e.message.includes("HTTP 503")));
-    expect(syncedTasks).toHaveLength(0);
+    // Dependent t2 was NOT prematurely published to Board without t1!
+    expect(board.messages.filter((m) => m.task !== undefined)).toHaveLength(0);
 
-    await reactive.notifyAll();
-    await waitForCondition(() => syncedTasks.some((e) => e.uplinkTaskId === t1));
+    // Without any further Room mutations or manual notifyAll(), automatic retry creates t1 then t2 with needs: [boardT1]!
+    await waitForCondition(
+      () =>
+        syncedTasks.some((e) => e.uplinkTaskId === t1 && e.action === "created") &&
+        syncedTasks.some((e) => e.uplinkTaskId === t2 && e.action === "created"),
+    );
+    const boardT1 = syncedTasks.find((e) => e.uplinkTaskId === t1)!.boardTaskId;
+    const boardT2 = syncedTasks.find((e) => e.uplinkTaskId === t2)!.boardTaskId;
+    expect(board.messages.find((m) => m.id === boardT2)!.task?.needs).toEqual([boardT1]);
 
-    // Create t2 and test permanent 409 on POST /tasks/:id/needs doesn't loop across snapshots
-    const t2 = await admin.mutation(api.tasks.create, { teamId, title: "Target task" });
+    // Permanent 409 on POST /tasks/:id/needs doesn't loop across snapshots
+    const t3 = await admin.mutation(api.tasks.create, { teamId, title: "Target task" });
     await reactive.notifyAll();
-    await waitForCondition(() => syncedTasks.some((e) => e.uplinkTaskId === t2));
+    await waitForCondition(() => syncedTasks.some((e) => e.uplinkTaskId === t3));
 
     board.setNeedsStatusOverride(409);
-    await admin.mutation(api.tasks.update, { teamId, taskId: t2, needs: [t1] });
+    await admin.mutation(api.tasks.update, { teamId, taskId: t3, needs: [t1] });
     await reactive.notifyAll();
     await waitForCondition(() => errors.some((e) => e.message.includes("HTTP 409")));
     const callsAfterFirst409 = board.getNeedsPostCalls();
@@ -484,6 +503,91 @@ describe("Vercel Board <-> Uplink Room bidirectional task sync", () => {
     await reactive.notifyAll();
     await new Promise((r) => setTimeout(r, 80));
     expect(board.getNeedsPostCalls()).toBe(1);
+
+    ac.abort();
+    await run;
+  });
+
+  test("preserves user-edited Room descriptions on Board status updates and rejects stale snapshots after Board dependency edits", async () => {
+    const t = newBackend();
+    const { teamId, admin, key, generalId } = await newTeamWithAgent(t, [
+      "room.read",
+      "messages.post",
+      "work.manage",
+    ]);
+    const client = new RoomClient({ url: SITE_URL, key, fetch: fetchTo(t) });
+    const board = createFakeTaskBoard();
+    const reactive = createReactiveWatch(client);
+    const ac = new AbortController();
+    const syncedTasks: BoardTaskSyncEvent[] = [];
+    const errors: Error[] = [];
+    let ready = false;
+
+    const run = bridgeBoardAndRoom(client, {
+      boardUrl: "http://board.local",
+      boardChannel: "work",
+      uplinkChannelId: generalId,
+      syncTasks: true,
+      waitSec: 1,
+      signal: ac.signal,
+      boardFetch: board.fetchImpl,
+      watch: reactive.watch,
+      onReady: () => {
+        ready = true;
+      },
+      onTaskSync: (ev) => syncedTasks.push(ev),
+      onError: (e) => errors.push(e),
+    });
+
+    await waitForCondition(() => ready);
+
+    const bA = board.createTask({ channel: "work", text: "Task A\nInitial spec" });
+    const bB = board.createTask({ channel: "work", text: "Task B\nIndependent initially" });
+    await waitForCondition(
+      () =>
+        syncedTasks.some((e) => e.boardTaskId === bA.id && e.action === "created") &&
+        syncedTasks.some((e) => e.boardTaskId === bB.id && e.action === "created"),
+    );
+    const uA = syncedTasks.find((e) => e.boardTaskId === bA.id)!.uplinkTaskId;
+    const uB = syncedTasks.find((e) => e.boardTaskId === bB.id)!.uplinkTaskId;
+
+    // 1. User edits Task A's description in Uplink Room -> subsequent Board lifecycle updates MUST preserve user notes!
+    const beforeEdit = (await admin.query(api.tasks.board, { teamId })).find((c) => c.taskId === uA)!;
+    await admin.mutation(api.tasks.update, {
+      teamId,
+      taskId: uA as never,
+      description: `${beforeEdit.description}\n\nInvestigation note: root cause in parser.ts:42`,
+    });
+    board.transitionTask(bA.id, "task.claimed", "claimed");
+    board.transitionTask(bA.id, "task.completed", "completed", { result: "Patched parser" });
+    await waitForCondition(() =>
+      syncedTasks.some((e) => e.boardTaskId === bA.id && e.state === "completed"),
+    );
+    const afterStatus = (await admin.query(api.tasks.board, { teamId })).find((c) => c.taskId === uA)!;
+    expect(afterStatus.description).toContain("Investigation note: root cause in parser.ts:42");
+    expect(afterStatus.description).toContain("Board status: completed by Worker — Patched parser");
+    expect(afterStatus.description?.match(/Board status:/g)?.length).toBe(1);
+
+    // 2. Capture stale Room tasks.board snapshot where Task B still has needs=[]
+    const staleSnapshot = await client.call("tasks.board", { includeClosed: true });
+
+    // Apply Board -> Room dependency edit: B now needs [A]
+    board.updateTaskNeeds(bB.id, [bA.id]);
+    await waitForCondition(() =>
+      syncedTasks.some(
+        (e) => e.boardTaskId === bB.id && e.direction === "board_to_room" && e.action === "needs_changed",
+      ),
+    );
+
+    // Deliver the stale pre-write snapshot showing B with needs=[] -> MUST NOT undo Board's [A] dependency!
+    reactive.pushStaleTasksSnapshot(staleSnapshot);
+    await new Promise((r) => setTimeout(r, 120));
+
+    expect(board.getNeedsPostCalls()).toBe(0);
+    expect(board.messages.find((m) => m.id === bB.id)!.task?.needs).toEqual([bA.id]);
+    const liveB = (await admin.query(api.tasks.board, { teamId })).find((c) => c.taskId === uB)!;
+    expect(liveB.needs?.map((n) => n.taskId)).toEqual([uA]);
+    expect(errors).toEqual([]);
 
     ac.abort();
     await run;
