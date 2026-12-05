@@ -213,6 +213,7 @@ export const deliver = internalAction({
         deliveryDocId,
         outcome: "non_retryable",
         errorCategory: "http_4xx",
+        skipGap: true,
       });
       return null;
     }
@@ -226,6 +227,7 @@ export const deliver = internalAction({
         deliveryDocId,
         outcome: "non_retryable",
         errorCategory: "http_4xx",
+        skipGap: true,
       });
       return null;
     }
@@ -235,6 +237,7 @@ export const deliver = internalAction({
         deliveryDocId,
         outcome: "non_retryable",
         errorCategory: "http_4xx",
+        skipGap: true,
       });
       return null;
     }
@@ -288,11 +291,14 @@ export const deliver = internalAction({
         return null;
       }
       // SEP-3415: 410 Gone and 413 Payload Too Large are explicitly non-retryable.
+      // For 413, the receiver is reachable and explicitly rejected the oversized event body, so
+      // immediately notify it with a small signed SEP-3415 `gap` envelope.
       if (response.status === 410 || response.status === 413) {
         await ctx.runMutation(internal.mcpEvents.recordDeliveryResult, {
           deliveryDocId,
           outcome: "non_retryable",
           errorCategory: "http_4xx",
+          ...(response.status === 413 ? { immediateGap: true } : {}),
         });
         return null;
       }
@@ -311,15 +317,109 @@ export const deliver = internalAction({
       return null;
     } catch (error) {
       const category = classifyNetworkError(error, controller.signal.aborted);
+      const blocked = error instanceof BlockedAddressError;
       await ctx.runMutation(internal.mcpEvents.recordDeliveryResult, {
         deliveryDocId,
-        outcome: error instanceof BlockedAddressError ? "non_retryable" : "retryable",
+        outcome: blocked ? "non_retryable" : "retryable",
         errorCategory: category,
+        ...(blocked ? { skipGap: true } : {}),
       });
       return null;
     } finally {
       clearTimeout(timer);
     }
+  },
+});
+
+/** Sends a signed SEP-3415 `gap` envelope (`{ type: "gap", cursor }`) after abandoned deliveries. */
+export const sendGap = internalAction({
+  args: { subscriptionDocId: v.id("mcpEventSubscriptions") },
+  handler: async (ctx, { subscriptionDocId }) => {
+    const claimed = await ctx.runQuery(internal.mcpEvents.claimGap, { subscriptionDocId });
+    if (claimed.kind === "skip") return null;
+    if (claimed.kind === "defer") {
+      await ctx.runMutation(internal.mcpEvents.recordGapResult, {
+        subscriptionDocId,
+        ackedGapSeq: claimed.ackedGapSeq,
+        delivered: false,
+      });
+      return null;
+    }
+
+    const binding = subscriptionSecretBinding(claimed.agentId, claimed.url, claimed.subscriptionId);
+    let primarySecret: string;
+    try {
+      primarySecret = await openSecret({ ciphertext: claimed.ciphertext, iv: claimed.iv }, binding);
+    } catch {
+      await ctx.runMutation(internal.mcpEvents.recordGapResult, {
+        subscriptionDocId,
+        ackedGapSeq: claimed.ackedGapSeq,
+        delivered: false,
+      });
+      return null;
+    }
+    const primary = validateWhsecSecret(primarySecret);
+    if (!primary.ok) {
+      await ctx.runMutation(internal.mcpEvents.recordGapResult, {
+        subscriptionDocId,
+        ackedGapSeq: claimed.ackedGapSeq,
+        delivered: false,
+      });
+      return null;
+    }
+
+    const rawBody = JSON.stringify({ type: "gap", cursor: claimed.cursor });
+    const webhookId = makeWebhookId("gap");
+    const timestampSec = Math.floor(Date.now() / 1000);
+    const signatures: string[] = [
+      await signStandardWebhook(primary.raw, webhookId, timestampSec, rawBody),
+    ];
+
+    if (claimed.previousCiphertext && claimed.previousIv) {
+      try {
+        const prevSecret = await openSecret(
+          { ciphertext: claimed.previousCiphertext, iv: claimed.previousIv },
+          binding,
+        );
+        const prev = validateWhsecSecret(prevSecret);
+        if (prev.ok) {
+          signatures.push(await signStandardWebhook(prev.raw, webhookId, timestampSec, rawBody));
+        }
+      } catch {
+        // Ignore unreadable prior secret.
+      }
+    }
+
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), DELIVERY_TIMEOUT_MS);
+    let delivered = false;
+    try {
+      const response = await guardedFetch(claimed.url, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "webhook-id": webhookId,
+          "webhook-timestamp": String(timestampSec),
+          "webhook-signature": signatures.join(" "),
+          "x-mcp-subscription-id": claimed.subscriptionId,
+          "user-agent": "Uplink Room",
+        },
+        body: rawBody,
+        signal: controller.signal,
+      });
+      response.body?.cancel().catch(() => {});
+      delivered = response.status >= 200 && response.status < 300;
+    } catch {
+      delivered = false;
+    } finally {
+      clearTimeout(timer);
+    }
+    await ctx.runMutation(internal.mcpEvents.recordGapResult, {
+      subscriptionDocId,
+      ackedGapSeq: claimed.ackedGapSeq,
+      delivered,
+    });
+    return null;
   },
 });
 
