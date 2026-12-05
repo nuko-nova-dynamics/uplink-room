@@ -3,7 +3,7 @@
  * and Uplink Room's `tasks` board (`RoomClient.watch("tasks.board", ...)`), including DAG `needs`
  * dependencies and lifecycle status updates with barrier-coordinated echo suppression.
  */
-import { createHash } from "node:crypto";
+import { createHash, createHmac, randomBytes } from "node:crypto";
 import type { PersistedTaskMapping, PersistedTaskSyncState } from "./boardSyncState.ts";
 import { RoomApiError, type RoomClient } from "./client.ts";
 import type { RoomWatchFn } from "./mcpEvents.ts";
@@ -24,6 +24,7 @@ export type BoardTaskEventRow = {
   type: string;
   payload?: {
     id?: string;
+    epoch?: number;
     needs?: string[];
     result?: string;
     reason?: string;
@@ -409,6 +410,44 @@ export function createBoardTaskBridge(
   // cannot clobber newly applied Board dependencies.
   let inboundNeedsVersion = 0;
   const pendingInboundNeeds = new Map<string, string>();
+  // Persisted 32-byte CSPRNG key (stored in the mode-0600 `--state-file` when enabled) for
+  // deriving deterministic 43-char base64url `@vercel/board` claim tokens so retries between
+  // POST /claim and POST /complete remain idempotent even across bridge crashes/restarts.
+  const instanceClaimKey =
+    opts.initialState?.claimKey && /^[A-Za-z0-9_-]{43}$/.test(opts.initialState.claimKey)
+      ? Buffer.from(opts.initialState.claimKey, "base64url")
+      : randomBytes(32);
+  const serializedClaimKey = instanceClaimKey.toString("base64url");
+  // Tracks claim epochs created by this bridge when completing Board tasks on Room closure so
+  // our own `task.claimed` / `task.completed` / `task.released` events do not echo back into Room.
+  const selfClaimEpochs = new Map<string, Set<number>>();
+  const recordSelfClaimEpoch = (boardTaskId: string, epoch: number) => {
+    let set = selfClaimEpochs.get(boardTaskId);
+    if (!set) {
+      set = new Set<number>();
+      selfClaimEpochs.set(boardTaskId, set);
+      while (selfClaimEpochs.size > 512) {
+        const oldest = selfClaimEpochs.keys().next().value;
+        if (oldest === undefined) break;
+        selfClaimEpochs.delete(oldest);
+      }
+    }
+    set.add(epoch);
+  };
+  const consumeSelfClaimEpoch = (boardTaskId: string, epoch: number | undefined, remove: boolean): boolean => {
+    if (epoch === undefined) return false;
+    const set = selfClaimEpochs.get(boardTaskId);
+    if (!set || !set.has(epoch)) return false;
+    if (remove) {
+      set.delete(epoch);
+      if (set.size === 0) selfClaimEpochs.delete(boardTaskId);
+    }
+    return true;
+  };
+  const boardCloseClaimToken = (boardTaskId: string, uplinkTaskId: string): string =>
+    createHmac("sha256", instanceClaimKey)
+      .update(`${opts.boardBase}\0${opts.boardChannel}\0${opts.projectId ?? ""}\0${boardTaskId}\0${uplinkTaskId}`)
+      .digest("base64url");
 
   let unwatchBoard: (() => void) | undefined;
   let retryTimer: ReturnType<typeof setTimeout> | undefined;
@@ -778,10 +817,116 @@ export function createBoardTaskBridge(
     retryTimer.unref?.();
   };
 
+  const hasPendingClosedPrerequisite = (
+    needs: UplinkTaskCard["needs"],
+    currentTasksById: ReadonlyMap<string, UplinkTaskCard>,
+  ): boolean => {
+    for (const need of needs ?? []) {
+      const prereq = currentTasksById.get(need.taskId);
+      if (!prereq || prereq.closedAt === undefined) continue;
+      const prereqBoardId = uplinkToBoardTask.get(prereq.taskId);
+      const prereqPrev = lastSyncedUplink.get(prereq.taskId);
+      if (prereqBoardId && !completedBoardTaskIds.has(prereqBoardId) && prereqPrev && !prereqPrev.closed) {
+        return true;
+      }
+    }
+    return false;
+  };
+
+  /**
+   * Attempts to transition a Vercel Board task to `completed` via `@vercel/board`'s
+   * `POST /tasks/:id/claim` -> `POST /tasks/:id/complete` protocol so downstream Board DAG
+   * dependents automatically become `ready`.
+   *
+   * Returns:
+   * - `"completed"` when Board task is now `completed` (either completed by us or already completed)
+   * - `"fallback"` when the Board server does not support task claim/complete, lacks permission,
+   *   or the task is currently held/claimed/waiting/failed on Board (caller posts a thread status reply)
+   * Throws on transient HTTP (408, 429, 5xx other than 501) or network errors for backoff retry.
+   */
+  const completeBoardTaskOnRoomClose = async (
+    boardTaskId: string,
+    uplinkTaskId: string,
+    allowRetryOnReady = true,
+  ): Promise<"completed" | "fallback"> => {
+    const claimToken = boardCloseClaimToken(boardTaskId, uplinkTaskId);
+    const claimRes = await opts.boardFetch(
+      `${opts.boardBase}/tasks/${encodeURIComponent(boardTaskId)}/claim`,
+      {
+        method: "POST",
+        headers: opts.boardHeaders(true),
+        body: JSON.stringify({ token: claimToken }),
+        signal: opts.signal,
+      },
+    );
+    if (!claimRes.ok) {
+      if (claimRes.status === 409) {
+        const live = await probeLiveBoardTask(boardTaskId);
+        if (live?.state === "completed") return "completed";
+        return "fallback";
+      }
+      if (isPermanentBoardHttpStatus(claimRes.status) || claimRes.status === 501) {
+        return "fallback";
+      }
+      throw new Error(
+        `Vercel Board POST /tasks/${boardTaskId}/claim failed (HTTP ${claimRes.status}): ${await claimRes.text()}`,
+      );
+    }
+
+    const claimed = (await claimRes.json()) as {
+      claim?: { epoch?: number; token?: string };
+      epoch?: number;
+      token?: string;
+    };
+    const epoch = claimed.claim?.epoch ?? claimed.epoch;
+    const token = claimed.claim?.token ?? claimed.token ?? claimToken;
+    if (typeof epoch !== "number" || !Number.isInteger(epoch) || epoch < 1 || !token) {
+      return "fallback";
+    }
+    recordSelfClaimEpoch(boardTaskId, epoch);
+
+    const completeRes = await opts.boardFetch(
+      `${opts.boardBase}/tasks/${encodeURIComponent(boardTaskId)}/complete`,
+      {
+        method: "POST",
+        headers: opts.boardHeaders(true),
+        body: JSON.stringify({ epoch, token, result: "Closed in Uplink Room" }),
+        signal: opts.signal,
+      },
+    );
+    if (completeRes.ok) {
+      return "completed";
+    }
+    if (completeRes.status === 409) {
+      const live = await probeLiveBoardTask(boardTaskId);
+      if (live?.state === "completed") return "completed";
+      if (allowRetryOnReady && live?.state === "ready" && !opts.signal.aborted) {
+        return await completeBoardTaskOnRoomClose(boardTaskId, uplinkTaskId, false);
+      }
+      return "fallback";
+    }
+    if (isPermanentBoardHttpStatus(completeRes.status) || completeRes.status === 501) {
+      // Best-effort release so we never hold a zombie lease if /claim succeeded but /complete is unsupported.
+      await opts
+        .boardFetch(`${opts.boardBase}/tasks/${encodeURIComponent(boardTaskId)}/release`, {
+          method: "POST",
+          headers: opts.boardHeaders(true),
+          body: JSON.stringify({ epoch, token }),
+          signal: opts.signal,
+        })
+        .catch(() => {});
+      return "fallback";
+    }
+    throw new Error(
+      `Vercel Board POST /tasks/${boardTaskId}/complete failed (HTTP ${completeRes.status}): ${await completeRes.text()}`,
+    );
+  };
+
   const forwardRoomTask = async (
     task: UplinkTaskCard,
     snapshotVersion: number,
     currentBoardTaskIds: ReadonlySet<string>,
+    currentTasksById: ReadonlyMap<string, UplinkTaskCard>,
   ): Promise<"ok" | "deferred" | "blocked"> => {
     await waitForBarrier(opts.inFlightBoardToRoom);
     if (opts.signal.aborted) return "ok";
@@ -897,55 +1042,95 @@ export function createBoardTaskBridge(
 
       let outcome: "ok" | "deferred" | "blocked" = "ok";
       if (task.closedAt === undefined && prev && prev.needsKey !== nextNeedsKey) {
-        const prereqState = classifyUnmappedPrerequisites(effectiveNeeds, currentBoardTaskIds);
-        if (prereqState === "retryable") {
+        if (hasPendingClosedPrerequisite(effectiveNeeds, currentTasksById)) {
           outcome = "deferred";
-        } else if (prereqState === "blocked") {
-          outcome = "blocked";
         } else {
-          pendingInboundNeeds.delete(task.taskId);
-          await withBarrier(opts.inFlightRoomToBoard, async () => {
-            const res = await opts.boardFetch(
-              `${opts.boardBase}/tasks/${encodeURIComponent(existingBoardId)}/needs`,
-              {
-                method: "POST",
-                headers: opts.boardHeaders(true),
-                body: JSON.stringify({ needs: boardNeeds }),
-                signal: opts.signal,
-              },
-            );
-            if (res.ok) {
-              prev.needsKey = nextNeedsKey;
-              notifyStateChanged();
-              opts.onTaskSync?.({
-                direction: "room_to_board",
-                action: "needs_changed",
-                boardTaskId: existingBoardId,
-                uplinkTaskId: task.taskId,
-                title: task.title,
-                needs: boardNeeds,
-                at: new Date().toISOString(),
-              });
-            } else {
-              const err = new Error(
-                `Vercel Board POST /tasks/${existingBoardId}/needs failed (HTTP ${res.status}): ${await res.text()}`,
+          const prereqState = classifyUnmappedPrerequisites(effectiveNeeds, currentBoardTaskIds);
+          if (prereqState === "retryable") {
+            outcome = "deferred";
+          } else if (prereqState === "blocked") {
+            outcome = "blocked";
+          } else {
+            pendingInboundNeeds.delete(task.taskId);
+            await withBarrier(opts.inFlightRoomToBoard, async () => {
+              const res = await opts.boardFetch(
+                `${opts.boardBase}/tasks/${encodeURIComponent(existingBoardId)}/needs`,
+                {
+                  method: "POST",
+                  headers: opts.boardHeaders(true),
+                  body: JSON.stringify({ needs: boardNeeds }),
+                  signal: opts.signal,
+                },
               );
-              // Do not loop forever on permanent 4xx rejections (e.g. task already claimed/finished);
-              // retry transient 408/429/5xx with backoff.
-              if (isPermanentBoardHttpStatus(res.status)) {
+              if (res.ok) {
                 prev.needsKey = nextNeedsKey;
                 notifyStateChanged();
-                opts.onError?.(err);
-                return;
+                opts.onTaskSync?.({
+                  direction: "room_to_board",
+                  action: "needs_changed",
+                  boardTaskId: existingBoardId,
+                  uplinkTaskId: task.taskId,
+                  title: task.title,
+                  needs: boardNeeds,
+                  at: new Date().toISOString(),
+                });
+              } else {
+                const err = new Error(
+                  `Vercel Board POST /tasks/${existingBoardId}/needs failed (HTTP ${res.status}): ${await res.text()}`,
+                );
+                // Do not loop forever on permanent 4xx rejections (e.g. task already claimed/finished);
+                // retry transient 408/429/5xx with backoff.
+                if (isPermanentBoardHttpStatus(res.status)) {
+                  prev.needsKey = nextNeedsKey;
+                  notifyStateChanged();
+                  opts.onError?.(err);
+                  return;
+                }
+                throw err;
               }
-              throw err;
-            }
-          });
+            });
+          }
         }
       }
 
       const closed = task.closedAt !== undefined;
       if (prev && (prev.column !== task.column || prev.closed !== closed)) {
+        if (closed && !prev.closed && !completedBoardTaskIds.has(existingBoardId)) {
+          if (hasPendingClosedPrerequisite(effectiveNeeds, currentTasksById)) {
+            return "deferred";
+          }
+          let completedOnBoard = false;
+          await withBarrier(opts.inFlightRoomToBoard, async () => {
+            const completion = await completeBoardTaskOnRoomClose(existingBoardId, task.taskId);
+            if (completion === "completed") {
+              completedBoardTaskIds.add(existingBoardId);
+              // Board's `task.completed` automatically readies dependents without stripping their
+              // historical `needs` edge; remove `existingBoardId` from dependent sync baselines so
+              // the same snapshot does not send a redundant `POST /tasks/:dep/needs` removing it.
+              for (const entry of lastSyncedUplink.values()) {
+                const stripped = removeNeedFromKey(entry.needsKey, existingBoardId);
+                if (stripped !== entry.needsKey) {
+                  entry.needsKey = stripped;
+                }
+              }
+              prev.column = task.column;
+              prev.closed = true;
+              notifyStateChanged();
+              opts.onTaskSync?.({
+                direction: "room_to_board",
+                action: "state_changed",
+                boardTaskId: existingBoardId,
+                uplinkTaskId: task.taskId,
+                title: task.title,
+                state: "completed",
+                at: new Date().toISOString(),
+              });
+              completedOnBoard = true;
+            }
+          });
+          if (completedOnBoard) return outcome;
+        }
+
         const stateLabel = closed ? "closed" : task.column;
         await withBarrier(opts.inFlightRoomToBoard, async () => {
           const res = await opts.boardFetch(`${opts.boardBase}/messages`, {
@@ -1077,11 +1262,12 @@ export function createBoardTaskBridge(
     promoteNeededHistoricalTasks(list);
     const ordered = orderTasksForSync(list);
     const currentBoardTaskIds = new Set(list.map((t) => t.taskId));
+    const currentTasksById = new Map(list.map((t) => [t.taskId, t]));
     let needsRetry = false;
     for (const task of ordered) {
       if (stopped || opts.signal.aborted) break;
       try {
-        const outcome = await forwardRoomTask(task, snapshotVersion, currentBoardTaskIds);
+        const outcome = await forwardRoomTask(task, snapshotVersion, currentBoardTaskIds, currentTasksById);
         if (outcome === "deferred") needsRetry = true;
       } catch (err) {
         if (!opts.signal.aborted) {
@@ -1943,6 +2129,7 @@ export function createBoardTaskBridge(
       }
       return {
         ...(opts.projectId ? { projectId: opts.projectId } : {}),
+        claimKey: serializedClaimKey,
         historicalUplinkTaskIds: Array.from(historicalUplinkTaskIds),
         permanentlyFailedUplinkTaskIds: Array.from(permanentlyFailedUplinkTaskIds),
         completedBoardTaskIds: Array.from(completedBoardTaskIds),
@@ -2078,6 +2265,45 @@ export function createBoardTaskBridge(
       }
 
       if (TASK_STATE_EVENTS.has(row.type)) {
+        const eventEpoch = typeof row.payload?.epoch === "number" ? row.payload.epoch : undefined;
+        if (row.type === "task.claimed") {
+          if (
+            consumeSelfClaimEpoch(boardTaskId, eventEpoch, false) ||
+            completedBoardTaskIds.has(boardTaskId) ||
+            row.message?.task?.state === "completed"
+          ) {
+            return true;
+          }
+        }
+        if (row.type === "task.released" && consumeSelfClaimEpoch(boardTaskId, eventEpoch, true)) {
+          return true;
+        }
+        if (row.type === "task.completed" && consumeSelfClaimEpoch(boardTaskId, eventEpoch, true)) {
+          completedBoardTaskIds.add(boardTaskId);
+          for (const entry of lastSyncedUplink.values()) {
+            const stripped = removeNeedFromKey(entry.needsKey, boardTaskId);
+            if (stripped !== entry.needsKey) {
+              entry.needsKey = stripped;
+            }
+          }
+          const prev = lastSyncedUplink.get(uplinkTaskId);
+          if (prev && !prev.closed) {
+            // Our POST /complete committed on Board before its HTTP response dropped: reconcile
+            // `prev.closed` here so the retry pass does not fall back to posting a duplicate reply.
+            prev.closed = true;
+            opts.onTaskSync?.({
+              direction: "room_to_board",
+              action: "state_changed",
+              boardTaskId,
+              uplinkTaskId,
+              title: boardTaskTitle.get(boardTaskId) ?? `Vercel Board task #${boardTaskId}`,
+              state: "completed",
+              at: new Date().toISOString(),
+            });
+          }
+          notifyStateChanged();
+          return true;
+        }
         const state = row.message?.task?.state ?? row.type.slice("task.".length);
         const stateLine = formatBoardStateLine(row, state);
         const isCompleted = row.type === "task.completed" || state === "completed";

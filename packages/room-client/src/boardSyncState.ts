@@ -68,6 +68,8 @@ export type PersistedTaskSyncState = {
   projectId?: string;
   /** Last Vercel Board `/events` cursor processed by task sync (preserved across temporary `--no-tasks` runs). */
   taskBoardCursor?: string;
+  /** 32-byte base64url HMAC key for deriving idempotent `@vercel/board` claim tokens across restarts. */
+  claimKey?: string;
   historicalUplinkTaskIds: string[];
   permanentlyFailedUplinkTaskIds: string[];
   completedBoardTaskIds: string[];
@@ -199,6 +201,9 @@ function parseTaskSyncState(raw: unknown): PersistedTaskSyncState | null {
   if (o.taskBoardCursor !== undefined && (typeof o.taskBoardCursor !== "string" || !o.taskBoardCursor)) {
     return null;
   }
+  if (o.claimKey !== undefined && (typeof o.claimKey !== "string" || !/^[A-Za-z0-9_-]{43}$/.test(o.claimKey))) {
+    return null;
+  }
   if (
     !isStringArray(o.historicalUplinkTaskIds) ||
     !isStringArray(o.permanentlyFailedUplinkTaskIds) ||
@@ -239,6 +244,7 @@ function parseTaskSyncState(raw: unknown): PersistedTaskSyncState | null {
   return {
     ...(typeof o.projectId === "string" ? { projectId: o.projectId } : {}),
     ...(typeof o.taskBoardCursor === "string" ? { taskBoardCursor: o.taskBoardCursor } : {}),
+    ...(typeof o.claimKey === "string" ? { claimKey: o.claimKey } : {}),
     historicalUplinkTaskIds: [...o.historicalUplinkTaskIds],
     permanentlyFailedUplinkTaskIds: [...o.permanentlyFailedUplinkTaskIds],
     completedBoardTaskIds: [...o.completedBoardTaskIds],
