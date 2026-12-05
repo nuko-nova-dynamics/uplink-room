@@ -15,6 +15,29 @@ import { makeFunctionReference } from "convex/server";
 
 /** For the entry points of packages built on this one, such as uplink-notetaker. */
 export { onClosedOutput } from "@uplink-room/protocol/closedOutput";
+export {
+  formatCursor,
+  formatEventLine,
+  LOCAL_MCP_EVENT_DESCRIPTORS,
+  MCP_EVENTS_EXTENSION,
+  parseCursor,
+  parseDurationMs,
+  pollRoomEvents,
+  streamRoomEvents,
+  tailRoomEvents,
+  waitForRoomEvents,
+  type EventOccurrence,
+  type LocalMcpEventDescriptor,
+  type LocalMcpEventName,
+  type PollRoomEventsOptions,
+  type PollRoomEventsResult,
+  type RoomWatchFn,
+  type StreamRoomEventsCallbacks,
+  type StreamRoomEventsOptions,
+  type TailRoomEventsOptions,
+  type WaitForRoomEventsOptions,
+  type WaitForRoomEventsResult,
+} from "./mcpEvents.ts";
 
 export const API_VERSION = "v1";
 

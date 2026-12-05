@@ -58,6 +58,14 @@ import {
 import { CLI_GUIDE } from "./guide.ts";
 import { mcpProgram, shQuote, skillsSource } from "./self.ts";
 import { addInboxCommand, addJoinCommands, HookExit, type JoinIo } from "./joinCommands.ts";
+import {
+  formatEventLine,
+  parseDurationMs,
+  tailRoomEvents,
+  waitForRoomEvents,
+  type LocalMcpEventName,
+  type RoomWatchFn,
+} from "./mcpEvents.ts";
 import { signInFromCli } from "./signIn.ts";
 
 export { configPath } from "./config.ts";
@@ -77,6 +85,10 @@ export type CliIo = JoinIo & {
   sleep?: (ms: number) => Promise<void>;
   /** Runs a harness's own command, for `uplink mcp install`. Defaults to spawning it. */
   run?: Runner;
+  /** Replaces `RoomClient.watch` for `uplink wait` and `uplink tail`, for tests. */
+  watchEvents?: RoomWatchFn;
+  /** Cancels `uplink wait` or `uplink tail`, for tests (defaults to SIGINT/SIGTERM). */
+  signal?: AbortSignal;
 };
 
 /**
@@ -131,6 +143,8 @@ const BUILTIN_COMMANDS = new Set([
   "run-in-terminal",
   "wait-for-terminal",
   "wait-for-runs",
+  "wait",
+  "tail",
   "guide",
   "help",
   // A session that joins the room by itself (ADR 0032; joinCommands.ts).
@@ -647,6 +661,115 @@ export async function main(argv: string[], io: CliIo = {}): Promise<number> {
       });
       out(`${JSON.stringify(result, null, json() ? undefined : 2)}\n`);
     });
+
+  const makeStopSignal = (): { signal: AbortSignal; cleanup: () => void } => {
+    if (io.signal) return { signal: io.signal, cleanup: () => {} };
+    const ac = new AbortController();
+    const onStop = () => ac.abort();
+    process.once("SIGINT", onStop);
+    process.once("SIGTERM", onStop);
+    return {
+      signal: ac.signal,
+      cleanup: () => {
+        process.off("SIGINT", onStop);
+        process.off("SIGTERM", onStop);
+      },
+    };
+  };
+
+  program
+    .command("wait")
+    .description(
+      "Wait live (over Convex WebSocket, zero polling) for the next addressed message or run state change. Pass the returned cursor as --after next time so events between turns are never missed.",
+    )
+    .option("--channel <channelId>", "only wake on addressed messages in this channel")
+    .option("--runs", "wait for run state changes (room.run.changed) instead of addressed messages")
+    .option("--run-id <runId...>", "with --runs, follow only these runIds")
+    .option("--after <cursor>", "cursor from an earlier wait (e.g. addr:42 or run:1700000000000); events after it return immediately")
+    .option("--timeout <duration>", "how long to wait, e.g. 30s, 2m, 5000ms (default 50s, max 10m)")
+    .option("--team-id <teamId>", TEAM_ID_HELP)
+    .action(
+      async (options: {
+        channel?: string;
+        runs?: boolean;
+        runId?: string[];
+        after?: string;
+        timeout?: string;
+        teamId?: string;
+      }) => {
+        let timeoutMs: number | undefined;
+        if (options.timeout !== undefined) {
+          const parsed = parseDurationMs(options.timeout);
+          if (parsed === null || parsed <= 0) {
+            throw new CliError("usage", '--timeout must be a positive duration like "30s", "2m", or "5000ms".');
+          }
+          timeoutMs = parsed;
+        }
+        const name: LocalMcpEventName = options.runs || options.runId?.length ? "room.run.changed" : "room.message.addressed";
+        const client = await makeClient();
+        const { signal, cleanup } = makeStopSignal();
+        try {
+          const result = await waitForRoomEvents(client, {
+            name,
+            ...(options.channel ? { channelId: options.channel } : {}),
+            ...(options.runId?.length ? { runIds: options.runId } : {}),
+            ...(options.after !== undefined ? { after: options.after } : {}),
+            ...(timeoutMs !== undefined ? { timeoutMs } : {}),
+            ...teamOption(options.teamId),
+            ...(io.watchEvents ? { watch: io.watchEvents } : {}),
+            signal,
+          });
+          if (json()) {
+            out(`${JSON.stringify(result)}\n`);
+          } else if (result.events.length > 0) {
+            out(`${result.events.map(formatEventLine).join("\n")}\n`);
+          } else {
+            out(`(${result.stopped} after ${result.waitedMs}ms; cursor ${result.cursor})\n`);
+          }
+        } finally {
+          cleanup();
+          await client.close();
+        }
+      },
+    );
+
+  program
+    .command("tail")
+    .description(
+      "Stream addressed room messages (or run changes with --runs) live over Convex WebSocket until interrupted. With --json, prints one JSON event object per line (NDJSON).",
+    )
+    .option("--channel <channelId>", "only stream addressed messages in this channel")
+    .option("--runs", "stream run state changes (room.run.changed) instead of addressed messages")
+    .option("--run-id <runId...>", "with --runs, follow only these runIds")
+    .option("--after <cursor>", "replay events after this cursor before streaming live")
+    .option("--team-id <teamId>", TEAM_ID_HELP)
+    .action(
+      async (options: { channel?: string; runs?: boolean; runId?: string[]; after?: string; teamId?: string }) => {
+        const name: LocalMcpEventName = options.runs || options.runId?.length ? "room.run.changed" : "room.message.addressed";
+        const client = await makeClient();
+        const { signal, cleanup } = makeStopSignal();
+        try {
+          await tailRoomEvents(
+            client,
+            {
+              name,
+              ...(options.channel ? { channelId: options.channel } : {}),
+              ...(options.runId?.length ? { runIds: options.runId } : {}),
+              ...(options.after !== undefined ? { after: options.after } : {}),
+              ...teamOption(options.teamId),
+              ...(io.watchEvents ? { watch: io.watchEvents } : {}),
+              signal,
+            },
+            (ev) => {
+              out(json() ? `${JSON.stringify(ev)}\n` : `${formatEventLine(ev)}\n`);
+            },
+          );
+        } finally {
+          cleanup();
+          await client.close();
+        }
+      },
+    );
 
   // Setting up agent harnesses on this computer (ADR 0042). Neither needs a sign-in.
   const skills = program.command("skills").description("The uplink skill, which teaches an agent to join, pair and answer with this tool");

@@ -18,7 +18,7 @@
     "typecheck": "tsc-rs -p tsconfig.json"
   },
   "dependencies": {
-    "@modelcontextprotocol/sdk": "1.32.2",
+    "@modelcontextprotocol/server": "2.4.0",
     "@uplink-room/protocol": "workspace:*",
     "commander": "15.0.0",
     "convex": "1.49.0",
@@ -26,6 +26,7 @@
   },
   "devDependencies": {
     "@edge-runtime/vm": "5.0.0",
+    "@modelcontextprotocol/sdk": "1.32.2",
     "@uplink-room/backend": "workspace:*",
     "convex-test": "0.0.66",
     "vitest": "5.0.5"
