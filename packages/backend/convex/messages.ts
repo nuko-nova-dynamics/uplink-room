@@ -14,6 +14,7 @@ import type { Doc, Id } from "./_generated/dataModel";
 import { internalMutation, internalQuery, type MutationCtx, type QueryCtx } from "./_generated/server";
 import { requireAdmin, type Actor } from "./lib/actor";
 import { checkDecider, decideProposal, mayDecide, proposalMessageDeleted } from "./lib/a2a/conversations";
+import { emitRoomChannelMessageEvent } from "./lib/mcpEvents";
 import { resolveAddressedRuns, resolveMentions, routeMessage } from "./lib/router";
 import { directWarnings, requireAcknowledged } from "./lib/runWarnings";
 import {
@@ -540,6 +541,7 @@ export async function postMessage(ctx: MutationCtx, actor: Actor, args: PostArgs
   if (sent.length) {
     await ctx.db.patch(messageId, { mentionedRuns: [...(args.mentionedRuns ?? []), ...sent], a2aRuns: sent });
   }
+  await emitRoomChannelMessageEvent(ctx, { channel, message });
   return messageId;
 }
 
@@ -1430,7 +1432,9 @@ export async function insertNotes(
   await markReadUpTo(ctx, channel, actor.member._id, seq);
   // Addressed like a post: the people it names, a direct message's members and channels set to
   // all hear of it (banners, messages.addressed). Posting the notes again edits them quietly.
-  await address(ctx, channel, (await ctx.db.get(id))!, mentionedIds, undefined);
+  const message = (await ctx.db.get(id))!;
+  await address(ctx, channel, message, mentionedIds, undefined);
+  await emitRoomChannelMessageEvent(ctx, { channel, message });
   return id;
 }
 

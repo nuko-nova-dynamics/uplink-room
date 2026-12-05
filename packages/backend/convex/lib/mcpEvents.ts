@@ -11,6 +11,7 @@ import type { Doc, Id } from "../_generated/dataModel";
 import type { MutationCtx, QueryCtx } from "../_generated/server";
 import { accountDeleted } from "./actor";
 import { allowInsecurePeers, isDeploymentHost, isPrivateHost } from "./a2a/peerUrl";
+import { memberCanSee } from "./channels";
 import { sha256 } from "./crypto";
 import { withNames, mentionTokens } from "./messages";
 import { runNamer, runNamesIn, seesRun } from "./runLabels";
@@ -32,13 +33,15 @@ export type McpEventName =
   | "room.message.addressed"
   | "room.task.assigned"
   | "room.run.changed"
-  | "room.pair.message";
+  | "room.pair.message"
+  | "room.channel.message";
 
 export const MCP_EVENT_NAMES: readonly McpEventName[] = [
   "room.message.addressed",
   "room.task.assigned",
   "room.run.changed",
   "room.pair.message",
+  "room.channel.message",
 ];
 
 export const DEFAULT_POLL_MS = 15_000;
@@ -210,6 +213,48 @@ export const MCP_EVENT_DESCRIPTORS = [
       },
     },
   },
+  {
+    name: "room.channel.message" as const,
+    description:
+      "Fires on every new message posted in a specific channel you can see (opt-in channel watch, no @mention required). Requires arguments.channelId. Fetch full content or reply with messages_get and messages_post.",
+    delivery: ["webhook", "poll"] as const,
+    inputSchema: {
+      type: "object",
+      additionalProperties: false,
+      required: ["channelId"],
+      properties: {
+        channelId: {
+          type: "string",
+          description: "Required channelId of the channel to watch.",
+        },
+      },
+    },
+    payloadSchema: {
+      type: "object",
+      required: [
+        "messageId",
+        "channelId",
+        "channelName",
+        "authorMemberId",
+        "authorName",
+        "preview",
+        "seq",
+        "at",
+      ],
+      properties: {
+        messageId: { type: "string" },
+        channelId: { type: "string" },
+        channelName: { type: "string" },
+        authorMemberId: { type: "string" },
+        authorName: { type: "string" },
+        asRunLabel: { type: "string" },
+        preview: { type: "string" },
+        replyTo: { type: "string" },
+        seq: { type: "number" },
+        at: { type: "number" },
+      },
+    },
+  },
 ];
 
 export function isMcpEventName(value: unknown): value is McpEventName {
@@ -217,7 +262,8 @@ export function isMcpEventName(value: unknown): value is McpEventName {
     value === "room.message.addressed" ||
     value === "room.task.assigned" ||
     value === "room.run.changed" ||
-    value === "room.pair.message"
+    value === "room.pair.message" ||
+    value === "room.channel.message"
   );
 }
 
@@ -226,12 +272,19 @@ export function encodeCursor(seq: number): string {
   return `ev1:${Math.max(0, Math.floor(seq))}`;
 }
 
+export function encodeEventCursor(name: McpEventName, seq: number): string {
+  const prefix = name === "room.channel.message" ? "ch1" : "ev1";
+  return `${prefix}:${Math.max(0, Math.floor(seq))}`;
+}
+
 export function parseCursor(
   cursor: unknown,
+  name?: McpEventName,
 ): { ok: true; seq: number | null } | { ok: false; message: string } {
   if (cursor === undefined || cursor === null) return { ok: true, seq: null };
   if (typeof cursor !== "string") return { ok: false, message: "cursor must be a string or null." };
-  const match = /^ev1:(\d+)$/.exec(cursor);
+  const prefix = name === "room.channel.message" ? "ch1" : "ev1";
+  const match = new RegExp(`^${prefix}:(\\d+)$`).exec(cursor);
   if (!match) return { ok: false, message: "Invalid cursor format." };
   const seq = Number(match[1]);
   if (!Number.isSafeInteger(seq) || seq < 0) return { ok: false, message: "Invalid cursor value." };
@@ -241,6 +294,23 @@ export function parseCursor(
 /** Header-safe `evt_<22-char-base64url>` ID matching `[A-Za-z0-9_-]` (SEP-3415 + ChatGPT compat). */
 export function makeEventId(): string {
   return `evt_${randomBase64Url(16)}`;
+}
+
+/** Deterministic header-safe `evt_<22-char-base64url>` ID shared across poll and webhook delivery. */
+export async function makeDeterministicEventId(seed: string): Promise<string> {
+  const digest = new Uint8Array(
+    await crypto.subtle.digest("SHA-256", new TextEncoder().encode(seed)),
+  ).subarray(0, 16);
+  let binary = "";
+  for (const b of digest) binary += String.fromCharCode(b);
+  return `evt_${btoa(binary).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/g, "")}`;
+}
+
+export async function channelMessageEventId(
+  channelId: Id<"channels">,
+  messageId: Id<"messages">,
+): Promise<string> {
+  return await makeDeterministicEventId(`room.channel.message:${channelId}:${messageId}`);
 }
 
 /** Transport-level Standard Webhooks `webhook-id` (`msg_<22-char-base64url>`). */
@@ -332,7 +402,12 @@ export function canonicalizeArguments(
 ):
   | { ok: true; canonical: string; channelId?: string; runId?: string; pairId?: string }
   | { ok: false; message: string } {
-  if (raw === undefined) return { ok: true, canonical: "{}" };
+  if (raw === undefined) {
+    if (name === "room.channel.message") {
+      return { ok: false, message: "arguments.channelId is required for room.channel.message." };
+    }
+    return { ok: true, canonical: "{}" };
+  }
   if (raw === null || typeof raw !== "object" || Array.isArray(raw)) {
     return { ok: false, message: "arguments must be an object." };
   }
@@ -381,6 +456,9 @@ export function canonicalizeArguments(
     }
     const channelId = obj.channelId.trim();
     return { ok: true, canonical: JSON.stringify({ channelId }), channelId };
+  }
+  if (name === "room.channel.message") {
+    return { ok: false, message: "arguments.channelId is required for room.channel.message." };
   }
   return { ok: true, canonical: "{}" };
 }
@@ -544,6 +622,28 @@ function shortPreview(text: string): string {
   return chars.length <= 240 ? compact : `${chars.slice(0, 239).join("")}…`;
 }
 
+/** Formats a message's body into a readable, mention-resolved triage preview (SEP-3415 § Payload minimality). */
+async function readableMessagePreview(
+  ctx: QueryCtx,
+  teamId: Id<"teams">,
+  message: Doc<"messages">,
+  fallback = "(attachment)",
+): Promise<string> {
+  if (!message.body.trim()) {
+    return (message.attachmentCount ?? 0) > 0 ? fallback : "";
+  }
+  const names = new Map<string, string>();
+  for (const token of mentionTokens(message.body)) {
+    const id = ctx.db.normalizeId("members", token);
+    if (!id) continue;
+    const doc = await ctx.db.get(id);
+    if (doc) names.set(doc._id, doc.name);
+  }
+  await runNamesIn(ctx, teamId, message.body, runNamer(ctx), names);
+  const readable = withNames(message.body, (id) => names.get(id));
+  return shortPreview(readable || fallback);
+}
+
 /**
  * Records a `room.message.addressed` MCP Event for an approved remote connector agent and fans out
  * to any matching active SEP-3415 webhook subscriptions.
@@ -562,15 +662,7 @@ export async function emitRoomMessageEvent(
     isYourPerson: boolean;
   },
 ): Promise<void> {
-  const names = new Map<string, string>();
-  for (const token of mentionTokens(args.message.body)) {
-    const id = ctx.db.normalizeId("members", token);
-    if (!id) continue;
-    const doc = await ctx.db.get(id);
-    if (doc) names.set(doc._id, doc.name);
-  }
-  await runNamesIn(ctx, args.teamId, args.message.body, runNamer(ctx), names);
-  const readable = withNames(args.message.body, (id) => names.get(id));
+  const preview = await readableMessagePreview(ctx, args.teamId, args.message, "(an attachment)");
   const seq = await nextSeqForAgent(ctx, args.agentId);
   const eventId = makeEventId();
   const now = Date.now();
@@ -594,7 +686,7 @@ export async function emitRoomMessageEvent(
     accountableMemberId: args.accountableMemberId,
     isYourPerson: args.isYourPerson,
     hasAttachments: (args.message.attachmentCount ?? 0) > 0,
-    preview: shortPreview(readable || "(an attachment)"),
+    preview,
   };
   await ctx.db.insert("mcpEvents", {
     teamId: args.teamId,
@@ -828,6 +920,90 @@ export async function emitRoomPairMessageEvent(
       name: "room.pair.message",
       pairId: args.pairId,
     });
+  }
+}
+
+/** Formats the minimal triage payload for `room.channel.message` (shared across poll and webhook). */
+export async function buildChannelMessageData(
+  ctx: QueryCtx,
+  channel: Doc<"channels">,
+  message: Doc<"messages">,
+  authorName: string,
+): Promise<Record<string, unknown>> {
+  const preview = await readableMessagePreview(ctx, channel.teamId, message, "(attachment)");
+  return {
+    messageId: message._id,
+    channelId: channel._id,
+    channelName: channel.name || (channel.kind === "direct" ? "Direct message" : "channel"),
+    authorMemberId: message.authorId,
+    authorName,
+    ...(message.asRun?.label ? { asRunLabel: message.asRun.label } : {}),
+    preview,
+    ...(message.replyTo ? { replyTo: message.replyTo } : {}),
+    seq: message.seq ?? 0,
+    at: message._creationTime,
+  };
+}
+
+/**
+ * Schedules `room.channel.message` webhook deliveries for connectors actively watching `channel`.
+ * Channels with no `room.channel.message` subscribers return immediately with zero database writes.
+ */
+export async function emitRoomChannelMessageEvent(
+  ctx: MutationCtx,
+  args: {
+    channel: Doc<"channels">;
+    message: Doc<"messages">;
+  },
+): Promise<void> {
+  if (args.message.seq === undefined || args.message.system !== undefined || args.message.echoOf !== undefined) {
+    return;
+  }
+  const subs = await ctx.db
+    .query("mcpEventSubscriptions")
+    .withIndex("by_channel_name", (q) =>
+      q.eq("channelId", args.channel._id).eq("name", "room.channel.message"),
+    )
+    .collect();
+  if (subs.length === 0) return;
+
+  const now = Date.now();
+  const eventId = await channelMessageEventId(args.channel._id, args.message._id);
+  for (const sub of subs) {
+    if (!sub.active || sub.expiresAt <= now) continue;
+    // ADR 0029 D2: a live run's message is stored under its driver, but can still reach the driver.
+    if (args.message.authorId === sub.memberId && args.message.asRun === undefined) continue;
+    const connector = await ctx.db.get(sub.connectorId);
+    if (!connector || !connector.agentKeyId) continue;
+    const key = await ctx.db.get(connector.agentKeyId);
+    if (!key || key.revokedAt !== undefined || !key.scopes.includes("room.read")) continue;
+    if (key.channelIds && !key.channelIds.includes(args.channel._id)) continue;
+    const member = await ctx.db.get(sub.memberId);
+    if (!member || member.removedAt !== undefined) continue;
+    if (!(await memberCanSee(ctx, args.channel, member._id))) continue;
+    const agent = await ctx.db.get(sub.agentId);
+    const accountable = agent ? await ctx.db.get(agent.addedBy) : null;
+    if (
+      !accountable ||
+      accountable.removedAt !== undefined ||
+      (await accountDeleted(ctx, accountable._id))
+    ) {
+      continue;
+    }
+
+    const deliveryDocId = await ctx.db.insert("mcpEventDeliveries", {
+      subscriptionDocId: sub._id,
+      subscriptionId: sub.subscriptionId,
+      agentId: sub.agentId,
+      eventSeq: args.message.seq,
+      eventId,
+      messageId: args.message._id,
+      webhookId: makeWebhookId(),
+      status: "pending",
+      attempt: 0,
+      createdAt: now,
+    });
+    await ctx.scheduler.runAfter(0, internal.mcpEventsNode.deliver, { deliveryDocId });
   }
 }
 

@@ -22,8 +22,11 @@ import {
   MCP_EVENTS_ERROR,
   ROTATION_GRACE_MS,
   SUSPENSION_CONSECUTIVE_FAILURES,
+  buildChannelMessageData,
   canonicalizeArguments,
+  channelMessageEventId,
   encodeCursor,
+  encodeEventCursor,
   grantTtlMs,
   isMcpEventName,
   makeWebhookId,
@@ -334,7 +337,7 @@ export const poll = internalQuery({
         message: parsedArgs.message,
       };
     }
-    const parsedCursor = parseCursor(args.cursor);
+    const parsedCursor = parseCursor(args.cursor, args.name);
     if (!parsedCursor.ok) {
       return {
         ok: false as const,
@@ -364,6 +367,94 @@ export const poll = internalQuery({
     if (!runCheck.ok) return runCheck;
     const pairCheck = await checkPairAccess(ctx, approved.value, args.name, parsedArgs.pairId);
     if (!pairCheck.ok) return pairCheck;
+
+    // Channel-wide events read directly from `messages.by_channel_seq` with `ch1:<seq>` cursors
+    // so poll-only clients work without any active webhook subscription and unwatched channels incur zero writes.
+    if (args.name === "room.channel.message") {
+      const channelId = channelCheck.channelId!;
+      const channel = (await ctx.db.get(channelId))!;
+      const headSeq = channel.lastSeq ?? 0;
+      if (parsedCursor.seq === null) {
+        return {
+          ok: true as const,
+          result: {
+            resultType: "complete" as const,
+            events: [],
+            cursor: encodeEventCursor(args.name, headSeq),
+            truncated: false,
+            hasMore: false,
+            nextPollMs: DEFAULT_POLL_MS,
+          },
+        };
+      }
+      const startSeq = parsedCursor.seq;
+      const now = Date.now();
+      const minTs = args.maxAgeMs !== undefined ? now - args.maxAgeMs : null;
+      const limit = Math.min(args.maxEvents ?? DEFAULT_POLL_MAX_EVENTS, MAX_POLL_EVENTS);
+      const scanSize = Math.max(limit * 4, 200);
+      const candidates = await ctx.db
+        .query("messages")
+        .withIndex("by_channel_seq", (q) => q.eq("channelId", channelId).gt("seq", startSeq))
+        .order("asc")
+        .take(scanSize);
+
+      const matched: { eventId: string; name: McpEventName; timestamp: string; data: unknown }[] = [];
+      let lastScannedSeq = startSeq;
+      let truncated = false;
+      let hasMore = false;
+      const authorCache = new Map<Id<"members">, string>();
+
+      for (const row of candidates) {
+        if (row.seq === undefined) continue;
+        if (
+          row.deletedAt !== undefined ||
+          row.system !== undefined ||
+          row.echoOf !== undefined ||
+          (row.authorId === approved.value.memberId && row.asRun === undefined)
+        ) {
+          lastScannedSeq = row.seq;
+          continue;
+        }
+        if (minTs !== null && row._creationTime < minTs) {
+          truncated = true;
+          lastScannedSeq = row.seq;
+          continue;
+        }
+        if (matched.length >= limit) {
+          hasMore = true;
+          break;
+        }
+        let authorName = authorCache.get(row.authorId);
+        if (authorName === undefined) {
+          const author = await ctx.db.get(row.authorId);
+          authorName = author?.name ?? "Someone";
+          authorCache.set(row.authorId, authorName);
+        }
+        matched.push({
+          eventId: await channelMessageEventId(channelId, row._id),
+          name: "room.channel.message",
+          timestamp: new Date(row._creationTime).toISOString(),
+          data: await buildChannelMessageData(ctx, channel, row, authorName),
+        });
+        lastScannedSeq = row.seq;
+      }
+
+      if (!hasMore && candidates.length === scanSize && lastScannedSeq < headSeq) {
+        hasMore = true;
+      }
+      const nextCursorSeq = hasMore ? lastScannedSeq : Math.max(lastScannedSeq, headSeq);
+      return {
+        ok: true as const,
+        result: {
+          resultType: "complete" as const,
+          events: matched,
+          cursor: encodeEventCursor(args.name, nextCursorSeq),
+          truncated,
+          hasMore,
+          nextPollMs: DEFAULT_POLL_MS,
+        },
+      };
+    }
 
     const latest = await ctx.db
       .query("mcpEvents")
@@ -568,6 +659,7 @@ export const upsertSubscription = internalMutation({
       v.literal("room.task.assigned"),
       v.literal("room.run.changed"),
       v.literal("room.pair.message"),
+      v.literal("room.channel.message"),
     ),
     argumentsJson: v.string(),
     channelId: v.optional(v.id("channels")),
@@ -586,9 +678,11 @@ export const upsertSubscription = internalMutation({
   handler: async (ctx, args) => {
     const approved = await resolveApprovedConnector(ctx, args.subject, args.clientId);
     if (!approved.ok) return approved;
+    const channelCheck = await checkChannelAccess(ctx, approved.value, args.channelId);
+    if (!channelCheck.ok) return channelCheck;
     const pairCheck = await checkPairAccess(ctx, approved.value, args.name, args.pairId);
     if (!pairCheck.ok) return pairCheck;
-    const parsedCursor = parseCursor(args.cursor);
+    const parsedCursor = parseCursor(args.cursor, args.name);
     if (!parsedCursor.ok) {
       return {
         ok: false as const,
@@ -600,12 +694,18 @@ export const upsertSubscription = internalMutation({
     const grantedTtl = grantTtlMs(args.ttlMs);
     const expiresAt = now + grantedTtl;
 
-    const latest = await ctx.db
-      .query("mcpEvents")
-      .withIndex("by_agent_seq", (q) => q.eq("agentId", approved.value.agentId))
-      .order("desc")
-      .first();
-    const headSeq = latest?.seq ?? 0;
+    let headSeq: number;
+    if (args.name === "room.channel.message") {
+      const channel = args.channelId ? await ctx.db.get(args.channelId) : null;
+      headSeq = channel?.lastSeq ?? 0;
+    } else {
+      const latest = await ctx.db
+        .query("mcpEvents")
+        .withIndex("by_agent_seq", (q) => q.eq("agentId", approved.value.agentId))
+        .order("desc")
+        .first();
+      headSeq = latest?.seq ?? 0;
+    }
 
     const existing = await ctx.db
       .query("mcpEventSubscriptions")
@@ -655,7 +755,7 @@ export const upsertSubscription = internalMutation({
           resultType: "complete" as const,
           id: existing.subscriptionId,
           refreshBefore: new Date(expiresAt).toISOString(),
-          cursor: encodeCursor(Math.max(0, safeCursorSeq)),
+          cursor: encodeEventCursor(args.name, Math.max(0, safeCursorSeq)),
           truncated: false,
           deliveryStatus,
         },
@@ -666,13 +766,15 @@ export const upsertSubscription = internalMutation({
     let truncated = false;
     let replayFromSeq = headSeq;
     if (parsedCursor.seq !== null) {
-      const earliest = await ctx.db
-        .query("mcpEvents")
-        .withIndex("by_agent_seq", (q) => q.eq("agentId", approved.value.agentId))
-        .order("asc")
-        .first();
-      if (earliest && parsedCursor.seq > 0 && parsedCursor.seq < earliest.seq - 1) {
-        truncated = true;
+      if (args.name !== "room.channel.message") {
+        const earliest = await ctx.db
+          .query("mcpEvents")
+          .withIndex("by_agent_seq", (q) => q.eq("agentId", approved.value.agentId))
+          .order("asc")
+          .first();
+        if (earliest && parsedCursor.seq > 0 && parsedCursor.seq < earliest.seq - 1) {
+          truncated = true;
+        }
       }
       replayFromSeq = Math.min(parsedCursor.seq, headSeq);
     }
@@ -724,37 +826,94 @@ export const upsertSubscription = internalMutation({
     }
 
     // Enqueue missed events for replay if client supplied a cursor behind head.
+    let responseCursorSeq = replayFromSeq;
     if (parsedCursor.seq !== null && replayFromSeq < headSeq) {
       const minTs = args.maxAgeMs !== undefined ? now - args.maxAgeMs : null;
-      const missed = await ctx.db
-        .query("mcpEvents")
-        .withIndex("by_agent_seq", (q) =>
-          q.eq("agentId", approved.value.agentId).gt("seq", replayFromSeq),
-        )
-        .order("asc")
-        .take(MAX_POLL_EVENTS);
-      for (const row of missed) {
-        if (row.name !== args.name) continue;
-        if (args.channelId !== undefined && row.channelId !== args.channelId) continue;
-        if (args.runId !== undefined && row.runId !== args.runId) continue;
-        if (args.pairId !== undefined && row.pairId !== args.pairId) continue;
-        if (minTs !== null && row.createdAt < minTs) {
-          truncated = true;
-          continue;
+      if (args.name === "room.channel.message" && args.channelId) {
+        const scanSize = Math.max(MAX_POLL_EVENTS * 4, 200);
+        const missedMessages = await ctx.db
+          .query("messages")
+          .withIndex("by_channel_seq", (q) =>
+            q.eq("channelId", args.channelId!).gt("seq", replayFromSeq),
+          )
+          .order("asc")
+          .take(scanSize);
+        let enqueued = 0;
+        let lastScannedSeq = replayFromSeq;
+        for (const row of missedMessages) {
+          if (row.seq === undefined) continue;
+          if (
+            row.deletedAt !== undefined ||
+            row.system !== undefined ||
+            row.echoOf !== undefined ||
+            (row.authorId === approved.value.memberId && row.asRun === undefined)
+          ) {
+            lastScannedSeq = row.seq;
+            continue;
+          }
+          if (minTs !== null && row._creationTime < minTs) {
+            truncated = true;
+            lastScannedSeq = row.seq;
+            continue;
+          }
+          if (enqueued >= MAX_POLL_EVENTS) {
+            truncated = true;
+            break;
+          }
+          const deliveryDocId = await ctx.db.insert("mcpEventDeliveries", {
+            subscriptionDocId: subDocId,
+            subscriptionId: args.subscriptionId,
+            agentId: approved.value.agentId,
+            eventSeq: row.seq,
+            eventId: await channelMessageEventId(args.channelId, row._id),
+            messageId: row._id,
+            webhookId: makeWebhookId(),
+            status: "pending",
+            attempt: 0,
+            createdAt: now,
+          });
+          await ctx.scheduler.runAfter(0, internal.mcpEventsNode.deliver, { deliveryDocId });
+          enqueued++;
+          lastScannedSeq = row.seq;
         }
-        if (!(await eventVisibleToConnector(ctx, approved.value, row))) continue;
-        const deliveryDocId = await ctx.db.insert("mcpEventDeliveries", {
-          subscriptionDocId: subDocId,
-          subscriptionId: args.subscriptionId,
-          agentId: approved.value.agentId,
-          eventSeq: row.seq,
-          eventId: row.eventId,
-          webhookId: makeWebhookId(),
-          status: "pending",
-          attempt: 0,
-          createdAt: now,
-        });
-        await ctx.scheduler.runAfter(0, internal.mcpEventsNode.deliver, { deliveryDocId });
+        if (!truncated && missedMessages.length === scanSize && lastScannedSeq < headSeq) {
+          truncated = true;
+        }
+        if (enqueued === 0 && lastScannedSeq >= headSeq) {
+          responseCursorSeq = headSeq;
+          await ctx.db.patch(subDocId, { cursorSeq: headSeq });
+        }
+      } else {
+        const missed = await ctx.db
+          .query("mcpEvents")
+          .withIndex("by_agent_seq", (q) =>
+            q.eq("agentId", approved.value.agentId).gt("seq", replayFromSeq),
+          )
+          .order("asc")
+          .take(MAX_POLL_EVENTS);
+        for (const row of missed) {
+          if (row.name !== args.name) continue;
+          if (args.channelId !== undefined && row.channelId !== args.channelId) continue;
+          if (args.runId !== undefined && row.runId !== args.runId) continue;
+          if (args.pairId !== undefined && row.pairId !== args.pairId) continue;
+          if (minTs !== null && row.createdAt < minTs) {
+            truncated = true;
+            continue;
+          }
+          if (!(await eventVisibleToConnector(ctx, approved.value, row))) continue;
+          const deliveryDocId = await ctx.db.insert("mcpEventDeliveries", {
+            subscriptionDocId: subDocId,
+            subscriptionId: args.subscriptionId,
+            agentId: approved.value.agentId,
+            eventSeq: row.seq,
+            eventId: row.eventId,
+            webhookId: makeWebhookId(),
+            status: "pending",
+            attempt: 0,
+            createdAt: now,
+          });
+          await ctx.scheduler.runAfter(0, internal.mcpEventsNode.deliver, { deliveryDocId });
+        }
       }
     }
 
@@ -764,7 +923,7 @@ export const upsertSubscription = internalMutation({
         resultType: "complete" as const,
         id: args.subscriptionId,
         refreshBefore: new Date(expiresAt).toISOString(),
-        cursor: encodeCursor(replayFromSeq),
+        cursor: encodeEventCursor(args.name, responseCursorSeq),
         truncated,
       },
     };
@@ -840,13 +999,45 @@ export const claimDelivery = internalQuery({
     // Verify connector is still approved & unrevoked before delivering.
     const approved = await resolveApprovedConnector(ctx, sub.subject, sub.clientId);
     if (!approved.ok) return { kind: "revoked" as const, subscriptionDocId: sub._id };
-    const event = await ctx.db
-      .query("mcpEvents")
-      .withIndex("by_agent_seq", (q) => q.eq("agentId", sub.agentId).eq("seq", delivery.eventSeq))
-      .unique();
-    if (!event) return { kind: "skip" as const };
-    if (!(await eventVisibleToConnector(ctx, approved.value, event))) {
-      return { kind: "filtered" as const };
+
+    let occurrenceBase: { eventId: string; name: McpEventName; timestamp: string; data: unknown };
+    if (sub.name === "room.channel.message") {
+      if (!sub.channelId || !delivery.messageId) return { kind: "filtered" as const };
+      const channelCheck = await checkChannelAccess(ctx, approved.value, sub.channelId);
+      if (!channelCheck.ok) return { kind: "filtered" as const };
+      const channel = await ctx.db.get(sub.channelId);
+      const message = await ctx.db.get(delivery.messageId);
+      if (
+        !channel ||
+        !message ||
+        message.deletedAt !== undefined ||
+        message.seq === undefined ||
+        message.channelId !== sub.channelId
+      ) {
+        return { kind: "filtered" as const };
+      }
+      const author = await ctx.db.get(message.authorId);
+      occurrenceBase = {
+        eventId: delivery.eventId,
+        name: "room.channel.message",
+        timestamp: new Date(message._creationTime).toISOString(),
+        data: await buildChannelMessageData(ctx, channel, message, author?.name ?? "Someone"),
+      };
+    } else {
+      const event = await ctx.db
+        .query("mcpEvents")
+        .withIndex("by_agent_seq", (q) => q.eq("agentId", sub.agentId).eq("seq", delivery.eventSeq))
+        .unique();
+      if (!event) return { kind: "skip" as const };
+      if (!(await eventVisibleToConnector(ctx, approved.value, event))) {
+        return { kind: "filtered" as const };
+      }
+      occurrenceBase = {
+        eventId: event.eventId,
+        name: event.name,
+        timestamp: event.timestamp,
+        data: await liveEventData(ctx, event),
+      };
     }
 
     // Compute safe-to-persist watermark: cannot advance past any earlier still-pending delivery.
@@ -881,11 +1072,8 @@ export const claimDelivery = internalQuery({
       webhookId: delivery.webhookId,
       attempt: delivery.attempt,
       occurrence: {
-        eventId: event.eventId,
-        name: event.name,
-        timestamp: event.timestamp,
-        data: await liveEventData(ctx, event),
-        cursor: encodeCursor(Math.max(0, watermarkSeq)),
+        ...occurrenceBase,
+        cursor: encodeEventCursor(sub.name, Math.max(0, watermarkSeq)),
       },
     };
   },
