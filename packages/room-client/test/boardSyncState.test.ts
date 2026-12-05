@@ -5,6 +5,7 @@ import { describe, expect, test } from "vitest";
 import { bridgeBoardAndRoom, type BoardSyncEvent } from "../src/boardSync.ts";
 import {
   BOARD_SYNC_STATE_VERSION,
+  createBoardSyncStateWriter,
   loadBoardSyncState,
   pruneBoardSyncState,
   saveBoardSyncStateAtomic,
@@ -869,5 +870,238 @@ describe("boardSyncState persistence", () => {
     const roomMsgs = listed(await admin.query(api.messages.list, { teamId, channelId: generalId }));
     expect(roomMsgs.filter((m) => m.body.includes("Crash-window message"))).toHaveLength(1);
     expect(errors2).toEqual([]);
+  });
+
+  test("recovers crashed inbound Board->Room create before outbound Room catch-up without echoing back to Board", async () => {
+    const dir = await tempDir("board-state-inbound-crash-");
+    const stateFile = join(dir, "inbound-crash-bridge.json");
+
+    const t = newBackend();
+    const { admin, teamId, key, generalId } = await newTeamWithAgent(t);
+    const fakeBoard = createRestartableFakeBoard();
+
+    const waitFor = async (pred: () => boolean, ms = 3000) => {
+      const deadline = Date.now() + ms;
+      while (!pred() && Date.now() < deadline) await new Promise((r) => setTimeout(r, 15));
+    };
+
+    // Session 1 establishes clean baseline and stops.
+    const hub1 = createWatchHub(t, key);
+    const ac1 = new AbortController();
+    let ready1 = false;
+    const p1 = bridgeBoardAndRoom(hub1.client, {
+      boardUrl: "http://board.local",
+      boardChannel: "dev",
+      uplinkChannelId: generalId,
+      stateFile,
+      boardFetch: fakeBoard.fetchImpl,
+      watch: hub1.watch,
+      waitSec: 1,
+      signal: ac1.signal,
+      onReady: () => {
+        ready1 = true;
+      },
+    });
+    await waitFor(() => ready1);
+    ac1.abort();
+    await p1;
+
+    // Simulate a crash RIGHT AFTER Room committed an inbound Board message (with idempotencyKey),
+    // BEFORE Session 1 could checkpoint the mapping or advance boardCursor on disk!
+    const inboundBoard = fakeBoard.post({ channel: "dev", text: "Inbound crash-window hello" });
+    const { boardIdempotencyKey } = await import("../src/boardSync.ts");
+    const idemKey = boardIdempotencyKey("http://board.local", "dev", generalId, inboundBoard.id);
+    const committedRoomId = (await hub1.client.call("messages.post", {
+      channelId: generalId,
+      body: `**Alice** (via Vercel Board #dev): ${inboundBoard.text}`,
+      idempotencyKey: idemKey,
+    })) as string;
+
+    // Verify disk state still has boardCursor="0" and 0 records (simulating pre-checkpoint crash).
+    const scope = { boardBase: "http://board.local", boardChannel: "dev", uplinkChannelId: generalId };
+    const beforeRestart = (await loadBoardSyncState(stateFile, scope))!;
+    expect(beforeRestart.boardCursor).toBe("0");
+    expect(beforeRestart.records).toHaveLength(0);
+
+    // Session 2 restarts: MUST drain/recover inbound Board event via idempotencyKey BEFORE Room
+    // catch-up inspects committedRoomId, so committedRoomId is NEVER echoed back to Board!
+    const hub2 = createWatchHub(t, key);
+    const synced2: BoardSyncEvent[] = [];
+    const errors2: Error[] = [];
+    const ac2 = new AbortController();
+    let ready2 = false;
+    const p2 = bridgeBoardAndRoom(hub2.client, {
+      boardUrl: "http://board.local",
+      boardChannel: "dev",
+      uplinkChannelId: generalId,
+      stateFile,
+      boardFetch: fakeBoard.fetchImpl,
+      watch: hub2.watch,
+      waitSec: 1,
+      signal: ac2.signal,
+      onReady: () => {
+        ready2 = true;
+      },
+      onSync: (ev) => synced2.push(ev),
+      onError: (err) => errors2.push(err),
+    });
+
+    await waitFor(() => ready2, 3000);
+    await hub2.notify();
+    await new Promise((r) => setTimeout(r, 120));
+    ac2.abort();
+    await p2;
+
+    // Exactly 1 Board message (the original from Alice; NO echoed copy from Bridge!)
+    expect(fakeBoard.messages).toHaveLength(1);
+    expect(fakeBoard.messages[0]?.id).toBe(inboundBoard.id);
+    // Exactly 1 Room message (reused via idempotencyKey; NO duplicate!)
+    const roomMsgs = listed(await admin.query(api.messages.list, { teamId, channelId: generalId }));
+    expect(roomMsgs.map((m) => m.messageId)).toEqual([committedRoomId]);
+    expect(errors2).toEqual([]);
+  });
+
+  test("propagates persistence failures from flush() and aborts WAL writes before mutating Board", async () => {
+    const dir = await tempDir("board-state-flush-err-");
+    // Place a regular file where a directory is needed so atomic save fails with ENOTDIR/EEXIST.
+    const blockerFile = join(dir, "not-a-dir");
+    await writeFile(blockerFile, "x", "utf8");
+    const impossibleStateFile = join(blockerFile, "state.json");
+
+    const sample: PersistedBoardSyncState = {
+      version: BOARD_SYNC_STATE_VERSION,
+      boardBase: "http://board.local",
+      boardChannel: "dev",
+      uplinkChannelId: "ch_1",
+      boardCursor: "0",
+      knownExternalBoardActors: [],
+      baselineUplinkIds: [],
+      seenBoardIds: [],
+      seenUplinkIds: [],
+      pendingBoardSelfEdits: [],
+      ambiguousSelfEdits: [],
+      pendingBoardSelfReactions: [],
+      ambiguousSelfReactions: [],
+      pendingRoomCreates: [],
+      records: [],
+      updatedAt: "2026-12-05T10:00:00.000Z",
+    };
+
+    const reported: Error[] = [];
+    const writer = createBoardSyncStateWriter(impossibleStateFile, () => sample, (e) => reported.push(e));
+    await expect(writer.flush()).rejects.toThrow();
+    expect(reported.length).toBeGreaterThanOrEqual(1);
+  });
+
+  test("checkpoints consumed self-edit counter together with its advanced cursor and paginates past 100 pages", async () => {
+    const dir = await tempDir("board-state-cursor-pages-");
+    const stateFile = join(dir, "pages-bridge.json");
+    const fakeBoard = createRestartableFakeBoard();
+
+    // Seed a restored state with 105 offline paginated Room messages (1 per page -> 105 pages > 100!)
+    // plus an unconsumed self-edit counter at cursor "0" while Board already holds the self-edit at cursor "2".
+    const b1 = fakeBoard.post({ channel: "dev", text: "**Bridge** (via Uplink Room): v1" }, {
+      id: "board:bridge",
+      name: "Bridge",
+      handle: "bridge",
+    });
+    const editText = "**Bridge** (via Uplink Room): v2";
+    fakeBoard.edit(b1.id, editText, { id: "board:bridge", name: "Bridge", handle: "bridge" });
+
+    const scope = { boardBase: "http://board.local", boardChannel: "dev", uplinkChannelId: "ch_mock" };
+    await saveBoardSyncStateAtomic(stateFile, {
+      version: BOARD_SYNC_STATE_VERSION,
+      ...scope,
+      boardCursor: "1", // After post (1), BEFORE self-edit echo (2)
+      bridgeBoardActor: "board:bridge",
+      knownExternalBoardActors: [],
+      roomBaselineAt: 1000,
+      roomHighWaterAt: 1000,
+      roomHighWaterId: "u_root",
+      baselineUplinkIds: [],
+      seenBoardIds: [b1.id],
+      seenUplinkIds: ["u_root"],
+      pendingBoardSelfEdits: [[`${b1.id}|${editText}`, 1]],
+      ambiguousSelfEdits: [],
+      pendingBoardSelfReactions: [],
+      ambiguousSelfReactions: [],
+      pendingRoomCreates: [],
+      records: [
+        {
+          boardMessageId: b1.id,
+          uplinkMessageId: "u_root",
+          postedAt: 1000,
+          hasEditedInRoom: false,
+          origin: "room",
+          author: "Bridge",
+          lastRoomBody: "v2",
+          lastBoardText: editText,
+          deleted: false,
+          boardToRoomReactions: [],
+          roomToBoardReactions: [],
+          userOwnedRoomReactions: [],
+          boardActorsByEmoji: [],
+        },
+      ],
+      updatedAt: "2026-12-05T10:00:00.000Z",
+    });
+
+    // Synthetic 105-page newest-first Room client (1 message per page)
+    const totalOffline = 105;
+    const allNewestFirst = Array.from({ length: totalOffline }, (_, idx) => {
+      const num = totalOffline - idx;
+      return {
+        messageId: `u_off_${num}`,
+        body: `Page msg ${num}`,
+        postedAt: 1000 + num,
+        author: { name: "Alice" },
+      };
+    });
+    const mockClient = {
+      call: async (fn: string, args: Record<string, unknown>) => {
+        if (fn === "messages.list") {
+          const cur = args.cursor === null || args.cursor === undefined ? 0 : Number(args.cursor);
+          const item = allNewestFirst[cur];
+          const next = cur + 1;
+          return {
+            page: item ? [item] : [],
+            continueCursor: String(next),
+            isDone: next >= allNewestFirst.length,
+          };
+        }
+        return null;
+      },
+      watch: () => () => {},
+    } as unknown as RoomClient;
+
+    const ac = new AbortController();
+    let readyCursor = "";
+    const p = bridgeBoardAndRoom(mockClient, {
+      boardUrl: "http://board.local",
+      boardChannel: "dev",
+      uplinkChannelId: "ch_mock",
+      stateFile,
+      boardFetch: fakeBoard.fetchImpl,
+      watch: () => () => {},
+      waitSec: 1,
+      signal: ac.signal,
+      onReady: ({ boardCursor }) => {
+        readyCursor = boardCursor;
+        ac.abort();
+      },
+    });
+    await p;
+
+    // Self-edit echo (cursor 2) was consumed AND saved with boardCursor >= 2 and 0 remaining counters!
+    expect(Number(readyCursor)).toBeGreaterThanOrEqual(2);
+    const afterState = (await loadBoardSyncState(stateFile, scope))!;
+    expect(Number(afterState.boardCursor)).toBeGreaterThanOrEqual(2);
+    expect(afterState.pendingBoardSelfEdits).toEqual([]);
+
+    // ALL 105 offline messages across 105 pages (> 100!) caught up in exact oldest-first order!
+    const syncedOffline = fakeBoard.messages.filter((m) => m.text.includes("Page msg "));
+    expect(syncedOffline).toHaveLength(105);
+    expect(syncedOffline[0]?.text).toContain("Page msg 1");
+    expect(syncedOffline[104]?.text).toContain("Page msg 105");
   });
 });

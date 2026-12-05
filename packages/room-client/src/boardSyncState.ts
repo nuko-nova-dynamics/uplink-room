@@ -366,37 +366,47 @@ export function createBoardSyncStateWriter(
   buildSnapshot: () => PersistedBoardSyncState,
   onError?: (err: Error) => void,
 ): BoardSyncStateWriter {
-  let dirty = false;
+  let generation = 0;
+  let completedGeneration = 0;
+  let lastWriteError: Error | null = null;
   let activeWrite: Promise<void> | null = null;
 
   const runLoop = async () => {
-    while (dirty) {
-      dirty = false;
+    while (completedGeneration < generation) {
+      const targetGen = generation;
       try {
         await saveBoardSyncStateAtomic(filePath, buildSnapshot());
+        lastWriteError = null;
       } catch (err) {
-        onError?.(err instanceof Error ? err : new Error(String(err)));
+        const error = err instanceof Error ? err : new Error(String(err));
+        lastWriteError = error;
+        onError?.(error);
       }
+      completedGeneration = targetGen;
     }
   };
 
-  const trigger = () => {
-    dirty = true;
+  const ensureRunning = () => {
     if (!activeWrite) {
       activeWrite = runLoop().finally(() => {
         activeWrite = null;
-        if (dirty) trigger();
+        if (completedGeneration < generation) ensureRunning();
       });
     }
   };
 
   return {
-    schedule: trigger,
+    schedule() {
+      generation++;
+      ensureRunning();
+    },
     async flush() {
-      trigger();
-      while (activeWrite) {
+      const wanted = ++generation;
+      while (completedGeneration < wanted) {
+        ensureRunning();
         await activeWrite;
       }
+      if (lastWriteError) throw lastWriteError;
     },
   };
 }
