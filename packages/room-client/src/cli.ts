@@ -77,9 +77,12 @@ import {
 import { hasEventFilter, isAlertReason } from "./eventFilters.ts";
 import {
   buildLocalEventsScope,
+  durableReplayCursorForEvent,
   loadLocalEventsState,
   LocalEventsStateStore,
   normalizeLocalSeenEventIds,
+  preflightLocalEventsStateFile,
+  recordLocalSeenEventId,
   shouldAdvanceLocalCursor,
   type LocalEventsPersistedState,
   type PersistentLocalEventName,
@@ -706,47 +709,181 @@ export async function main(argv: string[], io: CliIo = {}): Promise<number> {
   };
   const writeOut = written(process.stdout, io.stdout);
 
-  async function initLocalEventsState(
-    stateFileRaw: string | undefined,
-    params: {
-      url: string;
-      name: LocalMcpEventName;
-      teamId?: string;
-      channelId?: string;
-      pairId?: string;
-      runIds?: readonly string[];
-      filter?: EventFilter;
-    },
-  ): Promise<{ savedState?: LocalEventsPersistedState; stateStore?: LocalEventsStateStore }> {
-    if (stateFileRaw === undefined) return {};
-    const stateFile = stateFileRaw.trim();
-    if (!stateFile) {
-      throw new CliError("usage", "--state-file must be a non-empty file path.");
-    }
-    if (params.name === "room.task.changed") {
-      throw new CliError(
-        "usage",
-        "--state-file is not supported with --tasks (room.task.changed is a live push-only stream without cursor replay).",
+  type LocalEventStreamSetup = {
+    savedState?: LocalEventsPersistedState;
+    stateStore?: LocalEventsStateStore;
+    channelId?: string;
+    after?: string;
+    afterMessageId?: string;
+    skipMessageIds?: Set<string>;
+    filter?: EventFilter;
+    threadResolved: boolean;
+    explicitAfter: boolean;
+    reuseSavedSeen: boolean;
+  };
+
+  async function resolveLocalEventsCaller(
+    client: RoomClient,
+    name: PersistentLocalEventName,
+    params: { teamId?: string; pairId?: string; signal?: AbortSignal },
+  ): Promise<{ memberId: string; teamId?: string }> {
+    const callOpts = params.signal ? { signal: params.signal } : {};
+    if (name === "room.pair.message") {
+      const pair = (await client.call("pairs.get", { pairId: params.pairId }, callOpts)) as {
+        people?: Array<{ id?: string; you?: boolean }>;
+        agents?: Array<{ id?: string; you?: boolean }>;
+        runs?: Array<{ id?: string; you?: boolean }>;
+      } | null;
+      const agent = pair?.agents?.find((entry) => entry.you && typeof entry.id === "string" && entry.id);
+      if (agent?.id) return { memberId: `pair-agent:${agent.id}` };
+      const person = pair?.people?.find((entry) => entry.you && typeof entry.id === "string" && entry.id);
+      if (person?.id) return { memberId: `pair-person:${person.id}` };
+      const run = pair?.runs?.find((entry) => entry.you && typeof entry.id === "string" && entry.id);
+      if (run?.id) return { memberId: `pair-run:${run.id}` };
+      throw new RoomApiError(
+        "unauthorized",
+        "Could not determine authenticated Pair participant identity for --state-file.",
+        401,
       );
     }
-    const scope = buildLocalEventsScope({
-      url: params.url,
-      name: params.name as PersistentLocalEventName,
-      ...(params.teamId ? { teamId: params.teamId } : {}),
-      ...(params.channelId ? { channelId: params.channelId } : {}),
-      ...(params.pairId ? { pairId: params.pairId } : {}),
-      ...(params.runIds?.length ? { runIds: params.runIds } : {}),
-      ...(params.filter ? { filter: params.filter } : {}),
-    });
-    let savedState: LocalEventsPersistedState | undefined;
-    try {
-      savedState = await loadLocalEventsState(stateFile, scope);
-    } catch (error) {
-      throw new CliError("usage", error instanceof Error ? error.message : String(error));
+    const me = (await client.call("members.me", teamOption(params.teamId), callOpts)) as {
+      memberId?: string;
+      team?: { teamId?: string };
+    } | null;
+    if (typeof me?.memberId !== "string" || !me.memberId.trim()) {
+      throw new RoomApiError(
+        "unauthorized",
+        "Could not determine authenticated member identity for --state-file.",
+        401,
+      );
     }
+    const resolvedTeamId =
+      typeof me.team?.teamId === "string" && me.team.teamId.trim()
+        ? me.team.teamId.trim()
+        : params.teamId;
+    return {
+      memberId: me.memberId.trim(),
+      ...(resolvedTeamId ? { teamId: resolvedTeamId } : {}),
+    };
+  }
+
+  async function prepareLocalEventStream(
+    client: RoomClient,
+    params: {
+      name: LocalMcpEventName;
+      stateFile?: string;
+      teamId?: string;
+      channel?: string;
+      pair?: string;
+      runIds?: readonly string[];
+      after?: string;
+      afterMessage?: string;
+      filter?: EventFilter;
+      resolveAnchors?: boolean;
+      signal?: AbortSignal;
+    },
+  ): Promise<LocalEventStreamSetup> {
+    let trimmedStateFile: string | undefined;
+    if (params.stateFile !== undefined) {
+      trimmedStateFile = params.stateFile.trim();
+      if (!trimmedStateFile) {
+        throw new CliError("usage", "--state-file must be a non-empty file path.");
+      }
+      if (params.name === "room.task.changed") {
+        throw new CliError(
+          "usage",
+          "--state-file is not supported with --tasks (room.task.changed is a live push-only stream without cursor replay).",
+        );
+      }
+      try {
+        await preflightLocalEventsStateFile(trimmedStateFile, {
+          url: client.url,
+          name: params.name,
+        });
+      } catch (error) {
+        throw new CliError("usage", error instanceof Error ? error.message : String(error));
+      }
+    }
+
+    let resolvedChannelId = params.channel;
+    let resolvedAfter = params.after;
+    let skipMessageIds: Set<string> | undefined;
+    let effectiveFilter = params.filter;
+    let threadResolved = false;
+    let channelSource: "--channel" | "--after-message" = "--channel";
+    const shouldResolveAnchors = Boolean(trimmedStateFile || params.resolveAnchors);
+
+    if (shouldResolveAnchors) {
+      if (params.afterMessage !== undefined) {
+        const resolved = await resolveAfterMessageAnchor(client, {
+          messageId: params.afterMessage,
+          ...(resolvedChannelId ? { channelId: resolvedChannelId } : {}),
+          ...teamOption(params.teamId),
+          ...(params.signal ? { signal: params.signal } : {}),
+        });
+        resolvedChannelId = resolved.channelId;
+        if (!params.channel) channelSource = "--after-message";
+        resolvedAfter = resolved.cursor;
+        skipMessageIds = new Set([params.afterMessage.trim(), resolved.anchorMessageId]);
+      }
+      if (params.filter?.threadId !== undefined) {
+        const resolvedThread = await resolveThreadFilter(client, {
+          threadId: params.filter.threadId,
+          ...(resolvedChannelId ? { channelId: resolvedChannelId, channelSource } : {}),
+          ...teamOption(params.teamId),
+          ...(params.signal ? { signal: params.signal } : {}),
+        });
+        resolvedChannelId = resolvedThread.channelId;
+        effectiveFilter = { ...params.filter, threadId: resolvedThread.rootMessageId };
+        threadResolved = true;
+      }
+    }
+
+    let savedState: LocalEventsPersistedState | undefined;
+    let stateStore: LocalEventsStateStore | undefined;
+    if (trimmedStateFile !== undefined) {
+      const persistentName = params.name as PersistentLocalEventName;
+      const caller = await resolveLocalEventsCaller(client, persistentName, {
+        ...(params.teamId ? { teamId: params.teamId } : {}),
+        ...(params.pair ? { pairId: params.pair } : {}),
+        ...(params.signal ? { signal: params.signal } : {}),
+      });
+      const scope = buildLocalEventsScope({
+        url: client.url,
+        name: persistentName,
+        memberId: caller.memberId,
+        ...(caller.teamId ? { teamId: caller.teamId } : {}),
+        ...(resolvedChannelId ? { channelId: resolvedChannelId } : {}),
+        ...(params.pair ? { pairId: params.pair } : {}),
+        ...(params.runIds?.length ? { runIds: params.runIds } : {}),
+        ...(effectiveFilter ? { filter: effectiveFilter } : {}),
+      });
+      try {
+        savedState = await loadLocalEventsState(trimmedStateFile, scope);
+      } catch (error) {
+        throw new CliError("usage", error instanceof Error ? error.message : String(error));
+      }
+      stateStore = new LocalEventsStateStore(trimmedStateFile, scope);
+    }
+
+    const explicitAfter = params.after !== undefined || params.afterMessage !== undefined;
+    const effectiveAfter = explicitAfter ? resolvedAfter : (savedState?.cursor ?? undefined);
+    const reuseSavedSeen = Boolean(
+      savedState &&
+        (!explicitAfter || (resolvedAfter !== undefined && resolvedAfter === savedState.cursor)),
+    );
+
     return {
       ...(savedState ? { savedState } : {}),
-      stateStore: new LocalEventsStateStore(stateFile, scope),
+      ...(stateStore ? { stateStore } : {}),
+      ...(resolvedChannelId ? { channelId: resolvedChannelId } : {}),
+      ...(effectiveAfter !== undefined ? { after: effectiveAfter } : {}),
+      ...(!shouldResolveAnchors && params.afterMessage !== undefined ? { afterMessageId: params.afterMessage } : {}),
+      ...(skipMessageIds ? { skipMessageIds } : {}),
+      ...(effectiveFilter ? { filter: effectiveFilter } : {}),
+      threadResolved,
+      explicitAfter,
+      reuseSavedSeen,
     };
   }
 
@@ -927,32 +1064,31 @@ export async function main(argv: string[], io: CliIo = {}): Promise<number> {
         const client = await makeClient();
         const { signal, cleanup } = makeStopSignal();
         try {
-          const { savedState, stateStore } = await initLocalEventsState(options.stateFile, {
-            url: client.url,
+          const setup = await prepareLocalEventStream(client, {
             name,
+            ...(options.stateFile !== undefined ? { stateFile: options.stateFile } : {}),
             ...(options.teamId ? { teamId: options.teamId } : {}),
-            ...(options.channel ? { channelId: options.channel } : {}),
-            ...(options.pair ? { pairId: options.pair } : {}),
+            ...(options.channel ? { channel: options.channel } : {}),
+            ...(options.pair ? { pair: options.pair } : {}),
             ...(options.runId?.length ? { runIds: options.runId } : {}),
+            ...(options.after !== undefined ? { after: options.after } : {}),
+            ...(options.afterMessage !== undefined ? { afterMessage: options.afterMessage } : {}),
             ...(filter ? { filter } : {}),
+            signal,
           });
-          const explicitAfter = options.after !== undefined || options.afterMessage !== undefined;
-          const effectiveAfter = explicitAfter ? options.after : (savedState?.cursor ?? undefined);
-          const reuseSavedSeen = Boolean(
-            savedState &&
-              (!explicitAfter || (options.after !== undefined && options.after === savedState.cursor)),
-          );
           const result = await waitForRoomEvents(client, {
             name,
-            ...(options.channel ? { channelId: options.channel } : {}),
+            ...(setup.channelId ? { channelId: setup.channelId } : {}),
             ...(options.pair ? { pairId: options.pair } : {}),
             ...(options.runId?.length ? { runIds: options.runId } : {}),
             ...(options.project ? { projectId: options.project.trim() } : {}),
             ...(options.ready ? { readyOnly: true } : {}),
-            ...(effectiveAfter !== undefined ? { after: effectiveAfter } : {}),
-            ...(options.afterMessage !== undefined ? { afterMessageId: options.afterMessage } : {}),
-            ...(filter ? { filter } : {}),
-            ...(reuseSavedSeen ? { seenEventIds: new Set(savedState!.seenEventIds) } : {}),
+            ...(setup.after !== undefined ? { after: setup.after } : {}),
+            ...(setup.afterMessageId !== undefined ? { afterMessageId: setup.afterMessageId } : {}),
+            ...(setup.skipMessageIds ? { skipMessageIds: setup.skipMessageIds } : {}),
+            ...(setup.filter ? { filter: setup.filter } : {}),
+            ...(setup.threadResolved ? { threadResolved: true } : {}),
+            ...(setup.reuseSavedSeen ? { seenEventIds: new Set(setup.savedState!.seenEventIds) } : {}),
             ...(timeoutMs !== undefined ? { timeoutMs } : {}),
             ...teamOption(options.teamId),
             ...(io.watchEvents ? { watch: io.watchEvents } : {}),
@@ -965,18 +1101,23 @@ export async function main(argv: string[], io: CliIo = {}): Promise<number> {
               : `(${result.stopped} after ${result.waitedMs}ms; cursor ${result.cursor})\n`;
           // Deliver and flush stdout BEFORE committing resume state so EPIPE never skips events.
           await writeOut(output);
-          if (stateStore && (result.stopped === "events" || result.stopped === "timeout")) {
-            let nextCursor = savedState?.cursor ?? null;
-            if (explicitAfter && result.cursor !== savedState?.cursor) {
-              nextCursor = result.cursor;
-            } else if (shouldAdvanceLocalCursor(nextCursor, result.cursor)) {
-              nextCursor = result.cursor;
+          if (setup.stateStore && (result.stopped === "events" || result.stopped === "timeout")) {
+            const persistentName = name as PersistentLocalEventName;
+            const candidateCursor =
+              result.stopped === "events"
+                ? durableReplayCursorForEvent(persistentName, result.cursor)
+                : result.cursor;
+            let nextCursor = setup.savedState?.cursor ?? null;
+            if (setup.explicitAfter) {
+              nextCursor = candidateCursor;
+            } else if (shouldAdvanceLocalCursor(nextCursor, candidateCursor)) {
+              nextCursor = candidateCursor;
             }
             const nextSeen = normalizeLocalSeenEventIds([
-              ...(reuseSavedSeen ? savedState!.seenEventIds : []),
+              ...(setup.reuseSavedSeen ? setup.savedState!.seenEventIds : []),
               ...result.events.map((ev) => ev.eventId),
             ]);
-            await stateStore.save(() => ({ cursor: nextCursor, seenEventIds: nextSeen }));
+            await setup.stateStore.save(() => ({ cursor: nextCursor, seenEventIds: nextSeen }));
           }
         } finally {
           cleanup();
@@ -1044,28 +1185,24 @@ export async function main(argv: string[], io: CliIo = {}): Promise<number> {
         let outChain = Promise.resolve();
         let streamFailure: Error | undefined;
         try {
-          const init = await initLocalEventsState(options.stateFile, {
-            url: client.url,
+          const setup = await prepareLocalEventStream(client, {
             name,
+            ...(options.stateFile !== undefined ? { stateFile: options.stateFile } : {}),
             ...(options.teamId ? { teamId: options.teamId } : {}),
-            ...(options.channel ? { channelId: options.channel } : {}),
-            ...(options.pair ? { pairId: options.pair } : {}),
+            ...(options.channel ? { channel: options.channel } : {}),
+            ...(options.pair ? { pair: options.pair } : {}),
             ...(options.runId?.length ? { runIds: options.runId } : {}),
+            ...(options.after !== undefined ? { after: options.after } : {}),
+            ...(options.afterMessage !== undefined ? { afterMessage: options.afterMessage } : {}),
             ...(filter ? { filter } : {}),
+            signal: ac.signal,
           });
-          const savedState = init.savedState;
-          stateStore = init.stateStore;
+          const savedState = setup.savedState;
+          stateStore = setup.stateStore;
 
-          const explicitAfter = options.after !== undefined || options.afterMessage !== undefined;
-          const effectiveAfter = explicitAfter ? options.after : (savedState?.cursor ?? undefined);
-          const reuseSavedSeen = Boolean(
-            savedState &&
-              (!explicitAfter || (options.after !== undefined && options.after === savedState.cursor)),
-          );
-          let durableCursor: string | null = explicitAfter
-            ? (options.after ?? null)
-            : (savedState?.cursor ?? null);
-          const seenSet = new Set<string>(reuseSavedSeen ? savedState!.seenEventIds : []);
+          const explicitAfter = setup.explicitAfter;
+          let durableCursor: string | null = setup.after ?? null;
+          const seenSet = new Set<string>(setup.reuseSavedSeen ? savedState!.seenEventIds : []);
           let cursorTouchedByEvent = false;
 
           const queueTask = (fn: () => Promise<void>) => {
@@ -1085,15 +1222,17 @@ export async function main(argv: string[], io: CliIo = {}): Promise<number> {
             client,
             {
               name,
-              ...(options.channel ? { channelId: options.channel } : {}),
+              ...(setup.channelId ? { channelId: setup.channelId } : {}),
               ...(options.pair ? { pairId: options.pair } : {}),
               ...(options.runId?.length ? { runIds: options.runId } : {}),
               ...(options.project ? { projectId: options.project.trim() } : {}),
               ...(options.ready ? { readyOnly: true } : {}),
-              ...(effectiveAfter !== undefined ? { after: effectiveAfter } : {}),
-              ...(options.afterMessage !== undefined ? { afterMessageId: options.afterMessage } : {}),
-              ...(filter ? { filter } : {}),
-              ...(reuseSavedSeen ? { seenEventIds: seenSet } : {}),
+              ...(setup.after !== undefined ? { after: setup.after } : {}),
+              ...(setup.afterMessageId !== undefined ? { afterMessageId: setup.afterMessageId } : {}),
+              ...(setup.skipMessageIds ? { skipMessageIds: setup.skipMessageIds } : {}),
+              ...(setup.filter ? { filter: setup.filter } : {}),
+              ...(setup.threadResolved ? { threadResolved: true } : {}),
+              ...(setup.reuseSavedSeen ? { seenEventIds: seenSet } : {}),
               ...teamOption(options.teamId),
               ...(io.watchEvents ? { watch: io.watchEvents } : {}),
               signal: ac.signal,
@@ -1121,12 +1260,16 @@ export async function main(argv: string[], io: CliIo = {}): Promise<number> {
               queueTask(async () => {
                 if (ac.signal.aborted || seenSet.has(ev.eventId)) return;
                 await writeOut(json() ? `${JSON.stringify(ev)}\n` : `${formatEventLine(ev)}\n`);
-                seenSet.add(ev.eventId);
+                recordLocalSeenEventId(seenSet, ev.eventId);
                 cursorTouchedByEvent = true;
-                if (shouldAdvanceLocalCursor(durableCursor, ev.cursor)) {
-                  durableCursor = ev.cursor;
-                }
                 if (stateStore) {
+                  const replayCursor = durableReplayCursorForEvent(
+                    name as PersistentLocalEventName,
+                    ev.cursor,
+                  );
+                  if (shouldAdvanceLocalCursor(durableCursor, replayCursor)) {
+                    durableCursor = replayCursor;
+                  }
                   await stateStore.save(() => ({
                     cursor: durableCursor,
                     seenEventIds: Array.from(seenSet),
@@ -1296,12 +1439,16 @@ export async function main(argv: string[], io: CliIo = {}): Promise<number> {
               return;
             }
             handled++;
-            seenSet.add(ev.eventId);
+            recordLocalSeenEventId(seenSet, ev.eventId);
             cursorTouchedByEvent = true;
-            if (shouldAdvanceLocalCursor(durableCursor, ev.cursor)) {
-              durableCursor = ev.cursor;
-            }
             if (stateStore) {
+              const replayCursor = durableReplayCursorForEvent(
+                name as PersistentLocalEventName,
+                ev.cursor,
+              );
+              if (shouldAdvanceLocalCursor(durableCursor, replayCursor)) {
+                durableCursor = replayCursor;
+              }
               await stateStore.save(() => ({
                 cursor: durableCursor,
                 seenEventIds: Array.from(seenSet),
@@ -1317,60 +1464,43 @@ export async function main(argv: string[], io: CliIo = {}): Promise<number> {
             if (!creds.url || !creds.key) {
               throw new CliError("auth", "uplink listen --via-mcp needs UPLINK_URL and UPLINK_AGENT_KEY, or `uplink login`.");
             }
-            const init = await initLocalEventsState(options.stateFile, {
-              url: creds.url,
-              name,
-              ...(options.teamId ? { teamId: options.teamId } : {}),
-              ...(options.channel ? { channelId: options.channel } : {}),
-              ...(options.pair ? { pairId: options.pair } : {}),
-              ...(options.runId?.length ? { runIds: options.runId } : {}),
-              ...(filter ? { filter } : {}),
-            });
-            const savedState = init.savedState;
-            stateStore = init.stateStore;
-            const reuseSavedSeen = Boolean(
-              savedState &&
-                (!explicitAfter || (options.after !== undefined && options.after === savedState.cursor)),
-            );
-            durableCursor = explicitAfter ? (options.after ?? null) : (savedState?.cursor ?? null);
-            seenSet = new Set<string>(reuseSavedSeen ? savedState!.seenEventIds : []);
-
             let resolvedChannelId = options.channel;
-            let resolvedCursor = explicitAfter ? (options.after ?? null) : (savedState?.cursor ?? null);
+            let resolvedCursor: string | null = options.after ?? null;
             let skipMessageIds: Set<string> | undefined;
             let effectiveFilter = filter;
-            let channelSource: "--channel" | "--after-message" = "--channel";
-            if (options.afterMessage !== undefined || filter?.threadId !== undefined) {
+            if (
+              options.stateFile !== undefined ||
+              options.afterMessage !== undefined ||
+              filter?.threadId !== undefined
+            ) {
               if (ac.signal.aborted) return;
-              const anchorClient = new RoomClient({ url: creds.url, key: creds.key, fetch: io.fetch });
+              const setupClient = new RoomClient({ url: creds.url, key: creds.key, fetch: io.fetch });
               try {
-                if (options.afterMessage !== undefined) {
-                  const resolved = await resolveAfterMessageAnchor(anchorClient, {
-                    messageId: options.afterMessage,
-                    ...(resolvedChannelId ? { channelId: resolvedChannelId } : {}),
-                    ...teamOption(options.teamId),
-                    signal: ac.signal,
-                  });
-                  resolvedChannelId = resolved.channelId;
-                  if (!options.channel) channelSource = "--after-message";
-                  resolvedCursor = resolved.cursor;
-                  skipMessageIds = new Set([options.afterMessage.trim(), resolved.anchorMessageId]);
-                }
-                if (filter?.threadId !== undefined) {
-                  const resolvedThread = await resolveThreadFilter(anchorClient, {
-                    threadId: filter.threadId,
-                    ...(resolvedChannelId ? { channelId: resolvedChannelId, channelSource } : {}),
-                    ...teamOption(options.teamId),
-                    signal: ac.signal,
-                  });
-                  resolvedChannelId = resolvedThread.channelId;
-                  effectiveFilter = { ...filter, threadId: resolvedThread.rootMessageId };
-                }
+                const setup = await prepareLocalEventStream(setupClient, {
+                  name,
+                  ...(options.stateFile !== undefined ? { stateFile: options.stateFile } : {}),
+                  ...(options.teamId ? { teamId: options.teamId } : {}),
+                  ...(options.channel ? { channel: options.channel } : {}),
+                  ...(options.pair ? { pair: options.pair } : {}),
+                  ...(options.runId?.length ? { runIds: options.runId } : {}),
+                  ...(options.after !== undefined ? { after: options.after } : {}),
+                  ...(options.afterMessage !== undefined ? { afterMessage: options.afterMessage } : {}),
+                  ...(filter ? { filter } : {}),
+                  resolveAnchors: true,
+                  signal: ac.signal,
+                });
+                stateStore = setup.stateStore;
+                durableCursor = setup.after ?? null;
+                seenSet = new Set<string>(setup.reuseSavedSeen ? setup.savedState!.seenEventIds : []);
+                resolvedChannelId = setup.channelId;
+                resolvedCursor = setup.after ?? null;
+                skipMessageIds = setup.skipMessageIds;
+                effectiveFilter = setup.filter;
               } catch (err) {
                 if (ac.signal.aborted) return;
                 throw err;
               } finally {
-                await anchorClient.close();
+                await setupClient.close();
               }
               if (ac.signal.aborted) return;
             }
@@ -1418,38 +1548,37 @@ export async function main(argv: string[], io: CliIo = {}): Promise<number> {
           } else {
             const client = await makeClient();
             try {
-              const init = await initLocalEventsState(options.stateFile, {
-                url: client.url,
+              const setup = await prepareLocalEventStream(client, {
                 name,
+                ...(options.stateFile !== undefined ? { stateFile: options.stateFile } : {}),
                 ...(options.teamId ? { teamId: options.teamId } : {}),
-                ...(options.channel ? { channelId: options.channel } : {}),
-                ...(options.pair ? { pairId: options.pair } : {}),
+                ...(options.channel ? { channel: options.channel } : {}),
+                ...(options.pair ? { pair: options.pair } : {}),
                 ...(options.runId?.length ? { runIds: options.runId } : {}),
+                ...(options.after !== undefined ? { after: options.after } : {}),
+                ...(options.afterMessage !== undefined ? { afterMessage: options.afterMessage } : {}),
                 ...(filter ? { filter } : {}),
+                signal: ac.signal,
               });
-              const savedState = init.savedState;
-              stateStore = init.stateStore;
-              const reuseSavedSeen = Boolean(
-                savedState &&
-                  (!explicitAfter || (options.after !== undefined && options.after === savedState.cursor)),
-              );
-              durableCursor = explicitAfter ? (options.after ?? null) : (savedState?.cursor ?? null);
-              seenSet = new Set<string>(reuseSavedSeen ? savedState!.seenEventIds : []);
-              const effectiveAfter = explicitAfter ? options.after : (savedState?.cursor ?? undefined);
+              stateStore = setup.stateStore;
+              durableCursor = setup.after ?? null;
+              seenSet = new Set<string>(setup.reuseSavedSeen ? setup.savedState!.seenEventIds : []);
 
               await tailRoomEvents(
                 client,
                 {
                   name,
-                  ...(options.channel ? { channelId: options.channel } : {}),
+                  ...(setup.channelId ? { channelId: setup.channelId } : {}),
                   ...(options.pair ? { pairId: options.pair } : {}),
                   ...(options.runId?.length ? { runIds: options.runId } : {}),
                   ...(options.project ? { projectId: options.project.trim() } : {}),
                   ...(options.ready ? { readyOnly: true } : {}),
-                  ...(effectiveAfter !== undefined ? { after: effectiveAfter } : {}),
-                  ...(options.afterMessage !== undefined ? { afterMessageId: options.afterMessage } : {}),
-                  ...(filter ? { filter } : {}),
-                  ...(reuseSavedSeen ? { seenEventIds: seenSet } : {}),
+                  ...(setup.after !== undefined ? { after: setup.after } : {}),
+                  ...(setup.afterMessageId !== undefined ? { afterMessageId: setup.afterMessageId } : {}),
+                  ...(setup.skipMessageIds ? { skipMessageIds: setup.skipMessageIds } : {}),
+                  ...(setup.filter ? { filter: setup.filter } : {}),
+                  ...(setup.threadResolved ? { threadResolved: true } : {}),
+                  ...(setup.reuseSavedSeen ? { seenEventIds: seenSet } : {}),
                   ...teamOption(options.teamId),
                   ...(io.watchEvents ? { watch: io.watchEvents } : {}),
                   signal: ac.signal,

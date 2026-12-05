@@ -1705,7 +1705,11 @@ export type WaitForRoomEventsOptions = {
   teamId?: string;
   after?: string | number;
   afterMessageId?: string;
+  /** Pre-resolved messageIds to skip (e.g. when caller already resolved `afterMessageId`). */
+  skipMessageIds?: ReadonlySet<string>;
   filter?: EventFilter;
+  /** True when `filter.threadId` was already resolved to its canonical root messageId and channelId. */
+  threadResolved?: boolean;
   /** Already-handled eventIds to skip (e.g. loaded from `--state-file`). */
   seenEventIds?: ReadonlySet<string>;
   timeoutMs?: number;
@@ -1779,7 +1783,7 @@ export async function waitForRoomEvents(
   timer.unref?.();
 
   let finalCursor = formatCursor(name, 0);
-  let skipMessageIds: Set<string> | undefined;
+  let skipMessageIds: ReadonlySet<string> | undefined = options.skipMessageIds;
   try {
     let channelId = options.channelId;
     let after: string | number | undefined = options.after;
@@ -1816,7 +1820,7 @@ export async function waitForRoomEvents(
         throw err;
       }
     }
-    if (options.filter?.threadId !== undefined) {
+    if (options.filter?.threadId !== undefined && !options.threadResolved) {
       try {
         const resolvedThread = await resolveThreadFilter(client, {
           threadId: options.filter.threadId,
@@ -1921,7 +1925,11 @@ export type TailRoomEventsOptions = {
   teamId?: string;
   after?: string | number;
   afterMessageId?: string;
+  /** Pre-resolved messageIds to skip (e.g. when caller already resolved `afterMessageId`). */
+  skipMessageIds?: ReadonlySet<string>;
   filter?: EventFilter;
+  /** True when `filter.threadId` was already resolved to its canonical root messageId and channelId. */
+  threadResolved?: boolean;
   /** Already-handled eventIds to skip (e.g. loaded from `--state-file`). */
   seenEventIds?: ReadonlySet<string>;
   signal: AbortSignal;
@@ -1955,9 +1963,9 @@ export async function tailRoomEvents(
   let channelId = options.channelId;
   let after: string | number | undefined = options.after;
   let effectiveFilter = options.filter;
-  let skipMessageIds: Set<string> | undefined;
+  let skipMessageIds: ReadonlySet<string> | undefined = options.skipMessageIds;
   let channelSource: "--channel" | "--after-message" = "--channel";
-  if (options.afterMessageId !== undefined || options.filter?.threadId !== undefined) {
+  if (options.afterMessageId !== undefined || (options.filter?.threadId !== undefined && !options.threadResolved)) {
     if (options.signal.aborted) return { cursor: formatCursor(name, 0) };
   }
   if (options.afterMessageId !== undefined) {
@@ -1983,7 +1991,7 @@ export async function tailRoomEvents(
       throw err;
     }
   }
-  if (options.filter?.threadId !== undefined) {
+  if (options.filter?.threadId !== undefined && !options.threadResolved) {
     try {
       const resolvedThread = await resolveThreadFilter(client, {
         threadId: options.filter.threadId,

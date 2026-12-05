@@ -24,6 +24,11 @@ export type LocalEventsScope = {
   url: string;
   /** Event stream name. */
   name: PersistentLocalEventName;
+  /**
+   * Non-secret authenticated caller identity (`memberId` for team streams, or
+   * `pair-agent:<id>` / `pair-person:<id>` / `pair-run:<id>` for Pairs).
+   */
+  memberId: string;
   teamId?: string;
   channelId?: string;
   pairId?: string;
@@ -64,21 +69,21 @@ function stableFilterKey(filter?: EventFilter): string {
   return `{${keys.map((k) => `${JSON.stringify(k)}:${JSON.stringify(normalized[k])}`).join(",")}}`;
 }
 
-/** Normalizes `(url, name, target args, filter)` into a deterministic scope descriptor. */
+/** Normalizes `(url, name, memberId, target args, filter)` into a deterministic scope descriptor. */
 export function buildLocalEventsScope(params: {
   url: string;
   name: PersistentLocalEventName;
+  memberId: string;
   teamId?: string;
   channelId?: string;
   pairId?: string;
   runIds?: readonly string[];
   filter?: EventFilter;
 }): LocalEventsScope {
-  let normalizedUrl = params.url.replace(/\/+$/, "");
-  try {
-    normalizedUrl = new URL(params.url).href.replace(/\/+$/, "");
-  } catch {
-    // Keep trimmed string if already validated elsewhere.
+  const normalizedUrl = normalizeLocalEventsUrl(params.url);
+  const memberId = params.memberId.trim();
+  if (!memberId) {
+    throw new Error("memberId must be a non-empty authenticated identity.");
   }
   const sortedRunIds = params.runIds?.length
     ? [...new Set(params.runIds.map((id) => id.trim()).filter(Boolean))].sort()
@@ -86,12 +91,21 @@ export function buildLocalEventsScope(params: {
   return {
     url: normalizedUrl,
     name: params.name,
+    memberId,
     ...(params.teamId ? { teamId: params.teamId } : {}),
     ...(params.channelId ? { channelId: params.channelId } : {}),
     ...(params.pairId ? { pairId: params.pairId } : {}),
     ...(sortedRunIds?.length ? { runIds: sortedRunIds } : {}),
     filterKey: stableFilterKey(params.filter),
   };
+}
+
+export function normalizeLocalEventsUrl(url: string): string {
+  try {
+    return new URL(url).href.replace(/\/+$/, "");
+  } catch {
+    return url.replace(/\/+$/, "");
+  }
 }
 
 function parseLocalCursor(cursor: string | null): { prefix: string; seq: number } | null {
@@ -117,6 +131,26 @@ export function shouldAdvanceLocalCursor(current: string | null, candidate: stri
   return candidate !== current;
 }
 
+/**
+ * Computes the safe replay cursor to persist after handling an event.
+ *
+ * `room.message.addressed` and `room.pair.message` allocate strictly unique per-event sequence
+ * numbers, so `ev.cursor` advances past only that event. `room.run.changed` cursors are millisecond
+ * `stateChangedAt` timestamps queried with strict `>` (`runs.changes`), so multiple runs can share
+ * the same timestamp; persisting `run:<ms - 1>` together with `seenEventIds` ensures unhandled
+ * sibling runs at the same millisecond are replayed on restart while already-handled ones are
+ * suppressed.
+ */
+export function durableReplayCursorForEvent(
+  name: PersistentLocalEventName,
+  eventCursor: string,
+): string {
+  if (name !== "room.run.changed") return eventCursor;
+  const parsed = parseLocalCursor(eventCursor);
+  if (!parsed || parsed.prefix !== "run") return eventCursor;
+  return `run:${Math.max(0, parsed.seq - 1)}`;
+}
+
 /** Keeps unique event IDs in insertion order, retaining the newest `maxEntries`. */
 export function normalizeLocalSeenEventIds(
   ids: Iterable<string>,
@@ -133,10 +167,31 @@ export function normalizeLocalSeenEventIds(
   return list.length > cap ? list.slice(-cap) : list;
 }
 
+/**
+ * Records an `eventId` in a live insertion-ordered `Set` and prunes the oldest entries once
+ * `seenSet.size` exceeds `maxEntries`, keeping both live memory and checkpoint serialization O(1).
+ */
+export function recordLocalSeenEventId(
+  seenSet: Set<string>,
+  eventId: string,
+  maxEntries = DEFAULT_MAX_LOCAL_EVENT_IDS,
+): void {
+  if (!eventId) return;
+  const cap = Math.max(16, Math.floor(maxEntries));
+  if (seenSet.has(eventId)) seenSet.delete(eventId);
+  seenSet.add(eventId);
+  while (seenSet.size > cap) {
+    const oldest = seenSet.values().next().value;
+    if (oldest === undefined) break;
+    seenSet.delete(oldest);
+  }
+}
+
 function scopesEqual(a: LocalEventsScope, b: LocalEventsScope): boolean {
   if (
     a.url !== b.url ||
     a.name !== b.name ||
+    a.memberId !== b.memberId ||
     a.teamId !== b.teamId ||
     a.channelId !== b.channelId ||
     a.pairId !== b.pairId ||
@@ -152,6 +207,7 @@ function scopesEqual(a: LocalEventsScope, b: LocalEventsScope): boolean {
 
 function formatScopeSummary(s: LocalEventsScope): string {
   const parts = [`${s.name} @ ${s.url}`];
+  parts.push(`member=${s.memberId}`);
   if (s.teamId) parts.push(`team=${s.teamId}`);
   if (s.channelId) parts.push(`channel=${s.channelId}`);
   if (s.pairId) parts.push(`pair=${s.pairId}`);
@@ -160,26 +216,11 @@ function formatScopeSummary(s: LocalEventsScope): string {
   return parts.join(" ");
 }
 
-/**
- * Loads and validates a persisted local events state file against `expectedScope`.
- * Returns `undefined` when the file does not exist (`ENOENT`), and throws on corrupt JSON,
- * unsupported version, or scope mismatch before opening any WebSocket or child process.
- */
-export async function loadLocalEventsState(
+function parsePersistedStateFile(
   filePath: string,
-  expectedScope: LocalEventsScope,
-  maxEventIds = DEFAULT_MAX_LOCAL_EVENT_IDS,
-): Promise<LocalEventsPersistedState | undefined> {
-  let raw: string;
-  try {
-    raw = await readFile(filePath, "utf8");
-  } catch (err) {
-    if ((err as NodeJS.ErrnoException | undefined)?.code === "ENOENT") {
-      return undefined;
-    }
-    throw err;
-  }
-
+  raw: string,
+  maxEventIds: number,
+): LocalEventsPersistedState {
   let parsed: unknown;
   try {
     parsed = JSON.parse(raw);
@@ -206,6 +247,8 @@ export async function loadLocalEventsState(
   if (
     typeof s.url !== "string" ||
     (s.name !== "room.message.addressed" && s.name !== "room.run.changed" && s.name !== "room.pair.message") ||
+    typeof s.memberId !== "string" ||
+    !s.memberId.trim() ||
     typeof s.filterKey !== "string" ||
     (s.teamId !== undefined && typeof s.teamId !== "string") ||
     (s.channelId !== undefined && typeof s.channelId !== "string") ||
@@ -219,18 +262,13 @@ export async function loadLocalEventsState(
   const loadedScope: LocalEventsScope = {
     url: s.url,
     name: s.name,
+    memberId: s.memberId.trim(),
     ...(typeof s.teamId === "string" ? { teamId: s.teamId } : {}),
     ...(typeof s.channelId === "string" ? { channelId: s.channelId } : {}),
     ...(typeof s.pairId === "string" ? { pairId: s.pairId } : {}),
     ...(Array.isArray(s.runIds) && s.runIds.length > 0 ? { runIds: [...(s.runIds as string[])].sort() } : {}),
     filterKey: s.filterKey,
   };
-  if (!scopesEqual(loadedScope, expectedScope)) {
-    throw new Error(
-      `State file "${filePath}" belongs to (${formatScopeSummary(loadedScope)}), ` +
-        `not (${formatScopeSummary(expectedScope)}). Use a separate --state-file.`,
-    );
-  }
 
   if (obj.cursor !== null && typeof obj.cursor !== "string") {
     throw new Error(`Invalid events state file "${filePath}": cursor must be a string or null.`);
@@ -242,10 +280,70 @@ export async function loadLocalEventsState(
 
   return {
     version: LOCAL_EVENTS_STATE_VERSION,
-    scope: expectedScope,
+    scope: loadedScope,
     cursor: obj.cursor,
     seenEventIds: normalizeLocalSeenEventIds(rawSeen, maxEventIds),
     updatedAt: typeof obj.updatedAt === "string" ? obj.updatedAt : new Date().toISOString(),
+  };
+}
+
+/**
+ * Fast local preflight check before making network calls: fails immediately on corrupt JSON,
+ * unsupported schema version, or an obvious `(url, name)` mismatch.
+ */
+export async function preflightLocalEventsStateFile(
+  filePath: string,
+  expected: { url: string; name: PersistentLocalEventName },
+  maxEventIds = DEFAULT_MAX_LOCAL_EVENT_IDS,
+): Promise<void> {
+  let raw: string;
+  try {
+    raw = await readFile(filePath, "utf8");
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException | undefined)?.code === "ENOENT") {
+      return;
+    }
+    throw err;
+  }
+  const parsed = parsePersistedStateFile(filePath, raw, maxEventIds);
+  const normalizedUrl = normalizeLocalEventsUrl(expected.url);
+  if (parsed.scope.url !== normalizedUrl || parsed.scope.name !== expected.name) {
+    throw new Error(
+      `State file "${filePath}" belongs to (${formatScopeSummary(parsed.scope)}), ` +
+        `not (${expected.name} @ ${normalizedUrl}). Use a separate --state-file.`,
+    );
+  }
+}
+
+/**
+ * Loads and validates a persisted local events state file against `expectedScope`.
+ * Returns `undefined` when the file does not exist (`ENOENT`), and throws on corrupt JSON,
+ * unsupported version, or scope mismatch before opening any WebSocket or child process.
+ */
+export async function loadLocalEventsState(
+  filePath: string,
+  expectedScope: LocalEventsScope,
+  maxEventIds = DEFAULT_MAX_LOCAL_EVENT_IDS,
+): Promise<LocalEventsPersistedState | undefined> {
+  let raw: string;
+  try {
+    raw = await readFile(filePath, "utf8");
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException | undefined)?.code === "ENOENT") {
+      return undefined;
+    }
+    throw err;
+  }
+  const parsed = parsePersistedStateFile(filePath, raw, maxEventIds);
+  if (!scopesEqual(parsed.scope, expectedScope)) {
+    throw new Error(
+      `State file "${filePath}" belongs to (${formatScopeSummary(parsed.scope)}), ` +
+        `not (${formatScopeSummary(expectedScope)}). Use a separate --state-file.`,
+    );
+  }
+  return {
+    ...parsed,
+    scope: expectedScope,
   };
 }
 
