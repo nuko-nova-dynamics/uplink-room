@@ -855,4 +855,175 @@ describe("SEP-3415 webhook delivery, security, retries, and end-to-end wake-up",
         .reach,
     ).toBe("checks_in");
   });
+
+  test("emits a signed SEP-3415 gap envelope immediately after HTTP 413 abandonment without duplicating on later acks", async () => {
+    const { t, teamId, ana, token, dotMemberId, general } = await dotTeam();
+    // Verification challenge gets 200 (handled before statuses queue), then Event 1 gets 413,
+    // immediate gap gets 200, and Event 2 gets 200.
+    const hook = await fakeMcpHook({ secrets: [SECRET_A], statuses: [413, 200, 200] });
+
+    const sub = await rpc(t, token, "events/subscribe", {
+      name: "room.message.addressed",
+      arguments: {},
+      delivery: { mode: "webhook", url: hook.url, secret: SECRET_A },
+      cursor: null,
+    });
+    expect(sub.status).toBe(200);
+    const subId = sub.body.result.id as string;
+
+    // Event 1 -> HTTP 413 -> abandoned -> immediate signed SEP-3415 gap envelope!
+    await ana.as.mutation(api.messages.post, {
+      teamId,
+      channelId: general,
+      body: `<@${dotMemberId}> oversized event triggers 413`,
+    });
+    const after413 = await until(
+      t,
+      () => mcpHookCalls(hook),
+      (c) => c.length >= 3,
+    );
+    const gapCall = after413[2]!;
+    expect(gapCall.verified).toBe(true);
+    expect(gapCall.headers["x-mcp-subscription-id"]).toBe(subId);
+    expect(String(gapCall.headers["webhook-id"])).toMatch(/^msg_gap_/);
+    expect(JSON.parse(gapCall.body)).toEqual({ type: "gap", cursor: "ev1:1" });
+
+    // Event 2 -> HTTP 200 -> NO duplicate gap emitted!
+    await ana.as.mutation(api.messages.post, {
+      teamId,
+      channelId: general,
+      body: `<@${dotMemberId}> normal event after gap`,
+    });
+    await until(
+      t,
+      () => mcpHookCalls(hook),
+      (c) => c.length >= 4,
+    );
+    await sleep(150);
+    await t.finishInProgressScheduledFunctions();
+    const all = await mcpHookCalls(hook);
+    expect(all).toHaveLength(4);
+    expect(JSON.parse(all[3]!.body).cursor).toBe("ev1:2");
+  });
+
+  test("defers signed SEP-3415 gap envelope across downtime until the receiver recovers and acks a later event", async () => {
+    setMcpEventRetryDelaysForTests([15, 15, 15, 15]);
+    const { t, teamId, ana, token, dotMemberId, general } = await dotTeam();
+    // Event 1 fails all 4 attempts with 503 -> abandoned while down (no immediate gap!).
+    const hook = await fakeMcpHook({ secrets: [SECRET_A], statuses: [503, 503, 503, 503] });
+
+    const sub = await rpc(t, token, "events/subscribe", {
+      name: "room.message.addressed",
+      arguments: {},
+      delivery: { mode: "webhook", url: hook.url, secret: SECRET_A },
+      cursor: null,
+    });
+    expect(sub.status).toBe(200);
+    const subId = sub.body.result.id as string;
+
+    await ana.as.mutation(api.messages.post, {
+      teamId,
+      channelId: general,
+      body: `<@${dotMemberId}> dropped during outage`,
+    });
+    await until(
+      t,
+      () => mcpHookCalls(hook),
+      (c) => c.length >= 5, // 1 verification + 4 failed attempts
+      15_000,
+    );
+    await sleep(150);
+    await t.finishInProgressScheduledFunctions();
+    // Still exactly 5 calls: server did NOT hammer the down receiver with a gap POST!
+    expect(await mcpHookCalls(hook)).toHaveLength(5);
+
+    // Receiver comes back online and accepts Event 2 (200) -> server delivers signed gap (cursor ev1:2)!
+    await updateMcpHook(hook, { statuses: [200, 200, 200] });
+    await ana.as.mutation(api.messages.post, {
+      teamId,
+      channelId: general,
+      body: `<@${dotMemberId}> delivered after recovery`,
+    });
+    const afterRecovery = await until(
+      t,
+      () => mcpHookCalls(hook),
+      (c) => c.length >= 7, // +1 Event 2 +1 deferred gap
+    );
+    const ev2 = JSON.parse(afterRecovery[5]!.body);
+    const gap = afterRecovery[6]!;
+    expect(ev2.cursor).toBe("ev1:2");
+    expect(gap.verified).toBe(true);
+    expect(gap.headers["x-mcp-subscription-id"]).toBe(subId);
+    expect(String(gap.headers["webhook-id"])).toMatch(/^msg_gap_/);
+    expect(JSON.parse(gap.body)).toEqual({ type: "gap", cursor: "ev1:2" });
+
+    // Event 3 acks cleanly with no duplicate gap!
+    await ana.as.mutation(api.messages.post, {
+      teamId,
+      channelId: general,
+      body: `<@${dotMemberId}> clean event after gap cleared`,
+    });
+    await until(
+      t,
+      () => mcpHookCalls(hook),
+      (c) => c.length >= 8,
+    );
+    await sleep(150);
+    await t.finishInProgressScheduledFunctions();
+    expect(await mcpHookCalls(hook)).toHaveLength(8);
+  });
+
+  test("dual-signs gap envelopes during secret rotation and skips gap delivery if key was revoked", async () => {
+    const { t, teamId, admin, ana, token, dotMemberId, keyId, general } = await dotTeam();
+    const hook = await fakeMcpHook({ secrets: [SECRET_A] });
+
+    const sub = await rpc(t, token, "events/subscribe", {
+      name: "room.message.addressed",
+      arguments: {},
+      delivery: { mode: "webhook", url: hook.url, secret: SECRET_A },
+      cursor: null,
+    });
+    expect(sub.status).toBe(200);
+
+    // Rotate secret from SECRET_A to SECRET_B (starts 5-minute dual-signing grace window).
+    const rotated = await rpc(t, token, "events/subscribe", {
+      name: "room.message.addressed",
+      arguments: {},
+      delivery: { mode: "webhook", url: hook.url, secret: SECRET_B },
+      cursor: null,
+    });
+    expect(rotated.status).toBe(200);
+
+    // Receiver only accepts SECRET_A still (simulating mid-rotation receiver), and rejects Event 1 with 413.
+    await updateMcpHook(hook, { secrets: [SECRET_A], statuses: [413, 200] });
+    await ana.as.mutation(api.messages.post, {
+      teamId,
+      channelId: general,
+      body: `<@${dotMemberId}> 413 during secret rotation`,
+    });
+    const afterRotateGap = await until(
+      t,
+      () => mcpHookCalls(hook),
+      (c) => c.length >= 3,
+    );
+    const gapCall = afterRotateGap[2]!;
+    expect(gapCall.verified).toBe(true);
+    const sigs = String(gapCall.headers["webhook-signature"]).split(" ");
+    expect(sigs).toHaveLength(2);
+    expect(JSON.parse(gapCall.body)).toEqual({ type: "gap", cursor: "ev1:1" });
+
+    // Revoking key delivers terminated (-32024) and prevents any future gap delivery.
+    await updateMcpHook(hook, { secrets: [SECRET_B], statuses: [200] });
+    await admin.as.mutation(api.agents.revokeKey, { teamId, keyId });
+    const finalCalls = await until(
+      t,
+      () => mcpHookCalls(hook),
+      (c) => c.length >= 4,
+    );
+    expect(finalCalls[3]!.verified).toBe(true);
+    expect(JSON.parse(finalCalls[3]!.body)).toMatchObject({
+      type: "terminated",
+      error: { code: -32024 },
+    });
+  });
 });

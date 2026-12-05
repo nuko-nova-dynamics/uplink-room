@@ -1462,6 +1462,10 @@ export default defineSchema({
     verifiedAt: v.number(),
     /** Safe-to-persist watermark seq: every event <= cursorSeq is acked or abandoned. */
     cursorSeq: v.number(),
+    /** Highest abandoned eventSeq not yet acknowledged via a SEP-3415 `gap` webhook envelope. */
+    pendingGapSeq: v.optional(v.number()),
+    /** `pendingGapSeq` currently scheduled/in-flight for `sendGap` to avoid duplicate gap POSTs. */
+    pendingGapNotifiedSeq: v.optional(v.number()),
     active: v.boolean(),
     lastDeliveryAt: v.optional(v.number()),
     lastError: v.optional(v.string()),
