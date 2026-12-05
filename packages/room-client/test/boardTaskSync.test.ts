@@ -2394,6 +2394,94 @@ describe("Vercel Board <-> Uplink Room bidirectional task sync", () => {
     await run;
   });
 
+  test("reconciles offline Room dependency edits (including newly added unbridged prerequisites) to Board on startup", async () => {
+    const t = newBackend();
+    const { teamId, admin, key, generalId } = await newTeamWithAgent(t, [
+      "room.read",
+      "messages.post",
+      "work.manage",
+    ]);
+    const client = new RoomClient({ url: SITE_URL, key, fetch: fetchTo(t) });
+    const board = createFakeTaskBoard();
+
+    // Run 1: sync A, C, B (needing A), and dependency-free D.
+    const reactive1 = createReactiveWatch(client);
+    const ac1 = new AbortController();
+    const synced1: BoardTaskSyncEvent[] = [];
+    let ready1 = false;
+    const run1 = bridgeBoardAndRoom(client, {
+      boardUrl: "http://board.local",
+      boardChannel: "work",
+      uplinkChannelId: generalId,
+      syncTasks: true,
+      waitSec: 1,
+      signal: ac1.signal,
+      boardFetch: board.fetchImpl,
+      watch: reactive1.watch,
+      onReady: () => {
+        ready1 = true;
+      },
+      onTaskSync: (ev) => synced1.push(ev),
+    });
+    await waitForCondition(() => ready1);
+
+    const bA = board.createTask({ channel: "work", text: "Prereq A" });
+    const bC = board.createTask({ channel: "work", text: "Prereq C" });
+    const bB = board.createTask({ channel: "work", text: "Dependent B", needs: [bA.id] });
+    const bD = board.createTask({ channel: "work", text: "Independent D" });
+    await waitForCondition(
+      () =>
+        synced1.some((e) => e.boardTaskId === bB.id && e.action === "created") &&
+        synced1.some((e) => e.boardTaskId === bD.id && e.action === "created"),
+    );
+    const uB = synced1.find((e) => e.boardTaskId === bB.id)!.uplinkTaskId;
+    const uC = synced1.find((e) => e.boardTaskId === bC.id)!.uplinkTaskId;
+    const uD = synced1.find((e) => e.boardTaskId === bD.id)!.uplinkTaskId;
+    ac1.abort();
+    await run1;
+
+    // While bridge is stopped:
+    // 1) Change B in Room from [uA] to [uC].
+    // 2) Create unbridged Room task uE and make dependency-free uD depend on uE.
+    await admin.mutation(api.tasks.update, { teamId, taskId: uB as never, needs: [uC as never] });
+    const uE = await admin.mutation(api.tasks.create, {
+      teamId,
+      title: "Offline unbridged prerequisite E",
+    });
+    await admin.mutation(api.tasks.update, { teamId, taskId: uD as never, needs: [uE] });
+
+    // Run 2: restart bridge -> must reconcile BOTH offline edits to Board before watch even ticks!
+    const reactive2 = createReactiveWatch(client);
+    const ac2 = new AbortController();
+    const synced2: BoardTaskSyncEvent[] = [];
+    const errors2: Error[] = [];
+    let ready2 = false;
+    const run2 = bridgeBoardAndRoom(client, {
+      boardUrl: "http://board.local",
+      boardChannel: "work",
+      uplinkChannelId: generalId,
+      syncTasks: true,
+      waitSec: 1,
+      signal: ac2.signal,
+      boardFetch: board.fetchImpl,
+      watch: reactive2.watch,
+      onReady: () => {
+        ready2 = true;
+      },
+      onTaskSync: (ev) => synced2.push(ev),
+      onError: (e) => errors2.push(e),
+    });
+    await waitForCondition(() => ready2);
+
+    expect(board.messages.find((m) => m.id === bB.id)!.task?.needs).toEqual([bC.id]);
+    const bE = synced2.find((e) => e.uplinkTaskId === uE && e.action === "created")!.boardTaskId;
+    expect(board.messages.find((m) => m.id === bD.id)!.task?.needs).toEqual([bE]);
+    expect(errors2).toEqual([]);
+
+    ac2.abort();
+    await run2;
+  });
+
   test("CLI bridge-board rejects --project without --tasks", async () => {
     let stderr = "";
     const code = await main(

@@ -744,18 +744,22 @@ export function createBoardTaskBridge(
           boardLink.channel === opts.boardChannel &&
           !boardToUplinkTask.has(boardLink.boardTaskId)
         ) {
-          const live = await probeLiveBoardTaskState(boardLink.boardTaskId);
+          const live = await probeLiveBoardTask(boardLink.boardTaskId);
           seenBoardTaskIds.add(boardLink.boardTaskId);
           seenUplinkTaskIds.add(task.taskId);
           opts.seenBoardIds.add(boardLink.boardTaskId);
           boardToUplinkTask.set(boardLink.boardTaskId, task.taskId);
           uplinkToBoardTask.set(task.taskId, boardLink.boardTaskId);
           boardTaskTitle.set(boardLink.boardTaskId, task.title);
-          if (live === "completed") completedBoardTaskIds.add(boardLink.boardTaskId);
+          if (live?.state === "completed") completedBoardTaskIds.add(boardLink.boardTaskId);
+          const baselineNeedsKey =
+            live?.needs !== undefined && !completedBoardTaskIds.has(boardLink.boardTaskId)
+              ? canonicalNeedsKey(live.needs.filter((id) => !completedBoardTaskIds.has(id)))
+              : canonicalNeedsKey(mapUplinkNeedsToBoard(task.needs));
           lastSyncedUplink.set(task.taskId, {
             column: task.column,
             closed: task.closedAt !== undefined,
-            needsKey: canonicalNeedsKey(mapUplinkNeedsToBoard(task.needs)),
+            needsKey: baselineNeedsKey,
           });
           return "ok";
         }
@@ -1064,10 +1068,12 @@ export function createBoardTaskBridge(
   };
 
   /**
-   * Probes live Board state for a restored provenance mapping without failing on 404, so offline
-   * reopenings/completions never rely on stale Room description footers.
+   * Probes live Board state and dependencies for a restored provenance mapping without failing
+   * on 404, so offline reopenings, completions, and dependency edits reconcile accurately at startup.
    */
-  const probeLiveBoardTaskState = async (boardTaskId: string): Promise<string | null> => {
+  const probeLiveBoardTask = async (
+    boardTaskId: string,
+  ): Promise<{ state: string | null; needs?: string[] } | null> => {
     const res = await opts.boardFetch(
       `${opts.boardBase}/messages/${encodeURIComponent(boardTaskId)}?limit=1`,
       {
@@ -1087,7 +1093,11 @@ export function createBoardTaskBridge(
       throw err;
     }
     const view = (await res.json()) as { message?: BoardTaskEventRow["message"] };
-    return view.message?.task?.state ?? null;
+    if (!view.message?.task) return null;
+    return {
+      state: view.message.task.state ?? null,
+      ...(Array.isArray(view.message.task.needs) ? { needs: view.message.task.needs } : {}),
+    };
   };
 
   type ResolveBoardNeedsResult =
@@ -1514,9 +1524,10 @@ export function createBoardTaskBridge(
           historicalUplinkTaskIds.add(t.taskId);
         }
       }
-      // Verify live Board completion state for restored Board-origin mappings in bounded batches
-      // so tasks reopened or completed while the bridge was offline never use a stale cache.
+      // Verify live Board completion state and dependencies for restored Board-origin mappings
+      // in bounded batches so offline reopenings, completions, and dependency edits reconcile cleanly.
       const offlineReopened: Array<{ boardTaskId: string; uplinkTaskId: string }> = [];
+      const restoredRawBoardNeeds = new Map<string, readonly string[]>();
       const PROBE_BATCH_SIZE = 8;
       for (let i = 0; i < restoredBoardOriginTasks.length; i += PROBE_BATCH_SIZE) {
         if (opts.signal.aborted) return;
@@ -1524,10 +1535,14 @@ export function createBoardTaskBridge(
         const states = await Promise.all(
           batch.map(async (entry) => ({
             entry,
-            liveState: await probeLiveBoardTaskState(entry.boardTaskId),
+            live: await probeLiveBoardTask(entry.boardTaskId),
           })),
         );
-        for (const { entry, liveState } of states) {
+        for (const { entry, live } of states) {
+          if (live?.needs !== undefined) {
+            restoredRawBoardNeeds.set(entry.task.taskId, live.needs);
+          }
+          const liveState = live?.state ?? null;
           if (liveState === "completed") {
             completedBoardTaskIds.add(entry.boardTaskId);
             if (!entry.footerCompleted && entry.task.closedAt === undefined && !opts.signal.aborted) {
@@ -1599,6 +1614,9 @@ export function createBoardTaskBridge(
             boardToUplinkTask.set(probed.boardTaskId, t.taskId);
             uplinkToBoardTask.set(t.taskId, probed.boardTaskId);
             boardTaskTitle.set(probed.boardTaskId, t.title);
+            if (probed.needs !== undefined) {
+              restoredRawBoardNeeds.set(t.taskId, probed.needs);
+            }
             if (probed.state === "completed") {
               completedBoardTaskIds.add(probed.boardTaskId);
               if (t.closedAt === undefined && !opts.signal.aborted) {
@@ -1655,15 +1673,32 @@ export function createBoardTaskBridge(
         )) as UplinkTaskCard[];
         if (Array.isArray(refreshed)) baselineList = refreshed;
       }
-      // Pass 2: snapshot baseline `needsKey` for all restored tasks once every mapping and offline
-      // dependency reconciliation has completed.
+      // Pass 2: snapshot baseline `needsKey` from live Board state (not blindly from Room) so any
+      // Room dependency edits made while the bridge was offline reconcile immediately on startup.
+      let hasOfflineRoomNeedsEdits = false;
       for (const t of baselineList) {
-        if (!uplinkToBoardTask.has(t.taskId)) continue;
+        const boardId = uplinkToBoardTask.get(t.taskId);
+        if (!boardId) continue;
+        const rawBoardNeeds = restoredRawBoardNeeds.get(t.taskId);
+        const roomNeedsKey = canonicalNeedsKey(mapUplinkNeedsToBoard(t.needs));
+        const baselineNeedsKey =
+          rawBoardNeeds !== undefined && !completedBoardTaskIds.has(boardId)
+            ? canonicalNeedsKey(rawBoardNeeds.filter((id) => !completedBoardTaskIds.has(id)))
+            : roomNeedsKey;
+        const hasUnmappedOpenRoomNeed =
+          t.closedAt === undefined &&
+          (t.needs?.some((n) => !n.closed && !uplinkToBoardTask.has(n.taskId)) ?? false);
+        if (t.closedAt === undefined && (baselineNeedsKey !== roomNeedsKey || hasUnmappedOpenRoomNeed)) {
+          hasOfflineRoomNeedsEdits = true;
+        }
         lastSyncedUplink.set(t.taskId, {
           column: t.column,
           closed: t.closedAt !== undefined,
-          needsKey: canonicalNeedsKey(mapUplinkNeedsToBoard(t.needs)),
+          needsKey: baselineNeedsKey,
         });
+      }
+      if (hasOfflineRoomNeedsEdits && !opts.signal.aborted) {
+        await processTasksSnapshot(baselineList, inboundNeedsVersion);
       }
 
       unwatchBoard = opts.watchFn(
