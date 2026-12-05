@@ -1318,7 +1318,12 @@ export async function resolveAfterMessageAnchor(
         { ...teamArg, after: mid, limit: 50 },
         callOpts,
       )) as AddressedAlert[];
-      if (page.length === 0 || page[0]!.at >= anchor.postedAt) {
+      if (page.length === 0) {
+        // An empty page can mean >200 deleted/inaccessible raw rows starting at mid; fall back
+        // to the gap-jumping forward scan from lo so we never move hi past hidden rows.
+        break;
+      }
+      if (page[0]!.at >= anchor.postedAt) {
         hi = mid;
         continue;
       }
@@ -1331,6 +1336,10 @@ export async function resolveAfterMessageAnchor(
       lo = lastSeq;
     }
 
+    // `messages.addressed({ after, limit: 50 })` scans `limit * 4 = 200` raw alert rows per call.
+    // Because alert seqs are strictly increasing, an empty filtered page proves no visible alert
+    // exists in `(scanAfter, scanAfter + 200]`, so we can safely advance by 200 across hidden gaps.
+    const ADDRESSED_RAW_WINDOW = 200;
     let scanAfter = lo;
     let firstPage = startPage;
     let reachedHead = false;
@@ -1344,8 +1353,13 @@ export async function resolveAfterMessageAnchor(
         )) as AddressedAlert[]);
       firstPage = null;
       if (page.length === 0) {
-        reachedHead = true;
-        break;
+        const nextGapAfter = scanAfter + ADDRESSED_RAW_WINDOW;
+        if (nextGapAfter >= headSeq) {
+          reachedHead = true;
+          break;
+        }
+        scanAfter = nextGapAfter;
+        continue;
       }
       const hit = await scanAscendingPage(page);
       if (hit) return hit;
@@ -1466,12 +1480,18 @@ export async function waitForRoomEvents(
         skipMessageIds = new Set([options.afterMessageId.trim(), resolved.anchorMessageId]);
       } catch (err) {
         if (ac.signal.aborted) {
-          return {
-            events: [],
-            cursor: finalCursor,
-            stopped: reason,
-            waitedMs: Date.now() - started,
-          };
+          if (reason === "timeout") {
+            throw new RoomApiError(
+              "timeout",
+              `Timed out after ${timeoutMs}ms while resolving --after-message ${options.afterMessageId}.`,
+              408,
+            );
+          }
+          throw new RoomApiError(
+            "cancelled",
+            `Cancelled while resolving --after-message ${options.afterMessageId}.`,
+            499,
+          );
         }
         throw err;
       }
@@ -1575,7 +1595,13 @@ export async function tailRoomEvents(
       after = resolved.cursor;
       skipMessageIds = new Set([options.afterMessageId.trim(), resolved.anchorMessageId]);
     } catch (err) {
-      if (options.signal.aborted) return { cursor: formatCursor(name, 0) };
+      if (options.signal.aborted) {
+        throw new RoomApiError(
+          "cancelled",
+          `Cancelled while resolving --after-message ${options.afterMessageId}.`,
+          499,
+        );
+      }
       throw err;
     }
   }

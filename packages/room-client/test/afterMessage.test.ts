@@ -432,6 +432,108 @@ describe("Board-inspired --after-message anchoring on wait/tail/listen", () => {
     expect(res.events.some((e) => e.data.messageId === obsoleteId)).toBe(false);
   });
 
+  test("crosses a >200-row hidden alert gap without falsely jumping to headSeq", async () => {
+    const t = newBackend();
+    const { teamId, admin, key, generalId } = await newTeamWithAgent(t, [
+      "room.read",
+      "messages.post",
+    ]);
+    const otherId = await admin.mutation(api.channels.create, { teamId, name: "noise" });
+    const secretId = await admin.mutation(api.channels.createPrivate, { teamId, name: "gap-secret" });
+    const hub = createLiveWatchHub(t, key);
+    const me = (await hub.client.call("members.me")) as { memberId: string };
+    await admin.mutation(api.channels.addMembers, {
+      teamId,
+      channelId: secretId,
+      memberIds: [me.memberId as never],
+    });
+
+    // Visible pre-anchor alert at seq 1
+    await admin.mutation(api.messages.post, {
+      teamId,
+      channelId: generalId,
+      body: `Pre-anchor seq 1 <@${me.memberId}>`,
+    });
+    const anchorId = (await hub.client.call("messages.post", {
+      channelId: generalId,
+      body: "Anchor before 240 hidden alerts",
+    })) as string;
+
+    // 240 hidden alerts (> limit*4 = 200 raw window!) in a private channel the agent later leaves
+    for (let i = 0; i < 240; i++) {
+      await admin.mutation(api.messages.post, {
+        teamId,
+        channelId: secretId,
+        body: `Hidden gap #${i} <@${me.memberId}>`,
+      });
+    }
+    // Post-anchor reply right after the hidden gap, followed by 52 unrelated #noise alerts
+    const replyAfterGapId = await admin.mutation(api.messages.post, {
+      teamId,
+      channelId: generalId,
+      replyTo: anchorId as never,
+      body: `Reply after 240-row hidden gap <@${me.memberId}>`,
+    });
+    for (let i = 0; i < 52; i++) {
+      await admin.mutation(api.messages.post, {
+        teamId,
+        channelId: otherId,
+        body: `Noise #${i} <@${me.memberId}>`,
+      });
+    }
+    await admin.mutation(api.channels.removeMember, {
+      teamId,
+      channelId: secretId,
+      memberId: me.memberId as never,
+    });
+
+    const res = await waitForRoomEvents(hub.client, {
+      afterMessageId: anchorId,
+      timeoutMs: 2_000,
+      watch: hub.watch,
+    });
+    expect(res.stopped).toBe("events");
+    expect(res.events.map((e) => e.data.messageId)).toEqual([replyAfterGapId]);
+  });
+
+  test("rejects with a timeout error instead of returning a fabricated addr:0 cursor when anchor resolution times out", async () => {
+    const t = newBackend();
+    const { teamId, admin, key, generalId } = await newTeamWithAgent(t, [
+      "room.read",
+      "messages.post",
+    ]);
+    const anchorId = await admin.mutation(api.messages.post, {
+      teamId,
+      channelId: generalId,
+      body: "Slow anchor",
+    });
+
+    const slowFetch: typeof fetch = async (input, init) => {
+      await new Promise<void>((resolve, reject) => {
+        const timer = setTimeout(resolve, 250);
+        init?.signal?.addEventListener(
+          "abort",
+          () => {
+            clearTimeout(timer);
+            reject(init.signal?.reason ?? new DOMException("Aborted", "AbortError"));
+          },
+          { once: true },
+        );
+      });
+      return fetchTo(t)(input, init);
+    };
+    const slowClient = new RoomClient({ url: SITE_URL, key, fetch: slowFetch });
+
+    await expect(
+      waitForRoomEvents(slowClient, {
+        afterMessageId: anchorId,
+        timeoutMs: 25,
+      }),
+    ).rejects.toMatchObject({
+      code: "timeout",
+    });
+  });
+
   test("uplink listen --after-message --once wakes and runs --exec on a reply posted after the anchor", async () => {
     const t = newBackend();
     const { teamId, admin, key, generalId } = await newTeamWithAgent(t, [
