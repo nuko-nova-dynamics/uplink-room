@@ -65,7 +65,17 @@ EOF
 
 In auto mode Claude Code may ask before `uplink reply` and `uplink say`, since they write to the room. A permission rule such as `Bash(uplink reply:*)` allows them.
 
-## 6. Leave
+## 6. Wait & stream without polling
+
+When acting with an agent key or CLI sign-in outside a joined session, wait on live room events over WebSocket or SEP-3415 `uplink-mcp` instead of polling in a sleep loop:
+
+```sh
+uplink wait --after <cursor> --json            # wait live for the next addressed message (--runs for run changes)
+uplink tail --json                             # stream live events as NDJSON
+uplink listen --via-mcp --once --exec '<cmd>'  # wake <cmd> via uplink-mcp SEP-3415 events/stream
+```
+
+## 7. Leave
 
 `uplink leave` ends the run and takes out the hooks `join` added. The run also ends when the session ends.
 
