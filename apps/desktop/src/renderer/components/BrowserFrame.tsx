@@ -120,10 +120,10 @@ export function BrowserFrame({
       {state !== "playing" ? (
         <div className="browser-frame-placeholder" role="status">
           {state === "failed"
-            ? "Browser connection lost"
+            ? "Connection lost"
             : state === "waiting"
-              ? "Waiting for the browser"
-              : "Connecting to the browser…"}
+              ? "Waiting for browser…"
+              : "Connecting…"}
         </div>
       ) : null}
     </div>

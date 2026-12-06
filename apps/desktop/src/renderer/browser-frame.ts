@@ -32,7 +32,7 @@ addEventListener("message", (event) => {
   const message = readAppMessage(event.data);
   if (message === null) return;
   if (message === "bad-connect") {
-    if (!connected) tell({ type: "error", message: "The room sent a browser link this frame won't open." });
+    if (!connected) tell({ type: "error", message: "Invalid browser URL." });
     return;
   }
   if (message.type === "volume") {

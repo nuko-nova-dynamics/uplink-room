@@ -86,7 +86,7 @@ export function BrowserDock({
     start: useAct(api.browsers.start),
     end: useAct(api.browsers.end, { success: "Browser ended" }),
     openUrl: useAct(api.browsers.openUrl),
-    suggestUrl: useAct(api.browsers.suggestUrl, { success: "Suggested to whoever is in control" }),
+    suggestUrl: useAct(api.browsers.suggestUrl, { success: "URL suggested" }),
     openSuggestion: useAct(api.browsers.openSuggestion),
     dismissSuggestion: useAct(api.browsers.dismissSuggestion),
     setAccess: useAct(api.browsers.setAccess),
@@ -130,7 +130,7 @@ export function BrowserDock({
       if (opened.current !== browserId) track("shared_browser_opened");
       opened.current = browserId;
     } else {
-      setConnection({ state: "error", message: "Couldn't connect to the browser." });
+      setConnection({ state: "error", message: "Couldn't connect to browser." });
     }
   }, [browserId, join]);
 
@@ -157,8 +157,8 @@ export function BrowserDock({
         state: "ended",
         message:
           event.reason === "unauthorized"
-            ? "The browser didn't let this window in."
-            : "The browser connection closed.",
+            ? "Browser access denied."
+            : "Browser disconnected.",
       });
     else if (event.type === "error") setConnection({ state: "error", message: event.message });
   }, []);
@@ -186,7 +186,7 @@ export function BrowserDock({
         />
       ) : (
         <div className="browser-stage-note" role="status">
-          Connecting to the browser…
+          Connecting…
         </div>
       ),
     connection,

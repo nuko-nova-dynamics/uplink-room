@@ -38,7 +38,7 @@ export const DEFAULT_KEEP: Keep = "7d";
 
 /** What Hyperbeam can and can't do, in the words the app uses wherever forgetting comes up. */
 export const FORGET_FACTS =
-  "Hyperbeam stores saved logins encrypted. Forgetting means no browser here loads them again. Once the last browser using them has ended, the room saves an empty browser over them at Hyperbeam, which erases the logins.";
+  "Saved logins are encrypted at Hyperbeam. Forgetting blocks future browsers from loading them and overwrites them with an empty session once active browsers end.";
 
 /** Who may rename, change or forget saved logins: whoever saved them (or the person behind that agent), or an admin. */
 export function mayChange(row: SavedLoginRow, me: Id<"members">, isAdmin: boolean) {
@@ -52,15 +52,15 @@ function day(ts: number) {
 /** "Kept until Nov 9", or "Kept until someone forgets them". */
 export function keptText(row: { keep: Keep; expiresAt?: number }) {
   if (row.keep === "forever" || row.expiresAt === undefined)
-    return "Kept until someone forgets them";
+    return "Kept until deleted";
   return `Kept until ${day(row.expiresAt)}`;
 }
 
 function forgottenText(row: SavedLoginRow) {
   const when = row.forgottenAt ? day(row.forgottenAt) : "";
   if (row.forgetReason === "expired")
-    return `Forgotten ${when}: their ${KEEP_LABEL[row.keep]} ran out.`;
-  return `${row.forgottenBy?.name ?? "Someone"} forgot them ${when}.`;
+    return `Expired ${when}.`;
+  return `Forgotten by ${row.forgottenBy?.name ?? "someone"} on ${when}.`;
 }
 
 // ---------------------------------------------------------------------------
@@ -86,7 +86,7 @@ export function LoginsPicker({
   const firstFree = usable.find((s) => !s.inUse)?.savedLoginId ?? null;
   const savedItems = usable.map((s) => ({
     value: s.savedLoginId as string,
-    label: `${s.name}${s.inUse ? " (a browser is still saving them)" : ""}`,
+    label: `${s.name}${s.inUse ? " (saving…)" : ""}`,
     disabled: s.inUse,
   }));
   return (
@@ -113,7 +113,7 @@ export function LoginsPicker({
         <Toggle value="keep">
           <span className="seg-label surface-label">Keep logins</span>
         </Toggle>
-        <Tip label={usable.length === 0 ? `#${channelName} has no saved logins yet.` : undefined}>
+        <Tip label={usable.length === 0 ? `No saved logins in #${channelName}.` : undefined}>
           <Toggle value="saved" disabled={usable.length === 0}>
             <span className="seg-label surface-label">Use saved</span>
           </Toggle>
@@ -121,10 +121,7 @@ export function LoginsPicker({
       </ToggleGroup>
       {value.kind === "temporary" ? (
         <span className="hint">
-          Nothing you sign in to is kept after the browser ends.
-          {usable.length === 0
-            ? ` Use saved turns on once someone keeps a login in #${channelName}.`
-            : ""}
+          Sign-ins aren't saved after this browser ends.
         </span>
       ) : value.kind === "keep" ? (
         <div className="logins-keep">
@@ -143,8 +140,8 @@ export function LoginsPicker({
             <KeepSeg value={value.keep} onChange={(keep) => onChange({ ...value, keep })} />
           </div>
           <span className="hint">
-            The browser's cookies, passwords and history are saved when it ends, and load into the
-            next browser started with them. Anyone in #{channelName} can start a browser with them.
+            Saves cookies, passwords, and history when the browser ends. Anyone in #{channelName}{" "}
+            can reuse them.
           </span>
         </div>
       ) : (
@@ -178,7 +175,7 @@ export function LoginsPicker({
               ))}
             </SelectContent>
           </Select>
-          <span className="hint">New logins are saved back to them when the browser ends.</span>
+          <span className="hint">New sign-ins are saved when the browser ends.</span>
         </>
       )}
     </div>
@@ -213,7 +210,7 @@ function KeepSeg({ value, onChange }: { value: Keep; onChange: (keep: Keep) => v
 /** The Keep for… choices, each of which restarts the clock from now. */
 const KEEP_ITEMS = KEEP_CHOICES.map((k) => ({
   value: k as string,
-  label: k === "forever" ? "Keep until deleted" : `Keep ${KEEP_LABEL[k]} from now`,
+  label: k === "forever" ? "Until deleted" : `${KEEP_LABEL[k]} from now`,
 }));
 
 export type SavedLoginActions = {
@@ -263,7 +260,7 @@ export function SavedLoginControls({
   if (mode === "forget") {
     return (
       <div className="saved-login-controls" role="group" aria-label={`Forget ${row.name}`}>
-        <span className="grow">Forget "{row.name}" now?</span>
+        <span className="grow">Forget "{row.name}"?</span>
         <button
           className="btn"
           type="button"
@@ -348,10 +345,10 @@ export function SavedLoginsList({
             <b className="truncate">{r.name}</b>
             <span className="grow" />
             {r.inUse ? (
-              <span className="chip">In a browser now</span>
+              <span className="chip">In use</span>
             ) : (
               <button className="btn" type="button" onClick={() => onStart(r.savedLoginId)}>
-                <Icon name="browser" size={14} /> Start with these
+                <Icon name="browser" size={14} /> Start browser
               </button>
             )}
           </div>
@@ -406,15 +403,15 @@ export function LiveLogins({
   if (!savedLogin) {
     return (
       <div className="browser-logins">
-        <Icon name="user" size={14} /> Temporary: nothing signed in to here is kept after it ends.
+        <Icon name="user" size={14} /> Temporary session. Sign-ins aren't saved.
       </div>
     );
   }
   if (savedLogin.status === "forgotten") {
     return (
       <div className="browser-logins warn">
-        <Icon name="alert" size={14} /> "{savedLogin.name}" was forgotten. This browser keeps
-        running, and no browser loads its logins again.
+        <Icon name="alert" size={14} /> "{savedLogin.name}" was forgotten. This session continues,
+        but logins won't be reused.
       </div>
     );
   }
@@ -423,7 +420,7 @@ export function LiveLogins({
       <div className="browser-logins-line">
         <Icon name="user" size={14} />
         <span>
-          Saving logins to <b>{savedLogin.name}</b> when it ends. {keptText(savedLogin)}.
+          Saving logins to <b>{savedLogin.name}</b> on end. {keptText(savedLogin)}.
         </span>
       </div>
       {row && mayChange(row, me, isAdmin) ? (
