@@ -449,11 +449,21 @@ class AppCall {
     reportInCall(false);
     if (this.#releaseTimer) clearTimeout(this.#releaseTimer);
     for (const stop of this.#stops.splice(0)) stop();
-    await this.session.dispose(why);
+    // The call reads as ended at once, while LiveKit and the room finish, so the dock and the
+    // toasts agree. Until 0.2.31 the dock kept "In call" here, and calls.live dropping the call
+    // then also said "You're no longer in this channel's call".
+    this.state = { status: "idle", callId: null, participationId: null, channelId: null };
+    this.speaking = new Set();
+    this.videoViews = new Map();
+    this.krisp = { state: "off", why: "not in a call" };
+    this.bump();
+    // What lives only on this computer stops before anything waits on the network: the volume
+    // boosts' Web Audio and the call's audio elements. Nothing waits for the AudioContext to close.
     this.#unboostAll();
     void this.#audioContext?.close().catch(() => {});
     this.#audioContext = null;
     this.#audioHost.remove();
+    await this.session.dispose(why);
   }
 
   // ---------- devices ----------
@@ -908,8 +918,35 @@ export async function endAppCall(why = "signed out"): Promise<void> {
   await ending?.dispose(why);
 }
 
-// Closing (or reloading) the window leaves the call.
-if (typeof window !== "undefined") window.addEventListener("beforeunload", () => void endAppCall("the window closed"));
+/** How long Quit waits for the call to leave cleanly (so others see you go) before the app closes anyway. */
+export const QUIT_LEAVE_MS = 1_500;
+
+/**
+ * Leaves the call for Quit, within `boundMs`: the leave and LiveKit's disconnect are sent at once,
+ * and a room or socket that doesn't answer in time is left behind (the room drops a quiet join
+ * itself, docs/calls.md). Never throws.
+ */
+export async function leaveForQuit(boundMs = QUIT_LEAVE_MS): Promise<void> {
+  if (!appCall) return;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const left = await Promise.race([
+    endAppCall("the app is quitting").then(
+      () => true,
+      () => true,
+    ),
+    new Promise<false>((resolve) => (timer = setTimeout(() => resolve(false), boundMs))),
+  ]);
+  clearTimeout(timer);
+  if (!left) log.warn("call", "leaving took too long; quitting anyway", { waitedMs: boundMs });
+}
+
+if (typeof window !== "undefined") {
+  // Closing (or reloading) the window leaves the call.
+  window.addEventListener("beforeunload", () => void endAppCall("the window closed"));
+  // Quit (main/quitGuard.ts): leave first, within the bound, then tell the main process, which
+  // closes the window without waiting on the page.
+  desktop.onAppQuitting?.(() => void leaveForQuit().finally(() => desktop.quitReady?.()));
+}
 
 /** The heartbeat's and Krisp's state, for "Copy diagnostics". */
 export function callDiagnostics(): Record<string, string | number | boolean | null> {

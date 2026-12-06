@@ -69,6 +69,11 @@ const fake = vi.hoisted(() => ({
   /** Device ids unplugged now, and who listens for devicechange. */
   unplugged: [] as string[],
   deviceListeners: new Set<() => void>(),
+  /** calls.leave never answers (a closing socket, a session still signing in). */
+  hangLeave: false,
+  /** What the main process calls when the app quits (preload onAppQuitting), and how often the window said it was done. */
+  quitting: null as null | (() => void),
+  quitReady: 0,
 }));
 
 vi.mock("livekit-client", async (importOriginal) => {
@@ -317,6 +322,7 @@ vi.mock("convex/react", () => {
       fake.reports.push(Object.fromEntries(Object.entries({ muted, camera, screen }).filter(([, v]) => v !== undefined)));
       return null;
     }
+    if (name === "calls:leave" && fake.hangLeave) return new Promise(() => {});
     if (name === "calls:heartbeat" && fake.refuseBeats) throw { data: { code: fake.refuseBeats } };
     if (name === "calls:heartbeat" && fake.dropNextBeat) {
       fake.dropNextBeat = false;
@@ -352,7 +358,15 @@ vi.mock("./session", () => ({
 }));
 vi.mock("./desktop", () => ({
   fakeMedia: false,
-  desktop: { chooseScreenSource: async () => {}, setInCall: async (inCall: boolean) => void fake.inCall.push(inCall) },
+  desktop: {
+    chooseScreenSource: async () => {},
+    setInCall: async (inCall: boolean) => void fake.inCall.push(inCall),
+    onAppQuitting: (listener: () => void) => {
+      fake.quitting = listener;
+      return () => {};
+    },
+    quitReady: () => void fake.quitReady++,
+  },
 }));
 vi.mock("@livekit/krisp-noise-filter", () => ({
   isKrispNoiseFilterSupported: () => true,
@@ -386,7 +400,7 @@ vi.mock("./sound", () => ({ playCue: () => {} }));
 vi.mock("./analytics", () => ({ track: () => {} }));
 
 const { Track } = await import("livekit-client");
-const { CallProvider, enableKrisp, endAppCall, useCall } = await import("./call");
+const { CallProvider, enableKrisp, endAppCall, leaveForQuit, useCall } = await import("./call");
 const { LocalAudioTrack } = await import("livekit-client");
 const { resetSavedDevices, saveDevice, savedDevice } = await import("./devices");
 
@@ -426,6 +440,8 @@ beforeEach(() => {
   fake.inCall.length = 0;
   fake.unplugged.length = 0;
   fake.deviceListeners.clear();
+  fake.hangLeave = false;
+  fake.quitReady = 0;
   localStorage.clear();
   resetSavedDevices();
   const screen = { kind: "video", contentHint: "", stop: vi.fn(), getSettings: () => ({}) };
@@ -1305,6 +1321,100 @@ test("an old room that finishes disconnecting after a switch leaves the new room
     expect(gains[0]!.connected).toBe(false);
     expect(gains[1]!.connected).toBe(true);
     expect(newTrack.attachedElements[0]!.muted).toBe(true);
+  } finally {
+    vi.unstubAllGlobals();
+  }
+});
+
+// ---------- quitting mid-call (0.2.30: Quit during a call didn't quit) ----------
+
+test("ending the call shows it ended at once: the dock goes idle, and the call then ending in the room adds no toast", async () => {
+  // The owner was the last one in: leaving ended the call in the room, so calls.live dropped it
+  // while the dock still said "In call #general" and a toast said they were no longer in it.
+  await joined();
+  held("disconnect"); // LiveKit still closing
+  await act(async () => void endAppCall("the window closed"));
+  await settle();
+  expect(call.status).toBe("idle");
+  await act(async () => update(() => (fake.liveCalls = [])));
+  await settle();
+  expect(call.status).toBe("idle");
+  expect(fake.toasts).not.toContain("You're no longer in this channel's call.");
+});
+
+test("leaving for a quit never takes longer than its bound, however long LiveKit or the room take, and still sends the leave", async () => {
+  await joined();
+  held("disconnect"); // never finishes
+  fake.hangLeave = true; // calls.leave never answers
+  const started = performance.now();
+  await act(async () => leaveForQuit(100));
+  expect(performance.now() - started).toBeLessThan(1000);
+  expect(fake.mutations).toContain("calls:leave");
+  expect(call.status).toBe("idle");
+});
+
+test("Quit mid-call, with the leave quick: the leave reaches the room, LiveKit disconnects, then the window tells the main process", async () => {
+  await joined();
+  const lk = room();
+  expect(fake.quitting).toBeTypeOf("function");
+  await act(async () => fake.quitting!());
+  await settle();
+  expect(fake.mutations).toContain("calls:leave");
+  expect(lk.state).toBe("disconnected");
+  expect(fake.quitReady).toBe(1);
+});
+
+test("Quit with no call tells the main process at once", async () => {
+  await mounted();
+  await act(async () => fake.quitting!());
+  await settle();
+  expect(fake.quitReady).toBe(1);
+  expect(fake.mutations).not.toContain("calls:leave");
+});
+
+test("a volume boost whose AudioContext never closes doesn't hold up quitting, and its gain is taken off", async () => {
+  // PR #65's per-person boost: gain nodes on the call's own AudioContext.
+  const gains: { connected: boolean }[] = [];
+  class StuckAudioContext {
+    state = "running";
+    destination = {};
+    createMediaStreamSource() {
+      return { connect: (next: unknown) => next, disconnect() {} };
+    }
+    createGain() {
+      const node = { gain: { value: 1 }, connected: true, connect: (next: unknown) => next, disconnect: () => void (node.connected = false) };
+      gains.push(node);
+      return node;
+    }
+    async resume() {}
+    close() {
+      return new Promise<void>(() => {});
+    }
+  }
+  vi.stubGlobal("AudioContext", StuckAudioContext);
+  vi.stubGlobal("MediaStream", class {});
+  try {
+    const { RoomEvent } = await import("livekit-client");
+    await joined();
+    await act(async () => call.setVolume("mben", "voice", { level: 1.5, muted: false }));
+    const participant = remoteParticipant("mben.join7");
+    const track = {
+      kind: "audio",
+      source: Track.Source.Microphone,
+      attachedElements: [document.createElement("audio")],
+      mediaStreamTrack: {},
+      attach: () => document.createElement("audio"),
+      detach: () => [],
+    };
+    const publication = { source: Track.Source.Microphone, track };
+    participant.publications.set(Track.Source.Microphone, publication);
+    await act(async () => room().emit(RoomEvent.TrackSubscribed, track, publication, participant));
+    expect(gains).toHaveLength(1);
+    held("disconnect"); // LiveKit never finishes either: the boost comes off without waiting for it
+    const started = performance.now();
+    await act(async () => leaveForQuit(100));
+    expect(performance.now() - started).toBeLessThan(1000);
+    expect(gains[0]!.connected).toBe(false);
   } finally {
     vi.unstubAllGlobals();
   }

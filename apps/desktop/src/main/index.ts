@@ -44,6 +44,7 @@ import { AUTO_RESTART_IDLE_SECONDS, channelOf } from "./updateSpec";
 import { LoginItem } from "./loginItem";
 import { registerClipboard } from "./clipboard";
 import { DeepLinkQueue, deepLinkFromArgv, parseDeepLink } from "./deepLink";
+import { QuitGuard } from "./quitGuard";
 
 /** electron-builder.yml `appId`, which the Windows installer's shortcut carries as its AppUserModelID. */
 const APP_ID = "com.nukonovadynamics.uplinkroom";
@@ -613,7 +614,25 @@ app.on("window-all-closed", () => {
   if (process.platform !== "darwin") app.quit();
 });
 
-app.on("before-quit", () => {
+// Quit lets the window leave its call first, then closes it whatever the page does (quitGuard.ts).
+const quitGuard = new QuitGuard({
+  windows: () =>
+    BrowserWindow.getAllWindows().map((window) => ({
+      isDestroyed: () => window.isDestroyed(),
+      destroy: () => window.destroy(),
+      send: (channel: string) => window.webContents.send(channel),
+    })),
+  quit: () => app.quit(),
+  log: (message, fields) => log.info("app", message, fields),
+});
+ipcMain.on("uplink:app-quit-ready", (event) => {
+  if (fromAppWindow(event)) quitGuard.ready();
+});
+
+app.on("before-quit", (event) => {
+  // Put off while the window leaves its call. The cleanup below waits for the quit that goes
+  // ahead: the leave still needs Clerk's token handlers.
+  if (!quitGuard.beforeQuit(event)) return;
   for (const forward of spaceForwards.values()) void forward.close();
   spaceForwards.clear();
   void stopBridge();

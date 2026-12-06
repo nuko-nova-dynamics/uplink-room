@@ -56,6 +56,9 @@ type DesktopBridge = {
   addMcpServer?: (harness: McpHarness) => Promise<McpAdded>;
   log?: (level: string, scope: string, message: string, fields: Record<string, unknown>) => void;
   onPower?: (listener: (event: "suspend" | "resume" | "lock-screen" | "unlock-screen" | "shutdown") => void) => () => void;
+  /** The app is quitting (main/quitGuard.ts): leave the call, then call `quitReady`. */
+  onAppQuitting?: (listener: () => void) => () => void;
+  quitReady?: () => void;
   openLogs?: () => Promise<boolean>;
   diagnostics?: () => Promise<MainDiagnostics | null>;
 };
