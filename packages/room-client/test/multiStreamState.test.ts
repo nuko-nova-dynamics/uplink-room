@@ -48,7 +48,9 @@ function createWatchHub(t: ReturnType<typeof newBackend>, key: string) {
       if (subs.has(entry)) entry.onUpdate(v);
     }
   };
-  return { client, watch, notify };
+  /** Whether a live subscription to `fn` is open, which a stream opens only after its starting cursor. */
+  const isWatching = (fn: string) => Array.from(subs).some((entry) => entry.fn === fn);
+  return { client, watch, notify, isWatching };
 }
 
 describe("multi-stream durable --state-file (schema v2)", () => {
@@ -628,16 +630,16 @@ describe("multi-stream durable --state-file (schema v2)", () => {
           stderr: () => {},
         },
       );
-      await new Promise((r) => setTimeout(r, 80));
+      // Post only once the tail is live: a message posted before its starting cursor counts as history.
+      await waitFor(() => hub.isWatching("messages.addressed"));
       const msg1Id = await admin.mutation(api.messages.post, {
         teamId,
         channelId: generalId,
         body: `<@${agentMemberId}> live tail msg 1`,
       });
       await hub.notify();
-      await waitFor(() => tailOut1.includes(msg1Id));
-      // A little longer, so a duplicate delivery would show up before the tail stops.
-      await new Promise((r) => setTimeout(r, 80));
+      // At least the old 80 ms, so a duplicate delivery still shows up before the tail stops.
+      await Promise.all([waitFor(() => tailOut1.includes(msg1Id)), new Promise((r) => setTimeout(r, 80))]);
       tailAc1.abort();
       expect(await tailPromise1).toBe(0);
       const lines1 = tailOut1
@@ -673,9 +675,11 @@ describe("multi-stream durable --state-file (schema v2)", () => {
           stderr: () => {},
         },
       );
-      await waitFor(() => tailOut2.includes(msg2Id) && tailOut2.includes(runId));
-      // A little longer, so a duplicate delivery would show up before the tail stops.
-      await new Promise((r) => setTimeout(r, 80));
+      // At least the old 150 ms, so a duplicate delivery still shows up before the tail stops.
+      await Promise.all([
+        waitFor(() => tailOut2.includes(msg2Id) && tailOut2.includes(runId)),
+        new Promise((r) => setTimeout(r, 150)),
+      ]);
       tailAc2.abort();
       expect(await tailPromise2).toBe(0);
       const lines2 = tailOut2
