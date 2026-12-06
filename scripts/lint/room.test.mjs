@@ -99,4 +99,21 @@ test("shipped code never embeds literal room secrets or personal home paths", ()
   expect(rules('const w = "C:\\\\Users\\\\alice\\\\repo";', file)).toEqual(["no-hardcoded-secrets"]);
   expect(rules('const ok = "urk_"; const doc = "~/src/app";', file)).toEqual([]);
   expect(rules('const k = "urk_0123456789abcdef0123";', "packages/room-client/test/cli.test.ts")).toEqual([]);
+  expect(rules('const k = "urk_0123456789abcdef0123";', "apps/desktop/src/renderer/gym/Fixture.tsx")).toEqual([]);
+  for (const secret of [
+    "urs_0123456789abcdef0123",
+    "urt_AbCdEfGhIjKlMnOpQrStUvWxYz012345",
+    "ghp_0123456789abcdefghijABCDEFGHIJ0123",
+    "sk-ant-api03-0123456789abcdefghijABCDEFGHIJ0123",
+    "AKIAABCDEFGHIJKLMNOP",
+    "-----BEGIN RSA PRIVATE KEY-----",
+  ])
+    expect(rules(`const k = ${JSON.stringify(secret)};`, file), secret).toEqual(["no-hardcoded-secrets"]);
+  // A made-up ticket that isn't a randomSecret hex body stays allowed (harness.tsx's isolation check).
+  expect(rules("const t = `hbt_isolation_check_${attempt}`;", file)).toEqual([]);
+});
+
+test("the UI gym is exempt from the secrets rule only, not from the other shipped-code rules", () => {
+  const spawn = 'import { spawnSync } from "node:child_process"; const r = spawnSync("git", []); if (r.status !== 0) throw new Error("x");';
+  expect(rules(spawn, "apps/desktop/src/renderer/gym/Fixture.tsx")).toEqual(["child-process-reports-start-failure"]);
 });
