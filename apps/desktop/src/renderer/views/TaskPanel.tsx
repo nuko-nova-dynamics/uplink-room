@@ -276,7 +276,7 @@ export function TaskPanel({
         <button className="btn" type="button" disabled={!task} onClick={() => setEditing(true)}>
           <span className="control-label">Edit</span>
         </button>
-        <Tip label={closed ? "Task closed; a run was kept." : ""}>
+        <Tip label={closed ? "This task is closed: a run was kept." : ""}>
           <button
             // The primary action only while nothing runs: with a run live, the run's own controls lead.
             className={allFinished || anyLive ? "btn" : "btn primary"}
@@ -766,7 +766,7 @@ function RunCard({
             <span className="hint" role="status">{deliveryDetail}</span>
           ) : run.prompt.kind === "approval" && machinePresencePending ? null : run.prompt.kind === "approval" && machineOffline ? (
             <span className="hint">
-              {run.machine?.name ?? "Machine"} is offline.
+              {run.machine?.name ?? "Its machine"} is offline, so an answer can't reach it.
             </span>
           ) : run.prompt.kind === "approval" && canAnswer ? (
             <>
@@ -868,10 +868,10 @@ function RunCard({
             label={
               run.threadRef && run.machine
                 ? machineOffline
-                  ? "Marks the run closed in Room. Machine hasn't confirmed."
+                  ? "Marks the run closed in Room. Its machine hasn't confirmed it stopped."
                   : "Asks the machine to stop this run."
                 : machineOffline
-                  ? `${run.machine?.name ?? "Machine"} is offline. Marked stopped here; the stop sends when it reconnects.`
+                  ? `${run.machine?.name ?? "Its machine"} is offline. The run is marked stopped here, and the machine gets the stop when its bridge is back.`
                   : ""
             }
           >
@@ -969,8 +969,8 @@ export function WhereItRuns({
       {refusal ? <span className="hint">{refusal}</span> : null}
       {where === "rex" && rex?.machineName ? (
         <span className="hint">
-          Opens a tab in Rex on <span className="mono">{rex.machineName}</span>. Answer approvals
-          directly in Rex.
+          Opens a tab in Rex on <span className="mono">{rex.machineName}</span>, in its Uplink Room
+          session, so whoever is at that machine sees it too. Answer approvals by typing in it.
         </span>
       ) : rex?.block ? (
         <span className="hint" id={rexWhyId}>
@@ -1356,7 +1356,7 @@ export function StartRunDialog({
                 ? projectRepos.length
                   ? "From this project's repos."
                   : "No repos listed for this project. Add them on its board."
-                : "No project set; enter a repo."}
+                : "This task has no project, so type the repo."}
             </FieldDescription>
           </Field>
 
@@ -1432,7 +1432,7 @@ export function StartRunDialog({
                           onClick={() => setShowBlocked((v) => !v)}
                         >
                           <Icon name={showBlocked ? "chevron-down" : "chevron"} size={14} />
-                          {blocked.length} unavailable:{" "}
+                          {blocked.length} can't take a run now:{" "}
                           <span className="mono">{blocked.map((m) => m.name).join(", ")}</span>
                         </button>
                       ) : null}
@@ -1450,7 +1450,7 @@ export function StartRunDialog({
                 <FieldLabel className="label">Logins and settings</FieldLabel>
                 {where === "rex" ? (
                   <span className="hint">
-                    Rex tabs use the machine's environment; profiles aren't supported.
+                    Rex tabs use the machine's own environment, so profiles don't apply.
                   </span>
                 ) : noProfile ? (
                   <span className="hint" title={noProfile}>
@@ -1476,7 +1476,7 @@ export function StartRunDialog({
                 )}
                 {noProfile || where === "rex" ? null : (
                   <FieldDescription className="hint">
-                    Create a profile in Settings → Profiles to use your own logins.
+                    To use your own logins, make a profile in Settings, Profiles.
                   </FieldDescription>
                 )}
               </Field>
@@ -1501,7 +1501,7 @@ export function StartRunDialog({
                         key={level}
                         label={
                           blocked
-                            ? `Machine limit: ${ACCESS_META[machine!.mostOpenAccess].label}.`
+                            ? `This machine allows at most ${ACCESS_META[machine!.mostOpenAccess].label}.`
                             : ""
                         }
                       >
@@ -1527,7 +1527,7 @@ export function StartRunDialog({
                 <span className="hint">
                   {accessLine(access, "terminal", { me: true })}
                   {machine && accessRank(machine.mostOpenAccess) < 3
-                    ? ` Machine limit: ${ACCESS_META[machine.mostOpenAccess].label}.`
+                    ? ` ${machine.name} allows at most ${ACCESS_META[machine.mostOpenAccess].label}.`
                     : ""}
                 </span>
               </div>
@@ -1554,10 +1554,10 @@ export function StartRunDialog({
                   ? `Uses ${harnessLabel(harness)}'s default settings on this machine.`
                   : MODE_META[runtimeMode].line}
                 {modeCap && modes.some((mode) => runtimeModeRank(mode) > runtimeModeRank(modeCap))
-                  ? ` ${machine?.name ?? "This machine"} allows up to ${MODE_META[modeCap].label}. Change in Settings → Machines.`
+                  ? ` ${machine?.name ?? "This machine"} allows up to ${MODE_META[modeCap].label}. Whoever it belongs to can allow more in Settings, Machines.`
                   : ""}
                 {where === "thread"
-                  ? " Can be changed in the thread header."
+                  ? " Whoever is in control can change it from the thread's header."
                   : ""}
               </FieldDescription>
             </Field>
@@ -1630,8 +1630,8 @@ function TaskPlan({
         {task.queued ? (
           <li>
             <span className="task-plan-label">Queued</span>
-            {`Starts on ${task.queued.machine.name}${open.length ? " once blockers close" : ""}`}
-            {task.queued.lastRefusal ? `. Blocked: ${task.queued.lastRefusal}` : ""}
+            {`Starts on ${task.queued.machine.name}${open.length ? " once the tasks it needs are closed" : ""}`}
+            {task.queued.lastRefusal ? `. Can't start yet: ${task.queued.lastRefusal}` : ""}
           </li>
         ) : null}
         {pulls.map((pr) => (

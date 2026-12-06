@@ -52,7 +52,7 @@ function day(ts: number) {
 /** "Kept until Nov 9", or "Kept until someone forgets them". */
 export function keptText(row: { keep: Keep; expiresAt?: number }) {
   if (row.keep === "forever" || row.expiresAt === undefined)
-    return "Kept until deleted";
+    return "Kept until someone forgets them";
   return `Kept until ${day(row.expiresAt)}`;
 }
 
@@ -140,7 +140,7 @@ export function LoginsPicker({
             <KeepSeg value={value.keep} onChange={(keep) => onChange({ ...value, keep })} />
           </div>
           <span className="hint">
-            Saves cookies, passwords, and history when the browser ends. Anyone in #{channelName}{" "}
+            Saves cookies, passwords and history when the browser ends. Anyone in #{channelName}{" "}
             can reuse them.
           </span>
         </div>
@@ -348,7 +348,7 @@ export function SavedLoginsList({
               <span className="chip">In use</span>
             ) : (
               <button className="btn" type="button" onClick={() => onStart(r.savedLoginId)}>
-                <Icon name="browser" size={14} /> Start browser
+                <Icon name="browser" size={14} /> Start with these
               </button>
             )}
           </div>
@@ -420,7 +420,7 @@ export function LiveLogins({
       <div className="browser-logins-line">
         <Icon name="user" size={14} />
         <span>
-          Saving logins to <b>{savedLogin.name}</b> on end. {keptText(savedLogin)}.
+          Saving logins to <b>{savedLogin.name}</b> when it ends. {keptText(savedLogin)}.
         </span>
       </div>
       {row && mayChange(row, me, isAdmin) ? (

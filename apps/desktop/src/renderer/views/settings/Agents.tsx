@@ -144,7 +144,7 @@ function AgentPanel({ agent }: { agent: MemberRow }) {
             <div className="muted">
               {agent.addedBy
                 ? `Added by ${agent.addedBy.name}. Inherits at most ${agent.addedBy.name}'s permissions.`
-                : "Inherits at most its owner's permissions."}
+                : "It can do at most what the person who added it can."}
             </div>
             {agent.reach === "checks_in" ? (
               <div className="muted">{CHECKS_IN}. Messages wait until it next checks in.</div>
@@ -351,7 +351,8 @@ function NewKey({
       {secret ? (
         <>
           <div className="note warn">
-            Shown once. Copy and store it now; if lost, create a new key.
+            Shown only once. Copy it now and store it where the agent runs. If you lose it, create a
+            new key.
           </div>
           <div className="secret-box">{secret}</div>
           <div>
@@ -461,7 +462,8 @@ function AddAgent({
       footer={
         <>
           <span className="muted grow">
-            Added by {session.me.name}. Limited to your permissions.
+            Added by {session.me.name}. It can do at most what you can, and you're accountable for
+            it.
           </span>
           <button className="btn" type="button" onClick={onClose}>
             <span className="control-label">Cancel</span>

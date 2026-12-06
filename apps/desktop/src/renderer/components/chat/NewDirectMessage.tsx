@@ -248,10 +248,10 @@ export function NewDirectMessage({
       <div className="new-dm-foot">
         <span className="muted grow">
           {full
-            ? "Max 10, including you."
+            ? "Up to 10, including you."
             : seenByTeam.length
               ? null
-              : "Private to selected members."}
+              : "Only the people in it can see it."}
         </span>
         <Button
           className="btn primary"

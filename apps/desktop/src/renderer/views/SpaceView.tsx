@@ -349,8 +349,8 @@ export function SpaceScreen({
 
         {live && machineOffline ? (
           <div className="note space-offline">
-            <span className="mono">{space.machine?.name ?? "Machine"}</span> is offline. Reconnects
-            when its bridge returns.
+            <span className="mono">{space.machine?.name ?? "Its machine"}</span> is offline, so this
+            Space can't be reached until its bridge is back.
           </div>
         ) : null}
         <SpaceStage stage={stage} space={space} isDriver={isDriver} onRetry={on.retry} />

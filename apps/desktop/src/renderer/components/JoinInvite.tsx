@@ -208,7 +208,7 @@ export function JoinInviteView({
         {from} invited {preview.email} to join {preview.teamName} as {role}.
       </p>
       <p className="muted">
-        You'll see the team's channels, calls, projects, and agents, and members will see you.
+        You'll see its channels, calls, projects and agents, and its members will see you.
       </p>
       {failure ? (
         <InviteFailure

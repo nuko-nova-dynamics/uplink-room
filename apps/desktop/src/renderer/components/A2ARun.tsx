@@ -36,7 +36,7 @@ function deliveryNote(a2a: A2A): string | null {
     case "sending":
       return "Sending…";
     case "unconfirmed":
-      return "Delivery unconfirmed. Not resent.";
+      return "Delivery not confirmed, so it wasn't sent again.";
     case "failed":
       return "Agent rejected the request.";
     default:
@@ -52,9 +52,9 @@ function cancelNote(a2a: A2A): string | null {
     case "unsupported":
       return `${a2a.agent.name}'s gateway doesn't support cancel. Stop following here or stop it at the gateway.`;
     case "not_cancelable":
-      return "Already finished before stop arrived.";
+      return "It had already finished when the stop arrived.";
     case "failed":
-      return `Stop failed: ${a2a.cancel.error ?? "unknown error"}`;
+      return `Stop failed: ${a2a.cancel.error ?? "no reason given"}`;
     default:
       return null;
   }
@@ -225,8 +225,8 @@ export function A2ARunActions({
           {replies === "conversation" ? (
             <span className="hint">
               {a2a.place
-                ? `Posted in the original chat; ${name} replies with full context.`
-                : `Starts a new run with ${name} using prior context.`}
+                ? `Posted in the chat this run came from. ${name} answers there with what was said before.`
+                : `${name} gets it as a new run, with what was said before.`}
             </span>
           ) : null}
           <div className="row-flex">
@@ -258,7 +258,7 @@ export function A2ARunActions({
               <span className="control-label">Request stop</span>
             </button>
           ) : null}
-          <Tip label="Stop tracking this run. The agent may keep running.">
+          <Tip label="Stop following this run. The agent may keep working on it.">
             <button
               className="btn"
               type="button"

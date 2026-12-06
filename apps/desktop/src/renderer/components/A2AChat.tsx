@@ -244,7 +244,7 @@ export function A2AChat({
         ) : null}
         {open.given && open.canReply ? (
           <Tip
-            label={`Marks stopped here without notifying ${name}. Later reports are ignored.`}
+            label={`Marks the run stopped here without telling ${name}. Its later reports are refused.`}
           >
             <button
               className="btn small danger"
@@ -261,7 +261,7 @@ export function A2AChat({
           </button>
         ) : null}
         {a2a.following ? (
-          <Tip label="Stop tracking this run. The agent may keep running.">
+          <Tip label="Stop following this run. The agent may keep working on it.">
             <button
               className="btn"
               type="button"
@@ -386,7 +386,7 @@ export function A2AComposer({
         <p className="hint">Run ended. Give the task to {name} again to continue.</p>
       ) : (
         <p className="hint">
-          Only the driver, starter, task owner, or an admin can reply here.
+          Only whoever is in control, whoever started the run, the task's owner or an admin can write here.
         </p>
       )}
       <div className="a2a-chat-under">

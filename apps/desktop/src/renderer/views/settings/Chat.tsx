@@ -29,8 +29,8 @@ export function Chat() {
               onChange={(value) => void set({ linkPreviews: value ? "on" : "off" })}
             />
             <span className="hint">
-              Show titles, descriptions, and images for links. Public pages are fetched by the
-              server, never your device.
+              Shows the title, description and image for links. The server fetches public pages,
+              never your app, so a link can't learn your address.
             </span>
             {session.isAdmin ? null : <span className="hint">Only admins can change this.</span>}
           </div>

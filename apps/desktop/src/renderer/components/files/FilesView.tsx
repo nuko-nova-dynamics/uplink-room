@@ -600,7 +600,7 @@ function NewFileDialog({
           {kind.format === "markdown"
             ? "Markdown document editable by people and agents."
             : kind.format === "canvas"
-              ? "Shared Excalidraw canvas."
+              ? "Shapes, arrows and text that people and agents draw on together."
               : "Sandboxed HTML page."}
         </span>
       </div>

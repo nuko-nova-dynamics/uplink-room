@@ -22,11 +22,11 @@ export function Privacy() {
           />
           <span className="hint">
             Sends usage events (actions, harness types, and member and team IDs) to Nuko Nova. Never
-            includes your name, email, messages, terminal output, transcripts, files, or URLs.
+            includes your name, email, messages, terminal output, transcripts, files or web addresses.
           </span>
           <span className="hint">
             Session recordings mask all text and exclude terminals, files, Spaces, and shared
-            browsers. Turning this off stops collection immediately.
+            browsers. Turning this off stops it on this computer right away.
           </span>
           {!available ? (
             <span className="hint">Usage reporting is disabled in this build.</span>

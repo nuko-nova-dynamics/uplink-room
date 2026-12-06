@@ -16,11 +16,11 @@ export function deliveryLine(delivery: Pick<Delivery, "to" | "via" | "status" | 
     case "sending":
       return { text: `Sending to ${name}…`, needsSomeone: false };
     case "sent":
-      return { text: `Sent to ${name}. Replies here when done.`, needsSomeone: false };
+      return { text: `Sent to ${name}. It answers here when its run is done.`, needsSomeone: false };
     case "failed":
       return { text: `Failed to send to ${name}: ${delivery.reason ?? "webhook rejected it."}`, needsSomeone: true };
     case "waiting":
-      return { text: `${name} checks in on its own schedule.`, needsSomeone: false };
+      return { text: `${name} checks in on its own schedule and sees this when it next checks.`, needsSomeone: false };
     case "seen":
       return { text: `Seen by ${name}`, needsSomeone: false };
   }

@@ -237,7 +237,7 @@ export function Inbox({
       if (!pendingActions.cancel(action.id)) continue;
       const title = rows.find((r) => rowId(r) === action.id)?.title ?? "A row";
       toast.show(
-        `“${title}” changed; not ${action.kind === "settle" ? "settled" : "snoozed"}.`,
+        `“${title}” changed, so it wasn't ${action.kind === "settle" ? "settled" : "snoozed"}.`,
       );
     }
   }, [data, toast]);
@@ -857,7 +857,7 @@ export function Inbox({
           <p className="output-warn composer-note">
             <Icon name="alert" size={14} />
             <span>
-              {link.name} is unreachable; messages will start a thread.
+              Can't reach {link.name}, your Link, so messages start a thread until it can.
             </span>
           </p>
         ) : null}
@@ -1063,7 +1063,7 @@ function GetStarted({
     {
       done: hasTeammate,
       title: "Invite a teammate",
-      line: "Shares your Inbox and machines.",
+      line: "They see the team's channels, projects and machines.",
       open: () => onSettings("members"),
     },
     {
@@ -1287,7 +1287,9 @@ function Row({
         ) : null;
       const gone =
         lead.machine && offline.has(lead.machine.machineId) ? (
-          <span className="muted">; {lead.machine.name} is offline</span>
+          <span className="muted">
+            ; {lead.machine.name} is offline, so an answer can't reach it
+          </span>
         ) : null;
       // The card's top line names who's asking, so the request doesn't start with the name again.
       const asked = lead.prompt.text.replace(lead.prompt.action ?? "", "").trim();

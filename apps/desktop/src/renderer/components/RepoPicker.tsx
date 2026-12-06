@@ -172,7 +172,7 @@ export function RepoPicker({
       </Combobox>
       {accounts && !connected ? (
         <span className="hint">
-          Connect GitHub in Settings → GitHub to pick from your repos.
+          Connect GitHub in Settings, GitHub, to pick from your repos.
         </span>
       ) : null}
       {repos.length > 0 ? (

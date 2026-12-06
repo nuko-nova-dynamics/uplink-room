@@ -448,8 +448,8 @@ export function MessageItem({
                 className="tag"
                 title={
                   author.addedBy
-                    ? `Added by ${author.addedBy.name}. Limited to ${author.addedBy.name}'s permissions.`
-                    : "Limited to its owner's permissions."
+                    ? `Agent, added by ${author.addedBy.name}. It can do at most what ${author.addedBy.name} can.`
+                    : "Agents can do at most what the person who added them can."
                 }
               >
                 Agent
@@ -756,7 +756,7 @@ export function MessageItem({
           </div>
           <p className="muted">
             {message.replyCount > 0
-              ? 'Removed for everyone. A "Message deleted" placeholder remains for replies; attachments are deleted.'
+              ? 'Removed for everyone, with its attachments. It has replies, so a "Message deleted" line stays in its place.'
               : message.attachments.length > 0
                 ? "Removed for everyone, including attachments."
                 : "Removed for everyone."}
@@ -1029,7 +1029,7 @@ export function ThreadProposal({
         <span>
           {proposal.decidedBy
             ? `${proposal.decidedBy.name} opened a thread.`
-            : "No reply in 30s; opened thread."}
+            : "Nobody answered within 30 seconds, so the thread opened."}
         </span>
         {onOpenThread ? (
           <button
@@ -1054,8 +1054,8 @@ export function ThreadProposal({
   return (
     <div className="thread-proposal decided muted">
       <span>
-        {proposal.decidedBy ? `${proposal.decidedBy.name} declined` : "Declined"}; {agent} replies
-        here.
+        {proposal.decidedBy ? `${proposal.decidedBy.name} said no` : "Answered no"}, so {agent}{" "}
+        answers here.
       </span>
     </div>
   );

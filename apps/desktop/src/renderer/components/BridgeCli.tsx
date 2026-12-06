@@ -68,7 +68,8 @@ function describe(s: BridgeCli): ReactNode {
     if (s.relativeFirst) {
       return (
         <>
-          Found at {path(s.found)}, but your PATH checks a relative folder first.
+          Found at {path(s.found)}, but your PATH checks a folder relative to the terminal first, so
+          what runs depends on where you are. Commands here use the full path.
         </>
       );
     }
@@ -84,7 +85,9 @@ function describe(s: BridgeCli): ReactNode {
     const admin = install.admin ? " (requires administrator password)." : ".";
     return (
       <>
-        {what(s)}Links {path(install.at)}
+        {what(s)}
+        {install.replaces ? "Points " : "Links "}
+        {path(install.at)} {install.replaces ? "at this app's bridge instead" : "to this app's bridge"}
         {install.replaces ? "" : besides(s)}
         {admin}
       </>
@@ -93,7 +96,7 @@ function describe(s: BridgeCli): ReactNode {
   if (install.kind === "user-path") {
     return (
       <>
-        {what(s)}Adds the app's bin folder to your PATH. Reopen terminals after.
+        {what(s)}Puts the app's bin folder first in your PATH. Then open a new terminal.
       </>
     );
   }

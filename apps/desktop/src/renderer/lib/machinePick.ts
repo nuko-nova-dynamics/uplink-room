@@ -82,7 +82,7 @@ export function defaultMachine(machines: MachineRow[], mineOn: (m: MachineRow) =
 export function rexBlock(machine: MachineRow | undefined): string | null {
   if (!machine) return null;
   if (!machine.rex?.available)
-    return `${machine.name} can't open Rex tabs (Rex not installed, Windows, or older app).`;
-  if (machine.rex?.running === false) return `Rex isn't running on ${machine.name}.`;
+    return `${machine.name} can't open Rex tabs: Rex isn't installed there, it runs Windows, or its Uplink Room app is too old.`;
+  if (machine.rex?.running === false) return `Rex isn't running on ${machine.name}. Open Rex there first.`;
   return null;
 }

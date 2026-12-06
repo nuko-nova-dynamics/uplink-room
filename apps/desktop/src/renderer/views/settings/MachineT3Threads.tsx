@@ -107,7 +107,9 @@ function Picker({ view, refresh, replace }: { view: T3ThreadsView; refresh: () =
         ) : null}
       </div>
       <span className="hint" id={hintId}>
-        Private until shared. Threads started from Uplink Room are always shared.
+        Private until you share them here. Uplink Room gets a shared thread's title, status, messages
+        and tool calls, and whoever is in control can message it. Threads started from Uplink Room
+        are always shared.
       </span>
       <StateNote view={view} onRetry={refresh} />
       {listed?.otherEnvironment ? (
@@ -204,7 +206,7 @@ function ThreadRow({ row, share, changed, disabled, onChange }: { row: T3ThreadR
               row.project,
               STATE_LABEL[row.state],
               Number.isFinite(updated) ? `changed ${agoText(updated)}` : "",
-              row.fromRoom ? "started from Uplink Room" : "",
+              row.fromRoom ? "started from Uplink Room, so it stays shared until it ends" : "",
             ]
               .filter(Boolean)
               .join(", ")}
@@ -234,7 +236,7 @@ function MissingRow({ row, share, disabled, onChange }: { row: { id: string; tit
         <span className="t3-thread-text">
           <span className="t3-thread-title">{row.title ?? "A thread shared from here"}</span>
           <span className="sub" id={subId}>
-            {[row.project, "not currently in T3 Code; resumes sharing if it returns"].filter(Boolean).join(", ")}
+            {[row.project, "not in T3 Code now, shared again if it comes back"].filter(Boolean).join(", ")}
           </span>
         </span>
       </label>
@@ -278,7 +280,7 @@ const count = (n: number) => (n === 1 ? "1 thread" : `${n} threads`);
 function changeText(sharing: number, stopping: number) {
   const parts = [sharing ? `share ${count(sharing)}` : "", stopping ? `stop sharing ${count(stopping)}` : ""].filter(Boolean).join(" and ");
   const line = `${parts[0]!.toUpperCase()}${parts.slice(1)} on save.`;
-  return stopping ? `${line} Stopped threads keep running in T3 Code; existing history stays in the room.` : line;
+  return stopping ? `${line} A thread you stop sharing keeps running in T3 Code. What the room already has of it stays.` : line;
 }
 function savedText(sharing: number, stopping: number) {
   if (sharing && stopping) return `Shared ${count(sharing)} and stopped sharing ${count(stopping)}`;

@@ -12,11 +12,11 @@ export const ACCESS_META: Record<Access, { label: string; description: string }>
   watch: { label: "View", description: "See the terminal without typing." },
   suggest: {
     label: "Suggest",
-    description: "Propose commands for whoever is in control.",
+    description: "Teammates propose commands. Whoever is in control decides whether to send them.",
   },
   drive: {
     label: "Ask for control",
-    description: "One person in control; others can ask.",
+    description: "One person is in control. Teammates ask them for control.",
   },
   open: {
     label: "Take control",

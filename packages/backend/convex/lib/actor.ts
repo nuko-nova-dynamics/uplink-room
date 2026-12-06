@@ -337,7 +337,7 @@ export function requireScope(actor: Actor, scope: Scope): void {
     const key = actor.agentKeyName ? ` ("${actor.agentKeyName}")` : "";
     throw roomError(
       "forbidden",
-      `This agent key${key} doesn't have the "${scope}" scope (${SCOPES[scope]}). ${who} can add it in Settings → Agents or with agents.setKeyScopes; members.me lists this key's scopes.`,
+      `This agent key${key} doesn't have the "${scope}" scope (${SCOPES[scope]}). ${who} can add it in Settings, Agents, or with agents.setKeyScopes; members.me lists this key's scopes.`,
     );
   }
 }

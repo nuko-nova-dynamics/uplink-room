@@ -248,9 +248,9 @@ export function TerminalView({ terminalId, nav }: { terminalId: Id<"terminals">;
         machinePerson.memberId !== me ? (
           <div className="note" style={{ margin: "10px 14px 0" }}>
             <span className="mono">{machine!.name}</span> is set to{" "}
-            {ACCESS_META[machine!.mostOpenAccess].label}, so {machinePerson.name} controls all
-            terminals there. You can{" "}
-            {terminal.access === "watch" ? "watch" : "suggest commands"}.
+            {ACCESS_META[machine!.mostOpenAccess].label}, so {machinePerson.name} is in control of
+            every terminal there, yours included. Your run keeps going, and you can{" "}
+            {terminal.access === "watch" ? "watch it" : "suggest commands in it"}.
           </div>
         ) : null}
         {terminal && !live ? (
@@ -823,7 +823,7 @@ function TerminalSide({
                 {/* Focusable while the machine is offline, so its hint can say why it's off. */}
                 <Tip
                   label={
-                    offline ? "Machine offline." : undefined
+                    offline ? "The machine is offline, so this can't reach it." : undefined
                   }
                 >
                   <Button
@@ -863,7 +863,7 @@ function TerminalSide({
               <span className="hint">Only the person in control can send suggestions.</span>
             )}
             {isDriver && offline ? (
-              <span className="hint">Machine offline. Send once it reconnects.</span>
+              <span className="hint">The machine is offline. Send it once it's back.</span>
             ) : null}
           </div>
         ))}

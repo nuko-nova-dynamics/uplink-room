@@ -84,7 +84,7 @@ export function NewChannel({
       </SegmentedControl>
       <p className="hint">
         {isPrivate
-          ? "Only invited members can see it, including admins. Can't be made public later."
+          ? "Only the people you add can see it, even admins. It can't be made public later."
           : `Visible to everyone in ${session.team.name}.`}
       </p>
       {isPrivate ? (

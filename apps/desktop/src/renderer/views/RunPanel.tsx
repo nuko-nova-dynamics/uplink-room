@@ -226,7 +226,7 @@ export function RunPanel({
                 <span className="hint">Checking {run.machine?.name ?? "machine"}…</span>
               ) : machineOffline ? (
                 <span className="hint">
-                  {run.machine?.name ?? "Machine"} is offline.
+                  {run.machine?.name ?? "Its machine"} is offline, so an answer can't reach it.
                 </span>
               ) : delivery === "sending" && run.lastAnswer ? (
                 <span className="hint">
@@ -349,10 +349,10 @@ export function RunPanel({
                   label={
                     run.threadRef && run.machine
                       ? machineOffline
-                        ? "Marks the run closed in Room. Machine hasn't confirmed."
+                        ? "Marks the run closed in Room. Its machine hasn't confirmed it stopped."
                         : "Asks the machine to stop this run."
                       : run.machine && offline.has(run.machine.machineId)
-                        ? `${run.machine.name} is offline. Marked stopped here; the stop sends when it reconnects.`
+                        ? `${run.machine.name} is offline. The run is marked stopped here, and the machine gets the stop when its bridge is back.`
                         : ""
                   }
                 >

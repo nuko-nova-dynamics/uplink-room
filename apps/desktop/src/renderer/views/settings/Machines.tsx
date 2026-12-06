@@ -199,7 +199,7 @@ function MachinePanel({ machine, mine, nav }: { machine: MachineRow; mine: boole
     ? null
     : machine.belongsTo.kind === "team"
       ? "Only admins can change team machines."
-      : `Only ${machine.belongsTo.kind === "person" ? machine.belongsTo.member.name : "its owner"} can change this machine.`;
+      : `This machine belongs to ${machine.belongsTo.kind === "person" ? machine.belongsTo.member.name : "someone else"}, so only they can change it.`;
 
   // A personal machine at Watch or Suggest takes runs only from its person (ADR 0025).
   const person = machine.belongsTo.kind === "person" ? machine.belongsTo.member : undefined;
@@ -330,8 +330,8 @@ function MachinePanel({ machine, mine, nav }: { machine: MachineRow; mine: boole
         </PickOne>
         <span className="hint">
           {person
-            ? `Lowering this applies immediately to active work and hands teammate-controlled terminals to ${mine ? "you" : first}. Enforced locally by the bridge.`
-            : "Lowering this applies immediately to active terminals, Spaces, and threads. Enforced locally by the bridge."}
+            ? `Lowering it takes effect at once for terminals, Spaces and T3 Code threads here. At View or Suggest, ${mine ? "you take" : `${first} takes`} control of every terminal and thread a teammate controls here, and that work keeps running. The bridge enforces this on the machine too.`
+            : "Anyone on the team can start runs here in a free slot. Lowering this takes effect at once for running terminals, Spaces and T3 Code threads. The bridge enforces it on the machine too."}
         </span>
       </div>
 
@@ -345,8 +345,8 @@ function MachinePanel({ machine, mine, nav }: { machine: MachineRow; mine: boole
           }
         />
         <span className="hint">
-          Caps new runs and lowers active T3 Code threads immediately. Active terminals keep their
-          starting mode.
+          The most a run here may do. Every machine starts at Ask before acting. Lowering it lowers T3
+          Code threads here at once. Terminals keep the mode they started with.
         </span>
       </div>
 
@@ -551,8 +551,8 @@ function MachinePanel({ machine, mine, nav }: { machine: MachineRow; mine: boole
         >
           <p>
             {othersDrive.length === 1
-              ? `You take control of this terminal. Work keeps running; ${othersDrive[0]!.driver!.name} drops to ${lowering === "watch" ? "View" : "Suggest"}.`
-              : `You take control of these ${othersDrive.length} terminals. Work keeps running; teammates drop to ${lowering === "watch" ? "View" : "Suggest"}.`}
+              ? `You take control of this terminal. Its work keeps running, and ${othersDrive[0]!.driver!.name} can ${lowering === "watch" ? "watch it" : "suggest commands in it"} from now on.`
+              : `You take control of these ${othersDrive.length} terminals. Their work keeps running, and whoever had control can ${lowering === "watch" ? "watch them" : "suggest commands in them"} from now on.`}
           </p>
           <ul className="handover-list">
             {othersDrive.map((t) => (
@@ -623,10 +623,10 @@ function levelLines(shares: string | undefined): Record<Access, string> {
     };
   }
   return {
-    watch: `View ${shares} terminals and threads. Can't start runs.`,
-    suggest: `Suggest commands in ${shares} terminals and threads. Can't start runs.`,
-    drive: "Start runs in free slots and ask for control.",
-    open: "Start runs in free slots and take control without asking.",
+    watch: `Teammates can watch the terminals and threads ${shares}. They can't start runs here.`,
+    suggest: `Teammates can suggest what to send in the terminals and threads ${shares}. They can't start runs here.`,
+    drive: "Teammates can start runs here in a free slot, and ask for control.",
+    open: "Teammates can start runs here in a free slot, and take control without asking.",
   };
 }
 
@@ -750,7 +750,8 @@ function PairingDialog({ onClose }: { onClose: () => void }) {
         </p>
       ) : pairing.status === "unknown" ? (
         <p className="note">
-          Couldn't check link status ({pairing.error}). Check Settings → Setup.
+          Couldn't check whether this computer is already linked ({pairing.error}). Check again
+          from Settings, Setup.
         </p>
       ) : (
         <>
@@ -772,7 +773,7 @@ function PairingDialog({ onClose }: { onClose: () => void }) {
       ) : (
         <span className="hint">Linked as a personal machine. Only admins can link team machines.</span>
       )}
-      <span className="hint">Generates a single-use pairing code and setup commands.</span>
+      <span className="hint">You&apos;ll get a code and the commands to run on that machine.</span>
     </>
   );
   const footer =
@@ -902,7 +903,7 @@ function AnotherMachine({ code }: { code: string }) {
         <>
           <ol className="link-steps">
             <li>
-              <b>Install Node.js 24+</b>
+              <b>Install Node.js 24 or newer</b>
               <span className="muted">
                 {os === "linux"
                   ? "With build tools for node-pty (Debian/Ubuntu):"
@@ -923,7 +924,7 @@ function AnotherMachine({ code }: { code: string }) {
               <li>
                 <b>Add to PATH</b>
                 <span className="muted">
-                  {os === "macos" ? "For zsh." : "For bash."} Reopen your terminal after.
+                  {os === "macos" ? "For zsh." : "For bash."} Then open a new terminal.
                 </span>
                 <Command text={path} label="PATH command" />
               </li>

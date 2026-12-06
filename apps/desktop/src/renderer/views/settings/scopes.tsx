@@ -11,16 +11,16 @@ export const SCOPES: { id: string; label: string; detail: string }[] = [
     label: "Post messages",
     detail: "Post and reply in visible channels",
   },
-  { id: "room.read", label: "Read projects", detail: "Read tasks, runs, files, channels, and machines" },
+  { id: "room.read", label: "Read projects", detail: "Read tasks, runs, files, channels and machines" },
   {
     id: "work.manage",
     label: "Manage work",
-    detail: "Create projects, channels, and tasks; file runs",
+    detail: "Create projects, channels and tasks, and file runs",
   },
   {
     id: "runs.start",
     label: "Start runs",
-    detail: "Start and stop runs; create profiles",
+    detail: "Start and stop runs, and make profiles",
   },
   {
     id: "terminals.drive",
@@ -30,17 +30,17 @@ export const SCOPES: { id: string; label: string; detail: string }[] = [
   {
     id: "browsers.use",
     label: "Use shared browsers",
-    detail: "Start and control browsers (bills minutes)",
+    detail: "Start, join and control them, which uses Hyperbeam minutes",
   },
   {
     id: "spaces.drive",
     label: "Control Spaces",
-    detail: "Interact with and screenshot Spaces",
+    detail: "Click, type and take screenshots on a Space it controls",
   },
   {
     id: "approvals.answer",
     label: "Answer approvals",
-    detail: "Allow or deny approvals for others",
+    detail: "Allow or deny commands for others",
   },
   { id: "people.invite", label: "Invite people", detail: "Send invites and add agents" },
   {
@@ -51,7 +51,7 @@ export const SCOPES: { id: string; label: string; detail: string }[] = [
   {
     id: "machines.manage",
     label: "Manage machines",
-    detail: "Change slots, access, profiles, and links",
+    detail: "Slots, access, profiles, link and unlink",
   },
   { id: "team.admin", label: "Team settings", detail: "Manage roles and members" },
 ];

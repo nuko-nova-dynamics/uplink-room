@@ -402,8 +402,8 @@ export function PairsLanding({
           <div>
             <h2 id="pairs-intro-title">{pairs && pairs.length ? "Your Pairs" : "No Pairs yet"}</h2>
             <p className="muted">
-              Private conversations with people and sessions across teams. Each side sees only
-              names, avatars, and run labels, never emails or teams.
+              Private conversations with people and their sessions, in any team or none. Each side
+              sees only names, pictures and run labels, never an email or a team.
             </p>
             <div className="row-flex">
               <button
@@ -686,7 +686,7 @@ function PairMessages({
             </span>
           ) : null}
           <span>
-            Each side sees only names, avatars, and run labels, never emails or teams.
+            Each side sees only names, pictures and run labels, never an email or a team.
           </span>
         </div>
       )}
@@ -793,7 +793,7 @@ function PairMessageRow({
             ) : from.kind === "agent" ? (
               <span
                 className="tag"
-                title={`Added by ${from.person.name}. Limited to ${from.person.name}'s permissions.`}
+                title={`An agent ${from.person.name} is accountable for. It can do at most what ${from.person.name} can.`}
               >
                 Agent
               </span>
@@ -1004,10 +1004,12 @@ function FreshCode({ pairId }: { pairId: string }) {
             <CopyButton text={made.code} />
           </div>
           <p className="pair-code-note">
-            Single-use, expires in <span className="mono">{left}</span>. Shown once.
+            Works once and expires in <span className="mono">{left}</span>. You won't see it again.
           </p>
           <p className="pair-code-note muted">
-            Join in the app or run <Cmd text={`uplink pair ${made.code}`} />.
+            Give it to the person who should join. They run{" "}
+            <Cmd text={`uplink pair ${made.code}`} /> in their session, or use Join with a code in the
+            app.
           </p>
         </>
       ) : (
@@ -1126,8 +1128,8 @@ function PairPeople({
           <div className="leave-confirm">
             <p>
               {confirm === "end"
-                ? "End this Pair for everyone? Runs leave, codes stop working, and no one can post. History stays readable."
-                : "Leave this Pair? You lose access and your runs leave. Ends automatically if one person remains."}
+                ? "End this Pair for everyone? Its runs leave, its codes stop working and nobody can write in it. Everyone can still read it."
+                : "Leave this Pair? You can't read it after, and your runs in it leave with you. If one person is left, it ends."}
             </p>
             <div className="row-flex">
               <Button

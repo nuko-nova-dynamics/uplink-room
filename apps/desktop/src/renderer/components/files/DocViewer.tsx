@@ -417,8 +417,8 @@ export default function DocViewer({
       </div>
       {cantKeep ? (
         <div className="viewer-note">
-          Contains Markdown unsupported in rich text (such as raw HTML). Edit as source to preserve
-          it.
+          This file has Markdown the rich editor can't keep, such as raw HTML, so you're editing its
+          source. Saving keeps all of it.
         </div>
       ) : null}
       {restorable ? (
@@ -465,7 +465,7 @@ export default function DocViewer({
               setConflict(null);
             }}
           >
-            Load theirs
+            Load their version
           </button>
           <button
             className="btn"
@@ -475,7 +475,7 @@ export default function DocViewer({
               save();
             }}
           >
-            Overwrite
+            Save mine over it
           </button>
         </div>
       ) : null}

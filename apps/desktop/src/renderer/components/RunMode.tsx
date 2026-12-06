@@ -24,17 +24,17 @@ export const MODE_META: Record<
   },
   "auto-accept-edits": {
     label: "Edit files without asking",
-    line: "Edits project files automatically; asks before running commands.",
+    line: "Edits project files on its own and asks before running commands.",
     icon: "edit",
   },
   auto: {
     label: "Approve safe steps itself",
-    line: "Auto-approves safe steps; asks for risky ones.",
+    line: "A reviewer approves most requests and asks you about risky ones.",
     icon: "sliders",
   },
   "full-access": {
     label: "Full access",
-    line: "Runs commands and edits files anywhere without asking.",
+    line: "Runs commands and edits files anywhere on the machine without asking.",
     icon: "alert",
   },
 };
@@ -56,7 +56,7 @@ export function modeBlock(
   },
 ): string | undefined {
   if (cap && runtimeModeRank(mode) > runtimeModeRank(cap))
-    return `Limited to ${MODE_META[cap].label} on ${machineName ?? "this machine"}. Change in Settings → Machines.`;
+    return `${machineName ?? "This machine"} allows up to ${MODE_META[cap].label}. Whoever it belongs to can allow more in Settings, Machines.`;
   if (modes && !modes.includes(mode)) return "Not supported by this harness.";
   return undefined;
 }

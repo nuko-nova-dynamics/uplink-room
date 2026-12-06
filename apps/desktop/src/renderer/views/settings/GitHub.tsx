@@ -256,7 +256,7 @@ function FinishConnecting({ flow, now }: { flow: Connect; now: number }) {
     <Group
       id={id}
       label="Finish connecting"
-      hint={`Everyone in ${flow.teamName} will see the connected repo names. If ${flow.githubLogin} isn't your account, click Cancel.`}
+      hint={`Everyone in ${flow.teamName} will see the connected repo names. If ${flow.githubLogin} isn't your GitHub account, someone else finished this on GitHub: choose Cancel.`}
     >
       <div className="gh-account gh-finish">
         <div className="gh-who">

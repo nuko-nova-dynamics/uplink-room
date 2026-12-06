@@ -129,7 +129,7 @@ export function chatItems(runs: readonly RunView[]): ChatItem[] {
       if (m.status === "failed" && m.error && m.error !== run.failReason) {
         items.push({ kind: "line", key: `${key}:failed`, run, text: `${name} didn't take this message: ${m.error}`, at: m.at, tone: "warn" });
       } else if (m.status === "unconfirmed") {
-        items.push({ kind: "line", key: `${key}:unconfirmed`, run, text: `Delivery to ${name} unconfirmed. Not resent.`, at: m.at, tone: "info" });
+        items.push({ kind: "line", key: `${key}:unconfirmed`, run, text: `This may not have reached ${name}. It wasn't sent again.`, at: m.at, tone: "info" });
       }
     });
     const given = run.given;
@@ -167,7 +167,7 @@ export function chatItems(runs: readonly RunView[]): ChatItem[] {
       line(
         run.failReason
           ? `${name} couldn't finish: ${run.failReason}`
-          : `${name} reported failure.`,
+          : `${name} reported that the task failed.`,
         "warn",
       );
     } else if (run.state === "stopped" && given) {
@@ -177,7 +177,7 @@ export function chatItems(runs: readonly RunView[]): ChatItem[] {
         ext === "TASK_STATE_FAILED"
           ? said
             ? `${name} couldn't finish: ${said}`
-            : `${name} reported failure.`
+            : `${name} reported that the task failed.`
           : ext === "TASK_STATE_REJECTED"
             ? said
               ? `${name} declined: ${said}`
@@ -187,7 +187,7 @@ export function chatItems(runs: readonly RunView[]): ChatItem[] {
         "warn",
       );
     } else if (run.state === "stopped") {
-      line(a2a.cancel ? `${name} stopped.` : `${name} stopped work.`, "info");
+      line(a2a.cancel ? `${name} stopped.` : `${name} stopped this work.`, "info");
     } else if (run.state === "unknown" && run.failReason) {
       line(run.failReason, "warn");
     }

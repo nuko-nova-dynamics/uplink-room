@@ -258,7 +258,7 @@ export function CallControls({ className = "call-dock-controls" }: { className?:
         <MuteToggle />
         <CameraToggle panel={panel} />
         <ShareToggle onPick={() => setPicking(true)} />
-        <Tip label="Call settings">
+        <Tip label="Audio and video">
           <PopoverTrigger
             controller={panel}
             payload={"settings" satisfies CallPanel}
@@ -353,11 +353,11 @@ function ShareToggle({ onPick }: { onPick: () => void }) {
 function LeaveButton() {
   const call = useCall();
   return (
-    <Tip label="Leave call">
+    <Tip label="Leave the call">
       <button
         type="button"
         className="btn icon leave"
-        aria-label="Leave call"
+        aria-label="Leave the call"
         onClick={() => void call.leave()}
       >
         <Icon name="leave" />
@@ -406,7 +406,7 @@ export function ScreenPicker({
     : Math.max(0, ...(sources ?? []).map((s) => s.refreshRate ?? 0)) || null;
   const windowsFps = desktop.platform === "win32" ? windowsCaptureFps(hz) : null;
   const windowsNote = windowsFps
-    ? `${choice ? "This display" : "Your fastest display"} runs at ${hz} Hz. On Windows 11, 60 fps shares capture at ~${windowsFps} fps.`
+    ? `${choice ? "This display" : "Your fastest display"} runs at ${hz} Hz. On Windows 11, a 60 fps share runs at about ${windowsFps} fps.`
     : null;
   const groups: [string, ScreenSource[]][] = [
     ["Screens", (sources ?? []).filter((s) => s.kind === "screen")],
@@ -457,7 +457,7 @@ export function ScreenPicker({
         ) : null}
         {sources !== null && sources.length === 0 ? (
           <p className="hint">
-            No screens available. Allow Uplink Room in System Settings → Privacy & Security →
+            No screens available. On macOS, allow Uplink Room in System Settings, Privacy & Security,
             Screen & System Audio Recording.
           </p>
         ) : null}
@@ -1068,7 +1068,7 @@ function CallBarControls({ call, channelId }: { call: LiveCall; channelId: Id<"c
                 <div className="muted call-menu-note">
                   {session.members.some((m) => m.kind === "agent")
                     ? "All agents are in the call."
-                    : "No agents yet. Add one in Settings → Agents."}
+                    : "No agents yet. Add one in Settings, Agents."}
                 </div>
               ) : null}
               {askable.map((agent) => (

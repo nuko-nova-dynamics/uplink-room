@@ -15,7 +15,7 @@ import { PLATFORM_NAMES, platformOf } from "../../lib/platform";
 
 export const metadata: Metadata = {
   title: "Download",
-  description: "Download Uplink Room for macOS, Windows, and Linux.",
+  description: "Download Uplink Room for macOS (Apple silicon), Windows and Linux.",
 };
 
 /**
@@ -48,7 +48,7 @@ export default async function DownloadPage({
         <p>
           {channel === "test"
             ? "Preview builds for testing upcoming releases. Test builds keep separate data and update only to newer test builds."
-            : "For macOS, Windows, and Linux. Installed builds update automatically."}
+            : "For macOS, Windows and Linux. Once installed, it keeps itself up to date."}
         </p>
       </div>
 
@@ -58,7 +58,7 @@ export default async function DownloadPage({
           <p>
             {channel === "test"
               ? "No test build is published right now."
-              : "Installers for macOS, Windows, and Linux will appear here once published."}
+              : "Installers for macOS, Windows and Linux appear here once it's published."}
           </p>
         </div>
       ) : (
@@ -142,7 +142,8 @@ const NOTES: Record<Platform, ReactNode> = {
     <>
       <li>Open the .dmg and drag Uplink Room to Applications.</li>
       <li>
-        Check Apple menu → About This Mac: Chip means Apple silicon; Processor means Intel.
+        Not sure which Mac you have? In the Apple menu, About This Mac lists a Chip on Apple silicon
+        and a Processor on Intel.
       </li>
     </>
   ),

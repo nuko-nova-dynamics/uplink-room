@@ -45,8 +45,8 @@ export function OpenInApp({ kind }: { kind: "invite" | "open" }) {
         <h1>{kind === "invite" ? "Incomplete invite link" : "Incomplete link"}</h1>
         <p className="lead">
           {kind === "invite"
-            ? "This link is missing its fragment after #. Reopen it from your email, or ask for a new invite."
-            : "This link is missing its fragment after #. Reopen it from your email."}
+            ? "The part after the # is missing or was changed. Open the link from the email again, or ask for a new invite."
+            : "The part after the # is missing or was changed. Open the link from the email again."}
         </p>
       </div>
     );
@@ -57,7 +57,7 @@ export function OpenInApp({ kind }: { kind: "invite" | "open" }) {
       <h1>{title}</h1>
       {read.state === "ready" && !read.desktop ? (
         <p className="lead">
-          Uplink Room is a desktop app. Open this link on macOS, Windows, or Linux.
+          Uplink Room is a desktop app. Open this link on macOS, Windows or Linux.
         </p>
       ) : (
         <p className="lead">
@@ -84,7 +84,7 @@ export function OpenInApp({ kind }: { kind: "invite" | "open" }) {
         <section className="handoff-token" aria-labelledby="paste-token">
           <h2 id="paste-token">Or paste the invite token</h2>
           <p>
-            In Uplink Room, open the team menu → <b>Create or join a team</b> and paste this under{" "}
+            In Uplink Room, choose <b>Create or join a team</b> from the team menu and paste it under{" "}
             <b>Join with an invite token</b>.
           </p>
           <div className="token-row">
@@ -106,8 +106,8 @@ export function OpenInApp({ kind }: { kind: "invite" | "open" }) {
             </button>
           </div>
           <p className="handoff-note">
-            Single-use token. It lives in the URL fragment after # and is never sent to
-            uplinkroom.com.
+            The token works once. It&apos;s the part of the address after the #, which browsers never
+            send to uplinkroom.com.
           </p>
         </section>
       ) : null}

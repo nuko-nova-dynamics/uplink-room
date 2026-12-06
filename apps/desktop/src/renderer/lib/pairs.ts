@@ -88,7 +88,7 @@ export function joinOutcome(result: { pairId: string } | Refusal): { pairId: str
   if (!("refused" in result)) return { pairId: result.pairId };
   const { code, message } = result.refused;
   if (code === "not_found") {
-    return { error: `Code invalid, used, or expired (valid ${PAIR_CODE_MINUTES} min). Ask for a new one.` };
+    return { error: `That code didn't work. It may be mistyped, already used, or more than ${PAIR_CODE_MINUTES} minutes old. Ask for a new one.` };
   }
   const wait = /for (\d+)(?: more)? (minutes?)/.exec(message);
   if (code === "forbidden" && wait) return { error: `Too many wrong codes. Try again in ${wait[1]} ${wait[2]}.` };

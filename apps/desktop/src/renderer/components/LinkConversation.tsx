@@ -304,7 +304,7 @@ function SendStatus({
   if (runId) return <A2AStatus runId={runId} name={link.name} />;
   if (link.reach === null) {
     return (
-      <StatusLine icon="alert" text={`${link.name} is unreachable; message wasn't delivered.`} />
+      <StatusLine icon="alert" text={`Couldn't reach ${link.name}, so it didn't get this.`} />
     );
   }
   return null;
@@ -337,11 +337,11 @@ function A2AStatus({ runId, name }: { runId: Id<"runs">; name: string }) {
         ? `${name} didn't take this message: ${last.error}`
         : `${name} didn't take this message.`
       : last?.status === "unconfirmed"
-        ? `Delivery to ${name} unconfirmed. Not resent.`
+        ? `This may not have reached ${name}. It wasn't sent again.`
         : run.state === "failed"
           ? reason
             ? `${name} couldn't finish: ${reason}`
-            : `${name} reported failure.`
+            : `${name} reported that the task failed.`
           : run.state === "unknown" && reason
             ? reason
             : (last?.status === "pending" || last?.status === "sending") &&
@@ -512,7 +512,7 @@ export function SendTarget({
                   {link.name}
                   <span className="pick-line">
                     {link.reach === null
-                      ? "Unreachable"
+                      ? "Your Link: can't be reached now"
                       : "Your Link: replies or starts work"}
                   </span>
                 </span>

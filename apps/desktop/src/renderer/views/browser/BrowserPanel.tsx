@@ -99,16 +99,16 @@ const ACCESS_LABEL: Record<Access, string> = {
 };
 /** What each level lets teammates do in a shared browser. */
 const ACCESS_HELP: Record<Access, string> = {
-  watch: "Teammates can view only.",
-  suggest: "Teammates can suggest URLs.",
+  watch: "Teammates see the page but can't click or type.",
+  suggest: "Teammates suggest URLs, and whoever is in control decides whether to open them.",
   drive: "Teammates can ask for control.",
-  open: "Anyone can take control.",
+  open: "Anyone can take control, one at a time.",
 };
 
 const END_REASON: Record<NonNullable<BrowserRow["endReason"]>, (b: BrowserRow) => string> = {
   ended: (b) => `${b.endedBy?.name ?? "Someone"} ended the browser.`,
-  idle: (b) => `Ended after ${b.idleMinutes} min idle.`,
-  nobody_connected: () => "Ended with no viewers.",
+  idle: (b) => `Ended after ${b.idleMinutes} minutes without input.`,
+  nobody_connected: () => "Ended because everyone left.",
   longest_session: (b) =>
     `Ended after reaching the ${hours(b.longestMinutes)} limit.`,
   timed_out: () => "Ended by Hyperbeam timeout.",
@@ -228,7 +228,7 @@ function StartBrowser({ data, actions }: { data: BrowserPanelData; actions: Brow
           <div className={`note ${data.ended.endReason === "failed" ? "warn" : ""}`}>
             {END_REASON[data.ended.endReason](data.ended)}
             {data.ended.status === "stopping"
-              ? " Shutting down at Hyperbeam; still counts toward the team limit."
+              ? " It's shutting down at Hyperbeam and counts toward the team's limit until it's gone."
               : null}
           </div>
         ) : null}
@@ -277,7 +277,7 @@ function StartBrowser({ data, actions }: { data: BrowserPanelData; actions: Brow
           </Button>
         </Tip>
         <p className="hint">
-          Ends after {data.idleMinutes} min idle or 5 min with no viewers.
+          It ends after {data.idleMinutes} minutes without input, or 5 minutes with nobody watching.
         </p>
       </form>
       <SavedLoginsList
@@ -327,9 +327,9 @@ function AccessSeg({
             key={level}
             label={
               blocked
-                ? `Team limit: ${ACCESS_LABEL[limit]}.`
+                ? `This team allows shared browsers at most ${ACCESS_LABEL[limit]}.`
                 : !allowed
-                  ? "Only the starter can raise access; admins can lower it."
+                  ? "Only whoever started this browser can open it up. An admin can lower it."
                   : ACCESS_HELP[level]
             }
           >
@@ -492,7 +492,7 @@ function LiveBrowser({
                 </>
               ) : (
                 <span className="muted">
-                  {s.from.memberId === data.me ? "Pending" : s.from.name}
+                  {s.from.memberId === data.me ? "Waiting for whoever is in control" : s.from.name}
                 </span>
               )}
             </div>
@@ -561,7 +561,7 @@ function LiveBrowser({
           "browser",
           isDriver ? { me: true } : { me: false, name: browser.driver.name },
         )}{" "}
-        Ends after {browser.idleMinutes} min idle.
+        It ends after {browser.idleMinutes} minutes without input.
       </p>
     </>
   );
@@ -585,7 +585,7 @@ function StageStatus({
     return (
       <div className="browser-status needs">
         <Icon name="clock" />{" "}
-        <span className="grow">Ends in {seconds}s unless used.</span>
+        <span className="grow">Ends in {seconds} seconds unless someone uses it.</span>
         <VolumeControl volume={data.volume} onChange={actions.setVolume} />
       </div>
     );
@@ -606,8 +606,8 @@ function StageStatus({
       <Icon name={isDriver ? "wheel" : "eye"} />
       <span className="grow">
         {isDriver
-          ? "You have control."
-          : `Viewing only. ${driverName} has control.`}
+          ? "You're in control."
+          : `You're watching. Only ${driverName}'s input reaches the page.`}
       </span>
       <VolumeControl volume={data.volume} onChange={actions.setVolume} />
     </div>

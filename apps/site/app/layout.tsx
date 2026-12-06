@@ -20,7 +20,7 @@ export const metadata: Metadata = {
   metadataBase: new URL("https://uplinkroom.com"),
   title: { default: "Uplink Room", template: "%s | Uplink Room" },
   description:
-    "A desktop app for teams working with coding agents. Connect your agents to channels, calls, and projects with one Inbox.",
+    "A desktop app for teams working with coding agents. It connects the agents you already use to channels, calls and projects, and gives each person one Inbox.",
   applicationName: "Uplink Room",
 };
 

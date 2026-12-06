@@ -68,13 +68,13 @@ export function TaskFilePicker({
           })}
           <span className="hint" role="status">
             {files.length >= MAX_MESSAGE_FILES
-              ? `Max ${MAX_MESSAGE_FILES} files per task.`
+              ? `Up to ${MAX_MESSAGE_FILES} files per task.`
               : !choices
                 ? "Loading project files…"
                 : !choices.files.length
                   ? "No matching project files."
                   : choices.more
-                    ? "Showing first 10 matches. Type more to narrow."
+                    ? "Showing the first 10 matches. Type more of the name to narrow them down."
                     : ""}
           </span>
         </>

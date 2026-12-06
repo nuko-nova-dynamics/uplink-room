@@ -1013,7 +1013,7 @@ export function ChannelView({
                 {channel?.kind === "direct" && !onlyAgentMember?.addedBy ? null : (
                   <span>
                     {channel?.kind === "direct" && onlyAgentMember?.addedBy
-                      ? `Added by ${onlyAgentMember.addedBy.name}. Limited to ${onlyAgentMember.addedBy.name}'s permissions.`
+                      ? `An agent added by ${onlyAgentMember.addedBy.name}. It can do at most what ${onlyAgentMember.addedBy.name} can.`
                       : `Start of ${title}.`}
                   </span>
                 )}
@@ -1729,7 +1729,7 @@ export function filesNote(
       ? `${list(saved)} ${saved.length === 1 ? "gets" : "get"} file copies in .uplink-room/files (paths included in the message).`
       : "",
     stay.length
-      ? `${list(stay)} ${stay.length === 1 ? "sees" : "see"} only that files are attached; files stay in Uplink Room.`
+      ? `${list(stay)} ${stay.length === 1 ? "sees" : "see"} only that files are attached: the files stay in the room.`
       : "",
   ].filter(Boolean);
   return lines.length ? lines.join(" ") : undefined;

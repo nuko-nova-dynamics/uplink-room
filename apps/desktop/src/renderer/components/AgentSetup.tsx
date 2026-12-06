@@ -79,8 +79,8 @@ function describe(status: BridgeCli, tools: ToolCli[]): ReactNode {
   if (first.state === "ours") {
     return (
       <>
-        Found, but your PATH checks a relative folder before{" "}
-        <span className="mono">{names(off)}</span>.
+        Found <span className="mono">{names(off)}</span>, but your PATH checks a folder relative to
+        the terminal first, so what runs depends on where you are.
       </>
     );
   }
@@ -101,15 +101,16 @@ function describe(status: BridgeCli, tools: ToolCli[]): ReactNode {
       : ".";
     return (
       <>
-        {what(first)}Links <span className="mono">{list}</span> in {path(folder)}
-        {admin}
+        {what(first)}
+        {install.replaces ? "Replaces " : "Links "}
+        <span className="mono">{list}</span> in {path(folder)} with links to this app's own{admin}
       </>
     );
   }
   if (install.kind === "user-path") {
     return (
       <>
-        {what(first)}Adds the app's bin folder to your PATH. Reopen terminals after.
+        {what(first)}Puts the app's bin folder first in your PATH. Then open a new terminal.
       </>
     );
   }
@@ -280,8 +281,9 @@ export function McpRow({ agents }: { agents: AgentSetupView }) {
           <span className="mono">uplink-mcp</span> for an agent
         </b>
         <span className="muted">
-          Registers <span className="mono">uplink-mcp</span> via <span className="mono">mcp add</span>{" "}
-          (replaces any existing <span className="mono">uplink</span> server).
+          Gives the agent every Room API function as a tool, acting as you after{" "}
+          <span className="mono">uplink login</span>. Replaces an earlier server named{" "}
+          <span className="mono">uplink</span>.
         </span>
       </span>
       <span className="setup-side">

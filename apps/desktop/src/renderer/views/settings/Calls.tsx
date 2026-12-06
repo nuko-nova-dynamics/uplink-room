@@ -24,7 +24,7 @@ import { useAct, useRoomQuery, useSession } from "../../lib/session";
 const LIMIT_HINT: Record<CallQualityLimit, string> = {
   standard: "Voice: Standard (48 kbps). Screen share: Sharp (1080p, 15 fps). Camera: 720p.",
   high: "Voice: up to High (96 kbps). Screen share: up to Balanced (1080p, 30 fps) or Smooth (720p, 60 fps).",
-  none: "No cap. Allows Music voice (128 kbps stereo) and Source screen shares up to 4K 60 fps.",
+  none: "No limit: Music voice (128 kbps, stereo), Smooth HD (1080p, 60 fps) and Source screen shares, up to 4K at 30 or 60 fps.",
 };
 
 /**
@@ -71,7 +71,9 @@ export function Calls() {
                 </SegmentedControlItem>
               ))}
             </SegmentedControl>
-            <span className="hint">1080p uses roughly twice the bandwidth of 720p.</span>
+            <span className="hint">
+              Your camera on this computer, at 30 fps. 1080p sends about twice as much as 720p.
+            </span>
             {cameraAbove.length ? (
               <span className="hint">{aboveLimit(cameraAbove, limit)}</span>
             ) : null}

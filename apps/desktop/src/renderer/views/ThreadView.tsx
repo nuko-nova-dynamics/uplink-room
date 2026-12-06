@@ -68,7 +68,7 @@ export function ThreadView({ runId, nav }: { runId: Id<"runs">; nav: Nav }) {
   const requestWheel = useAct(api.threads.requestWheel, { success: "Asked for control" });
   const passWheel = useAct(api.threads.passWheel, { success: "Handed off" });
   const answerWheel = useAct(api.threads.answerWheelRequest);
-  const setMode = useAct(api.threads.setMode, { success: "Permission mode updated" });
+  const setMode = useAct(api.threads.setMode, { success: "Changed what the agent may do" });
   const now = useNow(1000);
 
   // Say we're reading it now, and every ~15 seconds while it's open: the bridge follows it meanwhile.
@@ -298,8 +298,9 @@ export function ThreadView({ runId, nav }: { runId: Id<"runs">; nav: Nav }) {
             // ADR 0025: the machine's person took the wheel of this thread when they lowered the machine.
             <div className="note">
               <span className="mono">{machine!.name}</span> is set to{" "}
-              {ACCESS_META[machine!.mostOpenAccess].label}, so {machinePerson.name} controls all
-              threads there. You can {thread.access === "watch" ? "watch" : "suggest messages"}.
+              {ACCESS_META[machine!.mostOpenAccess].label}, so {machinePerson.name} is in control of
+              every thread there, yours included. It keeps going, and you can{" "}
+              {thread.access === "watch" ? "watch it" : "suggest messages for it"}.
             </div>
           ) : null}
           {machine ? (
@@ -528,7 +529,7 @@ export function ThreadFoot({
           <div className="composer-line">
             {takesFiles ? (
               <span className="composer-tool">
-                <Tip label="Attach files (or paste/drop)">
+                <Tip label="Attach files. You can also paste or drop them here.">
                   <button
                     className="icon-btn"
                     type="button"
@@ -568,7 +569,7 @@ export function ThreadFoot({
                     : busy
                       ? `Queue a message for ${harness}`
                       : `Message ${harness}`
-                  : `Suggest a message to ${thread.driver?.name ?? "the driver"}`
+                  : `Suggest a message. ${thread.driver?.name ?? "Whoever is in control"} decides whether to send it.`
               }
               onChange={(event) => updateDraft(event.target.value)}
               onPaste={(event) => {
@@ -596,7 +597,7 @@ export function ThreadFoot({
                     ? busy
                       ? `Queue for ${harness}'s next turn`
                       : "Send"
-                    : "Suggest to the driver"
+                    : "Suggest: it goes to whoever is in control"
               }
             >
               <button
@@ -677,7 +678,7 @@ function ThreadSuggestions({
           )}
           {isDriver ? (
             <div className="row-flex" style={{ flexWrap: "wrap" }}>
-              <Tip label="Machine offline." disabled={canSend}>
+              <Tip label="The machine is offline, so this can't reach it." disabled={canSend}>
                 <button
                   className="btn primary"
                   type="button"
@@ -1259,7 +1260,7 @@ function WaitingCard({
           <>
             <div>{prompt.text}</div>
             <span className="hint">
-              Only the driver, task owner, or an admin can answer.
+              Only the person in control, the task's owner or an admin can answer it.
             </span>
           </>
         ) : !thread.takesAnswers ? (
@@ -1271,7 +1272,7 @@ function WaitingCard({
           </>
         ) : machineOffline ? (
           <span className="hint">
-            {run.machine?.name ?? "Machine"} is offline.
+            {run.machine?.name ?? "Its machine"} is offline, so an answer can't reach it.
           </span>
         ) : questionSent ? (
           <span className="hint">
@@ -1312,11 +1313,11 @@ function WaitingCard({
         </div>
       ) : !canAnswer ? (
         <span className="hint">
-          Only the driver, task owner, or an admin can answer.
+          Only the person in control, the task's owner or an admin can answer it.
         </span>
       ) : machineOffline ? (
         <span className="hint">
-          {run.machine?.name ?? "Machine"} is offline.
+          {run.machine?.name ?? "Its machine"} is offline, so an answer can't reach it.
         </span>
       ) : delivery === "sending" ? (
         <span className="hint">

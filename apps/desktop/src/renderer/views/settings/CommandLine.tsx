@@ -128,7 +128,8 @@ function SignInRow({ signIn, now }: { signIn: SignIn; now: number }) {
       {confirm ? (
         <div className="cli-confirm" role="group" aria-label={`Revoke ${signIn.name}`}>
           <p>
-            Revoke {signIn.name}? Its CLI stops working immediately and its joined runs end.
+            Sign out {signIn.name}&apos;s command line? It stops working at once, and the runs its
+            sessions joined end.
           </p>
           <div className="row-flex">
             <Button

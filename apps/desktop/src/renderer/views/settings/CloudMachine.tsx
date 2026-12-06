@@ -112,8 +112,8 @@ export function CloudMachineView({
   if (cloud.state === "running" && cloud.stopsIdleAt) {
     detail =
       machine.liveTerminals > 0
-        ? `Stops ${cloud.idleMinutes} min after active work ends.`
-        : `Stops in ${timeLeft(cloud.stopsIdleAt, now).replace(" left", "")} if idle.`;
+        ? `Stops ${cloud.idleMinutes} minutes after the last live work ends.`
+        : `Stops in ${timeLeft(cloud.stopsIdleAt, now).replace(" left", "")} unless a terminal or run starts.`;
   } else if (cloud.state === "stopped") {
     detail = `Stopped${cloud.stoppedAt ? ` ${agoText(cloud.stoppedAt, now)}` : ""}${cloud.stopReason ? `: ${STOP_REASON[cloud.stopReason]}` : ""}. Disk, settings, and profiles are kept. Wakes automatically when needed.`;
   } else if (cloud.state === "creating") {
@@ -125,7 +125,7 @@ export function CloudMachineView({
       ? "Saving disk before restarting."
       : "Saving disk before stopping.";
   } else if (cloud.state === "failed" && cloud.stopFailed) {
-    detail = "Couldn't stop this machine; it may still incur charges. Retrying automatically.";
+    detail = "Couldn't stop this machine, so it may still cost money. The room keeps trying, or an admin can stop it now.";
   } else if (cloud.state === "failed") {
     detail = "Start failed. Try again or check the error below.";
   } else {
@@ -193,8 +193,8 @@ export function CloudMachineView({
         </div>
       ) : null}
       <span className="hint">
-        Wakes on demand and stops after {cloud.idleMinutes} min idle. Disk is kept; running jobs
-        don&apos;t resume.
+        Starts when a terminal or run needs it and stops after {cloud.idleMinutes} minutes with no
+        live work. The disk is kept, but runs going when it stops don&apos;t come back.
       </span>
 
       {confirm ? (
@@ -221,7 +221,7 @@ export function CloudMachineView({
           <p>
             <span className="mono">{machine.name}</span>
             {confirm === "stop"
-              ? ` stops now. ${machine.liveTerminals} active terminal${machine.liveTerminals === 1 ? "" : "s"} and running jobs end. Disk and profiles are kept.`
+              ? ` stops now. ${machine.liveTerminals} live terminal${machine.liveTerminals === 1 ? "" : "s"} end, and its runs stop. Its disk, settings and profiles are kept.`
               : ", its disk, and all profiles will be permanently deleted. This can't be undone."}
           </p>
         </Dialog>
@@ -330,8 +330,9 @@ export function CloudMachineDialogView({
         </Select>
       </Field>
       <span className="hint">
-        Linux on Vercel Sandbox ({settings?.region ?? "iad1"}). Wakes on demand, stops after{" "}
-        {settings?.idleMinutes ?? 15} min idle, and bills while running plus disk storage.
+        Linux on Vercel Sandbox ({settings?.region ?? "iad1"}). Starts when work needs it, stops
+        after {settings?.idleMinutes ?? 15} minutes with no live work, and is billed only while it
+        runs, plus its kept disk.
       </span>
     </Dialog>
   );
@@ -383,8 +384,8 @@ export function StuckDeletesView({
         <div key={d.machineId} className="note warn cloud-stuck">
           <div className="row-flex">
             <span>
-              Couldn't stop <span className="mono">{d.name}</span> ({agoText(d.since, now)}). May
-              still incur charges; retrying.
+              Couldn't stop <span className="mono">{d.name}</span> ({agoText(d.since, now)}). It
+              may cost money until it stops. The room keeps trying.
             </span>
             <Button className="btn" onClick={() => stopNow(d.machineId)}>
               Stop now
@@ -402,7 +403,8 @@ export function StuckDeletesView({
           <div className="row-flex">
             <span>
               Still deleting <span className="mono">{d.name}</span> (started{" "}
-              {agoText(d.since, now)}). May still incur charges until confirmed; retrying.
+              {agoText(d.since, now)}). It may cost money until the provider confirms it&apos;s gone.
+              The room keeps trying.
             </span>
             <Button className="btn" onClick={() => retry(d.machineId)}>
               Retry now

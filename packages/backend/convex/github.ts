@@ -324,7 +324,7 @@ export const { person: connect, agent: connectAgent } = roomMutation({
     if (actor.kind !== "person") {
       throw roomError(
         "forbidden",
-        "Agents can't connect GitHub accounts. Connect one in Settings → GitHub.",
+        "Agents can't connect GitHub accounts. A person connects their own account, or an admin an organization, in Settings, GitHub.",
       );
     }
     const config = githubConfig();
@@ -451,18 +451,18 @@ export const { person: confirmConnect, agent: confirmConnectAgent } = roomMutati
   args: { connectId: v.id("githubConnects"), installationId: v.number() },
   handler: async (ctx, actor, args) => {
     if (actor.kind !== "person") {
-      throw roomError("forbidden", "Agents can't confirm GitHub connections. Confirm in Settings → GitHub.");
+      throw roomError("forbidden", "Agents can't confirm GitHub connections. The person who started one confirms it in Settings, GitHub.");
     }
     if (!githubConfig()) notConfigured();
     const row = await ctx.db.get(args.connectId);
     if (!row || row.teamId !== actor.teamId) throw roomError("not_found", "That GitHub connect isn't in this team.");
     if (row.memberId !== actor.member._id) {
       const starter = (await ctx.db.get(row.memberId))?.name ?? "the person who started it";
-      throw roomError("forbidden", `Only ${starter} can confirm this connection. Connect your own account in Settings → GitHub.`);
+      throw roomError("forbidden", `Only ${starter} can confirm this connection. Connect your own account in Settings, GitHub.`);
     }
     const now = Date.now();
     if (row.usedAt !== undefined || row.endedAt !== undefined || row.expiresAt <= now) {
-      throw roomError("conflict", "This connection expired or already finished. Click Connect to try again.");
+      throw roomError("conflict", "This connection expired or already finished. Choose Connect to try again.");
     }
     const team = (await ctx.db.get(actor.teamId))?.name ?? "your team";
     const cancelled = flowCancelled(row, actor.role, team);

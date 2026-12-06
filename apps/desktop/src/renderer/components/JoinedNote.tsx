@@ -9,8 +9,8 @@ export function JoinedNote({ finished }: { finished: boolean }) {
     <p className="joined-note">
       Joined with <Cmd text="uplink join" />.{" "}
       {finished
-        ? "Chat only; no terminal or thread."
-        : "Chat only; message it instead of opening a terminal."}
+        ? "It had chat only, with no terminal or thread to open."
+        : "It has chat only, so message it instead."}
     </p>
   );
 }

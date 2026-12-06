@@ -103,7 +103,7 @@ export function HostedAssistants() {
           ) : null}
         </div>
         <span className="muted connector-intro">
-          Add Uplink Room in Grok Bot, ChatGPT, Meta AI, or Claude
+          Add Uplink Room in Grok Bot, ChatGPT, Meta AI or Claude
           {address ? " with this MCP address" : " once configured"}, then sign in. Approve new
           connections below.
         </span>

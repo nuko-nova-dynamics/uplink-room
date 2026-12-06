@@ -44,8 +44,8 @@ export type RunInbox = {
 };
 
 const HEARING: Record<LiveRunFacts["hearing"], { icon: "live" | "clock" | "terminal"; text: (machine: string) => string }> = {
-  mid_task: { icon: "live", text: () => "Delivers after the next step." },
-  between_turns: { icon: "clock", text: () => "Delivers when the current turn ends." },
+  mid_task: { icon: "live", text: () => "Messages reach it after its next step." },
+  between_turns: { icon: "clock", text: () => "Messages reach it when its turn ends." },
   none: { icon: "terminal", text: () => "Doesn't take direct messages. Reads via the uplink CLI." },
   unknown: { icon: "clock", text: (machine) => `Queued until Uplink Room on ${machine} can deliver.` },
 };
@@ -61,12 +61,12 @@ function placeName(place: string | undefined): string {
 
 const FAILED: Record<NonNullable<InboxMessage["error"]>, (m: InboxMessage) => string> = {
   run_ended: () => "Not delivered: terminal ended.",
-  driver_changed: () => "Not delivered: new driver can't view this conversation.",
-  not_heard: () => "Not delivered: driver restricted messages to themselves.",
+  driver_changed: () => "Not delivered: whoever is in control now can't see where this was posted.",
+  not_heard: () => "Not delivered: whoever is in control now lets only them and their agents message it.",
   deleted: () => "Not delivered: message was deleted.",
-  unsure: () => "Delivery unconfirmed after retry.",
+  unsure: () => "May not have been delivered: its session took it twice without confirming.",
   // What a run hears shows in its terminal or thread, which people outside a private place can see (ADR 0039).
-  visible_outside: (m) => `Not delivered: this run is visible outside ${placeName(m.place)}.`,
+  visible_outside: (m) => `Not delivered: this run is visible outside ${placeName(m.place)}, so it can't hear messages from there.`,
 };
 
 function statusText(m: InboxMessage): string {

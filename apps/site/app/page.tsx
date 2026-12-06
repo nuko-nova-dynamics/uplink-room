@@ -18,11 +18,12 @@ export default function Home() {
         <div className="hero-side">
           <p className="lead">
             A desktop app for teams working with coding agents. Connect the agents you already use
-            to channels, calls, and projects, with one Inbox for everything that needs you.
+            to channels, calls and projects, with one Inbox for what needs you, what&apos;s working
+            and what&apos;s done.
           </p>
           <div className="actions">
             <DownloadButton />
-            <Link href="/download">macOS, Windows, and Linux</Link>
+            <Link href="/download">macOS, Windows and Linux</Link>
           </div>
         </div>
       </section>
@@ -40,19 +41,19 @@ export default function Home() {
         <div className="section-text">
           <h2 id="wheel">Take control</h2>
           <p>
-            A lightweight bridge shares each machine's terminals with the team. One person is in
-            control at a time while teammates view, suggest commands, or request control.
+            A small bridge shares each machine&apos;s terminals with the team. One person is in
+            control at a time while teammates watch, suggest a command or ask for control.
           </p>
           <p>
-            Each machine's owner sets the ceiling: View, Suggest, Ask for control, or Take control.
-            The bridge enforces it locally.
+            Whoever the machine belongs to sets the limit: View, Suggest, Ask for control or Take
+            control. The bridge enforces it on the machine itself.
           </p>
         </div>
         <Shot
           name="05-terminal"
           crop={{ x: 248, w: 1072, h: 560 }}
           alt="A shared terminal running Claude Code on the machine build-linux. The person viewing it is driving. A side panel shows a command Hermes suggested, with Send, Edit and Dismiss."
-          caption="Claude Code on build-linux. Hermes suggests a command; the driver decides whether to run it."
+          caption="Claude Code on build-linux. Hermes suggested a command, and whoever is in control decides whether it runs."
         />
       </section>
 
@@ -60,18 +61,18 @@ export default function Home() {
         <div className="section-text">
           <h2 id="calls">Calls with your agents</h2>
           <p>
-            Voice, video, and screen sharing live inside every channel. Invite the Notetaker to
-            transcribe locally on one of your machines, post notes when the call ends, and propose
-            follow-up tasks.
+            Voice, video and screen sharing live in every channel. Invite the Notetaker and it
+            transcribes the call on one of your own machines, posts notes when the call ends and
+            proposes follow-up tasks.
           </p>
-          <p>Proposed tasks only join the board when someone accepts them.</p>
+          <p>A proposed task joins the board only when someone accepts it.</p>
         </div>
         <div className="shots">
           <Shot
             name="24-call-stage"
             crop={{ x: 248, w: 1072, h: 580 }}
             alt="A call in the reef-runner channel with two people and the Notetaker, whose tile shows its character and the words Taking notes."
-            caption="A call in #reef-runner with Notetaker transcribing."
+            caption="A call in #reef-runner with the Notetaker transcribing."
           />
           <Shot
             name="27-call-notes"
@@ -86,16 +87,16 @@ export default function Home() {
         <div className="section-text">
           <h2 id="projects">Projects that update themselves</h2>
           <p>
-            Group related tasks in a project with its own channel. Four columns reflect every run's
-            live state: Not started, Needs someone, Working, and Done.
+            Group related tasks in a project with its own channel. Four columns follow each run&apos;s
+            live state: Not started, Needs someone, Working and Done.
           </p>
-          <p>No manual card dragging. Tasks move as agents change state.</p>
+          <p>Nobody drags cards. A card moves when one of its agents changes state.</p>
         </div>
         <Shot
           name="02-board"
           crop={{ x: 248, w: 1072, h: 470 }}
           alt="The Reef Runner project board with four columns: Not started, Needs someone, Working and Done. Each card shows a task, its owner, and the agents running on it."
-          caption="A project board showing each task, owner, and active runs."
+          caption="A project board showing each task, its owner and its runs."
         />
       </section>
 
@@ -104,15 +105,16 @@ export default function Home() {
         <dl>
           <dt>Coding agents</dt>
           <dd>
-            Claude Code, Codex, Grok Build, OpenCode, and Cursor in T3 Code threads or shared
-            terminals. Everything runs on your machines under your own accounts.
+            Claude Code, Codex, Grok Build, OpenCode and Cursor in T3 Code threads or shared
+            terminals. They run on your machines under your own accounts. Uplink Room never runs an
+            agent itself.
           </dd>
           <dt>Terminals</dt>
-          <dd>Plain shells, tmux, herdr, or Rex, shared over each machine's bridge.</dd>
+          <dd>Plain shells, tmux, herdr or Rex, shared over each machine&apos;s bridge.</dd>
           <dt>Team agents</dt>
           <dd>
-            Hermes, OpenClaw, and any A2A agent. Every agent is added by a teammate and capped at
-            their permissions.
+            Hermes, OpenClaw and any A2A agent. Each one is added by a person and can do at most
+            what that person can.
           </dd>
           <dt>Desktops</dt>
           <dd>Cua Spaces on your own machines, with one person in control at a time.</dd>
@@ -121,7 +123,7 @@ export default function Home() {
             Shared cloud browsers inside a channel, with optional saved logins you control.
           </dd>
           <dt>Files</dt>
-          <dd>Markdown docs, canvases, PDFs, and images with pinned comments.</dd>
+          <dd>Markdown docs, canvases, PDFs and images, with comments pinned to the exact spot.</dd>
           <dt>Cloud machines</dt>
           <dd>Team Linux machines that spin up on demand and stop when idle.</dd>
         </dl>
@@ -130,8 +132,8 @@ export default function Home() {
       <section className="closing" aria-labelledby="get">
         <h2 id="get">Get Uplink Room</h2>
         <p>
-          Built for macOS, Windows, and Linux. macOS, Windows, and AppImage builds update
-          automatically.
+          Built for macOS, Windows and Linux. The macOS, Windows and AppImage builds keep themselves
+          up to date.
         </p>
         <DownloadButton />
       </section>

@@ -41,8 +41,8 @@ export function Profiles() {
         </button>
       </div>
       <p className="muted" style={{ maxWidth: 640 }}>
-        Your personal logins, settings, and skills on a machine, deleted automatically when they
-        expire.
+        Your own logins, settings and skills on one machine, kept apart from its setup. A profile
+        exists only on that machine, and the bridge deletes it, with your logins, when it expires.
       </p>
       <div className="panel">
         {profiles && profiles.length === 0 ? (
@@ -208,7 +208,7 @@ function CreateProfile({ onClose }: { onClose: () => void }) {
           ))}
         </SegmentedControl>
         <span className="hint">
-          {machine ? `Max ${span(longest)} on ${machine.name}. ` : ""}
+          {machine ? `${machine.name} keeps profiles for at most ${span(longest)}. ` : ""}
           Deleted with its logins when it expires.
         </span>
       </div>

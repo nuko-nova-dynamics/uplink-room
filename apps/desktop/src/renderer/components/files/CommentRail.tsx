@@ -19,7 +19,7 @@ function Who({ author, members }: { author: Author; members: MemberRow[] }) {
       <MemberFace member={author} members={members} size={18} />
       <b>{author.name}</b>
       {author.kind === "agent" ? (
-        <span className="tag" title="Limited to its owner's permissions.">
+        <span className="tag" title="Agents can do at most what the person who added them can.">
           Agent{author.addedBy ? `, added by ${author.addedBy.name}` : ""}
         </span>
       ) : null}

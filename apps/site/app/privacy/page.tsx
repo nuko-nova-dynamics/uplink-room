@@ -52,7 +52,7 @@ export default function Privacy() {
         </li>
         <li>
           Usage data says which parts of the app get used, never what's in them. You can turn it off
-          in Settings → Privacy → “Share usage data”.
+          in Settings, Privacy, “Share usage data”.
         </li>
         <li>We don't sell personal information and don't use it for advertising.</li>
       </ul>
@@ -151,7 +151,7 @@ export default function Privacy() {
         leave out terminals, files, Spaces and shared browsers entirely.
       </p>
       <p>
-        Usage data is on by default. Turn it off in Settings → Privacy → “Share usage data”; that
+        Usage data is on by default. Turn it off in Settings, Privacy, “Share usage data”; that
         stops it on that computer at once.
       </p>
 
@@ -203,7 +203,7 @@ export default function Privacy() {
 
       <h2>Your choices</h2>
       <ul>
-        <li>Turn usage data off in Settings → Privacy.</li>
+        <li>Turn usage data off in Settings, Privacy.</li>
         <li>Turn error reports off with the environment setting above.</li>
         <li>
           To see, correct or delete your information, or to delete your account, write to{" "}

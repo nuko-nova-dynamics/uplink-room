@@ -346,7 +346,7 @@ export function TranscriptPanel({ callId, onClose }: { callId: Id<"calls">; onCl
           <div className="empty">Deleted 30 days after the call.</div>
         ) : null}
         {transcript && !transcript.deleted && transcript.lines.length === 0 ? (
-          <div className="empty">No transcript recorded.</div>
+          <div className="empty">Nothing was transcribed in this call.</div>
         ) : null}
         {(transcript?.lines ?? []).map((line, i) => (
           <div key={i} className="transcript-line">

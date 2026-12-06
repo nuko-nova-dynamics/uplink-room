@@ -145,7 +145,7 @@ const SURFACE: Record<
     thing: "the terminal",
     touch: "type",
     input: "keyboard",
-    keeps: "You keep keyboard control at every level.",
+    keeps: "Your keyboard stays on at every level.",
     suggest: "suggest commands",
     youPick: "you decide which to run",
     theyPick: "decides which to run",
@@ -154,7 +154,7 @@ const SURFACE: Record<
     thing: "the screen",
     touch: "click or type",
     input: "mouse and keyboard",
-    keeps: "You keep input control at every level.",
+    keeps: "Your mouse and keyboard stay on at every level.",
     suggest: "suggest actions",
     youPick: "you decide",
     theyPick: "decides",
@@ -164,7 +164,7 @@ const SURFACE: Record<
     thing: "the thread",
     touch: "send messages",
     input: "person",
-    keeps: "You keep messaging control at every level.",
+    keeps: "Your message box stays on at every level.",
     suggest: "suggest messages",
     youPick: "you decide which to send",
     theyPick: "decides which to send",
@@ -173,7 +173,7 @@ const SURFACE: Record<
     thing: "the page",
     touch: "click or type",
     input: "mouse and keyboard",
-    keeps: "You keep input control at every level.",
+    keeps: "Your mouse and keyboard stay on at every level.",
     suggest: "suggest URLs",
     youPick: "you decide which to open",
     theyPick: "decides which to open",
@@ -192,13 +192,13 @@ export function accessSentence(
   const s = SURFACE[surface];
   if (driver.me) {
     if (access === "watch") return `Teammates can view ${s.thing} only.`;
-    if (access === "suggest") return `Teammates can ${s.suggest}; ${s.youPick}.`;
+    if (access === "suggest") return `Teammates can ${s.suggest}, and ${s.youPick}.`;
     if (access === "drive") return "Teammates can ask for control.";
     return "Anyone can take control, one at a time.";
   }
-  const driverName = driver.name ?? "the driver";
+  const driverName = driver.name ?? "whoever is in control";
   if (access === "watch") return `View only. You can't ${s.touch}.`;
-  if (access === "suggest") return `You can ${s.suggest}; ${driverName} ${s.theyPick}.`;
+  if (access === "suggest") return `You can ${s.suggest}, and ${driverName} ${s.theyPick}.`;
   if (access === "drive") return `You can ask ${driverName} for control.`;
   return "You can take control, one at a time.";
 }
@@ -289,9 +289,9 @@ export function AccessControl({
               key={level}
               label={
                 blocked
-                  ? `${machineName ?? "Machine"} limit: ${ACCESS_META[mostOpen!].label}.`
+                  ? `${machineName ?? "This machine"} allows at most ${ACCESS_META[mostOpen!].label}.`
                   : !allowed
-                    ? `Only ${starterLabel} can raise access; the machine owner can lower it.`
+                    ? `Only ${starterLabel} can open it up. Whoever the machine belongs to can lower it.`
                     : accessSentence(level, surface, driver)
               }
             >

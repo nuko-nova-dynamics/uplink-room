@@ -254,7 +254,7 @@ export function A2AEndpoint({ agent, canManage }: { agent: MemberRow; canManage:
               >
                 <span className="control-label truncate">
                   {peer.sendWork === "team"
-                    ? `Restrict to ${agent.addedBy?.name ?? "owner"}`
+                    ? `Restrict to ${agent.addedBy?.name ?? "its person"}`
                     : "Allow whole team"}
                 </span>
               </button>

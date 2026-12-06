@@ -49,9 +49,9 @@ import { Icon } from "./Icon";
 import { Tip } from "./Tip";
 
 const VOICE_NOTE: Record<CallQuality, string> = {
-  standard: "Voice with noise suppression.",
-  high: "Clearer voice, 2× bitrate.",
-  music: "Stereo; noise suppression and auto gain off.",
+  standard: "For talking, with noise suppression.",
+  high: "Clearer voices, at twice the bitrate.",
+  music: "Stereo, with noise suppression and auto gain off.",
 };
 
 /** "A", "A and B", "A, B and C". */
@@ -69,7 +69,7 @@ export function useCallQualityLimit(): CallQualityLimit {
 /** Why some choices are unavailable, in one sentence, or null when all are allowed. */
 export function aboveLimit(labels: string[], limit: CallQualityLimit): string | null {
   if (labels.length === 0) return null;
-  return `${listOf(labels)} exceed${labels.length === 1 ? "s" : ""} the team limit (${LIMIT_LABEL[limit]}). Admins can change this in Settings → Calls.`;
+  return `${listOf(labels)} exceed${labels.length === 1 ? "s" : ""} the team limit (${LIMIT_LABEL[limit]}). An admin can change it in Settings, Calls.`;
 }
 
 /** "this conversation" for a direct message, else "#general". */
@@ -152,12 +152,12 @@ export function VoiceQualityChoices({
         {canChange ? (
           <p>Applies to everyone in the call.</p>
         ) : (
-          <p>Only admins can change this here.</p>
+          <p>Only admins can change this in a team channel.</p>
         )}
         {capped ? (
           <p>
-            Set to {VOICE[channel.callQualityChosen].label}; capped at{" "}
-            {VOICE[channel.callQuality].label} by team limit.
+            Set to {VOICE[channel.callQualityChosen].label}, but your team's limit keeps calls at{" "}
+            {VOICE[channel.callQuality].label}.
           </p>
         ) : null}
         {canChange && unavailable.length ? <p>{aboveLimit(unavailable, limit)}</p> : null}
@@ -200,7 +200,7 @@ export function VoiceQuality({ channelId }: { channelId: Id<"channels"> }) {
 
 /** What a 60 fps share costs, said once wherever one is picked. */
 export const SIXTY_FPS_NOTE =
-  "60 fps uses more CPU and bandwidth and drops frames if needed.";
+  "60 fps uses more bandwidth and processing. If your computer or connection can't keep up, the frame rate drops and the share goes on.";
 
 /**
  * The share choices as a segmented control (Source with its frame rate beside it), with what the
