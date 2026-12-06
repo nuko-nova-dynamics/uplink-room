@@ -1,0 +1,42 @@
+[package]
+name = "rune-call-spike"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "Go/no-go spike: Rune UI + LiveKit calls (mic, camera, remote video/audio, macOS ScreenCaptureKit with system audio) + embedded wry webview"
+
+[dependencies]
+anyhow = "1"
+clap = { version = "4", features = ["derive", "env"] }
+cpal = "0.18"
+futures-util = "0.3"
+livekit = { version = "0.12.2", features = ["native", "rustls-tls-native-roots"] }
+livekit-api = { version = "0.12.0", default-features = false, features = ["access-token"] }
+nokhwa = { version = "0.10.11", default-features = false, features = ["input-native", "decoding"] }
+parking_lot = "0.12"
+procwatch = { git = "https://github.com/anomalyco/rune", rev = "ebaba506364c7a3ba2bdca2a775bf8026272bf3e" }
+rune = { git = "https://github.com/anomalyco/rune", rev = "ebaba506364c7a3ba2bdca2a775bf8026272bf3e" }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "signal"] }
+wry = { version = "0.58.2", default-features = false, features = ["os-webview"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+screencapturekit = "12.0.1"
+
+[patch.crates-io]
+winit = { git = "https://github.com/anomalyco/rune", rev = "ebaba506364c7a3ba2bdca2a775bf8026272bf3e" }
+sctk-adwaita = { git = "https://github.com/anomalyco/rune", rev = "ebaba506364c7a3ba2bdca2a775bf8026272bf3e" }
+parley_engine = { git = "https://github.com/anomalyco/rune", rev = "ebaba506364c7a3ba2bdca2a775bf8026272bf3e" }
+wgpu-hal = { git = "https://github.com/anomalyco/rune", rev = "ebaba506364c7a3ba2bdca2a775bf8026272bf3e" }
+naga = { git = "https://github.com/anomalyco/rune", rev = "ebaba506364c7a3ba2bdca2a775bf8026272bf3e" }
+accesskit_windows = { git = "https://github.com/anomalyco/rune", rev = "ebaba506364c7a3ba2bdca2a775bf8026272bf3e" }
+accesskit_macos = { git = "https://github.com/anomalyco/rune", rev = "ebaba506364c7a3ba2bdca2a775bf8026272bf3e" }
+accesskit_atspi_common = { git = "https://github.com/anomalyco/rune", rev = "ebaba506364c7a3ba2bdca2a775bf8026272bf3e" }
+accesskit_unix = { git = "https://github.com/anomalyco/rune", rev = "ebaba506364c7a3ba2bdca2a775bf8026272bf3e" }
+
+[profile.dev.package."*"]
+debug = false
+opt-level = 1
+
+[profile.release]
+lto = "thin"
+codegen-units = 16
