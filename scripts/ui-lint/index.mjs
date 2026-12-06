@@ -84,7 +84,11 @@ if (process.argv.includes("--list")) {
 const baseline = JSON.parse(await readFile(baselinePath, "utf8"));
 const update = process.argv.includes("--update");
 const errors = compareBaseline(current, baseline, update);
-const neverBaseline = findings.filter((f) => ["css/syntax", "ui/icon-geometry"].includes(f.rule));
+const neverBaseline = findings.filter((f) =>
+  ["css/syntax", "ui/icon-geometry", "ui/no-ui-sdk-web-css", "ui/use-ui-sdk-controls", "ui/button-async-only"].includes(
+    f.rule,
+  ),
+);
 if (errors.length || neverBaseline.length) {
   for (const hit of findings)
     if (

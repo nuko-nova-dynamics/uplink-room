@@ -27,6 +27,11 @@
  *   reads its `error`. A program that can't start (not found, or ENOEXEC: a file with no `#!` line,
  *   as a half-installed pnpm was on the release Mac) has status null, and a check on status alone
  *   says only "exit null" (the 0.2.22 release, docs/releases.md).
+ * - room/no-hardcoded-secrets: code outside tests and the UI gym never embeds a literal secret in a
+ *   string: the room's own keys and tokens (`urk_`, `urs_`, `urt_`, `urj_`, `ubt_`, `uri_`, `hbw_`,
+ *   `hbt_`, from lib/crypto.ts randomSecret and the bridge's run keys), webhook secrets (`whsec_`),
+ *   common vendor keys (GitHub, Anthropic, OpenAI, Stripe-style `sk_live_`, AWS, Slack), PEM private
+ *   keys, or a personal home path (`/Users/<name>/`, `C:\Users\<name>\`). The repo is public.
  */
 
 /** Calls the visitor on every node under `node`, depth first. */
@@ -58,6 +63,21 @@ const isSpawnSync = (node) =>
     (node.callee.type === "MemberExpression" && node.callee.property.type === "Identifier" && node.callee.property.name === "spawnSync"));
 
 const isTest = (file) => /\.test\.[cm]?[jt]sx?$/.test(file) || /(^|\/)(test|tests)\//.test(file);
+const SECRET_LITERAL = new RegExp(
+  [
+    // lib/crypto.ts randomSecret writes hex bodies; the bridge's run keys are 24 bytes of base64url.
+    String.raw`\b(?:urk|urs|urj|ubt|uri|hbw|hbt)_[0-9a-f]{20,}`,
+    String.raw`\burt_[A-Za-z0-9_-]{32,}`,
+    String.raw`\bwhsec_[A-Za-z0-9+/=_-]{16,}`,
+    String.raw`\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{30,}|\bgithub_pat_[A-Za-z0-9_]{30,}`,
+    String.raw`\bsk-(?:ant-|proj-)?[A-Za-z0-9_-]{32,}`,
+    String.raw`\b[rs]k_live_[A-Za-z0-9]{16,}`,
+    String.raw`\b(?:AKIA|ASIA)[0-9A-Z]{16}\b`,
+    String.raw`\bxox[abprs]-[A-Za-z0-9-]{10,}`,
+    String.raw`-----BEGIN (?:[A-Z]+ )?PRIVATE KEY-----`,
+  ].join("|"),
+);
+const PERSONAL_HOME_PATH = /(?:^|[^A-Za-z0-9_])(?:\/Users\/[A-Za-z0-9._-]+\/|[A-Za-z]:\\Users\\[A-Za-z0-9._-]+\\)/;
 
 const isSource = (file) => /(^|\/)(apps|packages)\/[^/]+\/src\//.test(file) && !/\.test\.[cm]?[jt]sx?$/.test(file);
 
@@ -277,6 +297,46 @@ export function checkRoom(program, file, source) {
         );
       }
     }
+  }
+
+  if (!isTest(file) && !/(^|\/)(_generated|gym)\//.test(file)) {
+    const checkSecrets = (node) => {
+      if (!node || typeof node.type !== "string") return;
+      if (
+        node.type === "AssignmentExpression" &&
+        node.left?.type === "MemberExpression" &&
+        node.left.property?.type === "Identifier" &&
+        node.left.property.name === "PreviewProps"
+      )
+        return;
+      const text =
+        node.type === "Literal" && typeof node.value === "string"
+          ? node.value
+          : node.type === "TemplateElement"
+            ? (node.value?.cooked ?? node.value?.raw ?? "")
+            : null;
+      if (text) {
+        if (SECRET_LITERAL.test(text)) {
+          hit(
+            "no-hardcoded-secrets",
+            node,
+            "Do not embed a literal secret (a room key or token, a webhook secret, a vendor API key or a private key) in code; this repo is public. Read it from the environment or a test fixture.",
+          );
+        } else if (PERSONAL_HOME_PATH.test(text)) {
+          hit(
+            "no-hardcoded-secrets",
+            node,
+            "Do not embed personal home directory paths (/Users/... or C:\\Users\\...) in shipped code; this repo is public.",
+          );
+        }
+      }
+      for (const [k, value] of Object.entries(node)) {
+        if (k === "parent") continue;
+        if (Array.isArray(value)) for (const child of value) checkSecrets(child);
+        else if (value && typeof value === "object" && typeof value.type === "string") checkSecrets(value);
+      }
+    };
+    checkSecrets(program);
   }
 
   return hits;

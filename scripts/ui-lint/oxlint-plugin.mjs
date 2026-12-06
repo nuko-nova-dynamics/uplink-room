@@ -1,6 +1,6 @@
 import { checkTsx } from "./tsx.mjs";
 const cache = new WeakMap();
-const names = ["no-inline-svg", "no-inline-px", "no-emoji-icon", "icon-scale", "icon-geometry"];
+const names = ["no-inline-svg", "no-inline-px", "no-emoji-icon", "icon-scale", "icon-geometry", "no-ui-sdk-web-css", "use-ui-sdk-controls", "button-async-only"];
 export default {
   meta: { name: "ui" },
   rules: Object.fromEntries(

@@ -284,3 +284,33 @@ test("only rendered text counts: not a nested tooltip or a comparison operand", 
   expect(tsxRules('const A = ({ s }) => <button type="button">{s === "\u{1F680}" ? "Launch" : "Wait"}</button>;')).not.toContain("no-emoji-icon");
   expect(tsxRules('const A = ({ on }) => <button type="button">{on ? "\u{1F680}" : "Wait"}</button>;')).toContain("no-emoji-icon");
 });
+
+test("UI SDK web.css import is forbidden in desktop renderer", () => {
+  expect(tsxRules('import "@ui-sdk/core/web.css"; export const A = () => <div />;')).toContain("no-ui-sdk-web-css");
+  expect(tsxRules('import "./components/ui-sdk.css"; export const A = () => <div />;')).not.toContain("no-ui-sdk-web-css");
+});
+
+test("native HTML form controls, button title hints, and browser dialogs require UI SDK components", () => {
+  expect(tsxRules("const A = () => <select><option>a</option></select>;")).toContain("use-ui-sdk-controls");
+  expect(tsxRules("const A = () => <dialog open />;")).toContain("use-ui-sdk-controls");
+  expect(tsxRules("const A = () => <textarea />;")).toContain("use-ui-sdk-controls");
+  expect(tsxRules('const A = () => <input type="text" />;')).toContain("use-ui-sdk-controls");
+  expect(tsxRules('const A = () => <input type="file" />;')).not.toContain("use-ui-sdk-controls");
+  expect(tsxRules("const A = () => <textarea />;", "apps/desktop/src/renderer/components/chat/MentionInput.tsx")).not.toContain("use-ui-sdk-controls");
+  expect(tsxRules('const A = () => <button type="button" title="Save">Save</button>;')).toContain("use-ui-sdk-controls");
+  expect(tsxRules('const A = () => <Button title="Save">Save</Button>;')).toContain("use-ui-sdk-controls");
+  expect(tsxRules('const A = () => <span title="Long name">Name</span>;')).not.toContain("use-ui-sdk-controls");
+  expect(tsxRules('const A = () => { window.confirm("Sure?"); return null; };')).toContain("use-ui-sdk-controls");
+  expect(tsxRules('const A = () => { alert("Hi"); return null; };')).toContain("use-ui-sdk-controls");
+  expect(tsxRules('const A = () => { const confirm = (x: unknown) => x; confirm({ id: 1 }); return null; };')).not.toContain("use-ui-sdk-controls");
+});
+
+test("UI SDK Button is reserved for async Promise handlers (or focusableWhenDisabled), never manual aria-busy or sync close/clear", () => {
+  const imp = 'import { Button } from "@ui-sdk/react/button";\n';
+  expect(tsxRules(`${imp}const A = ({ busy }) => <Button aria-busy={busy} onClick={save}>Save</Button>;`)).toContain("button-async-only");
+  expect(tsxRules(`${imp}const A = () => <Button onClick={() => void save()}>Save</Button>;`)).toContain("button-async-only");
+  expect(tsxRules(`${imp}const A = ({ onClose }) => <Button onClick={onClose}>Cancel</Button>;`)).toContain("button-async-only");
+  expect(tsxRules(`${imp}const A = ({ setText }) => <Button onClick={() => setText("")}>Clear</Button>;`)).toContain("button-async-only");
+  expect(tsxRules(`${imp}const A = () => <Button onClick={async () => { await save(); }}>Save</Button>;`)).not.toContain("button-async-only");
+  expect(tsxRules(`${imp}const A = ({ setOpen }) => <Button focusableWhenDisabled disabled onClick={() => setOpen(true)}>Add</Button>;`)).not.toContain("button-async-only");
+});

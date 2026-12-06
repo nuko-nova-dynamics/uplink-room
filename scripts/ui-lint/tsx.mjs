@@ -8,6 +8,12 @@ export const artFiles = {
   "apps/desktop/src/renderer/components/Wordmark.tsx": "Authored brand lettering, not UI icons.",
 };
 const emojiContentFiles = new Set(["apps/desktop/src/renderer/components/chat/Reactions.tsx"]);
+export const nativeControlExceptions = {
+  "apps/desktop/src/renderer/components/chat/MentionInput.tsx":
+    "Custom @mention trigger composer built directly on a textarea ref.",
+};
+const BROWSER_DIALOGS = new Set(["alert", "confirm", "prompt"]);
+const SYNC_BUTTON_HANDLER = /^(?:onClose|onCancel|close|cancel|clear|reset)$/i;
 const pixelProperty =
   /^(?:(?:min|max)?(?:Width|Height)|width|height|top|left|right|bottom|inset.*|gap|rowGap|columnGap|padding.*|margin.*|border.*Width|border.*Radius|flexBasis|fontSize|letterSpacing|outlineOffset|outlineWidth|textIndent)$/;
 export function walk(node, visit) {
@@ -64,21 +70,135 @@ const emoji = /\p{Extended_Pictographic}|[\u{1F1E6}-\u{1F1FF}]|[0-9#*]\uFE0F?\u2
 export function checkTsx(program, file) {
   const out = [];
   const constants = new Map();
+  const localBindings = new Set();
+  let importsUiSdkButton = false;
+  const recordPattern = (pat) => {
+    if (!pat) return;
+    if (pat.type === "Identifier") localBindings.add(pat.name);
+    else if (pat.type === "ObjectPattern") pat.properties.forEach((p) => recordPattern(p.type === "RestElement" ? p.argument : p.value));
+    else if (pat.type === "ArrayPattern") pat.elements.forEach((e) => recordPattern(e));
+    else if (pat.type === "AssignmentPattern") recordPattern(pat.left);
+    else if (pat.type === "RestElement") recordPattern(pat.argument);
+  };
   walk(program, (node) => {
-    if (
-      node.type === "VariableDeclarator" &&
-      node.id.type === "Identifier" &&
-      node.init?.type === "Literal" &&
-      typeof node.init.value === "string"
-    )
-      constants.set(node.id.name, node.init.value);
+    if (node.type === "VariableDeclarator") {
+      recordPattern(node.id);
+      if (
+        node.id.type === "Identifier" &&
+        node.init?.type === "Literal" &&
+        typeof node.init.value === "string"
+      )
+        constants.set(node.id.name, node.init.value);
+    }
+    if (node.type === "FunctionDeclaration" && node.id?.type === "Identifier") localBindings.add(node.id.name);
+    if (node.type === "ImportDeclaration" && node.source?.value === "@ui-sdk/react/button") {
+      importsUiSdkButton = true;
+    }
+    if (node.type === "ImportSpecifier" && node.local?.type === "Identifier") localBindings.add(node.local.name);
+    if (node.type === "FunctionDeclaration" || node.type === "FunctionExpression" || node.type === "ArrowFunctionExpression") {
+      (node.params ?? []).forEach(recordPattern);
+    }
   });
   const add = (rule, node, message) => out.push({ rule, node, message, file });
   walk(program, (node) => {
+    if (
+      node.type === "ImportDeclaration" &&
+      typeof node.source?.value === "string" &&
+      /(^|\/)@ui-sdk\/core\/web\.css$/.test(node.source.value)
+    ) {
+      add(
+        "no-ui-sdk-web-css",
+        node,
+        "Do not load @ui-sdk/core/web.css; style UI SDK parts with the app's own tokens through data-slot and state attributes (components/ui-sdk.css).",
+      );
+      return;
+    }
+    if (node.type === "CallExpression") {
+      const callee = node.callee;
+      const dialogCall =
+        (callee.type === "Identifier" &&
+          BROWSER_DIALOGS.has(callee.name) &&
+          !localBindings.has(callee.name) &&
+          callee.name) ||
+        (callee.type === "MemberExpression" &&
+          callee.object.type === "Identifier" &&
+          (callee.object.name === "window" || callee.object.name === "globalThis") &&
+          callee.property.type === "Identifier" &&
+          BROWSER_DIALOGS.has(callee.property.name) &&
+          callee.property.name);
+      if (dialogCall) {
+        add(
+          "use-ui-sdk-controls",
+          node,
+          `Use AlertDialog (@ui-sdk/react/alert-dialog) or Confirm (components/Confirm.tsx) instead of native ${dialogCall}().`,
+        );
+      }
+      return;
+    }
     if (node.type !== "JSXElement") return;
     const open = node.openingElement,
       tag = name(open),
       a = attrs(open);
+    if (!nativeControlExceptions[file]) {
+      if (tag === "select")
+        add("use-ui-sdk-controls", open, "Use Select from @ui-sdk/react/select instead of native <select>.");
+      if (tag === "dialog")
+        add("use-ui-sdk-controls", open, "Use Dialog from components/Dialog.tsx (or @ui-sdk/react/dialog) instead of native <dialog>.");
+      if (tag === "textarea")
+        add("use-ui-sdk-controls", open, "Use Textarea from @ui-sdk/react/textarea instead of native <textarea>.");
+      if (tag === "input" && attrValue(a.type) !== "file")
+        add(
+          "use-ui-sdk-controls",
+          open,
+          "Use Input, Checkbox, Radio, Switch, PasswordInput or NumberInput from @ui-sdk/react/* instead of native <input>.",
+        );
+    }
+    if ((tag === "button" || tag === "Button") && a.title) {
+      add(
+        "use-ui-sdk-controls",
+        a.title,
+        "Use Tip from components/Tip.tsx for a control's hint instead of the native title attribute.",
+      );
+    }
+    if (importsUiSdkButton && tag === "Button") {
+      if (a["aria-busy"]) {
+        add(
+          "button-async-only",
+          a["aria-busy"],
+          "Do not set aria-busy manually on UI SDK Button; return a Promise from onClick so Button manages pending state.",
+        );
+      }
+      const onClickExpr = a.onClick?.value?.type === "JSXExpressionContainer" ? a.onClick.value.expression : null;
+      if (
+        onClickExpr?.type === "ArrowFunctionExpression" &&
+        !onClickExpr.async &&
+        onClickExpr.body?.type === "UnaryExpression" &&
+        onClickExpr.body.operator === "void"
+      ) {
+        add(
+          "button-async-only",
+          a.onClick,
+          "Return the Promise from UI SDK Button onClick instead of discarding it with void.",
+        );
+      }
+      if (!a.focusableWhenDisabled && onClickExpr) {
+        const isSyncIdent =
+          onClickExpr.type === "Identifier" && SYNC_BUTTON_HANDLER.test(onClickExpr.name);
+        const isSyncSetter =
+          onClickExpr.type === "ArrowFunctionExpression" &&
+          !onClickExpr.async &&
+          onClickExpr.body?.type === "CallExpression" &&
+          onClickExpr.body.callee?.type === "Identifier" &&
+          (/^set[A-Z]/.test(onClickExpr.body.callee.name) || SYNC_BUTTON_HANDLER.test(onClickExpr.body.callee.name));
+        if (isSyncIdent || isSyncSetter) {
+          add(
+            "button-async-only",
+            open,
+            "Use a native <button type=\"button\"> for plain synchronous click handlers; reserve UI SDK Button for async handlers returning a Promise (or focusableWhenDisabled).",
+          );
+        }
+      }
+    }
     if (tag === "svg" && !file.endsWith("/components/Icon.tsx") && !artFiles[file])
       add(
         "no-inline-svg",

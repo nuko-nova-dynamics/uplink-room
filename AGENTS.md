@@ -1,14 +1,14 @@
 # Uplink Room
 
-A shared workspace where the team and its agents work together: the desktop app, the Room API backend, the bridge, and the concept, design and research behind them. The repo is public under the MIT license, so keep secrets, personal machine names and addresses, and session transcripts out of it. See `README.md` for what each folder holds.
+Public MIT repository: keep secrets, personal machine names and addresses, and session transcripts out of code, tests, docs and screenshots. See `README.md` for package layout.
 
 ## Commands that run until stopped
 
 A time limit or a killed shell ends only the process it hits, so a program that process started can run on with parent pid 1.
 
-- Read the backend's function logs with `pnpm --filter @uplink-room/backend logs -- <convex logs options>`. It stops after 30 seconds (`--for <seconds>` changes that). Don't put `npx convex logs` under `timeout` or `perl -e 'alarm …'`: the limit ends npx, and the `convex` process it started keeps streaming.
-- `pnpm release:mac` can take over an hour, most of it Apple's notarization. Run it where no time limit stops it: `nohup pnpm release:mac > /tmp/release-mac.log 2>&1 &`, then wait on its pid. A job limit that kills it throws away any notarization already done. The script checks first, in seconds, that every program it starts runs from Node.
-- `convex dev` with a local deployment (`pnpm --filter @uplink-room/backend dev`) stops its local backend on SIGINT, SIGTERM and SIGHUP. `patches/convex@1.49.0.patch` makes the CLI stop the backend with SIGINT, the only signal on which the backend also stops its Node action executor (get-convex/convex-backend#580).
+- Read backend logs with `pnpm --filter @uplink-room/backend logs -- <convex logs options>` (stops after 30 s; `--for <seconds>` changes it). Never wrap `npx convex logs` in `timeout` or `perl -e 'alarm …'`: that kills `npx` while `convex` keeps streaming.
+- Run `pnpm release:mac` detached (`nohup pnpm release:mac > /tmp/release-mac.log 2>&1 &`), then wait on its pid. It can take over an hour, and a job time limit that kills it discards the notarization already done.
+- `convex dev` with a local deployment (`pnpm --filter @uplink-room/backend dev`) stops its local backend on SIGINT, SIGTERM and SIGHUP. `patches/convex@1.49.0.patch` makes the CLI stop it with SIGINT, the only signal on which the backend also stops its Node action executor (get-convex/convex-backend#580).
 
 ## Checks
 
@@ -18,20 +18,18 @@ GitHub Actions jobs run on GitHub-hosted runners (`ubuntu-latest`, `windows-late
 
 ## UI SDK
 
-The desktop app's controls are built on [UI SDK](https://ui-sdk.dev) (`@ui-sdk/react`, `@ui-sdk/core`). Before you use it, read `apps/desktop/node_modules/@ui-sdk/react/docs/llms.txt` and the page of each component you use. To build a new component from behaviors, search `node_modules/@ui-sdk/react/docs/core.md` by heading and read `rendering.md` beside it. The app doesn't load `@ui-sdk/core/web.css`; style parts with the app's own tokens through their `data-slot` and state attributes. Shared part styles live in `components/ui-sdk.css`.
+Desktop controls use [UI SDK](https://ui-sdk.dev) (`@ui-sdk/react`, `@ui-sdk/core`). Before you use one, read `apps/desktop/node_modules/@ui-sdk/react/docs/llms.txt` and the page of each component you use; to build a component from behaviors, search `node_modules/@ui-sdk/react/docs/core.md` by heading and read `rendering.md` beside it. Style parts with the app's tokens through their `data-slot` and state attributes; shared part styles live in `apps/desktop/src/renderer/components/ui-sdk.css`.
 
-Use the UI SDK component for each kind of control:
+`pnpm lint` rejects `@ui-sdk/core/web.css`, native `select`, `dialog`, `textarea` and `input`, `title` on buttons, browser `alert`/`confirm`/`prompt`, and UI SDK `Button` on a synchronous handler. It doesn't pick the component, so:
 
-- A modal: `components/Dialog.tsx` (UI SDK Dialog; its content is the dimmed `.overlay`, with the `.dialog` box inside). A question that needs an answer: Alert Dialog. A side panel over the view: Dialog or Drawer.
+- A modal: `components/Dialog.tsx`. A question that needs an answer: Alert Dialog. A side panel over the view: Dialog or Drawer.
 - A menu from a button or a right-click: Menu (`MenuContent className="pop …"`). Something to edit or explore beside its trigger: Popover.
-- A choice from a popup list: Select. An always-visible list to choose from: Listbox. Search and choose: Combobox; free text with suggestions: Autocomplete; suggestions at `@` or `/`: Trigger Menu.
+- A choice from a popup list: Select. An always-visible list: Listbox. Search and choose: Combobox; free text with suggestions: Autocomplete; suggestions at `@` or `/`: Trigger Menu.
 - On or off: Switch. One of a set: Radio, or Segmented Control for a few short choices. Several of a set: Checkbox. A button that stays pressed: Toggle. Related panels: Tabs.
-- Text: Input, Textarea, Password Input, Number Input, OTP Input, each in a Field with its label, description and error.
-- A button that runs async work and shows it's busy: Button (return the Promise from `onClick`). A plain click handler stays a native `button`, as UI SDK's Button page advises.
-- A control's hint: `components/Tip.tsx` (UI SDK Tooltip), not `title`. Toasts: `useToast()` (UI SDK Toast).
-- Progress, Meter, Separator, Toolbar and Scroll Area for those roles.
+- Text inputs go in a Field with their label, description and error. A control's hint: `components/Tip.tsx`. Toasts: `useToast()`.
+- A button that runs async work: UI SDK Button, returning the Promise from `onClick`. A plain click handler stays a native `button`.
 
-Popups render in the browser's top layer and are portaled to `document.body`, so a test finds dialog content with `document.querySelector`, not inside its render host, and waits for focus and `inert` with `await act(() => settle())` from `@ui-sdk/core/testing`.
+Popups render in the top layer, portaled to `document.body`: a test finds dialog or menu content with `document.querySelector`, not inside its render host, and waits for focus and `inert` with `await act(() => settle())` from `@ui-sdk/core/testing`.
 
 ## Agent skills
 
@@ -45,4 +43,4 @@ The five default labels: `needs-triage`, `needs-info`, `ready-for-agent`, `ready
 
 ### Domain docs
 
-Single-context: one `GLOSSARY.md` and `docs/adr/` at the repo root, created when the first term or decision is settled. See `docs/agents/domain.md`.
+Single-context: `GLOSSARY.md` for product terms, `DESIGN.md` for desktop UI decisions, and `docs/adr/` for decisions that are hard to reverse. See `docs/agents/domain.md`.
