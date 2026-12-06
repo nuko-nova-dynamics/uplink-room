@@ -142,7 +142,7 @@ export function UpdateReadyView({
             else await restart();
           }}
         >
-          {(button) => (button.pending || restarting ? "Restarting…" : "Restart to update")}
+          {(button) => (button.pending || restarting ? "Restarting" : "Restart to update")}
         </Button>
       </Tip>
       <AlertDialog

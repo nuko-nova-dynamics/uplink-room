@@ -244,7 +244,7 @@ test("approval waits for the machine snapshot when a run starts waiting", () => 
     machines = [{ ...machine, online: false }];
     refresh();
     expect(approvalButtons()).toEqual([]);
-    expect(host.textContent).toContain("Example box is offline.");
+    expect(host.textContent).toContain("Example box is offline, so an answer can't reach it.");
 
     machines = [{ ...machine, online: true }];
     refresh();

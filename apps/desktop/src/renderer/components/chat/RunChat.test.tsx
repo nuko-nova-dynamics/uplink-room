@@ -184,10 +184,10 @@ test("a message that didn't reach the run says why", () => {
   const rows = [...host.querySelectorAll(".run-inbox li .hint")].map((hint) => hint.textContent);
   expect(rows).toEqual([
     "Not delivered: terminal ended.",
-    "Not delivered: new driver can't view this conversation.",
-    "Delivery unconfirmed after retry.",
-    "Not delivered: this run is visible outside #launch.",
-    "Not delivered: this run is visible outside that direct message.",
+    "Not delivered: whoever is in control now can't see where this was posted.",
+    "May not have been delivered: its session took it twice without confirming.",
+    "Not delivered: this run is visible outside #launch, so it can't hear messages from there.",
+    "Not delivered: this run is visible outside that direct message, so it can't hear messages from there.",
   ]);
 });
 
@@ -201,7 +201,7 @@ test("a teammate sees how many messages wait, not what they say, and who may mes
       onMessage={vi.fn()}
     />,
   );
-  expect(host.textContent).toContain("Delivers when the current turn ends.");
+  expect(host.textContent).toContain("Messages reach it when its turn ends.");
   expect(host.querySelector('[role="group"][aria-label="Who can message this run"]')).toBeNull();
   expect(host.textContent).toContain("Only Julio and their agents.");
   expect(host.textContent).toContain("2 messages waiting. Only Julio reads what it's sent.");

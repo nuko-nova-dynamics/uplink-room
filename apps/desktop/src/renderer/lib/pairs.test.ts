@@ -55,7 +55,7 @@ describe("joinOutcome", () => {
   });
   test("a wrong, used or expired code reads plainly, and so does the hour's limit", () => {
     expect(joinOutcome({ refused: { code: "not_found", message: "That pair code is wrong…" } })).toEqual({
-      error: "Code invalid, used, or expired (valid 10 min). Ask for a new one.",
+      error: "That code didn't work. It may be mistyped, already used, or more than 10 minutes old. Ask for a new one.",
     });
     expect(joinOutcome({ refused: { code: "forbidden", message: "Too many wrong pair codes: no pair code works for you for 42 more minutes." } })).toEqual({
       error: "Too many wrong codes. Try again in 42 minutes.",

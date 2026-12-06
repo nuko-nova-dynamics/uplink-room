@@ -395,7 +395,7 @@ test("a message waiting for a Link that checks in says it sees it when it next c
     },
   );
   expect(status(host)).toEqual([
-    "Grok Bot checks in on its own schedule.",
+    "Grok Bot checks in on its own schedule and sees this when it next checks.",
   ]);
 });
 
@@ -433,9 +433,9 @@ test("with a Link the room can't reach, the box says so and Enter starts a threa
     { messages: [said(1, julio, "and the Bayview feed?")] },
   );
   expect(host.querySelector(".composer-note")!.textContent).toBe(
-    "Grok Bot is unreachable; messages will start a thread.",
+    "Can't reach Grok Bot, your Link, so messages start a thread until it can.",
   );
-  expect(status(host)).toEqual(["Grok Bot is unreachable; message wasn't delivered."]);
+  expect(status(host)).toEqual(["Couldn't reach Grok Bot, so it didn't get this."]);
   expect(host.querySelector<HTMLTextAreaElement>(".inbox-ask")!.placeholder).toBe(
     "Tell an agent what to do",
   );

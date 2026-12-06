@@ -27,8 +27,8 @@ test("a sent webhook and an agent that checks in each get one line", () => {
   ]);
   const lines = [...host.querySelectorAll(".delivery")].map((l) => l.textContent);
   expect(lines).toEqual([
-    "Sent to Grok Bot. Replies here when done.",
-    "Claude Duet checks in on its own schedule.",
+    "Sent to Grok Bot. It answers here when its run is done.",
+    "Claude Duet checks in on its own schedule and sees this when it next checks.",
   ]);
   expect(host.querySelector(".amber-text")).toBeNull();
 });

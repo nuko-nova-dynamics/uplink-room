@@ -56,9 +56,9 @@ test("an answered proposal folds into one line: who opened the thread, or that n
   act(() => (yes.querySelector("button") as HTMLButtonElement).click());
   expect(open).toHaveBeenCalledWith("mtrigger");
   const timedOut = render(<ThreadProposal messageId={"mp" as never} agent="Icarus" proposal={{ ...base, status: "accepted" } as never} />);
-  expect(timedOut.textContent).toBe("No reply in 30s; opened thread.");
+  expect(timedOut.textContent).toBe("Nobody answered within 30 seconds, so the thread opened.");
   const no = render(<ThreadProposal messageId={"mp" as never} agent="Icarus" proposal={{ ...base, status: "declined", decidedBy: { name: "Rosa" } } as never} />);
-  expect(no.textContent).toBe("Rosa declined; Icarus replies here.");
+  expect(no.textContent).toBe("Rosa said no, so Icarus answers here.");
 });
 
 function run(a2a: Record<string, unknown>): RunView {
@@ -78,7 +78,7 @@ test("after the agent finished, the run panel keeps its reply box, which continu
   const host = render(<A2ARunActions run={run({ following: false, replies: "conversation", place: { channelId: "c1" } })} onOpenRun={opened} onOpenPlace={() => {}} />);
   const box = host.querySelector("textarea")!;
   expect(box.placeholder).toBe("Continue with Icarus");
-  expect(host.textContent).toContain("Posted in the original chat; Icarus replies with full context.");
+  expect(host.textContent).toContain("Posted in the chat this run came from. Icarus answers there with what was said before.");
   expect([...host.querySelectorAll("button")].map((b) => b.textContent)).toEqual(["Send reply", "Open in chat"]);
   const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!;
   act(() => {

@@ -44,7 +44,7 @@ test("the modes read in plain words; those past the machine's cap or the provide
     document.getElementById(option.getAttribute("aria-describedby") ?? "")?.textContent;
   expect(hint(options[2]!)).toBe("Not supported by this harness.");
   expect(hint(options[3]!)).toMatch(
-    /^Limited to Approve safe steps itself on julio-mbp\./,
+    /^julio-mbp allows up to Approve safe steps itself\. Whoever it belongs to can allow more/,
   );
   expect(options[0]!.getAttribute("aria-pressed")).toBe("true");
   act(() => options[1]!.click());

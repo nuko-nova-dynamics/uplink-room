@@ -114,7 +114,7 @@ test("Save sends exactly the threads picked, room launches left out, and Discard
   await act(async () => box("Tax export").click());
   await act(async () => box("Fix invoice").click());
   expect(host.querySelector(".t3-threads-foot")?.textContent).toContain(
-    "Share 1 thread and stop sharing 1 thread on save. Stopped threads keep running in T3 Code",
+    "Share 1 thread and stop sharing 1 thread on save. A thread you stop sharing keeps running in T3 Code",
   );
   await act(async () => button("Discard")!.click());
   expect(boxState("Tax export").checked).toBe(false);

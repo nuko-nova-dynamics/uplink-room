@@ -64,7 +64,7 @@ test("Revoke asks once more, then signs that computer out", async () => {
   await act(async () => root.render(<CommandLine />));
   await click("Revoke");
   expect(mocks.sent).toEqual([]);
-  expect(document.querySelector(".cli-confirm")?.textContent).toContain("its joined runs end");
+  expect(document.querySelector(".cli-confirm")?.textContent).toContain("the runs its");
   await click("Revoke");
   expect(mocks.sent).toEqual([{ name: "people:revokeSignIn", args: { signInId: "s1" } }]);
   expect(mocks.toasts).toEqual(["Signed out rosa-mbp"]);

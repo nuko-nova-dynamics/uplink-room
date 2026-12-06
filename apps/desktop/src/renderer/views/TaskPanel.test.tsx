@@ -411,7 +411,7 @@ test("only a live run with a machine subscribes the task drawer to machine prese
   answers["machines:list"] = [{ machineId: "box", name: "Box", online: false }];
   update([waiting]);
   expect(host.textContent).not.toContain("Checking machine status");
-  expect(host.textContent).toContain("Box is offline.");
+  expect(host.textContent).toContain("Box is offline, so an answer can't reach it.");
   expect(host.querySelector(".stop-run")?.textContent).toContain("Mark stopped");
   expect(hasButton("Allow")).toBe(false);
 

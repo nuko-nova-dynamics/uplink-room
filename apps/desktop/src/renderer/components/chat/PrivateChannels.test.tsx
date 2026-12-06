@@ -86,7 +86,7 @@ test("a new channel is for everyone unless Private is chosen; a private one take
 
   type(name, "#Launch");
   await click(button(host, "Private"));
-  expect(host.textContent).toContain("Only invited members can see it, including admins.");
+  expect(host.textContent).toContain("Only the people you add can see it, even admins.");
   // You are in it already, so you aren't offered.
   expect(names(host, ".pick-list")).toEqual(["Julio", "Ben", "Deploy bot"]);
   await click(pickButton(host, "Ben"));

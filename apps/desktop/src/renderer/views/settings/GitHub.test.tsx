@@ -250,7 +250,7 @@ test("a connect GitHub sent back waits under Finish connecting: it names who sig
   expect(host.textContent).toContain("Expires in 24 minutes");
   expect(host.textContent).toContain("Team admins only");
   expect(host.textContent).toContain(
-    "If ana isn't your account, click Cancel.",
+    "If ana isn't your GitHub account, someone else finished this on GitHub: choose Cancel.",
   );
   // Nothing else competes with it: no empty state while the first connect waits.
   expect(host.textContent).not.toContain("No GitHub accounts connected");

@@ -135,7 +135,7 @@ test("the share picker starts at Balanced, shares at the quality picked, and rem
   expect(host.textContent).not.toContain("60 fps uses more CPU");
 
   await click(button(host, "Smooth HD"));
-  expect(host.textContent).toContain("1080p at 60 fps. Full-size video and games. 60 fps uses more CPU and bandwidth");
+  expect(host.textContent).toContain("1080p at 60 fps. Full-size video and games. 60 fps uses more bandwidth and processing");
   // Source has its own frame rate, 30 or 60.
   expect(host.querySelector('[aria-label="Source frame rate"]')).toBeNull();
   await click(button(host, "Source"));
@@ -161,7 +161,7 @@ test("on Windows, a 60 fps choice says what a display above 60 Hz really gets", 
 
   state.platform = "win32";
   const host = await mount(<ScreenPicker onClose={() => {}} onShare={() => {}} />);
-  expect(host.textContent).toContain("Your fastest display runs at 144 Hz. On Windows 11, 60 fps shares capture at ~48 fps.");
+  expect(host.textContent).toContain("Your fastest display runs at 144 Hz. On Windows 11, a 60 fps share runs at about 48 fps.");
   await click(host.querySelector<HTMLButtonElement>('.source[role="radio"]')!);
   expect(host.textContent).toContain("This display runs at 144 Hz");
   // Not for 30 fps, and not where 60 holds (120 Hz: every second refresh is 60 fps).
@@ -176,7 +176,7 @@ test("the share picker keeps to the team's limit and says why the rest are unava
   state.limit = "high";
   const host = await mount(<ScreenPicker onClose={() => {}} onShare={() => {}} />);
   expect(disabled(host, "share-quality-label")).toEqual(["Smooth HD", "Source"]);
-  expect(host.textContent).toContain("Smooth HD and Source exceed the team limit (High). Admins can change this in Settings → Calls.");
+  expect(host.textContent).toContain("Smooth HD and Source exceed the team limit (High). An admin can change it in Settings, Calls.");
 
   // A remembered choice above the limit starts at the closest one it allows.
   localStorage.setItem("uplink.shareQuality", "balanced");
@@ -210,7 +210,7 @@ test("in a team channel only admins choose; in a direct message anyone in it can
   const team = await mount(<VoiceQuality channelId={"cgeneral" as never} />);
   await click(button(team, "Voice: Standard"));
   expect(choices().every(unavailable)).toBe(true);
-  expect(document.body.textContent).toContain("Only admins can change this here.");
+  expect(document.body.textContent).toContain("Only admins can change this in a team channel.");
   await click(choices()[1]!);
   expect(calls).toEqual([]);
   await act(async () => document.activeElement?.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true })));
@@ -229,7 +229,7 @@ test("a channel set above a lowered limit shows what its calls use, and what was
   state.channels = [{ channelId: "cdm", kind: "direct", name: "Ben", callQuality: "high", callQualityChosen: "music" }];
   const host = await mount(<VoiceQuality channelId={"cdm" as never} />);
   await click(button(host, "Voice: High"));
-  expect(document.body.textContent).toContain("Set to Music; capped at High by team limit.");
+  expect(document.body.textContent).toContain("Set to Music, but your team's limit keeps calls at High.");
 });
 
 test("picking the quality a lowered limit holds a higher saved choice at saves it, so it stays when the limit goes up", async () => {

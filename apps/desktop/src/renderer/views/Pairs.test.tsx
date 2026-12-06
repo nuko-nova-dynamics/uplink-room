@@ -219,7 +219,7 @@ test("leaving asks once more, then leaves and says so to the page", async () => 
   await act(async () => document.querySelector<HTMLButtonElement>(".members-btn")!.click());
   expect(document.querySelector(".pair-people")?.textContent).toContain("Live runs");
   await click("Leave this Pair");
-  expect(document.querySelector(".leave-confirm")?.textContent).toContain("You lose access");
+  expect(document.querySelector(".leave-confirm")?.textContent).toContain("You can't read it after");
   await click("Leave");
   expect(mocks.sent).toContainEqual({ name: "pairs:leave", args: { pairId: "pair1" } });
   expect(onLeft).toHaveBeenCalled();
@@ -231,7 +231,7 @@ test("a fresh code shows once with its time left and a Copy button", async () =>
   await act(async () => root.render(<Popover defaultOpen><PairCodePop pairId="pair1" /></Popover>));
   expect(mocks.sent.filter((s) => s.name === "pairs:code")).toHaveLength(1);
   expect(document.querySelector(".pair-code")?.textContent).toBe("RIVER-4821-MAPLE-0937");
-  expect(document.querySelector(".pair-code-pop")?.textContent).toMatch(/Single-use, expires in (10:00|9:5\d)\./);
+  expect(document.querySelector(".pair-code-pop")?.textContent).toMatch(/Works once and expires in (10:00|9:5\d)\./);
   expect(document.querySelector(".pair-code-pop")?.textContent).toContain("uplink pair RIVER-4821-MAPLE-0937");
   expect(document.querySelector("button[aria-label=Copy]")).not.toBeNull();
 });
@@ -249,7 +249,7 @@ test("a refused code reads plainly under the box, and a good one opens its Pair"
   // The field's error (UI SDK FieldError) describes the box and is announced.
   const error = () => document.querySelector('[data-slot="field-error"]');
   expect(error()?.textContent).toBe(
-    "Code invalid, used, or expired (valid 10 min). Ask for a new one.",
+    "That code didn't work. It may be mistyped, already used, or more than 10 minutes old. Ask for a new one.",
   );
   expect(input.getAttribute("aria-describedby")).toBe(error()?.id);
   expect(opened).not.toHaveBeenCalled();

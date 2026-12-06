@@ -171,7 +171,7 @@ test("in the call: whoever talks comes first, and the menu holds the camera, dev
     "Chloe Martin",
   );
   expect(button(host, "Join call")).toBeUndefined();
-  for (const label of ["Mute", "Share screen", "More call controls", "Leave call"])
+  for (const label of ["Mute", "Share screen", "More call controls", "Leave the call"])
     expect(button(host, label), label).toBeDefined();
 
   await click(button(host, "More call controls"));

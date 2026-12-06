@@ -73,7 +73,7 @@ test("the team's limit refuses choices above it and caps channels set higher, un
 
   // Above the limit: refused with the reason, and the direct message set earlier is capped, not rewritten.
   await expect(julio.as.mutation(api.channels.setCallQuality, { teamId, channelId: general, quality: "music" })).rejects.toThrow(
-    "Music exceeds the team limit (High). An admin can change it in Settings → Calls.",
+    "Music exceeds the team limit (High). An admin can change it in Settings, Calls.",
   );
   expect(await row(ana, teamId, dm)).toMatchObject({ callQuality: "high", callQualityChosen: "music" });
   expect((await ana.as.mutation(api.calls.join, { teamId, channelId: dm })).callQuality).toBe("high");
