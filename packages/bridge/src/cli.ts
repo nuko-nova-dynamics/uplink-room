@@ -12,6 +12,7 @@ import { defaultAdapters } from "./adapters/index.ts";
 import type { T3SharingView } from "./t3Sharing.ts";
 import { T3_DEFAULT_URL, pairWithT3 } from "./adapters/t3pair.ts";
 import { spacesOption } from "./spaces/setup.ts";
+import { endOrphanedHelpers } from "./ptyOrphans.ts";
 import { consoleCleanup, startHolder } from "./terminal.ts";
 import { reportError, setTelemetryMachine } from "./telemetry/sentry.ts";
 import { runRexHost } from "./rex/host.ts";
@@ -436,6 +437,8 @@ export async function main(args = process.argv.slice(2)) {
       }
       try {
         await local.start();
+        // The new bridge owns the socket. Sweep locally even if registering with the room stalls.
+        if (process.platform === "darwin") void endOrphanedHelpers().catch(() => {});
         await bridge.start();
       } catch (error) {
         await shutdown();

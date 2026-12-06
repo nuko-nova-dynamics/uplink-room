@@ -1,7 +1,7 @@
 import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { expect, test } from "vitest";
-import { endOrphanedHelpers, orphanedHelpers } from "./globalSetup.ts";
+import { endOrphanedHelpers, orphanedHelpers } from "../src/ptyOrphans.ts";
 
 const TERM = fileURLToPath(new URL("./tools/term.mjs", import.meta.url));
 
@@ -15,15 +15,15 @@ process.kill(process.pid, "SIGKILL");
 test.skipIf(process.platform !== "darwin")(
   "terminals whose process is killed as they start leave spawn-helpers that the test run ends",
   async () => {
-    const before = new Set(orphanedHelpers());
+    const before = new Set(await orphanedHelpers());
     const child = spawn(process.execPath, ["--input-type=module", "-e", DIES_WHILE_SPAWNING], { cwd: import.meta.dirname, stdio: "ignore" });
     await new Promise((resolve) => child.once("exit", resolve));
 
     // node-pty's helper waits forever for a terminal whose other end closed before it opened it.
-    const stuck = orphanedHelpers().filter((pid) => !before.has(pid));
+    const stuck = (await orphanedHelpers()).filter((pid) => !before.has(pid));
     expect(stuck.length).toBeGreaterThan(0);
 
-    expect(endOrphanedHelpers()).toEqual(expect.arrayContaining(stuck));
-    await expect.poll(() => orphanedHelpers().filter((pid) => stuck.includes(pid))).toEqual([]);
+    expect(await endOrphanedHelpers()).toEqual(expect.arrayContaining(stuck));
+    await expect.poll(async () => (await orphanedHelpers()).filter((pid) => stuck.includes(pid))).toEqual([]);
   },
 );
