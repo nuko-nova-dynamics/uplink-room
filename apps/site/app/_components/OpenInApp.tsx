@@ -42,11 +42,11 @@ export function OpenInApp({ kind }: { kind: "invite" | "open" }) {
   if (read.state === "missing") {
     return (
       <div className="handoff">
-        <h1>{kind === "invite" ? "This invite link is incomplete" : "This link is incomplete"}</h1>
+        <h1>{kind === "invite" ? "Incomplete invite link" : "Incomplete link"}</h1>
         <p className="lead">
           {kind === "invite"
-            ? "The part after the # is missing or was changed. Open the link from the email again, or ask whoever invited you to send a new one."
-            : "The part after the # is missing or was changed. Open the link from the email again."}
+            ? "This link is missing its fragment after #. Reopen it from your email, or ask for a new invite."
+            : "This link is missing its fragment after #. Reopen it from your email."}
         </p>
       </div>
     );
@@ -57,13 +57,13 @@ export function OpenInApp({ kind }: { kind: "invite" | "open" }) {
       <h1>{title}</h1>
       {read.state === "ready" && !read.desktop ? (
         <p className="lead">
-          Uplink Room is a desktop app. Open this link on your Mac, Windows or Linux computer.
+          Uplink Room is a desktop app. Open this link on macOS, Windows, or Linux.
         </p>
       ) : (
         <p className="lead">
           {kind === "invite"
-            ? "Uplink Room opens and asks you to join. If it doesn't, open it here, or download it first and come back to this page."
-            : "Uplink Room opens where the email pointed. If it doesn't, open it here, or download it first."}
+            ? "Open Uplink Room to accept this invite, or download the app first."
+            : "Open this link in Uplink Room, or download the app first."}
         </p>
       )}
       <div className="actions">
@@ -84,8 +84,8 @@ export function OpenInApp({ kind }: { kind: "invite" | "open" }) {
         <section className="handoff-token" aria-labelledby="paste-token">
           <h2 id="paste-token">Or paste the invite token</h2>
           <p>
-            In Uplink Room, choose <b>Create or join a team</b> from the team menu, or wait for the
-            first screen after you sign in, and paste it under <b>Join with an invite token</b>.
+            In Uplink Room, open the team menu → <b>Create or join a team</b> and paste this under{" "}
+            <b>Join with an invite token</b>.
           </p>
           <div className="token-row">
             <code className="token-box">{token}</code>
@@ -102,12 +102,12 @@ export function OpenInApp({ kind }: { kind: "invite" | "open" }) {
                 }
               }}
             >
-              {copied ? "Copied" : "Copy the token"}
+              {copied ? "Copied" : "Copy token"}
             </button>
           </div>
           <p className="handoff-note">
-            The token works once. It stays on this page: it's the part of the address after the #,
-            which browsers never send to uplinkroom.com.
+            Single-use token. It lives in the URL fragment after # and is never sent to
+            uplinkroom.com.
           </p>
         </section>
       ) : null}
