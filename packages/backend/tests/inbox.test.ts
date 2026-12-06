@@ -173,7 +173,7 @@ test("an answer names the approval it answers, and an answer to an earlier appro
   });
 
   await expect(ana.as.mutation(api.inbox.answer, { teamId, runId, answer: "allow", promptId: "approval-1" })).rejects.toThrow(
-    /isn't the approval/i,
+    /approval is outdated/i,
   );
   await ana.as.mutation(api.inbox.answer, { teamId, runId, answer: "allow", promptId: "approval-2" });
 
@@ -192,7 +192,7 @@ test("an answer that doesn't name the approval is refused, so a slow answer can'
 
   await expect(ana.as.mutation(api.inbox.answer, { teamId, runId, answer: "allow" } as any)).rejects.toThrow();
   await expect(ana.as.mutation(api.inbox.answer, { teamId, runId, answer: "allow", promptId: "" })).rejects.toThrow(
-    /isn't the approval/i,
+    /approval is outdated/i,
   );
 
   expect((await bridgeInbox(t, token)).filter((m: any) => m.type === "answer_prompt")).toEqual([]);
@@ -315,7 +315,7 @@ test("negotiated approval only reports delivered on the matching bridge, prompt,
   const cmd = await f.command();
   expect(await f.get()).toMatchObject({ approvalAttempt: { promptId: firstApproval, answer: "allow", status: "pending" } });
   expect((await f.get()).lastAnswer).toBeUndefined();
-  await expect(f.answer("deny")).rejects.toThrow(/already requested/);
+  await expect(f.answer("deny")).rejects.toThrow(/already submitted/);
   const other = await linkMachine(f.t, f.teamId, f.admin, "other-machine");
   await f.result(cmd.requestId, "delivered", firstApproval, other.token);
   await f.result(cmd.requestId, "delivered", "wrong");
@@ -327,7 +327,7 @@ test("negotiated approval only reports delivered on the matching bridge, prompt,
   expect(confirmed.approvalAttempt).toEqual({ promptId: firstApproval, answer: "allow", status: "delivered", receiptScope: "t3_code" });
   expect(confirmed.lastAnswer).toMatchObject({ answer: "allow" });
   expect(confirmed.state).toBe("waiting");
-  await expect(f.answer("deny")).rejects.toThrow(/already requested/);
+  await expect(f.answer("deny")).rejects.toThrow(/already submitted/);
 });
 
 test.each(["refused", "unavailable"] as const)("a definitive %s opens immediate retry without trusting the old request", async (status) => {
@@ -344,7 +344,7 @@ test.each(["refused", "unavailable"] as const)("a definitive %s opens immediate 
   await f.result(before.requestId, "delivered");
   expect((await f.get()).approvalAttempt?.status).toBe("pending");
   await f.result(after.requestId, "obsolete");
-  await expect(f.answer("allow")).rejects.toThrow(/already requested/);
+  await expect(f.answer("allow")).rejects.toThrow(/already submitted/);
 });
 
 test("a timed-out approval is unknown, never failed or eligible for a conflicting retry", async () => {
@@ -359,10 +359,10 @@ test("a timed-out approval is unknown, never failed or eligible for a conflictin
     vi.advanceTimersByTime(APPROVAL_CONFIRMATION_MS + 1);
     await f.t.finishInProgressScheduledFunctions();
     expect((await f.get()).approvalAttempt?.status).toBe("unknown");
-    await expect(f.answer("deny")).rejects.toThrow(/already requested/);
+    await expect(f.answer("deny")).rejects.toThrow(/already submitted/);
     await f.result(cmd.requestId, "unavailable");
     expect((await f.get()).approvalAttempt?.status).toBe("unknown");
-    await expect(f.answer("deny")).rejects.toThrow(/already requested/);
+    await expect(f.answer("deny")).rejects.toThrow(/already submitted/);
     await f.result(cmd.requestId, "delivered");
     expect((await f.get()).approvalAttempt?.status).toBe("delivered");
   } finally {
@@ -380,7 +380,7 @@ test("a replay's definitive negative cannot unlock a decision after bridge regis
   });
   await f.result(cmd.requestId, "unavailable");
   expect((await f.get()).approvalAttempt?.status).toBe("unknown");
-  await expect(f.answer("deny")).rejects.toThrow(/already requested/);
+  await expect(f.answer("deny")).rejects.toThrow(/already submitted/);
   await f.result(cmd.requestId, "delivered");
   expect((await f.get()).approvalAttempt?.status).toBe("delivered");
 });

@@ -340,7 +340,7 @@ describe("outbound guards, as for A2A (ADR 0012)", () => {
 
   test("only the person accountable for the agent, or an admin, sets its webhook", async () => {
     const { teamId, ana, agentId } = await grokTeam();
-    await expect(ana.as.mutation(api.webhooks.set, { teamId, agentId, url: "https://grok.example.com/hook", key: KEY })).rejects.toThrow(/accountable/);
+    await expect(ana.as.mutation(api.webhooks.set, { teamId, agentId, url: "https://grok.example.com/hook", key: KEY })).rejects.toThrow(/Only Julio or an admin/);
   });
 });
 

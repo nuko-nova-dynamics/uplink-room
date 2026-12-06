@@ -54,7 +54,7 @@ test("a linked pull request shows its state, review and checks, and webhooks kee
   gh.pull({ repo: "nuko/billing", number: 7, title: "Fix totals", state: "open", head: HEAD, reviews: [{ login: "ana", state: "changes_requested" }], suites: [{ app: "github-actions", status: "in_progress" }] });
   const taskId = await admin.as.mutation(api.tasks.create, { teamId, title: "Fix invoice totals" });
 
-  await expect(admin.as.mutation(api.tasks.linkPullRequest, { teamId, taskId, pullRequest: "someone/else#1" })).rejects.toThrow(/connected GitHub repos/);
+  await expect(admin.as.mutation(api.tasks.linkPullRequest, { teamId, taskId, pullRequest: "someone/else#1" })).rejects.toThrow(/connected GitHub repo/);
   await admin.as.mutation(api.tasks.linkPullRequest, { teamId, taskId, pullRequest: "https://github.com/nuko/billing/pull/7" });
   await settleScheduled(t);
   const pr = async () => (await admin.as.query(api.tasks.get, { teamId, taskId })).pullRequests[0]!;

@@ -192,7 +192,7 @@ export async function replyToGivenRun(
   ) {
     throw roomError(
       "conflict",
-      "The agent isn't in the conversation this run came from any more, so it can't be sent more of it.",
+      "The agent is no longer in that conversation.",
     );
   }
   const body = cleanText(text, "A reply");

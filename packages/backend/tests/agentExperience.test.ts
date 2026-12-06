@@ -52,7 +52,7 @@ test("a missing scope's error names who can add it", async () => {
   const posted = await callAsAgent(t, key, "tasks.create", { title: "x" });
   expect(posted).toMatchObject({ status: 403, error: { code: "forbidden" } });
   expect(posted.error!.message).toMatch(/^This agent key \("test"\) doesn't have the "work.manage" scope \(/);
-  expect(posted.error!.message).toContain("Ana, who added Atlas, can add it in the app (Settings, Agents) or with agents.setKeyScopes");
+  expect(posted.error!.message).toContain("Ana, who added Atlas, can add it in Settings → Agents or with agents.setKeyScopes");
 });
 
 test("the board lists tasks oldest first, with when each was made and who made it", async () => {

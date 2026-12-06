@@ -381,7 +381,7 @@ export const { person: heartbeat, agent: heartbeatAgent } = roomMutation({
   handler: async (ctx, actor, args) => {
     const { participation, call } = await ownParticipation(ctx, actor, args.participationId);
     if (!isLive(participation) || call.endedAt !== undefined) {
-      throw roomError("conflict", "You're not in this call any more. Join it again.");
+      throw roomError("conflict", "You're no longer in this call. Join again.");
     }
     await ctx.db.patch(participation._id, { lastSeenAt: Date.now() });
     return null;

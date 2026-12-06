@@ -240,7 +240,7 @@ export const { person: answer, agent: answerAgent } = roomMutation({
     const run = await inTeam(ctx, actor, args.runId);
     if (run.threadStop) throw roomError("conflict", "This thread is waiting for its stop result.");
     if (run.state !== "waiting" || run.prompt?.kind !== "approval") {
-      throw roomError("conflict", "This run isn't waiting for an approval any more.");
+      throw roomError("conflict", "This run is no longer waiting for approval.");
     }
     if (!(await canAnswer(ctx, actor, run))) {
       throw roomError(
@@ -251,7 +251,7 @@ export const { person: answer, agent: answerAgent } = roomMutation({
     if (args.promptId !== (run.prompt.promptId ?? "")) {
       throw roomError(
         "conflict",
-        "That isn't the approval this run is waiting on now. Answer the current one.",
+        "This approval is outdated. Answer the current prompt.",
       );
     }
     const source = run.terminalId
@@ -274,7 +274,7 @@ export const { person: answer, agent: answerAgent } = roomMutation({
       throw roomError("invalid", "This run isn't on a machine, so there is no approval to answer.");
     const existingAttempt = run.approvalAttempt?.promptId === args.promptId ? run.approvalAttempt : undefined;
     if (existingAttempt && existingAttempt.status !== "refused" && existingAttempt.status !== "unavailable") {
-      throw roomError("conflict", "An answer was already requested for this approval. Check its outcome in T3 Code.");
+      throw roomError("conflict", "Approval already submitted. Check T3 Code for the result.");
     }
     const machine = source.kind === "thread" ? await ctx.db.get(run.machineId) : null;
     const track = isConfirmableApprovalPromptId(run.prompt.promptId) && bridgeHandles(machine, "thread_approval_confirmation");
@@ -341,7 +341,7 @@ export const { person: answerQuestion, agent: answerQuestionAgent } = roomMutati
       throw roomError("forbidden", "Only the run's driver, the task's owner or an admin can answer this.");
     }
     if (args.promptId !== run.prompt.promptId) {
-      throw roomError("conflict", "That isn't the question this run is waiting on now. Answer the current one.");
+      throw roomError("conflict", "This question is outdated. Answer the current prompt.");
     }
     for (const [id, value] of Object.entries(args.answers)) {
       const question = questions.find((q) => q.id === id);

@@ -173,7 +173,7 @@ async function browserFlow(options: SignInOptions, start: CliSignInStart, metada
   try {
     const code = await new Promise<string>((resolve, reject) => {
       timer = setTimeout(
-        () => reject(signInError("timeout", "Nobody finished signing in within 10 minutes. Run `uplink login` again.")),
+        () => reject(signInError("timeout", "Sign-in timed out after 10 minutes. Run `uplink login` again.")),
         options.timeoutMs ?? 600_000,
       );
       server.on("request", (req: IncomingMessage, res: ServerResponse) => {
@@ -196,7 +196,7 @@ async function browserFlow(options: SignInOptions, start: CliSignInStart, metada
         const error = url.searchParams.get("error");
         if (error) {
           respond(res, 200, "Sign-in canceled. You can close this tab.", () =>
-            reject(signInError(error, error === "access_denied" ? "Sign-in was canceled in the browser." : `Clerk refused the sign-in (${error}).`)),
+            reject(signInError(error, error === "access_denied" ? "Sign-in canceled." : `Clerk refused the sign-in (${error}).`)),
           );
           return;
         }
@@ -205,7 +205,7 @@ async function browserFlow(options: SignInOptions, start: CliSignInStart, metada
           respond(res, 400, "This sign-in link has no code.");
           return;
         }
-        respond(res, 200, "Signed in to Uplink Room. You can close this tab and go back to the terminal.", () => resolve(code));
+        respond(res, 200, "Signed in to Uplink Room. You can close this tab.", () => resolve(code));
       });
       const link = authorize.toString();
       if (options.openBrowser) {
@@ -287,7 +287,7 @@ async function deviceFlow(options: SignInOptions, start: CliSignInStart, metadat
       interval += 5000;
       continue;
     }
-    if (error === "access_denied") throw signInError("access_denied", "Sign-in was denied in the browser.");
+    if (error === "access_denied") throw signInError("access_denied", "Sign-in denied.");
     if (error === "expired_token") throw signInError("expired_token", "The sign-in code expired. Run `uplink login --device` again.");
     throw oauthFailure(polled.body, "Signing in with a code");
   }

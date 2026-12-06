@@ -68,7 +68,7 @@ export const finish = internalMutation({
     if (!request || request.expiresAt <= now) {
       throw roomError(
         "unauthenticated",
-        "This sign-in was already used, took longer than 15 minutes, or was started on another deployment. Run `uplink login` again.",
+        "This sign-in expired or was already used. Run `uplink login` again.",
       );
     }
     await ctx.db.delete(request._id);

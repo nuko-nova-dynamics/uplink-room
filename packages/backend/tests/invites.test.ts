@@ -373,12 +373,12 @@ test("an invite works only for its address: another account is refused, told who
     email: null,
   });
   await expect(bob.as.mutation(api.invites.accept, { token: made.token })).rejects.toThrow(
-    "This invite is for a…@company.com. You're signed in as b…@x.com.",
+    "This invite is for a…@company.com, but you're signed in as b…@x.com.",
   );
   // Another address is another account whether or not it's verified.
   const unverifiedBob = await signIn(t, "Bo", "bo@x.com", false);
   expect(await unverifiedBob.as.query(api.invites.preview, { token: made.token })).toMatchObject({ account: "other" });
-  await expect(unverifiedBob.as.mutation(api.invites.accept, { token: made.token })).rejects.toThrow(/You're signed in as b…@x.com/);
+  await expect(unverifiedBob.as.mutation(api.invites.accept, { token: made.token })).rejects.toThrow(/you're signed in as b…@x.com/i);
   expect((await admin.as.query(api.teams.members, { teamId })).map((m) => m.name)).not.toContain("Bob");
 
   const ana = await signIn(t, "Ana", "ana@company.com");
@@ -393,7 +393,7 @@ test("a sign-in without a verified email can't accept, even at the invited addre
   const unverified = await signIn(t, "Ana", "ana@example.com", false);
   expect(await unverified.as.query(api.invites.preview, { token: made.token })).toMatchObject({ account: "unverified" });
   await expect(unverified.as.mutation(api.invites.accept, { token: made.token })).rejects.toThrow(
-    /doesn't show a verified email address/,
+    /Verify your email/,
   );
   expect(await waiting(admin, teamId)).toHaveLength(1);
 });
