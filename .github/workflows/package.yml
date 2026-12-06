@@ -5,29 +5,28 @@ name: Package
 # tag (v0.1.0), or open a pull request that changes the app, the bridge or this
 # workflow.
 #
-# macOS is signed and notarized only when these repository secrets exist;
-# without them it builds an unsigned app:
+# On a version tag the job runs in the `release` environment, the only place
+# the release secrets live. GitHub gives them only to jobs that run for a tag
+# matching v* (the environment's deployment rule), so pull requests, forks and
+# manual runs never see them (docs/releases.md, "Release secrets"):
 #   MAC_CSC_LINK         Developer ID Application certificate and key, as a base64 .p12
 #   MAC_CSC_KEY_PASSWORD the .p12's password
-#   APPLE_API_KEY_P8     an App Store Connect API key's .p8 file contents
+#   APPLE_API_KEY_P8     a Developer-role App Store Connect API key's .p8 file contents
 #   APPLE_API_KEY_ID     that key's ID
 #   APPLE_API_ISSUER     the key's issuer ID
-# Windows and Linux builds are unsigned.
-#
-# Release builds report errors to Sentry. With this secret they also upload their
-# source maps, so stack traces are readable; without it they build the same and
-# upload nothing:
-#   SENTRY_AUTH_TOKEN    a Sentry organization token (org:ci) for nuko-nova-dynamics-llc
-#
-# On a version tag, the Windows and Linux builds are published to the update
-# channel the version names (v0.2.0 to latest, v0.2.1-test.1 to test) with
-# apps/desktop/scripts/release.ts; the tag must match apps/desktop/package.json.
-# Mac builds are signed, notarized and published from a Mac with
-# `pnpm release:mac` (docs/releases.md).
+#   SENTRY_AUTH_TOKEN    a Sentry organization token (org:ci) for nuko-nova-dynamics-llc,
+#                        which uploads the release build's source maps
 #   UPDATES_BLOB_READ_WRITE_TOKEN  the read-write token of the Vercel Blob store
 #                                  uplink-room-updates (project uplink-room-website)
 #   UPDATES_SIGNING_KEY            the Ed25519 key that signs each installer; the app
 #                                  refuses an update without its signature
+#
+# A version tag builds macOS, Windows and Linux, signs and notarizes the Mac app
+# and its dmg, and publishes each platform to the update channel the version
+# names (v0.2.0 to latest, v0.2.1-test.1 to test) with
+# apps/desktop/scripts/release.ts; the tag must match apps/desktop/package.json.
+# Windows and Linux builds are unsigned. Pull requests and manual runs get no
+# secret, so their Mac app is unsigned.
 
 on:
   workflow_dispatch:
@@ -47,19 +46,20 @@ concurrency:
 jobs:
   package:
     name: package (${{ matrix.os }})
+    # The release secrets, for version tags only. Any other run names no environment and gets none.
+    environment: ${{ github.ref_type == 'tag' && 'release' || '' }}
     strategy:
       fail-fast: false
-      # A release's macOS build is signed, notarized and published from the release Mac
-      # (`pnpm release:mac`, docs/releases.md), so version tags package only Windows and Linux. A
-      # manual run (Actions tab) also builds macOS. Jobs run on GitHub-hosted runners; CI_RUNS_ON_LARGE
-      # (or CI_RUNS_ON) and CI_RUNS_ON_WINDOWS move tag and manual runs to other runners, and pull
+      # Version tags and manual runs (Actions tab) build all three; pull requests skip macOS.
+      # Jobs run on GitHub-hosted runners, free for this public repo. CI_RUNS_ON_LARGE (or
+      # CI_RUNS_ON) and CI_RUNS_ON_WINDOWS can move tag and manual runs to other runners, and pull
       # requests always stay on GitHub-hosted runners (AGENTS.md, "Checks").
       matrix:
-        include: ${{ fromJSON(github.event_name == 'workflow_dispatch' && '[{"os":"macos-latest","target":"--mac"},{"os":"windows","target":"--win"},{"os":"linux","target":"--linux"}]' || '[{"os":"windows","target":"--win"},{"os":"linux","target":"--linux"}]') }}
+        include: ${{ fromJSON(github.event_name != 'pull_request' && '[{"os":"macos-latest","target":"--mac"},{"os":"windows","target":"--win"},{"os":"linux","target":"--linux"}]' || '[{"os":"windows","target":"--win"},{"os":"linux","target":"--linux"}]') }}
     runs-on: ${{ (matrix.os == 'linux' && fromJSON(github.event_name != 'pull_request' && (vars.CI_RUNS_ON_LARGE || vars.CI_RUNS_ON) || '"ubuntu-latest"')) || (matrix.os == 'windows' && fromJSON(github.event_name != 'pull_request' && vars.CI_RUNS_ON_WINDOWS || '"windows-latest"')) || matrix.os }}
     container: ${{ matrix.os == 'linux' && contains(fromJSON(github.event_name != 'pull_request' && (vars.CI_RUNS_ON_LARGE || vars.CI_RUNS_ON) || '"ubuntu-latest"'), 'fleet') && 'node:24-bookworm@sha256:9d266751ca3d7fdbe651c878ffd5ad0a42fed49a18c283509267c97f025b7496' || '' }}
     steps:
-      - uses: actions/checkout@v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           sparse-checkout-cone-mode: false
           sparse-checkout: |
@@ -67,10 +67,11 @@ jobs:
             !/concept/
             !/design/
             !/research/
-      - uses: pnpm/action-setup@v6.1.0
+      - uses: pnpm/action-setup@ea17c68df8912ef543352723c149a84f56e3d413 # v6.1.0
         with:
           dest: ${{ runner.temp }}/setup-pnpm
-          cache: ${{ runner.environment == 'github-hosted' }}
+          # A release installs from the registry, never from a cache another run could have written.
+          cache: ${{ runner.environment == 'github-hosted' && github.ref_type != 'tag' }}
       - name: Reuse the fleet's Linux pnpm store
         if: job.container.id
         shell: bash
@@ -79,7 +80,7 @@ jobs:
         if: runner.os == 'Windows' && runner.environment == 'self-hosted'
         shell: bash
         run: echo "pnpm_config_store_dir=$RUNNER_TOOL_CACHE/pnpm-store" >> "$GITHUB_ENV"
-      - uses: actions/setup-node@v7.1.0
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         if: ${{ !job.container.id }}
         with:
           node-version: 24
@@ -87,7 +88,7 @@ jobs:
       - run: pnpm --filter uplink-room --filter "@uplink-room/desktop..." --fail-if-no-match install --frozen-lockfile
       - name: Restore Electron and installer tools
         if: runner.os == 'Linux' && github.event_name == 'pull_request'
-        uses: actions/cache@v6.1.0
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             ~/.cache/electron
@@ -109,7 +110,7 @@ jobs:
           cd packages/bridge && pnpm pack
       # Kept only from version tags and manual runs, as the installers below are. A pull request
       # still builds and packs the bridge, which is the check that matters there.
-      - uses: actions/upload-artifact@v7.0.2
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: runner.os == 'Linux' && github.event_name != 'pull_request'
         continue-on-error: true
         with:
@@ -126,7 +127,13 @@ jobs:
           APPLE_API_KEY_P8: ${{ secrets.APPLE_API_KEY_P8 }}
           APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
           APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+          IS_TAG: ${{ github.ref_type == 'tag' }}
         run: |
+          # A release Mac app must be signed and notarized: an unsigned one can't update itself.
+          if [ "$IS_TAG" = true ] && { [ -z "$MAC_CSC_LINK" ] || [ -z "$APPLE_API_KEY_P8" ]; }; then
+            echo "::error::A version tag needs MAC_CSC_LINK and APPLE_API_KEY_P8 in the release environment."
+            exit 1
+          fi
           if [ -n "$MAC_CSC_LINK" ]; then
             {
               echo "CSC_LINK=$MAC_CSC_LINK"
@@ -159,9 +166,32 @@ jobs:
           TARGET: ${{ matrix.target }}
         run: pnpm exec electron-builder "$TARGET" --publish never ${SIGN_ARGS:+"$SIGN_ARGS"}
 
+      # The checks `pnpm release:mac` runs: each app signed, accepted by Gatekeeper and stapled,
+      # each dmg stapled. A release publishes nothing that fails one.
+      - name: Check the Mac app's signature and notarization
+        if: github.ref_type == 'tag' && runner.os == 'macOS'
+        shell: bash
+        working-directory: apps/desktop/dist
+        run: |
+          shopt -s nullglob
+          apps=(mac*/"Uplink Room.app")
+          dmgs=(*.dmg)
+          if [ ${#apps[@]} -eq 0 ] || [ ${#dmgs[@]} -eq 0 ]; then
+            echo "::error::electron-builder made no Uplink Room.app or dmg."
+            exit 1
+          fi
+          for app in "${apps[@]}"; do
+            codesign --verify --deep --strict "$app"
+            spctl --assess --type execute "$app"
+            xcrun stapler validate "$app"
+          done
+          for dmg in "${dmgs[@]}"; do
+            xcrun stapler validate "$dmg"
+          done
+
       - name: Publish to the update channel
         id: publish_update
-        if: github.ref_type == 'tag' && runner.os != 'macOS'
+        if: github.ref_type == 'tag'
         shell: bash
         env:
           UPDATES_BLOB_READ_WRITE_TOKEN: ${{ secrets.UPDATES_BLOB_READ_WRITE_TOKEN }}
@@ -180,7 +210,7 @@ jobs:
       # artifact storage quota (2026-11-04). Releases come from the update store (docs/releases.md),
       # so this step runs after publishing and can't fail the job. A failed publish still needs
       # the exact completed build for a retry; don't keep partial packages or cancelled builds.
-      - uses: actions/upload-artifact@v7.0.2
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: ${{ !cancelled() && github.event_name != 'pull_request' && steps.package_installers.outcome == 'success' && (success() || steps.publish_update.outcome == 'failure') }}
         continue-on-error: true
         with:

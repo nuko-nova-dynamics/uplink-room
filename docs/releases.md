@@ -51,7 +51,7 @@ electron-updater emits "update-downloaded" both for a fresh download and for an 
 
 The private key (pkcs8, base64) lives in two places only:
 
-- the GitHub Actions secret `UPDATES_SIGNING_KEY`, which the Package workflow's publish step reads;
+- the secret `UPDATES_SIGNING_KEY` in the GitHub environment `release` (Release secrets), which the Package workflow's publish step reads;
 - the release Mac's login keychain, as the generic password "Uplink Room update signing key" (account `uplink-room-updates`), which `pnpm release:mac` reads with `security find-generic-password`.
 
 No file holds it. The current key's id is `40fad3ee746fa476`. During a rotation both places hold two keys, separated by a space; the release script signs with each.
@@ -60,7 +60,7 @@ No file holds it. The current key's id is `40fad3ee746fa476`. During a rotation 
 
 An app installed before a release that adds a key trusts only the old one, and can be offline for months. So the old key keeps signing for a long overlap, and is retired only once few installs can still be that old.
 
-1. **Add the new key.** Make a new pair with Node's `crypto.generateKeyPairSync("ed25519")`. Add its public key to `UPDATE_KEYS` next to the old one, under its id (`keyIdOf`). Replace `UPDATES_SIGNING_KEY` with both private keys, old first, separated by a space, with `gh secret set` reading them from stdin. Do the same for the keychain item with `security -i` reading `add-generic-password -U -a uplink-room-updates -s "Uplink Room update signing key" -w "<old> <new>"` from stdin, so no key appears in a command line or a file. The next release (the bridge release) is signed with both keys, and every app that installs it trusts both.
+1. **Add the new key.** Make a new pair with Node's `crypto.generateKeyPairSync("ed25519")`. Add its public key to `UPDATE_KEYS` next to the old one, under its id (`keyIdOf`). Replace `UPDATES_SIGNING_KEY` with both private keys, old first, separated by a space, with `gh secret set UPDATES_SIGNING_KEY --env release` reading them from stdin. Do the same for the keychain item with `security -i` reading `add-generic-password -U -a uplink-room-updates -s "Uplink Room update signing key" -w "<old> <new>"` from stdin, so no key appears in a command line or a file. The next release (the bridge release) is signed with both keys, and every app that installs it trusts both.
 2. **Sign with both for a long overlap**, at least six months. Every release in it is signed with both keys, so an app from before the bridge release still checks the old key's line, and a newer one either. The release script prints which keys signed, and which trusted keys didn't.
 3. **Retire the old key** once the overlap is over and installs older than the bridge release are rare. In one release, remove the old public key from `UPDATE_KEYS` and the old private key from `UPDATES_SIGNING_KEY` and the keychain item. An app still older than the bridge release can't update itself after that; reinstalling from uplinkroom.com/download fixes it.
 
@@ -68,22 +68,15 @@ If a private key leaks, there's no time for an overlap. Installed apps trust onl
 
 ## Cut a release
 
+Releases build on GitHub's own runners, which are free for this public repo. Nothing runs on a machine of ours.
+
 1. Bump `version` in `apps/desktop/package.json` (`0.2.0` for latest, `0.2.1-test.1` for test) and merge it to `main`.
-2. On a Mac with the Nuko Nova Developer ID Application certificate in the keychain, from the repo root on `main`:
+2. Tag the merge commit `v<version>` and push the tag. Two workflows start:
+   - **Package** builds macOS (`macos-latest`), Windows and Linux. It signs the Mac app and its dmg with the Developer ID certificate, notarizes and staples both, and checks them with `codesign`, `spctl` and `stapler`, the checks `pnpm release:mac` runs. Each job checks that the tag matches the version, then publishes its platform to the channel with `scripts/release.ts`. A tag without the Mac signing secrets fails instead of publishing an unsigned Mac app, which couldn't update itself. Notarization can take an hour.
+   - **Bridge release** publishes the bridge that cloud machines install (packages/bridge/README.md).
+3. Check https://uplinkroom.com/download (or `?channel=test`): each platform should show the new version. Installed apps pick it up within 4 hours, or at once from Settings, Updates, **Check for updates**.
 
-   ```sh
-   vercel link --project uplink-room-website --scope miamiwebai   # once: links the repo root
-   vercel env pull --environment development --scope miamiwebai   # once: writes BLOB_READ_WRITE_TOKEN to .env.local
-   unset ELECTRON_RUN_AS_NODE
-   pnpm install --frozen-lockfile
-   pnpm release:mac
-   ```
-
-   It takes 30 minutes to over an hour, most of it Apple's notarization, so run it in a terminal or detached (`nohup pnpm release:mac > /tmp/release-mac.log 2>&1 &`), never under a time limit that would kill it partway (AGENTS.md). It first checks, in seconds, that `pnpm`, `node`, `stapler` and `notarytool` start from Node, and prints how long each step took.
-
-   It builds for release, signs, notarizes the apps and the dmgs (with `APPLE_API_KEY`, `APPLE_API_KEY_ID` and `APPLE_API_ISSUER`, or the `asc` CLI's default key in `~/.asc/config.json`), checks each app with `codesign`, `spctl` and `stapler`, and uploads to the channel. It uploads the build's source maps to Sentry with `SENTRY_AUTH_TOKEN`, or else the token `sentry-cli` is logged in with (`~/.sentryclirc`), and warns when it has neither. `pnpm release:mac --no-upload` stops before the upload.
-3. Tag the same commit `v<version>` and push the tag. The Package workflow builds Windows and Linux on GitHub-hosted runners and, after checking that the tag matches the version, uploads them to the channel with the `UPDATES_BLOB_READ_WRITE_TOKEN` repository secret.
-4. Check https://uplinkroom.com/download (or `?channel=test`): each platform should show the new version. Installed apps pick it up within 4 hours, or at once from Settings, Updates, **Check for updates**.
+`pnpm release:mac` still builds, notarizes and publishes the Mac app from a Mac with the Developer ID certificate in its keychain, if the Mac job can't. It takes 30 minutes to over an hour, so run it detached (`nohup pnpm release:mac > /tmp/release-mac.log 2>&1 &`, AGENTS.md). It notarizes with `APPLE_API_KEY`, `APPLE_API_KEY_ID` and `APPLE_API_ISSUER`, or the `asc` CLI's default key, and uploads source maps with `SENTRY_AUTH_TOKEN` or `sentry-cli`'s login. `--no-upload` stops before the upload.
 
 If a tagged Package job built the installers but couldn't publish them, download its `uplink-room-<OS>` artifact. Fix the publish failure, then from the same tagged checkout run `node apps/desktop/scripts/release.ts --dist <folder-with-feed-files>` using the extracted files. Reuse that exact build: rebuilding can change the installer bytes, and already-uploaded versioned files can't be replaced.
 
@@ -91,14 +84,23 @@ If a tagged Package job built the installers but couldn't publish them, download
 
 To take the test builds down: `pnpm release:empty-test`. It refuses to empty `latest`, since installed apps read it.
 
-## Secrets and where they live
+## Release secrets
 
-| What | Where |
-| --- | --- |
-| Blob store read-write token | Vercel project `uplink-room-website`, Development environment only (`BLOB_READ_WRITE_TOKEN`), so the deployed site has none. GitHub Actions secret `UPDATES_BLOB_READ_WRITE_TOKEN`. |
-| Update signing key | GitHub Actions secret `UPDATES_SIGNING_KEY`; the release Mac's login keychain ("Uplink Room update signing key"). Two keys, separated by a space, during a rotation. See Update signatures. |
-| App Store Connect API key | `~/.appstoreconnect/private_keys/AuthKey_<id>.p8` on the release Mac; its key ID and issuer in `~/.asc/config.json`. |
-| Developer ID Application certificate | The release Mac's keychain. |
+The release secrets are in the GitHub environment **`release`** (Settings, Environments), not in repository secrets. GitHub gives an environment's secrets only to a job that names the environment, and this one admits only runs for a tag matching `v*` or for `main`. So a pull request, a fork's pull request, or a branch can't read them, even if it edits a workflow to name the environment. Only people with write access can push a tag or merge to `main`, and `main` takes a pull request that Julio approves. Package names the environment only on a tag. Bridge release names it always, because a manual run from `main` changes prod too.
+
+Release jobs install packages from the registry, not from the pnpm cache, so a cache another run wrote can't reach a build that holds the secrets. The workflows pin each action to a commit SHA.
+
+| Secret | What it is | Where it came from |
+| --- | --- | --- |
+| `MAC_CSC_LINK`, `MAC_CSC_KEY_PASSWORD` | The Developer ID Application certificate and its private key, as a base64 .p12, and its password | Exported from the release Mac's keychain |
+| `APPLE_API_KEY_P8`, `APPLE_API_KEY_ID`, `APPLE_API_ISSUER` | An App Store Connect team key with the Developer role, used only to notarize. Not an Admin key. | App Store Connect, Users and Access, Integrations |
+| `SENTRY_AUTH_TOKEN` | Uploads the release build's source maps | Sentry organization token (org:ci only) "uplink-room GitHub release (public repo)" |
+| `UPDATES_BLOB_READ_WRITE_TOKEN` | The `uplink-room-updates` Blob store's read-write token | Vercel project `uplink-room-website`, Development environment only (`BLOB_READ_WRITE_TOKEN`), so the deployed site has none |
+| `UPDATES_SIGNING_KEY` | The update signing key. Two keys, separated by a space, during a rotation. See Update signatures. | Also in the release Mac's login keychain ("Uplink Room update signing key") |
+| `BLOB_READ_WRITE_TOKEN` | The bridge store `uplink-bridge-releases`' read-write token | Vercel project `uplink-room` |
+| `CONVEX_DEPLOY_KEY` | A deploy key for Convex prod (`fleet-jaguar-632`), named `github-release-public-repo` | `npx convex deployment token create github-release-public-repo --deployment fleet-jaguar-632` |
+
+To replace one, pipe it into `gh secret set <NAME> --env release` so it never appears in a command line or a file.
 
 ## The site
 
