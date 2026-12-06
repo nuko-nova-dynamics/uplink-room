@@ -165,6 +165,16 @@ const PATHS: Record<IconName, React.ReactNode> = {
     </>
   ),
   "chevron-down": <path {...stroke} d="m3.6 6 4.4 4.4L12.4 6" />,
+  grip: (
+    <>
+      <circle cx="6" cy="4" r="1.1" fill="currentColor" />
+      <circle cx="10" cy="4" r="1.1" fill="currentColor" />
+      <circle cx="6" cy="8" r="1.1" fill="currentColor" />
+      <circle cx="10" cy="8" r="1.1" fill="currentColor" />
+      <circle cx="6" cy="12" r="1.1" fill="currentColor" />
+      <circle cx="10" cy="12" r="1.1" fill="currentColor" />
+    </>
+  ),
   layers: <path {...stroke} d="m8 2.4 6 3.2-6 3.2-6-3.2zM2 8.4l6 3.2 6-3.2M2 11l6 3.2 6-3.2" />,
   board: (
     <>

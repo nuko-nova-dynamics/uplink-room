@@ -1930,7 +1930,10 @@
       "id": "call-call-stage",
       "name": "CallStage",
       "kind": "component",
-      "sources": ["apps/desktop/src/renderer/components/Call.tsx"],
+      "sources": [
+        "apps/desktop/src/renderer/components/Call.tsx",
+        "apps/desktop/src/renderer/components/StageLayout.tsx"
+      ],
       "selector": ".call-stage",
       "zoom": false,
       "states": [

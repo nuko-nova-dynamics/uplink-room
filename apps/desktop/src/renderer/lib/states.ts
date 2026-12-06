@@ -16,6 +16,7 @@ export const STATE_META: Record<AnyState, { label: string; icon: IconName }> = {
 export type IconName =
   | "chevron-left"
   | "more"
+  | "grip"
   | "alert"
   | "working"
   | "check"

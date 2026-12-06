@@ -839,21 +839,227 @@
   rotate: 180deg;
 }
 
-/* A screen popped out: a small tile over the conversation's corner, above the composer. */
-:root .channel-col > .tile.screen.stage-float {
+/* A screen popped out: a small tile over the conversation's corner, above the composer, until the
+   viewer drags it elsewhere (StageLayout.tsx, Floating). */
+:root .channel-col {
   /* Above the conversation's "new messages" bar (z-index 4), below popups in the top layer. */
   --layer-call-float: 5;
+  /* The call controls pill, over a floating tile. */
+  --layer-call-pill: 6;
+}
+:root .channel-col > .stage-float {
   position: absolute;
   z-index: var(--layer-call-float);
   right: var(--space-18);
   bottom: calc(var(--space-48) * 2 + var(--space-8));
   width: min(calc(var(--space-40) * 8), 45%);
-  height: auto;
   aspect-ratio: 16 / 9;
+  border-radius: var(--radius-dialog);
   box-shadow: var(--float-shadow);
+}
+:root .stage-float > .tile.screen {
+  width: 100%;
+  height: 100%;
+  aspect-ratio: auto;
 }
 :root .stage-float .tile-tools {
   padding: var(--space-2);
+}
+/* Placed by the viewer: where they dropped it, at the size they gave it, inside the column. */
+:root .channel-col > .stage-float.is-placed,
+:root .channel-col.has-stage > .call-stage.minimized.is-placed {
+  position: absolute;
+  z-index: var(--layer-call-float);
+  left: var(--float-x);
+  top: var(--float-y);
+  right: auto;
+  bottom: auto;
+  width: var(--float-w);
+  height: var(--float-h);
+  aspect-ratio: auto;
+}
+/* The minimized strip, once moved, floats as a card of its own. */
+:root .channel-col.has-stage > .call-stage.minimized.is-placed {
+  padding: var(--space-6);
+  border-radius: var(--radius-dialog);
+  background: var(--ground);
+  box-shadow: var(--float-shadow);
+}
+:root .call-stage.minimized.is-placed .stage-strip {
+  align-self: stretch;
+}
+:root .call-stage.minimized.is-placed .stage-strip > .tile {
+  height: 100%;
+}
+
+/* A floating tile's handles: move it from the middle of its foot (the strip: from its start), resize
+   it from the corner away from the one it's held from. They show on hover and focus. */
+:root .float-grip {
+  position: absolute;
+  z-index: var(--layer-conversation-controls);
+  width: var(--ctl-small);
+  height: var(--ctl-small);
+  background: color-mix(in srgb, var(--ground) 82%, transparent);
+  touch-action: none;
+}
+:root .float-move {
+  cursor: grab;
+}
+:root .stage-float > .float-move {
+  left: 50%;
+  bottom: var(--space-6);
+  translate: -50% 0;
+}
+:root .call-stage.minimized > .float-move {
+  position: static;
+  order: -1;
+  flex: none;
+}
+:root .stage-floating .float-resize,
+:root .stage-float > .float-move {
+  opacity: 0;
+}
+:root .stage-floating:is(:hover, :focus-within, .is-moving) .float-resize,
+:root .stage-float:is(:hover, :focus-within, .is-moving) > .float-move {
+  opacity: 1;
+}
+:root .stage-floating.is-moving,
+:root .stage-floating.is-moving .float-move {
+  cursor: grabbing;
+}
+:root .float-resize-mark {
+  width: var(--space-8);
+  height: var(--space-8);
+  border: 0 solid currentColor;
+}
+:root .stage-floating[data-side="right"][data-edge="bottom"] .float-resize {
+  left: var(--space-6);
+  top: var(--space-6);
+  cursor: nwse-resize;
+}
+:root .stage-floating[data-side="right"][data-edge="bottom"] .float-resize-mark {
+  border-top-width: var(--space-2);
+  border-left-width: var(--space-2);
+}
+:root .stage-floating[data-side="left"][data-edge="bottom"] .float-resize {
+  right: var(--space-6);
+  top: var(--space-6);
+  cursor: nesw-resize;
+}
+:root .stage-floating[data-side="left"][data-edge="bottom"] .float-resize-mark {
+  border-top-width: var(--space-2);
+  border-right-width: var(--space-2);
+}
+:root .stage-floating[data-side="right"][data-edge="top"] .float-resize {
+  left: var(--space-6);
+  bottom: var(--space-6);
+  cursor: nesw-resize;
+}
+:root .stage-floating[data-side="right"][data-edge="top"] .float-resize-mark {
+  border-bottom-width: var(--space-2);
+  border-left-width: var(--space-2);
+}
+:root .stage-floating[data-side="left"][data-edge="top"] .float-resize {
+  right: var(--space-6);
+  bottom: var(--space-6);
+  cursor: nwse-resize;
+}
+:root .stage-floating[data-side="left"][data-edge="top"] .float-resize-mark {
+  border-bottom-width: var(--space-2);
+  border-right-width: var(--space-2);
+}
+/* The floating strip is short: its resize handle is smaller, right in its corner, and the strip's
+   content steps aside from it. */
+:root .channel-col.has-stage > .call-stage.minimized.is-placed .float-resize {
+  width: var(--space-16);
+  height: var(--space-16);
+}
+:root .channel-col.has-stage > .call-stage.minimized.is-placed[data-side="right"] .float-resize {
+  left: var(--space-2);
+}
+:root .channel-col.has-stage > .call-stage.minimized.is-placed[data-side="left"] .float-resize {
+  right: var(--space-2);
+}
+:root .channel-col.has-stage > .call-stage.minimized.is-placed[data-edge="bottom"] .float-resize {
+  top: var(--space-2);
+}
+:root .channel-col.has-stage > .call-stage.minimized.is-placed[data-edge="top"] .float-resize {
+  bottom: var(--space-2);
+}
+:root .channel-col.has-stage > .call-stage.minimized.is-placed[data-side="right"] {
+  padding-left: var(--space-20);
+}
+:root .channel-col.has-stage > .call-stage.minimized.is-placed[data-side="left"] {
+  padding-right: var(--space-20);
+}
+/* The screen's tools and name step aside from a resize handle in their corner. */
+:root .stage-float[data-side="left"][data-edge="bottom"] .tile-tools {
+  right: var(--space-32);
+}
+:root .stage-float[data-side="right"][data-edge="top"] .tile-name {
+  padding-left: var(--space-32);
+}
+
+/* Cameras the viewer drags into their own order: a handle in the corner shows on hover and focus,
+   and the camera being dragged is faded where it will land. */
+:root .tile[data-camera] {
+  user-select: none;
+}
+:root .tile[data-camera] video {
+  -webkit-user-drag: none;
+}
+:root .tile .tile-move-btn {
+  position: absolute;
+  top: var(--space-6);
+  left: var(--space-6);
+  width: var(--ctl-small);
+  height: var(--ctl-small);
+  background: color-mix(in srgb, var(--ground) 82%, transparent);
+  cursor: grab;
+  touch-action: none;
+  opacity: 0;
+}
+:root .tile:is(:hover, :focus-within) .tile-move-btn {
+  opacity: 1;
+}
+:root .tile.is-dragging {
+  opacity: 0.6;
+  cursor: grabbing;
+}
+/* A pinned camera takes the screens' place: as big as the stage allows, its whole picture shown. */
+:root .stage-screens > .tile.is-pinned {
+  flex: 1 1 0;
+  min-width: 0;
+  height: auto;
+  aspect-ratio: auto;
+}
+
+/* The call controls pill's handle, and the pill under the stage when the viewer put it there. */
+:root .call-pill .pill-grip {
+  width: var(--ctl-small);
+  color: var(--muted);
+  cursor: grab;
+  touch-action: none;
+}
+/* The pill stays reachable over a floating tile; the rest of its row lets the pointer through. */
+:root .channel-col > .call-bar {
+  position: relative;
+  z-index: var(--layer-call-pill);
+  pointer-events: none;
+}
+:root .channel-col > .call-bar > .call-pill {
+  pointer-events: auto;
+}
+:root .channel-col .call-bar.at-bottom {
+  padding: var(--space-8) var(--space-18) var(--space-4);
+}
+:root .call-bar.is-moving {
+  position: relative;
+  z-index: var(--layer-call-float);
+  translate: 0 var(--pill-dy);
+}
+:root .call-bar.is-moving .pill-grip {
+  cursor: grabbing;
 }
 
 /* A remote person's row with their volume menu: the button shows on hover or focus, at the end. */

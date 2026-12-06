@@ -23,8 +23,15 @@ import { Radio, RadioGroup } from "@ui-sdk/react/radio";
 import { Toggle } from "@ui-sdk/react/toggle";
 import { api, type Id, type MemberRow } from "../lib/api";
 import { useCall, useLiveCalls, type CallTile, type LiveCall } from "../lib/call";
-import { useStageMinimized } from "../lib/stageLayout";
+import {
+  resetCallLayout,
+  updateCallLayout,
+  useCallLayout,
+  useLayoutChanged,
+  useStageMinimized,
+} from "../lib/stageLayout";
 import { PersonRowWithMenu, TileWithMenu } from "./CallTileMenu";
+import { CameraMoveHandle, Floating, PillHandle, useCameraOrder } from "./StageLayout";
 import {
   effectiveShare,
   rememberedShare,
@@ -565,18 +572,25 @@ export function TrackVideo({
 /** How many camera tiles the stage shows before one "+N" tile, so it never runs off its edge. */
 const MAX_TILES = 12;
 
+/** The smallest a floating screen or strip gets when resized. */
+const FLOAT_MIN = { w: 160, h: 90 };
+const STRIP_MIN = { w: 160, h: 56 };
+
 /**
  * The call stage under the call bar: shared screens largest, then a tile for each camera that's on.
  * People and agents with no camera have no tile; their faces are in the call bar. With no camera
  * and no screen, there is no stage.
  *
- * Minimized (the call bar's toggle, remembered per channel), it's one short strip of small tiles
- * with Show at its end to bring the stage back. A shared screen can also pop out to a small tile that
- * floats over the conversation, so the chat gets the column with the screen still in view.
+ * Each viewer arranges it for themselves (lib/stageLayout.ts, StageLayout.tsx): drag a camera to
+ * another place, pin any tile as the big one (the rest go to the strip), pop a shared screen out to
+ * a tile that floats over the conversation, and drag or resize that tile. Minimized (the call bar's
+ * toggle, remembered per channel), it's one short strip of small tiles with Show at its end; dragged
+ * by its handle, the strip floats too.
  */
 export function CallStage({ call }: { call: LiveCall }) {
   const { tiles, speaking } = useCall();
   const [minimized, setMinimized] = useStageMinimized(call.channelId);
+  const layout = useCallLayout();
   const screens = tiles.filter((t) => t.screen);
   const cameras = call.participants.flatMap((p) => {
     const tile = memberTile(tiles, p.memberId);
@@ -584,29 +598,45 @@ export function CallStage({ call }: { call: LiveCall }) {
   });
   // One shared screen at a time can fill the stage, so adaptive stream asks for its full size.
   const [expanded, setExpanded] = useState<string | null>(null);
-  const [popped, setPopped] = useState<string | null>(null);
-  const float = screens.find((t) => t.join === popped);
+  const float = screens.find((t) => t.join === layout.popped);
   const onStage = screens.filter((t) => t !== float);
+  // The pin holds while its tile is on the stage; otherwise the share comes first, as by default.
+  const pinned =
+    onStage.find((t) => `screen:${t.join}` === layout.pinned) ??
+    cameras.find((c) => `camera:${c.who.memberId}` === layout.pinned);
+  const pinnedKey = pinned ? layout.pinned : null;
+  const movable = cameras
+    .map((c) => c.who.memberId)
+    .filter((id) => `camera:${id}` !== pinnedKey);
+  const reorder = useCameraOrder(movable);
   const big = onStage.some((t) => t.join === expanded) ? expanded : null;
   if (screens.length === 0 && cameras.length === 0) return null;
-  const shown = cameras.length > MAX_TILES ? cameras.slice(0, MAX_TILES - 1) : cameras;
-  const sharing = onStage.length > 0;
+  const inOrder = reorder.order.flatMap((id) => cameras.filter((c) => c.who.memberId === id));
+  const shown = inOrder.length > MAX_TILES ? inOrder.slice(0, MAX_TILES - 1) : inOrder;
+  const hidden = inOrder.length - shown.length;
   const sharer = (t: CallTile) => call.participants.find((p) => p.memberId === t.identity);
   const screenName = (t: CallTile) => {
     const who = sharer(t);
     return t.isLocal ? "Your screen" : who ? `${who.name}'s screen` : "Shared screen";
   };
+  const pin = (key: string) => {
+    updateCallLayout({ pinned: pinnedKey === key ? null : key });
+    if (minimized) setMinimized(false);
+  };
   const screenTile = (t: CallTile, where: "stage" | "float" | "strip") => {
     const who = sharer(t);
+    const key = `screen:${t.join}`;
     return (
       <TileWithMenu
-        key={`screen-${t.join}`}
+        key={key}
         who={t.isLocal ? undefined : who}
         join={t.join}
         video="screen"
         sharesScreen
         trigger="none"
-        className={`tile screen ${big === t.join && where === "stage" ? "is-expanded" : ""} ${where === "float" ? "stage-float" : ""}`}
+        title={screenName(t)}
+        layout={where === "float" ? undefined : { pinned: pinnedKey === key, onPin: () => pin(key) }}
+        className={`tile screen ${big === t.join && where === "stage" ? "is-expanded" : ""}`}
       >
         <TrackVideo
           track={t.screen!}
@@ -622,7 +652,10 @@ export function CallStage({ call }: { call: LiveCall }) {
             onExpand={() => setExpanded(big === t.join ? null : t.join)}
             popped={where === "float"}
             onPop={() => {
-              setPopped(where === "float" ? null : t.join);
+              updateCallLayout({
+                popped: where === "float" ? null : t.join,
+                pinned: pinnedKey === key ? null : layout.pinned,
+              });
               setExpanded(null);
             }}
           />
@@ -633,52 +666,107 @@ export function CallStage({ call }: { call: LiveCall }) {
       </TileWithMenu>
     );
   };
+  const cameraTile = (
+    { who, tile, camera }: (typeof cameras)[number],
+    where: "stage" | "strip" | "big",
+  ) => {
+    const key = `camera:${who.memberId}`;
+    const at = reorder.order.indexOf(who.memberId);
+    // A pinned camera keeps no place in the order, so it isn't dragged or moved; unpinned, it is.
+    const canMove = pinnedKey !== key && where !== "big" && movable.length > 1;
+    const name = tile.isLocal ? "Your camera" : `${who.name}'s camera`;
+    return (
+      <TileWithMenu
+        key={key}
+        who={tile.isLocal ? undefined : who}
+        join={tile.join}
+        video="camera"
+        sharesScreen={screens.some((t) => t.identity === who.memberId)}
+        trigger={where === "strip" ? "none" : "corner"}
+        title={name}
+        layout={{
+          pinned: pinnedKey === key,
+          onPin: () => pin(key),
+          move: canMove
+            ? {
+                left: at > 0,
+                right: at < movable.length - 1,
+                onMove: (delta) => reorder.move(who.memberId, delta),
+              }
+            : undefined,
+        }}
+        figureProps={canMove ? reorder.bind(who.memberId) : undefined}
+        className={`tile ${who.kind} ${speaking.has(who.memberId) ? "speaking" : ""} ${reorder.dragging === who.memberId ? "is-dragging" : ""} ${where === "big" ? "is-pinned" : ""}`}
+      >
+        {/* Your own camera is mirrored, as in a mirror; the synthetic one has text, so it isn't. */}
+        <TrackVideo
+          track={camera}
+          mirror={tile.isLocal && !fakeMedia}
+          fit={where === "big" ? "contain" : "cover"}
+          participant={who}
+        />
+        {canMove && where === "stage" ? (
+          <CameraMoveHandle
+            id={who.memberId}
+            label={tile.isLocal ? "Move your camera" : `Move ${who.name}'s camera`}
+            onMove={(delta) => reorder.move(who.memberId, delta)}
+          />
+        ) : null}
+        <figcaption className="tile-name">
+          {who.muted ? (
+            <Icon name="mic-off" size={14} className="is-muted" aria-label="Muted" />
+          ) : null}
+          <span className="truncate">{who.name}</span>
+        </figcaption>
+      </TileWithMenu>
+    );
+  };
   const cameraTiles = (where: "stage" | "strip") => (
     <>
-      {shown.map(({ who, tile, camera }) => (
-        <TileWithMenu
-          key={who.memberId}
-          who={tile.isLocal ? undefined : who}
-          join={tile.join}
-          video="camera"
-          sharesScreen={screens.some((t) => t.identity === who.memberId)}
-          trigger={where === "stage" ? "corner" : "none"}
-          className={`tile ${who.kind} ${speaking.has(who.memberId) ? "speaking" : ""}`}
-        >
-          {/* Your own camera is mirrored, as in a mirror; the synthetic one has text, so it isn't. */}
-          <TrackVideo
-            track={camera}
-            mirror={tile.isLocal && !fakeMedia}
-            fit="cover"
-            participant={who}
-          />
-          <figcaption className="tile-name">
-            {who.muted ? (
-              <Icon name="mic-off" size={14} className="is-muted" aria-label="Muted" />
-            ) : null}
-            <span className="truncate">{who.name}</span>
-          </figcaption>
-        </TileWithMenu>
-      ))}
-      {cameras.length > MAX_TILES ? (
+      {shown.map((c) => cameraTile(c, where))}
+      {hidden > 0 ? (
         <figure
           className="tile more-tile"
-          title={cameras
+          title={inOrder
             .slice(MAX_TILES - 1)
             .map((c) => c.who.name)
             .join(", ")}
         >
-          <span className="more-count">+{cameras.length - (MAX_TILES - 1)}</span>
+          <span className="more-count">+{hidden}</span>
         </figure>
       ) : null}
     </>
   );
-  const floating = float ? screenTile(float, "float") : null;
+  const floating = float ? (
+    <Floating
+      key="float"
+      className="stage-float"
+      value={layout.screen}
+      onChange={(screen) => updateCallLayout({ screen })}
+      min={FLOAT_MIN}
+      moveLabel="Move the screen"
+      resizeLabel="Resize the screen"
+    >
+      {screenTile(float, "float")}
+    </Floating>
+  ) : null;
   if (minimized) {
     return (
       <>
-        <section className="call-stage minimized" aria-label="Call stage, minimized">
+        <Floating
+          className="call-stage minimized"
+          region="Call stage, minimized"
+          docked
+          value={layout.strip}
+          onChange={(strip) => updateCallLayout({ strip })}
+          min={STRIP_MIN}
+          moveLabel="Move the call strip"
+          resizeLabel="Resize the call strip"
+        >
           <div className="stage-strip">
+            {/* A pinned camera has no place in the order, so it leads the strip; it's still pinned
+              when the stage comes back. */}
+            {pinned && !("join" in pinned) ? cameraTile(pinned, "strip") : null}
             {onStage.map((t) => screenTile(t, "strip"))}
             {cameraTiles("strip")}
           </div>
@@ -687,25 +775,36 @@ export function CallStage({ call }: { call: LiveCall }) {
               <Icon name="chevron-down" size={14} /> Show
             </button>
           </Tip>
-        </section>
+        </Floating>
         {floating}
       </>
     );
   }
-  // With a screen up, the screens take the room the stage has and scale down with it, and the
-  // cameras are one strip under them; the stage itself gives way to the conversation (calls.css).
+  // Pinned: the pinned tile takes the room the stage has and the rest are one strip under it. With a
+  // screen up and no pin, the screens do. Either way the stage gives way to the conversation (calls.css).
+  const focused = pinned !== undefined || onStage.length > 0;
+  const rest = pinned ? onStage.filter((t) => t !== pinned) : [];
   return (
     <>
-      {sharing || cameras.length > 0 ? (
+      {focused || cameras.length > 0 ? (
         <section
-          className={`call-stage ${sharing ? "has-screen" : ""} ${big ? "expanded" : ""} ${!sharing && cameras.length > 6 ? "compact" : ""}`}
+          className={`call-stage ${focused ? "has-screen" : ""} ${big ? "expanded" : ""} ${!focused && cameras.length > 6 ? "compact" : ""}`}
           aria-label="Call stage"
         >
-          {sharing ? (
+          {focused ? (
             <>
-              <div className="stage-screens">{onStage.map((t) => screenTile(t, "stage"))}</div>
-              {cameras.length > 0 ? (
-                <div className="stage-strip">{cameraTiles("stage")}</div>
+              <div className="stage-screens">
+                {pinned
+                  ? "join" in pinned
+                    ? screenTile(pinned, "stage")
+                    : cameraTile(pinned, "big")
+                  : onStage.map((t) => screenTile(t, "stage"))}
+              </div>
+              {rest.length > 0 || shown.length > 0 ? (
+                <div className="stage-strip">
+                  {rest.map((t) => screenTile(t, "strip"))}
+                  {cameraTiles("stage")}
+                </div>
               ) : null}
             </>
           ) : (
@@ -801,7 +900,8 @@ function CallWho({
 /**
  * The call bar under a channel's title while it has a call (DESIGN.md, "Calls"): one pill with
  * who's in it and how long it has run, then Join, or, while you're in it, Mute, Share, a menu
- * (camera, devices, voice quality, asking an agent to join) and Leave.
+ * (camera, devices, the stage's layout, voice quality, asking an agent to join) and Leave. In a call
+ * with a stage, its handle moves the pill under the stage and back (ChannelView renders it there).
  */
 export function CallBar({
   call,
@@ -817,14 +917,19 @@ export function CallBar({
   const joinCall = useJoinCall();
   const now = useNow();
   const here = me.callId === call.callId && me.status !== "idle";
+  const pill = useCallLayout().pill;
+  const bar = useRef<HTMLDivElement>(null);
   useStageBar(here && controls);
   if (!controls) return null;
+  // The pill moves above or under the stage only while there's a stage to move around.
+  const movable = here && me.tiles.some((t) => t.camera || t.screen);
   const talking: ReadonlySet<string> = here ? me.speaking : new Set();
   const notetakers = call.participants.filter((p) => p.takesNotes);
   const notesLine = `${notetakers.map((n) => n.name).join(" and ")} ${notetakers.length === 1 ? "is" : "are"} taking notes`;
   return (
-    <div className="stage-bar call-bar">
+    <div ref={bar} className={`stage-bar call-bar ${movable && pill === "bottom" ? "at-bottom" : ""}`}>
       <div className="stage-controls call-pill" role="group" aria-label="Call">
+        {movable ? <PillHandle bar={bar} /> : null}
         <CallWho call={call} talking={talking} here={here} />
         {/* In a narrow column the time and the words "Taking notes" drop out, whole; the status and
           the notes icon never do. */}
@@ -891,6 +996,7 @@ function CallBarControls({ call, channelId }: { call: LiveCall; channelId: Id<"c
   const connected = me.status === "connected";
   const inCall = new Set(call.participants.map((p) => p.memberId));
   const askable = session.members.filter((m) => m.kind === "agent" && !inCall.has(m.memberId));
+  const layoutChanged = useLayoutChanged(channelId);
   return (
     <>
       <MuteToggle />
@@ -935,6 +1041,10 @@ function CallBarControls({ call, channelId }: { call: LiveCall; channelId: Id<"c
             <MenuItem onSelect={() => (pendingPanel.current = "settings")}>
               <Icon name="sliders" />
               <span className="grow">Microphone, speaker and camera</span>
+            </MenuItem>
+            <MenuItem disabled={!layoutChanged} onSelect={() => resetCallLayout(channelId)}>
+              <Icon name="layers" />
+              <span className="grow">Reset layout</span>
             </MenuItem>
             <MenuSub>
               <MenuSubTrigger>

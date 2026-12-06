@@ -82,6 +82,7 @@ import {
 import { Separator } from "@ui-sdk/react/separator";
 import { Toggle } from "@ui-sdk/react/toggle";
 import { Tip } from "../components/Tip";
+import { useCallLayout } from "../lib/stageLayout";
 
 type TimelineItem =
   | { kind: "message"; at: number; message: MessageRow }
@@ -144,6 +145,7 @@ export function ChannelView({
   const myCall = useCall();
   const liveCall = live?.find((c) => c.channelId === channelId);
   const onStage = myCall.channelId === channelId && myCall.status !== "idle" && liveCall;
+  const pill = useCallLayout().pill;
   // Reading through the newest message clears the channel's count at once, not a round trip later,
   // so a channel you're looking at never shows a count while a new message comes in.
   const seqOf = useRef(new Map<string, number>());
@@ -892,10 +894,14 @@ export function ChannelView({
               </>
             ) : null}
           </header>
-          {liveCall ? (
+          {liveCall && !(onStage && pill === "bottom") ? (
             <CallBar call={liveCall} channelId={channelId} controls={browser !== "full"} />
           ) : null}
           {onStage ? <CallStage call={liveCall} /> : null}
+          {/* The viewer moved the call controls under the stage (StageLayout.tsx, PillHandle). */}
+          {onStage && pill === "bottom" ? (
+            <CallBar call={liveCall} channelId={channelId} controls={browser !== "full"} />
+          ) : null}
           {divider && newAbove !== null
             ? (() => {
                 const first = messages.find((m) => m.messageId === divider);

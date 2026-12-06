@@ -5,7 +5,7 @@
  * The same volumes and mutes are on each person's row in the call's people list, so someone with
  * no camera on, or muted for you before their camera went off, is always within reach.
  */
-import type { ReactNode } from "react";
+import type { HTMLAttributes, ReactNode } from "react";
 import {
   Menu,
   MenuCheckboxItem,
@@ -13,6 +13,7 @@ import {
   MenuContextTrigger,
   MenuGroup,
   MenuGroupLabel,
+  MenuItem,
   MenuItemIndicator,
   MenuRadioGroup,
   MenuRadioItem,
@@ -33,6 +34,40 @@ import { Icon } from "./Icon";
 import { Tip } from "./Tip";
 
 type Who = { memberId: string; name: string };
+
+/**
+ * Where a tile goes on this viewer's stage (lib/stageLayout.ts): pinned as the big one, and for a
+ * camera, a place left or right in the strip. The keyboard's way to what dragging does.
+ */
+export type TileLayout = {
+  pinned: boolean;
+  onPin: () => void;
+  move?: { left: boolean; right: boolean; onMove: (delta: -1 | 1) => void } | undefined;
+};
+
+/** Pin or unpin, and move left or right, at the top of a tile's menu. */
+function LayoutItems({ layout }: { layout: TileLayout }) {
+  return (
+    <>
+      <MenuItem onSelect={layout.onPin}>
+        <Icon name="pushpin" />
+        <span className="grow">{layout.pinned ? "Unpin" : "Pin"}</span>
+      </MenuItem>
+      {layout.move ? (
+        <>
+          <MenuItem disabled={!layout.move.left} onSelect={() => layout.move?.onMove(-1)}>
+            <Icon name="chevron-left" />
+            <span className="grow">Move left</span>
+          </MenuItem>
+          <MenuItem disabled={!layout.move.right} onSelect={() => layout.move?.onMove(1)}>
+            <Icon name="chevron" />
+            <span className="grow">Move right</span>
+          </MenuItem>
+        </>
+      ) : null}
+    </>
+  );
+}
 
 /** A volume from silent to 200%, with 100% (as sent) marked on the track. */
 export function VolumeSlider({
@@ -77,12 +112,14 @@ function TileMenuContent({
   join,
   video,
   sharesScreen,
+  layout,
 }: {
   who: Who;
   join: string;
   /** None on a person's row: it has no video to choose a layer for. */
   video?: "camera" | "screen" | undefined;
   sharesScreen: boolean;
+  layout?: TileLayout | undefined;
 }) {
   const call = useCall();
   const volume = volumeOf(call.volumes, who.memberId);
@@ -97,6 +134,12 @@ function TileMenuContent({
       collisionPadding={8}
     >
       <div className="pop-title">{who.name}</div>
+      {layout ? (
+        <>
+          <LayoutItems layout={layout} />
+          <MenuSeparator />
+        </>
+      ) : null}
       <div className="tile-menu-volumes">
         <VolumeSlider label="Voice" volume={volume.voice} onChange={(next) => set("voice", next)} />
         {sharesScreen ? (
@@ -170,8 +213,9 @@ function TileMenuContent({
 }
 
 /**
- * A remote person's tile with its menu: right-click (or Shift+F10 on the focused tile) opens it at
- * the pointer, and the button on the tile opens it beside the button. Your own tile has no menu.
+ * A tile with its menu: right-click (or Shift+F10 on the focused tile) opens it at the pointer, and
+ * a remote person's tile has a button that opens it beside the button. A remote person's menu holds
+ * their volume and quality; with `layout`, every tile's menu (your own too) pins and moves it.
  */
 export function TileWithMenu({
   who,
@@ -181,6 +225,9 @@ export function TileWithMenu({
   className,
   children,
   trigger,
+  layout,
+  title,
+  figureProps,
 }: {
   who: Who | undefined;
   join: string;
@@ -190,19 +237,43 @@ export function TileWithMenu({
   children: ReactNode;
   /** Where the visible button goes: in the tile's corner, or in a screen's tools. */
   trigger: "corner" | "none";
+  layout?: TileLayout | undefined;
+  /** The menu's title on your own tile, which has no person's name: "Your camera". */
+  title?: string;
+  /** The tile's own props, such as what drags it. */
+  figureProps?: HTMLAttributes<HTMLElement> & Record<`data-${string}`, string>;
 }) {
-  if (!who) return <figure className={className}>{children}</figure>;
+  if (!who && !layout)
+    return (
+      <figure className={className} {...figureProps}>
+        {children}
+      </figure>
+    );
   return (
     <Menu>
       <MenuContextTrigger
         render={<figure className={className} />}
         tabIndex={0}
-        aria-label={`${who.name}: volume and quality`}
+        aria-label={who ? `${who.name}: volume and quality` : (title ?? "Tile")}
+        {...figureProps}
       >
         {children}
-        {trigger === "corner" ? <TileMenuButton who={who} /> : null}
+        {who && trigger === "corner" ? <TileMenuButton who={who} /> : null}
       </MenuContextTrigger>
-      <TileMenuContent who={who} join={join} video={video} sharesScreen={sharesScreen} />
+      {who ? (
+        <TileMenuContent
+          who={who}
+          join={join}
+          video={video}
+          sharesScreen={sharesScreen}
+          layout={layout}
+        />
+      ) : (
+        <MenuContent className="pop call-menu tile-menu" aria-label={title} collisionPadding={8}>
+          <div className="pop-title">{title}</div>
+          <LayoutItems layout={layout!} />
+        </MenuContent>
+      )}
     </Menu>
   );
 }
