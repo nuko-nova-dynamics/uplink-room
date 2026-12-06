@@ -185,7 +185,8 @@ jobs:
           node-version: 24
       - uses: ./.github/actions/setup-pnpm
         with:
-          # Direct npmjs fetch on instabox (~6.8 s) is faster than restoring a GitHub Actions cache tarball (~10 s + upload).
+          # On instabox, a direct npmjs fetch (~6.8 s) beat restoring a GitHub Actions cache tarball (~10 s + upload).
+          # Not measured again on ubuntu-latest, where this install takes ~16 s.
           cache: "false"
           cache-scope: static
           fleet-linux: ${{ job.container.id != '' }}
