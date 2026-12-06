@@ -6,127 +6,423 @@ on:
     branches: [main]
   workflow_dispatch:
 
+permissions:
+  contents: read
+  pull-requests: read
+
 concurrency:
   group: ci-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  check:
-    name: check (${{ matrix.os }})
-    strategy:
-      fail-fast: false
-      # macOS runs on manual dispatch. Jobs run on GitHub-hosted runners. CI_RUNS_ON and
-      # CI_RUNS_ON_WINDOWS (repository variables, JSON runner labels) move pushes and manual runs to
-      # other runners; pull requests always stay on GitHub-hosted runners, so a fork's code never
-      # runs on a self-hosted machine.
-      matrix:
-        os: ${{ fromJSON(github.event_name == 'workflow_dispatch' && '["linux","windows","macos-latest"]' || '["linux","windows"]') }}
-        include:
-          - os: linux
-            linux-runner: ${{ fromJSON(github.event_name != 'pull_request' && vars.CI_RUNS_ON || '"ubuntu-latest"') }}
-          - os: linux-static
-            linux-runner: ${{ fromJSON(github.event_name != 'pull_request' && vars.CI_RUNS_ON || '"ubuntu-latest"') }}
-    runs-on: ${{ matrix.linux-runner || (matrix.os == 'windows' && fromJSON(github.event_name != 'pull_request' && vars.CI_RUNS_ON_WINDOWS || '"windows-latest"')) || matrix.os }}
-    # Immutable index for node:24-bookworm, verified 2026-11-19.
-    # Refresh with: docker buildx imagetools inspect node:24-bookworm
-    # The Linux tests run in this container on every runner: they run as its unprivileged node user and
-    # use tini to reap orphaned children. Self-hosted fleet runners require a container for every job.
-    container: ${{ (matrix.os == 'linux' || contains(matrix.linux-runner, 'fleet')) && fromJSON('{"image":"node:24-bookworm@sha256:9d266751ca3d7fdbe651c878ffd5ad0a42fed49a18c283509267c97f025b7496","options":"--init"}') || '' }}
+  changes:
+    name: Detect changed packages
+    runs-on: ${{ fromJSON(github.event_name != 'pull_request' && vars.CI_RUNS_ON || '"instabox-small"') }}
+    container: ${{ contains(fromJSON(github.event_name != 'pull_request' && vars.CI_RUNS_ON || '"instabox-small"'), 'fleet') && 'node:24-bookworm@sha256:9d266751ca3d7fdbe651c878ffd5ad0a42fed49a18c283509267c97f025b7496' || '' }}
+    outputs:
+      run_linux: ${{ steps.detect.outputs.run_linux }}
+      linux_suites: ${{ steps.detect.outputs.linux_suites }}
+      run_windows: ${{ steps.detect.outputs.run_windows }}
+      windows_suites: ${{ steps.detect.outputs.windows_suites }}
+    steps:
+      - id: detect
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT_NAME: ${{ github.event_name }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          set -euo pipefail
+          all_linux='["backend","desktop","bridge","client"]'
+          all_windows='["win-bridge-1","win-bridge-2","win-bridge-3"]'
+
+          if [ "$EVENT_NAME" != "pull_request" ]; then
+            echo "run_linux=true" >> "$GITHUB_OUTPUT"
+            echo "linux_suites=$all_linux" >> "$GITHUB_OUTPUT"
+            echo "run_windows=true" >> "$GITHUB_OUTPUT"
+            echo "windows_suites=$all_windows" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          if command -v gh >/dev/null 2>&1; then
+            files=$(gh api --paginate "repos/${GITHUB_REPOSITORY}/pulls/${PR_NUMBER}/files" --jq '.[].filename' || true)
+          else
+            files=$(python3 -c '
+          import json, os, urllib.request
+          repo, pr, token = os.environ["GITHUB_REPOSITORY"], os.environ["PR_NUMBER"], os.environ["GH_TOKEN"]
+          page = 1
+          while True:
+              req = urllib.request.Request(
+                  f"https://api.github.com/repos/{repo}/pulls/{pr}/files?per_page=100&page={page}",
+                  headers={"Authorization": f"Bearer {token}", "Accept": "application/vnd.github+json"},
+              )
+              with urllib.request.urlopen(req, timeout=20) as resp:
+                  batch = json.loads(resp.read().decode())
+              if not batch:
+                  break
+              for item in batch:
+                  print(item["filename"])
+              if len(batch) < 100:
+                  break
+              page += 1
+          ' || true)
+          fi
+
+          if [ -z "$files" ]; then
+            echo "::warning::Could not list PR files; running every suite."
+            echo "run_linux=true" >> "$GITHUB_OUTPUT"
+            echo "linux_suites=$all_linux" >> "$GITHUB_OUTPUT"
+            echo "run_windows=true" >> "$GITHUB_OUTPUT"
+            echo "windows_suites=$all_windows" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          need_backend=false
+          need_desktop=false
+          need_bridge=false
+          need_client=false
+          need_win_bridge=false
+          need_win_other=false
+          need_all=false
+
+          while IFS= read -r file; do
+            [ -z "$file" ] && continue
+            case "$file" in
+              packages/backend/*)
+                need_backend=true
+                need_client=true
+                need_desktop=true
+                ;;
+              packages/bridge/*)
+                need_bridge=true
+                need_desktop=true
+                need_win_bridge=true
+                ;;
+              packages/room-client/*)
+                need_client=true
+                need_desktop=true
+                need_win_other=true
+                ;;
+              packages/notetaker/*|apps/site/*|scripts/ui-lint/*|scripts/lint/*)
+                need_client=true
+                ;;
+              apps/desktop/src/main/*)
+                need_desktop=true
+                need_win_other=true
+                ;;
+              apps/desktop/*)
+                need_desktop=true
+                ;;
+              packages/protocol/*)
+                need_all=true
+                ;;
+              *.md|docs/*|specs/*|concept/*|design/*|research/*|.github/workflows/package.yml|.github/workflows/bridge-release.yml|.oxlintrc.json)
+                # Static lint/typecheck and TLA+ specs still run unconditionally.
+                ;;
+              *)
+                # Root config, lockfile, workspace, patches, CI workflows/actions, or shared scripts.
+                need_all=true
+                ;;
+            esac
+          done <<< "$files"
+
+          if [ "$need_all" = "true" ]; then
+            echo "run_linux=true" >> "$GITHUB_OUTPUT"
+            echo "linux_suites=$all_linux" >> "$GITHUB_OUTPUT"
+            echo "run_windows=true" >> "$GITHUB_OUTPUT"
+            echo "windows_suites=$all_windows" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          linux=()
+          [ "$need_backend" = "true" ] && linux+=('"backend"')
+          [ "$need_desktop" = "true" ] && linux+=('"desktop"')
+          [ "$need_bridge" = "true" ] && linux+=('"bridge"')
+          [ "$need_client" = "true" ] && linux+=('"client"')
+
+          if [ ${#linux[@]} -gt 0 ]; then
+            echo "run_linux=true" >> "$GITHUB_OUTPUT"
+            echo "linux_suites=[$(IFS=,; echo "${linux[*]}")]" >> "$GITHUB_OUTPUT"
+          else
+            echo "run_linux=false" >> "$GITHUB_OUTPUT"
+            echo "linux_suites=[]" >> "$GITHUB_OUTPUT"
+          fi
+
+          if [ "$need_win_bridge" = "true" ]; then
+            echo "run_windows=true" >> "$GITHUB_OUTPUT"
+            echo "windows_suites=$all_windows" >> "$GITHUB_OUTPUT"
+          elif [ "$need_win_other" = "true" ]; then
+            echo "run_windows=true" >> "$GITHUB_OUTPUT"
+            echo 'windows_suites=["win-other"]' >> "$GITHUB_OUTPUT"
+          else
+            echo "run_windows=false" >> "$GITHUB_OUTPUT"
+            echo "windows_suites=[]" >> "$GITHUB_OUTPUT"
+          fi
+
+  check-linux-static:
+    name: check (linux-static)
+    runs-on: ${{ fromJSON(github.event_name != 'pull_request' && vars.CI_RUNS_ON || '"instabox-medium"') }}
+    container: ${{ contains(fromJSON(github.event_name != 'pull_request' && vars.CI_RUNS_ON || '"instabox-medium"'), 'fleet') && fromJSON('{"image":"node:24-bookworm@sha256:9d266751ca3d7fdbe651c878ffd5ad0a42fed49a18c283509267c97f025b7496","options":"--init"}') || '' }}
     env:
-      # Unit tests and type-checks don't need Electron's binary.
       ELECTRON_SKIP_BINARY_DOWNLOAD: "1"
-      # The bundled bridge below is a release build; CI runs never send error reports.
       UPLINK_NO_TELEMETRY: "1"
     steps:
-      - uses: actions/checkout@v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          # These directories are also excluded by .oxlintrc.json.
           sparse-checkout-cone-mode: false
           sparse-checkout: |
             /*
             !/concept/
             !/design/
             !/research/
-      - uses: pnpm/action-setup@v6.1.0
-        with:
-          dest: ${{ runner.temp }}/setup-pnpm
-          cache: ${{ runner.environment == 'github-hosted' }}
-      - name: Reuse the fleet's Linux pnpm store
-        if: contains(matrix.linux-runner, 'fleet')
-        shell: bash
-        run: echo "pnpm_config_store_dir=$(dirname "$(dirname "$GITHUB_WORKSPACE")")/.pnpm-store" >> "$GITHUB_ENV"
-      - name: Reuse the Windows runner's pnpm store
-        if: runner.os == 'Windows' && runner.environment == 'self-hosted'
-        shell: bash
-        run: echo "pnpm_config_store_dir=$RUNNER_TOOL_CACHE/pnpm-store" >> "$GITHUB_ENV"
-      - uses: actions/setup-node@v7.1.0
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         if: ${{ !job.container.id }}
         with:
           node-version: 24
-      # node-pty has no Linux prebuild, so Linux compiles it (the runner has python3, make and g++).
-      - id: install
-        run: pnpm install --frozen-lockfile
-      - run: pnpm lint
-        if: matrix.os != 'linux'
-      - run: pnpm typecheck
-        if: ${{ !cancelled() && steps.install.outcome == 'success' && matrix.os != 'linux' }}
-      - name: Restore the Convex local backend download
-        if: matrix.os == 'linux'
-        uses: actions/cache@v6.1.0
+      - uses: ./.github/actions/setup-pnpm
         with:
-          path: ${{ runner.temp }}/uplink-test-home/.cache/convex/binaries
-          key: convex-local-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('pnpm-lock.yaml') }}
-      # The bridge tests use a real pty: a Unix pty on Linux and macOS, ConPTY on Windows.
-      # In the Linux container the job runs as root, which ignores file modes, so tests that expect a
-      # refused socket or an unwritable folder would pass through. The tests run as the image's
-      # unprivileged node user instead, with its own home folder.
-      # Windows keeps its own shell: Git's bash would put its own whoami.exe ahead of Windows'.
-      - name: Test as the node user
-        if: matrix.os == 'linux'
-        shell: bash
-        # Two workspace suites with two workers each fit the four-vCPU runner.
-        env:
-          VITEST_MAX_WORKERS: "2"
-          pnpm_config_workspace_concurrency: "2"
-        run: |
-          chown -R node:node "$GITHUB_WORKSPACE"
-          HOME="$RUNNER_TEMP/uplink-test-home"
-          mkdir -p "$HOME"
-          chown -R node:node "$HOME"
-          export HOME
-          setpriv --reuid=node --regid=node --init-groups pnpm test
-      - name: Test
-        if: ${{ !cancelled() && steps.install.outcome == 'success' && runner.os != 'Linux' }}
-        run: pnpm test
+          cache-scope: static
+          fleet-linux: ${{ job.container.id != '' }}
+      # Keep full lockfile supply-chain verification on every run in this job.
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm lint
+      - run: pnpm typecheck
       - name: Bundle the bridge and run the bundle
-        if: ${{ !cancelled() && steps.install.outcome == 'success' && matrix.os != 'linux' }}
+        run: |
+          pnpm --filter @uplink-room/bridge build
+          node packages/bridge/dist/uplink-bridge.mjs limits
+
+  linux-test:
+    name: linux (${{ matrix.suite }})
+    needs: [changes]
+    if: needs.changes.outputs.run_linux == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        suite: ${{ fromJSON(needs.changes.outputs.linux_suites) }}
+    runs-on: ${{ fromJSON(github.event_name != 'pull_request' && vars.CI_RUNS_ON || '"instabox-large"') }}
+    # instabox VMs already run as an unprivileged user with systemd (PID 1) reaping orphans.
+    # Only self-hosted fleet runners need the pinned Docker container.
+    container: ${{ contains(fromJSON(github.event_name != 'pull_request' && vars.CI_RUNS_ON || '"instabox-large"'), 'fleet') && fromJSON('{"image":"node:24-bookworm@sha256:9d266751ca3d7fdbe651c878ffd5ad0a42fed49a18c283509267c97f025b7496","options":"--init"}') || '' }}
+    env:
+      ELECTRON_SKIP_BINARY_DOWNLOAD: "1"
+      UPLINK_NO_TELEMETRY: "1"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /*
+            !/concept/
+            !/design/
+            !/research/
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        if: ${{ !job.container.id }}
+        with:
+          node-version: 24
+      - uses: ./.github/actions/setup-pnpm
+        with:
+          cache-scope: linux-${{ matrix.suite }}
+          fleet-linux: ${{ job.container.id != '' }}
+      - name: Install dependencies for ${{ matrix.suite }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          case "${{ matrix.suite }}" in
+            backend)
+              pnpm --filter @uplink-room/backend... install --frozen-lockfile --trust-lockfile
+              ;;
+            desktop)
+              pnpm --filter @uplink-room/desktop... install --frozen-lockfile --trust-lockfile
+              ;;
+            bridge)
+              pnpm --filter uplink-room --filter @uplink-room/bridge... install --frozen-lockfile --trust-lockfile
+              ;;
+            client)
+              pnpm --filter uplink-room --filter @uplink-room/room-client... --filter @uplink-room/notetaker... --filter @uplink-room/site... install --frozen-lockfile --trust-lockfile
+              ;;
+          esac
+      - name: Restore the Convex local backend download
+        if: matrix.suite == 'backend'
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ job.container.id && format('{0}/uplink-test-home/.cache/convex/binaries', runner.temp) || '~/.cache/convex/binaries' }}
+          key: convex-local-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('pnpm-lock.yaml') }}
+      - name: Run ${{ matrix.suite }} tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          run_suite() {
+            case "${{ matrix.suite }}" in
+              backend)
+                pnpm --filter @uplink-room/backend test
+                ;;
+              desktop)
+                pnpm --filter @uplink-room/desktop test
+                ;;
+              bridge)
+                pnpm --filter @uplink-room/bridge test
+                ;;
+              client)
+                pnpm exec vitest run --config scripts/ui-lint/vitest.config.mjs
+                pnpm --filter @uplink-room/room-client --filter @uplink-room/notetaker --filter @uplink-room/site --parallel --no-bail test
+                ;;
+            esac
+          }
+
+          if [ -n "${{ job.container.id }}" ]; then
+            chown -R node:node "$GITHUB_WORKSPACE"
+            HOME="$RUNNER_TEMP/uplink-test-home"
+            mkdir -p "$HOME"
+            chown -R node:node "$HOME"
+            export HOME
+            export VITEST_MAX_WORKERS=2
+            setpriv --reuid=node --regid=node --init-groups bash -c "$(declare -f run_suite); run_suite"
+          else
+            run_suite
+          fi
+
+  check-linux:
+    name: check (linux)
+    needs: [changes, linux-test]
+    if: always()
+    runs-on: ${{ fromJSON(github.event_name != 'pull_request' && vars.CI_RUNS_ON || '"instabox-small"') }}
+    container: ${{ contains(fromJSON(github.event_name != 'pull_request' && vars.CI_RUNS_ON || '"instabox-small"'), 'fleet') && 'node:24-bookworm@sha256:9d266751ca3d7fdbe651c878ffd5ad0a42fed49a18c283509267c97f025b7496' || '' }}
+    steps:
+      - name: Verify Linux test results
+        shell: bash
+        run: |
+          if [ "${{ needs.changes.result }}" != "success" ]; then
+            echo "::error::Change detection failed."
+            exit 1
+          fi
+          if [ "${{ needs.linux-test.result }}" != "success" ] && [ "${{ needs.linux-test.result }}" != "skipped" ]; then
+            echo "::error::Linux tests finished with status: ${{ needs.linux-test.result }}."
+            exit 1
+          fi
+
+  windows-test:
+    name: windows (${{ matrix.suite }})
+    needs: [changes]
+    if: needs.changes.outputs.run_windows == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        suite: ${{ fromJSON(needs.changes.outputs.windows_suites) }}
+    runs-on: ${{ fromJSON(github.event_name != 'pull_request' && vars.CI_RUNS_ON_WINDOWS || '"windows-latest"') }}
+    env:
+      ELECTRON_SKIP_BINARY_DOWNLOAD: "1"
+      UPLINK_NO_TELEMETRY: "1"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /*
+            !/concept/
+            !/design/
+            !/research/
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24
+      - uses: ./.github/actions/setup-pnpm
+        with:
+          cache-scope: win-bridge
+          self-hosted-windows: ${{ runner.environment == 'self-hosted' }}
+      - run: pnpm --filter @uplink-room/bridge... install --frozen-lockfile --trust-lockfile
+      # Windows keeps its own shell: Git's bash would put its own whoami.exe ahead of Windows'.
+      - name: Run bridge shard 1/3
+        if: matrix.suite == 'win-bridge-1'
+        run: pnpm --filter @uplink-room/bridge exec vitest run --shard=1/3
+      - name: Run Windows-sensitive non-bridge tests
+        if: matrix.suite == 'win-bridge-1' || matrix.suite == 'win-other'
+        run: pnpm --filter @uplink-room/bridge exec vitest run --root ../.. packages/room-client/test/processes.test.ts packages/room-client/test/filesWindows.test.ts apps/desktop/src/main/bridgeCli.test.ts apps/desktop/src/main/shellQuote.test.ts
+      - name: Bundle the bridge
+        if: matrix.suite == 'win-bridge-1'
+        run: pnpm --filter @uplink-room/bridge build
+      - name: Smoke-test the bridge bundle
+        if: matrix.suite == 'win-bridge-1'
+        run: node packages/bridge/dist/uplink-bridge.mjs limits
+      - name: Run bridge shard 2/3
+        if: matrix.suite == 'win-bridge-2'
+        run: pnpm --filter @uplink-room/bridge exec vitest run --shard=2/3
+      - name: Run bridge shard 3/3
+        if: matrix.suite == 'win-bridge-3'
+        run: pnpm --filter @uplink-room/bridge exec vitest run --shard=3/3
+
+  check-windows:
+    name: check (windows)
+    needs: [changes, windows-test]
+    if: always()
+    runs-on: ${{ fromJSON(github.event_name != 'pull_request' && vars.CI_RUNS_ON || '"instabox-small"') }}
+    container: ${{ contains(fromJSON(github.event_name != 'pull_request' && vars.CI_RUNS_ON || '"instabox-small"'), 'fleet') && 'node:24-bookworm@sha256:9d266751ca3d7fdbe651c878ffd5ad0a42fed49a18c283509267c97f025b7496' || '' }}
+    steps:
+      - name: Verify Windows test results
+        shell: bash
+        run: |
+          if [ "${{ needs.changes.result }}" != "success" ]; then
+            echo "::error::Change detection failed."
+            exit 1
+          fi
+          if [ "${{ needs.windows-test.result }}" != "success" ] && [ "${{ needs.windows-test.result }}" != "skipped" ]; then
+            echo "::error::Windows tests finished with status: ${{ needs.windows-test.result }}."
+            exit 1
+          fi
+
+  check-macos:
+    name: check (macos-latest)
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: macos-latest
+    env:
+      ELECTRON_SKIP_BINARY_DOWNLOAD: "1"
+      UPLINK_NO_TELEMETRY: "1"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /*
+            !/concept/
+            !/design/
+            !/research/
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24
+      - uses: ./.github/actions/setup-pnpm
+        with:
+          cache-scope: macos-full
+      - run: pnpm install --frozen-lockfile --trust-lockfile
+      - run: pnpm lint
+      - run: pnpm typecheck
+      - run: pnpm test
+      - name: Bundle the bridge and run the bundle
         run: |
           pnpm --filter @uplink-room/bridge build
           node packages/bridge/dist/uplink-bridge.mjs limits
 
   specs:
     name: Check the TLA+ models
-    runs-on: ${{ fromJSON(github.event_name != 'pull_request' && vars.CI_RUNS_ON || '"ubuntu-latest"') }}
-    container: ${{ contains(fromJSON(github.event_name != 'pull_request' && vars.CI_RUNS_ON || '"ubuntu-latest"'), 'fleet') && 'node:24-bookworm@sha256:9d266751ca3d7fdbe651c878ffd5ad0a42fed49a18c283509267c97f025b7496' || '' }}
+    runs-on: ${{ fromJSON(github.event_name != 'pull_request' && vars.CI_RUNS_ON || '"instabox-medium"') }}
+    container: ${{ contains(fromJSON(github.event_name != 'pull_request' && vars.CI_RUNS_ON || '"instabox-medium"'), 'fleet') && 'node:24-bookworm@sha256:9d266751ca3d7fdbe651c878ffd5ad0a42fed49a18c283509267c97f025b7496' || '' }}
     steps:
-      - uses: actions/checkout@v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           sparse-checkout-cone-mode: false
           sparse-checkout: |
             /scripts/specs.mjs
             /specs/
-      - uses: actions/setup-node@v7.1.0
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         if: ${{ !job.container.id }}
         with:
           node-version: 24
-      - uses: actions/setup-java@v6.2.0
+      - uses: actions/setup-java@77dd5b2ce225ea11469928ac317850245a74ae78 # v6.2.0
         if: job.container.id
         with:
           distribution: temurin
           java-version: "25"
           java-package: jre
           cache-jdk: true
-      - name: Select Java 25 from the Ubuntu runner image
+      - name: Select Java 25 from the CI image
         if: ${{ !job.container.id }}
         shell: bash
         run: echo "JAVA_HOME=${JAVA_HOME_25_X64:?Java 25 is missing from the CI image}" >> "$GITHUB_ENV"

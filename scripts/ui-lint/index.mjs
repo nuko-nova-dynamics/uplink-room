@@ -40,16 +40,17 @@ const sharedWidths = Object.fromEntries(
 );
 for (const [file, source] of sources)
   findings.push(...checkCss(source, fileName(file), exceptions, sharedWidths));
-// Calling the package's JS entry avoids .cmd quoting and shell differences on Windows.
-const oxlint = JSON.parse(
-  await readFile(resolve(root, "node_modules/oxlint/package.json"), "utf8"),
+// Calling the pinned bun-canary binary directly avoids .cmd quoting and shell differences on Windows.
+const bunPkg = JSON.parse(
+  await readFile(resolve(root, "node_modules/bun-canary/package.json"), "utf8"),
 );
-const bin = typeof oxlint.bin === "string" ? oxlint.bin : oxlint.bin.oxlint;
+const bin = typeof bunPkg.bin === "string" ? bunPkg.bin : bunPkg.bin.bun;
 const result = spawnSync(
-  process.execPath,
+  resolve(root, "node_modules/bun-canary", bin),
   [
-    resolve(root, "node_modules/oxlint", bin),
-    "-c",
+    "lint",
+    "--no-script",
+    "--config",
     "scripts/ui-lint/oxlint.json",
     "--format",
     "json",
@@ -62,10 +63,10 @@ let diagnostics;
 try {
   diagnostics = JSON.parse(result.stdout).diagnostics;
 } catch {
-  throw new Error(`Oxlint failed: ${result.stderr || result.stdout}`);
+  throw new Error(`bun lint failed: ${result.stderr || result.stdout}`);
 }
 if (result.status > 1 || result.signal)
-  throw new Error(`Oxlint failed (${result.status}): ${result.stderr}`);
+  throw new Error(`bun lint failed (${result.status}): ${result.stderr}`);
 for (const d of diagnostics) {
   if (d.severity !== "error" || ignored(fileName(d.filename))) continue;
   findings.push({

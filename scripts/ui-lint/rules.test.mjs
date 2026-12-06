@@ -154,8 +154,8 @@ test("a later focus-visible reset cannot cancel its replacement", () => {
     "css/focus-visible",
   );
 });
-test("oxlint runs the four native accessibility rules and the local plugin", async () => {
-  const { mkdtemp, writeFile, rm } = await import("node:fs/promises");
+test("bun lint runs the four native accessibility rules and the local plugin", async () => {
+  const { mkdtemp, readFile, writeFile, rm } = await import("node:fs/promises");
   const { tmpdir } = await import("node:os");
   const { resolve, join } = await import("node:path");
   const { spawnSync } = await import("node:child_process");
@@ -166,11 +166,14 @@ test("oxlint runs the four native accessibility rules and the local plugin", asy
       fixture,
       "export const A=()=> <><button/><div onClick={()=>{}}>Go</div><svg/></>",
     );
+    const bunPkg = JSON.parse(await readFile(resolve("node_modules/bun-canary/package.json"), "utf8"));
+    const bin = typeof bunPkg.bin === "string" ? bunPkg.bin : bunPkg.bin.bun;
     const result = spawnSync(
-      process.execPath,
+      resolve("node_modules/bun-canary", bin),
       [
-        resolve("node_modules/oxlint/bin/oxlint"),
-        "-c",
+        "lint",
+        "--no-script",
+        "--config",
         resolve("scripts/ui-lint/oxlint.json"),
         "--format",
         "json",
@@ -178,6 +181,7 @@ test("oxlint runs the four native accessibility rules and the local plugin", asy
       ],
       { encoding: "utf8" },
     );
+    if (result.error) throw result.error;
     const codes = JSON.parse(result.stdout).diagnostics.map((d) => d.code);
     expect(codes).toEqual(
       expect.arrayContaining([

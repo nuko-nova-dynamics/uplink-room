@@ -12,9 +12,9 @@ A time limit or a killed shell ends only the process it hits, so a program that 
 
 ## Checks
 
-`pnpm lint` (oxlint, with the room's rules in `scripts/lint/room.mjs`), `pnpm typecheck`, `pnpm test`, and `pnpm specs` for the TLA+ models in `specs/` (needs Java 11 or later; see `specs/README.md`). When a Sentry report shows a new kind of error, add a lint rule or a model that catches it (`docs/error-reports.md`, "Kept out by lint and models").
+`pnpm lint` (`bun lint` from the pinned `bun-canary` devDependency, with the room's rules in `scripts/lint/room.mjs`), `pnpm typecheck`, `pnpm test`, and `pnpm specs` for the TLA+ models in `specs/` (needs Java 11 or later; see `specs/README.md`). When a Sentry report shows a new kind of error, add a lint rule or a model that catches it (`docs/error-reports.md`, "Kept out by lint and models").
 
-GitHub Actions jobs run on GitHub-hosted runners (`ubuntu-latest`, `windows-latest`). Pull requests always do, because the repo is public and a fork's pull request must never run on a machine of ours. For pushes, tags and manual runs only, repository variables in **Settings → Secrets and variables → Actions → Variables** can name other runners as a JSON label: `CI_RUNS_ON` for Linux jobs, `CI_RUNS_ON_LARGE` for the Linux Electron packaging job, and `CI_RUNS_ON_WINDOWS` for Windows jobs. A self-hosted label containing `fleet` runs Linux jobs in the pinned `node:24-bookworm` container.
+Linux CI jobs on pull requests and `main` — `check (linux)`, `check (linux-static)`, `Check the TLA+ models`, and `Package`'s Linux job on pull requests — run on `instabox`'s per-job Ubuntu VMs (each VM is deleted when its job ends); fork pull requests require maintainer approval (`all_external_contributors`). Windows, macOS, and every job that reads the `release` environment (`Package` on tags and manual runs, and `Bridge release`) stay on GitHub-hosted runners. For pushes, tags and manual runs only, repository variables in **Settings → Secrets and variables → Actions → Variables** can name other runners as a JSON label: `CI_RUNS_ON` for Linux jobs, `CI_RUNS_ON_LARGE` for the Linux Electron packaging job, and `CI_RUNS_ON_WINDOWS` for Windows jobs. A self-hosted label containing `fleet` runs Linux jobs in the pinned `node:24-bookworm` container.
 
 ## UI SDK
 
