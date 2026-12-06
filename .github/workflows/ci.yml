@@ -224,8 +224,9 @@ jobs:
           node-version: 24
       - uses: ./.github/actions/setup-pnpm
         with:
-          # Filtered installs from npmjs on instabox (~3-5 s) beat actions/cache restore (~8-12 s).
-          cache: "false"
+          # Only desktop (~750 packages) benefits from actions/cache (~10 s warm vs ~34 s cold);
+          # smaller filtered slices install faster straight from npmjs on instabox (~3-6 s vs ~8-12 s restore).
+          cache: ${{ matrix.suite == 'desktop' }}
           cache-scope: linux-${{ startsWith(matrix.suite, 'backend-') && 'backend' || (startsWith(matrix.suite, 'bridge-') && 'bridge' || matrix.suite) }}
           fleet-linux: ${{ job.container.id != '' }}
       - name: Install dependencies for ${{ matrix.suite }}
@@ -353,13 +354,13 @@ jobs:
         run: pnpm --filter @uplink-room/bridge exec vitest run test/windowsConsolesRecheck.test.ts
       - name: Run bridge heavy group A
         if: matrix.suite == 'win-bridge-2'
-        run: pnpm --filter @uplink-room/bridge exec vitest run test/windowsConsoles.test.ts test/runMessages.test.ts test/bridgeT3.test.ts
+        run: pnpm --filter @uplink-room/bridge exec vitest run test/windowsConsoles.test.ts test/runMessages.test.ts
       - name: Run bridge heavy group B
         if: matrix.suite == 'win-bridge-3'
         run: pnpm --filter @uplink-room/bridge exec vitest run test/bridge.test.ts test/spaces.test.ts test/bridgeProfiles.test.ts
       - name: Run remaining bridge tests
         if: matrix.suite == 'win-bridge-4'
-        run: pnpm --filter @uplink-room/bridge exec vitest run --exclude test/windowsConsolesRecheck.test.ts --exclude test/windowsConsoles.test.ts --exclude test/runMessages.test.ts --exclude test/bridgeT3.test.ts --exclude test/bridge.test.ts --exclude test/spaces.test.ts --exclude test/bridgeProfiles.test.ts
+        run: pnpm --filter @uplink-room/bridge exec vitest run --exclude test/windowsConsolesRecheck.test.ts --exclude test/windowsConsoles.test.ts --exclude test/runMessages.test.ts --exclude test/bridge.test.ts --exclude test/spaces.test.ts --exclude test/bridgeProfiles.test.ts
       - name: Run Windows-sensitive non-bridge tests
         if: matrix.suite == 'win-bridge-4' || matrix.suite == 'win-other'
         run: pnpm --filter @uplink-room/bridge exec vitest run --root ../.. packages/room-client/test/processes.test.ts apps/desktop/src/main/bridgeCli.test.ts apps/desktop/src/main/shellQuote.test.ts
@@ -410,6 +411,7 @@ jobs:
           node-version: 24
       - uses: ./.github/actions/setup-pnpm
         with:
+          cache: "false"
           cache-scope: macos-full
       - run: pnpm install --frozen-lockfile --trust-lockfile
       - run: pnpm lint
