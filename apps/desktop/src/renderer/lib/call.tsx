@@ -287,10 +287,14 @@ class AppCall {
   videoViews: ReadonlyMap<VideoKey, VideoView> = new Map();
   /** Remembered on this computer, by member, so a level holds when they join again. */
   volumes: ReadonlyMap<string, MemberVolume> = rememberedVolumes();
-  /** Gain past 100% for remote audio tracks turned up that far, through this call's own AudioContext. */
+  /**
+   * Gain past 100% for remote audio tracks turned up that far, through this call's own AudioContext.
+   * Each names the room its track came from: an old room still disconnecting after a switch or a
+   * rejoin removes only its own, never the new room's.
+   */
   readonly #boosts = new Map<
     RemoteAudioTrack,
-    { source: MediaStreamAudioSourceNode; gain: GainNode }
+    { room: Room; source: MediaStreamAudioSourceNode; gain: GainNode }
   >();
   #audioContext: AudioContext | null = null;
   krisp: KrispState = { state: "off", why: "not in a call" };
@@ -663,7 +667,7 @@ class AppCall {
             const speaker = savedDevice("audiooutput");
             if (speaker !== DEFAULT_DEVICE) void setSink(element, speaker);
             // At the level you set for this person, remembered from any earlier join.
-            if (participant) this.#play(participant);
+            if (participant) this.#play(participant, room);
           }
           lk("info", "track subscribed", { kind: remote.kind, source: remote.source });
           refresh();
@@ -748,7 +752,7 @@ class AppCall {
         this.media.detach(room);
         room.removeAllListeners();
         await room.disconnect();
-        this.#unboostAll();
+        this.#unboostAll(room);
         if (this.room === room) this.room = null;
         for (const element of audio) element.remove();
         audio.clear();
@@ -761,8 +765,9 @@ class AppCall {
   /** Sets how loud a person's voice or screen sound plays for you, on every join of theirs, and remembers it. */
   setVolume(memberId: string, source: AudioSource, volume: Volume) {
     this.volumes = withVolume(this.volumes, memberId, source, volume);
-    for (const participant of this.room?.remoteParticipants.values() ?? []) {
-      if (memberIdOf(participant.identity) === memberId) this.#play(participant);
+    const room = this.room;
+    for (const participant of room?.remoteParticipants.values() ?? []) {
+      if (room && memberIdOf(participant.identity) === memberId) this.#play(participant, room);
     }
     this.bump();
   }
@@ -772,7 +777,7 @@ class AppCall {
    * 100% is LiveKit's per-participant volume (the audio element's own); past it, the element is
    * muted and the track plays through a gain node instead, since an element's volume stops at 1.
    */
-  #play(participant: RemoteParticipant) {
+  #play(participant: RemoteParticipant, room: Room) {
     const volume = volumeOf(this.volumes, memberIdOf(participant.identity));
     const sources = [
       ["voice", Track.Source.Microphone],
@@ -784,11 +789,11 @@ class AppCall {
       const track = participant.getTrackPublication(lkSource)?.track as
         | RemoteAudioTrack
         | undefined;
-      if (track) this.#boost(track, level);
+      if (track) this.#boost(track, level, room);
     }
   }
 
-  #boost(track: RemoteAudioTrack, level: number) {
+  #boost(track: RemoteAudioTrack, level: number, room: Room) {
     const element = track.attachedElements[0];
     const ctx = level > 1 && !fakeMedia && element ? this.#context() : null;
     if (!ctx || !element) {
@@ -802,7 +807,7 @@ class AppCall {
       const source = ctx.createMediaStreamSource(new MediaStream([track.mediaStreamTrack]));
       const gain = ctx.createGain();
       source.connect(gain).connect(ctx.destination);
-      boost = { source, gain };
+      boost = { room, source, gain };
       this.#boosts.set(track, boost);
     }
     boost.gain.gain.value = Math.min(MAX_LEVEL, level);
@@ -819,8 +824,11 @@ class AppCall {
     for (const element of track.attachedElements) element.muted = fakeMedia;
   }
 
-  #unboostAll() {
-    for (const track of this.#boosts.keys()) this.#unboost(track);
+  /** Removes the boosts of one room's tracks, or of every room when the call ends. */
+  #unboostAll(room?: Room) {
+    for (const [track, boost] of this.#boosts) {
+      if (!room || boost.room === room) this.#unboost(track);
+    }
   }
 
   /** The AudioContext for gain past 100%, on the chosen speaker; null where Web Audio isn't there. */

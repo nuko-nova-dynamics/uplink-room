@@ -29,6 +29,8 @@ const fake = vi.hoisted(() => ({
     display: [] as { promise: Promise<void> }[],
     /** A published track opening another device (a switch, or LiveKit's restart). */
     restart: [] as { promise: Promise<void> }[],
+    /** A room still disconnecting (an old room after a switch, which nothing awaits). */
+    disconnect: [] as { promise: Promise<void> }[],
   },
   /** The track's lock as LiveKit's setProcessor waits for it (a device switch can hold it). */
   trackLock: Promise.resolve() as Promise<void>,
@@ -296,6 +298,8 @@ vi.mock("livekit-client", async (importOriginal) => {
       this.#connected();
     }
     async disconnect() {
+      const held = fake.hold.disconnect.shift();
+      if (held) await held.promise;
       this.state = "disconnected";
       for (const p of this.localParticipant.publications.values()) p.track.stop();
       this.localParticipant.publications.clear();
@@ -402,6 +406,7 @@ beforeEach(() => {
   fake.toasts.length = 0;
   fake.hold.audio.length = fake.hold.video.length = fake.hold.publish.length = 0;
   fake.hold.connect.length = fake.hold.display.length = fake.hold.restart.length = 0;
+  fake.hold.disconnect.length = 0;
   fake.trackLock = Promise.resolve();
   fake.krispInits = 0;
   fake.krispInitHold = null;
@@ -463,7 +468,9 @@ function update(change: () => void) {
   fake.store.version++;
   for (const listener of fake.store.listeners) listener();
 }
-const held = (kind: "audio" | "video" | "publish" | "connect" | "display" | "restart") => {
+const held = (
+  kind: "audio" | "video" | "publish" | "connect" | "display" | "restart" | "disconnect",
+) => {
   const d = deferred();
   fake.hold[kind].push(d);
   return d;
@@ -1232,4 +1239,73 @@ test("a viewer's quality choice for a shared screen asks LiveKit for that layer,
   await act(async () => call.setVideoView("mben.join7", "screen", "auto"));
   await settle();
   expect(asked.at(-1)).toBe(VideoQuality.HIGH);
+});
+
+test("an old room that finishes disconnecting after a switch leaves the new room's boost above 100% in place", async () => {
+  // Web Audio, as Chromium has it: each gain node the boost makes, and whether it's still connected.
+  const gains: { gain: { value: number }; connected: boolean }[] = [];
+  class FakeAudioContext {
+    state = "running";
+    destination = {};
+    createMediaStreamSource() {
+      return { connect: (next: unknown) => next, disconnect() {} };
+    }
+    createGain() {
+      const node = {
+        gain: { value: 1 },
+        connected: true,
+        connect: (next: unknown) => next,
+        disconnect() {
+          node.connected = false;
+        },
+      };
+      gains.push(node);
+      return node;
+    }
+    async resume() {}
+    async close() {}
+  }
+  vi.stubGlobal("AudioContext", FakeAudioContext);
+  vi.stubGlobal("MediaStream", class {});
+  try {
+    const { RoomEvent } = await import("livekit-client");
+    const subscribeBoosted = async (identity: string) => {
+      const participant = remoteParticipant(identity);
+      const track = {
+        kind: "audio",
+        source: Track.Source.Microphone,
+        attachedElements: [document.createElement("audio")],
+        mediaStreamTrack: {},
+        attach: () => document.createElement("audio"),
+        detach: () => [],
+      };
+      const publication = { source: Track.Source.Microphone, track };
+      participant.publications.set(Track.Source.Microphone, publication);
+      await act(async () => room().emit(RoomEvent.TrackSubscribed, track, publication, participant));
+      return track;
+    };
+
+    await joined();
+    await act(async () => call.setVolume("mben", "voice", { level: 1.5, muted: false }));
+    await subscribeBoosted("mben.join7");
+    expect(gains).toHaveLength(1);
+
+    // Another channel: the old room's disconnect starts and nothing waits for it.
+    const oldRoomClosing = held("disconnect");
+    await act(async () => void call.join("design" as never));
+    await settle();
+    expect(call.status).toBe("connected");
+    const newTrack = await subscribeBoosted("mben.join8");
+    expect(gains).toHaveLength(2);
+    expect(gains[1]!.gain.value).toBe(1.5);
+
+    // The old room finishes now: only its own boost goes.
+    oldRoomClosing.resolve();
+    await settle();
+    expect(gains[0]!.connected).toBe(false);
+    expect(gains[1]!.connected).toBe(true);
+    expect(newTrack.attachedElements[0]!.muted).toBe(true);
+  } finally {
+    vi.unstubAllGlobals();
+  }
 });

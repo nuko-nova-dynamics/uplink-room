@@ -2,6 +2,8 @@
  * What you hear and see of one person in a call, for you alone: how loud their voice and their
  * screen's sound play (0 to 200%, as Discord allows), muting either for yourself, and the layer
  * their camera or screen comes in at. Right-click their tile, or press the button that shows on it.
+ * The same volumes and mutes are on each person's row in the call's people list, so someone with
+ * no camera on, or muted for you before their camera went off, is always within reach.
  */
 import type { ReactNode } from "react";
 import {
@@ -69,7 +71,7 @@ export function VolumeSlider({
   );
 }
 
-/** The menu's body: volumes, mutes for you, and the video's layer. */
+/** The menu's body: volumes, mutes for you, and, on a tile, the video's layer. */
 function TileMenuContent({
   who,
   join,
@@ -78,14 +80,15 @@ function TileMenuContent({
 }: {
   who: Who;
   join: string;
-  video: "camera" | "screen";
+  /** None on a person's row: it has no video to choose a layer for. */
+  video?: "camera" | "screen" | undefined;
   sharesScreen: boolean;
 }) {
   const call = useCall();
   const volume = volumeOf(call.volumes, who.memberId);
   const set = (source: AudioSource, next: Volume) => call.setVolume(who.memberId, source, next);
-  const choices = call.videoChoicesFor(join, video);
-  const view = call.videoViews.get(videoKey(join, video)) ?? "auto";
+  const choices = video ? call.videoChoicesFor(join, video) : [];
+  const view = video ? (call.videoViews.get(videoKey(join, video)) ?? "auto") : "auto";
   const first = who.name.split(/\s+/)[0] ?? who.name;
   return (
     <MenuContent
@@ -143,7 +146,7 @@ function TileMenuContent({
           <MenuSeparator />
           <MenuRadioGroup
             value={view}
-            onValueChange={(next) => call.setVideoView(join, video, next as VideoView)}
+            onValueChange={(next) => video && call.setVideoView(join, video, next as VideoView)}
           >
             <MenuGroupLabel className="pop-title">
               {video === "screen" ? "Screen quality" : "Camera quality"}
@@ -204,20 +207,52 @@ export function TileWithMenu({
   );
 }
 
-/** The visible way into a tile's menu, for people who don't right-click. */
+/**
+ * A remote person's row in a call's people list with the same volumes and mutes as their tile.
+ * `full`: a tab stop, a button on hover or focus, and right-click. `context`: right-click only, for
+ * a row inside another control (the sidebar's Voice list, where each call is a listbox option and
+ * may hold no tab stops of its own); the call bar's people list has the full row.
+ */
+export function PersonRowWithMenu({
+  who,
+  sharesScreen,
+  reach,
+  children,
+}: {
+  who: Who;
+  sharesScreen: boolean;
+  reach: "full" | "context";
+  children: ReactNode;
+}) {
+  return (
+    <Menu>
+      <MenuContextTrigger
+        render={<li className="call-member has-menu" />}
+        {...(reach === "full" ? { tabIndex: 0, "aria-label": `${who.name}: volume` } : {})}
+      >
+        {children}
+        {reach === "full" ? (
+          <TileMenuButton who={who} className="call-member-menu" label={`Volume for ${who.name}`} />
+        ) : null}
+      </MenuContextTrigger>
+      <TileMenuContent who={who} join="" sharesScreen={sharesScreen} />
+    </Menu>
+  );
+}
+
+/** The visible way into a tile's or row's menu, for people who don't right-click. */
 export function TileMenuButton({
   who,
   className = "tile-menu-btn",
+  label = `Volume and quality for ${who.name}`,
 }: {
   who: Who;
   className?: string;
+  label?: string;
 }) {
   return (
-    <Tip label={`Volume and quality for ${who.name}`}>
-      <MenuTrigger
-        className={`btn icon ${className}`}
-        aria-label={`Volume and quality for ${who.name}`}
-      >
+    <Tip label={label}>
+      <MenuTrigger className={`btn icon ${className}`} aria-label={label}>
         <Icon name="volume" size={14} />
       </MenuTrigger>
     </Tip>
