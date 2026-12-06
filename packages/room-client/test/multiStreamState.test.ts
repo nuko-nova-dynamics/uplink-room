@@ -17,6 +17,15 @@ import {
 import type { EventOccurrence, RoomWatchFn } from "../src/mcpEvents.ts";
 import { fetchTo, linkMachine, newBackend, newTeamWithAgent, SITE_URL } from "./support.ts";
 
+/** Resolves once `pred` holds; a slow CI runner can take longer than a fixed sleep. */
+async function waitFor(pred: () => boolean, timeoutMs = 5_000): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (!pred()) {
+    if (Date.now() > deadline) throw new Error(`condition not met within ${timeoutMs} ms`);
+    await new Promise((r) => setTimeout(r, 10));
+  }
+}
+
 function createWatchHub(t: ReturnType<typeof newBackend>, key: string) {
   const client = new RoomClient({ url: SITE_URL, key, fetch: fetchTo(t) });
   const subs = new Set<{ fn: string; args: Record<string, unknown>; onUpdate: (v: unknown) => void }>();
@@ -626,6 +635,8 @@ describe("multi-stream durable --state-file (schema v2)", () => {
         body: `<@${agentMemberId}> live tail msg 1`,
       });
       await hub.notify();
+      await waitFor(() => tailOut1.includes(msg1Id));
+      // A little longer, so a duplicate delivery would show up before the tail stops.
       await new Promise((r) => setTimeout(r, 80));
       tailAc1.abort();
       expect(await tailPromise1).toBe(0);
@@ -662,7 +673,9 @@ describe("multi-stream durable --state-file (schema v2)", () => {
           stderr: () => {},
         },
       );
-      await new Promise((r) => setTimeout(r, 150));
+      await waitFor(() => tailOut2.includes(msg2Id) && tailOut2.includes(runId));
+      // A little longer, so a duplicate delivery would show up before the tail stops.
+      await new Promise((r) => setTimeout(r, 80));
       tailAc2.abort();
       expect(await tailPromise2).toBe(0);
       const lines2 = tailOut2
