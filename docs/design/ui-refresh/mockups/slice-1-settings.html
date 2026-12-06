@@ -1,0 +1,103 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Slice 1 mockup: find it in Settings</title>
+<!-- A static mockup for docs/design/ui-refresh-proposal.md, slice 1. Tokens are DESIGN.md's dark theme. -->
+<style>
+  :root {
+    --ground: #121212; --sidebar: #0e0e0e; --raised: #1f1f1f; --hover: #262626; --current: #212121;
+    --chip: #262626; --line: #2c2c2c; --text: #ececec; --muted: #a1a1a1; --faint: #8c8c8c;
+    --accent: #ececec; --on-accent: #121212; --accent-text: #6cb2ff; --amber: #f0a73a;
+    --mono: "Atkinson Hyperlegible Mono", ui-monospace, Menlo, monospace;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--ground); color: var(--text); font: 13px/1.45 -apple-system, "SF Pro Text", "Segoe UI", Inter, sans-serif; }
+  .stage { width: 1320px; height: 840px; position: relative; background: #0b0b0b; overflow: hidden; }
+  .dialog { position: absolute; left: 140px; top: 40px; width: 1040px; height: 760px; background: var(--raised); border-radius: 12px; border: 1px solid var(--line); display: grid; grid-template-columns: 200px 1fr; overflow: hidden; }
+  .nav { padding: 20px 10px; background: var(--raised); border-right: 1px solid var(--line); }
+  .nav h1 { font-size: 20px; font-weight: 500; margin: 0 8px 14px; }
+  .search { display: flex; align-items: center; gap: 8px; height: 30px; padding: 0 10px; border-radius: 999px; background: var(--chip); margin: 0 0 14px; }
+  .search b { font-weight: 400; color: var(--text); }
+  .search .kbd { margin-left: auto; font-size: 11px; color: var(--faint); border: 1px solid var(--line); border-radius: 4px; padding: 0 4px; }
+  .group { font-size: 12px; color: var(--muted); margin: 14px 8px 4px; }
+  .item { display: flex; align-items: center; gap: 8px; height: 30px; padding: 0 8px; border-radius: 10px; color: var(--text); }
+  .item.on { background: var(--current); }
+  .item small { margin-left: auto; color: var(--muted); font-size: 11px; }
+  .hit { padding: 6px 8px 8px 30px; color: var(--muted); font-size: 12px; margin-top: -4px; }
+  .hit mark { background: none; color: var(--text); font-weight: 600; }
+  .ico { width: 14px; height: 14px; border-radius: 3px; border: 1.5px solid var(--muted); flex: none; }
+  .page { padding: 20px 28px; overflow: hidden; }
+  .head { display: flex; align-items: center; justify-content: space-between; height: 32px; margin-bottom: 6px; }
+  .head h2 { font-size: 20px; font-weight: 500; margin: 0; }
+  .pill { display: inline-flex; align-items: center; gap: 6px; height: 28px; padding: 0 12px; border-radius: 999px; font-weight: 500; background: var(--chip); color: var(--text); border: 0; font-size: 13px; }
+  .pill.primary { background: var(--accent); color: var(--on-accent); }
+  .lede { color: var(--muted); margin: 0 0 16px; max-width: 640px; }
+  .card { background: var(--ground); border-radius: 14px; padding: 16px; margin-bottom: 14px; position: relative; }
+  .card.found { box-shadow: 0 0 0 1.5px var(--text); }
+  .card h3 { font-size: 15px; font-weight: 500; margin: 0 0 2px; }
+  .card p { margin: 0 0 12px; color: var(--muted); }
+  .seg { display: inline-flex; background: var(--current); border-radius: 999px; padding: 2px; margin-bottom: 14px; }
+  .seg span { padding: 4px 12px; border-radius: 999px; color: var(--muted); }
+  .seg span.on { background: var(--raised); color: var(--text); }
+  .row { display: flex; align-items: center; gap: 12px; padding: 10px 0; border-top: 1px solid var(--line); }
+  .row:first-of-type { border-top: 0; }
+  .row .what { flex: 1; }
+  .row .what strong { font-weight: 500; display: block; }
+  .row .what span { color: var(--muted); }
+  .state { color: var(--muted); font-size: 12px; }
+  .code { display: flex; align-items: center; gap: 10px; background: var(--sidebar); border-radius: 10px; padding: 8px 10px; font: 12px var(--mono); color: var(--text); margin-top: 6px; }
+  .code .pill { margin-left: auto; height: 24px; font: 500 12px -apple-system, "SF Pro Text", "Segoe UI", Inter, sans-serif; }
+  .note { position: absolute; background: var(--amber); color: #1a1a1a; font-size: 12px; font-weight: 600; padding: 6px 10px; border-radius: 8px; max-width: 250px; line-height: 1.35; box-shadow: 0 6px 18px rgba(0,0,0,.4); }
+  .note::before { content: attr(data-n); display: inline-grid; place-items: center; width: 18px; height: 18px; border-radius: 50%; background: #1a1a1a; color: var(--amber); margin-right: 6px; font-size: 11px; }
+</style>
+</head>
+<body>
+<div class="stage">
+  <div class="dialog">
+    <nav class="nav" aria-label="Settings sections">
+      <h1>Settings</h1>
+      <div class="search"><span class="ico" style="border-radius:50%"></span><b>mcp</b><span class="kbd">esc</span></div>
+      <div class="group">2 results</div>
+      <div class="item on"><span class="ico"></span>Agents<small>Team</small></div>
+      <div class="hit">Connect an agent: <mark>MCP</mark> server, remote connector</div>
+      <div class="item"><span class="ico"></span>Command line<small>You</small></div>
+      <div class="hit">uplink-<mark>mcp</mark> in a terminal</div>
+      <div class="group">Every section</div>
+      <div class="item" style="color:var(--muted); height:auto; padding:4px 8px">Machines, Members, GitHub, Calls, Privacy and 11 more</div>
+    </nav>
+    <main class="page">
+      <div class="head"><h2>Agents</h2><button class="pill primary">+ Add an agent</button></div>
+      <p class="lede">Agents are team members that aren't people. Each is added by a person, who is accountable for it.</p>
+
+      <section class="card found">
+        <h3>Connect an agent</h3>
+        <p>Give an agent every Room API function as a tool. It acts as you.</p>
+        <div class="seg"><span class="on">On this Mac</span><span>Hosted assistant</span><span>Another computer</span></div>
+        <div class="row">
+          <div class="what"><strong>Claude Code</strong><span>Adds the uplink-mcp server with Claude Code's own mcp add.</span></div>
+          <span class="state">Not added</span><button class="pill primary">Add</button>
+        </div>
+        <div class="row">
+          <div class="what"><strong>Codex</strong><span>Same server, added to Codex's config.</span></div>
+          <span class="state">Added</span><button class="pill">Update</button>
+        </div>
+        <div class="row">
+          <div class="what"><strong>Any other MCP client</strong><span>Paste this command where the client takes a local server.</span>
+            <div class="code">uplink-mcp<button class="pill">Copy</button></div></div>
+        </div>
+      </section>
+
+      <section class="card">
+        <h3>Coding tools working now</h3>
+        <p>Claude Code: Export tide tables as CSV, working 00:00</p>
+      </section>
+    </main>
+  </div>
+  <div class="note" data-n="1" style="left:150px; top:600px; max-width:185px">Search in Settings. "mcp", "connector", "PATH" and "token" find the row, not just the section.</div>
+  <div class="note" data-n="2" style="left:1000px; top:40px; max-width:300px">One place to connect an agent: the local MCP server per harness, the hosted-assistant connector address, and other computers. Command line keeps PATH, skills and sign-ins and links here.</div>
+  <div class="note" data-n="3" style="left:1000px; top:470px; max-width:300px">The tab for hosted assistants shows the connector address with Copy, or who can configure it when it isn't set.</div>
+</div>
+</body>
+</html>
