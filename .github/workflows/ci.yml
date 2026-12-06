@@ -5,6 +5,31 @@ on:
   push:
     branches: [main]
   workflow_dispatch:
+    inputs:
+      job:
+        description: Run only this job (debug one failing job without starting every box)
+        type: choice
+        default: all
+        options:
+          - all
+          - check (linux-static)
+          - Check the TLA+ models
+          - linux (backend-1)
+          - linux (backend-2)
+          - linux (desktop)
+          - linux (bridge)
+          - linux (client)
+          - windows (win-bridge-1)
+          - windows (win-bridge-2)
+          - windows (win-bridge-3)
+          - windows (win-bridge-4)
+          - windows (win-desktop)
+          - windows (win-packages)
+          - check (macos-latest)
+      test:
+        description: "Test files to run instead of the job's usual set, space-separated and relative to the package (bridge, backend or desktop jobs), e.g. test/runMessages.test.ts"
+        type: string
+        default: ""
 
 permissions:
   contents: read
@@ -13,6 +38,10 @@ permissions:
 concurrency:
   group: ci-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+# A manual run limited to one job (inputs.job other than all) names the four required checks
+# "manual: …", so its skipped jobs and partial gates never stand in for a pull request's result
+# on the same commit.
 
 jobs:
   changes:
@@ -25,59 +54,103 @@ jobs:
       run_windows: ${{ steps.detect.outputs.run_windows }}
       windows_suites: ${{ steps.detect.outputs.windows_suites }}
     steps:
+      # The test jobs wait on this job's outputs and skip when it routes nothing to them, so a
+      # suite with nothing to check never asks instabox for a box. Pull requests and pushes to
+      # main route Linux suites by changed files; manual runs run every suite or the one picked.
       - id: detect
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
           EVENT_NAME: ${{ github.event_name }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
+          PUSH_BEFORE: ${{ github.event.before }}
+          PUSH_AFTER: ${{ github.sha }}
+          ONLY_JOB: ${{ inputs.job }}
+          TEST_FILES: ${{ inputs.test }}
         run: |
           set -euo pipefail
           all_linux='["backend-1","backend-2","desktop","bridge","client"]'
           all_windows='["win-bridge-1","win-bridge-2","win-bridge-3","win-bridge-4"]'
           full_windows='["win-bridge-1","win-bridge-2","win-bridge-3","win-bridge-4","win-desktop","win-packages"]'
 
-          if [ "$EVENT_NAME" != "pull_request" ]; then
-            echo "run_linux=true" >> "$GITHUB_OUTPUT"
-            echo "linux_suites=$all_linux" >> "$GITHUB_OUTPUT"
-            echo "run_windows=true" >> "$GITHUB_OUTPUT"
-            echo "windows_suites=$full_windows" >> "$GITHUB_OUTPUT"
+          write() {
+            {
+              echo "run_linux=$1"
+              echo "linux_suites=$2"
+              echo "run_windows=$3"
+              echo "windows_suites=$4"
+            } >> "$GITHUB_OUTPUT"
+          }
+
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            if [ -n "$TEST_FILES" ]; then
+              case "$ONLY_JOB" in
+                "linux (backend-1)"|"linux (backend-2)"|"linux (desktop)"|"linux (bridge)"|"windows (win-bridge-"[1-4]")"|"windows (win-desktop)") ;;
+                *)
+                  echo "::error::The test input needs one bridge, backend or desktop job, not '${ONLY_JOB}'."
+                  exit 1
+                  ;;
+              esac
+            fi
+            case "$ONLY_JOB" in
+              ""|all) write true "$all_linux" true "$full_windows" ;;
+              "linux (backend-1)"|"linux (backend-2)"|"linux (desktop)"|"linux (bridge)"|"linux (client)")
+                suite=${ONLY_JOB#linux (}
+                write true "[\"${suite%)}\"]" false '[]'
+                ;;
+              "windows (win-bridge-"[1-4]")"|"windows (win-desktop)"|"windows (win-packages)")
+                suite=${ONLY_JOB#windows (}
+                write false '[]' true "[\"${suite%)}\"]"
+                ;;
+              *) write false '[]' false '[]' ;;
+            esac
             exit 0
           fi
 
-          if command -v gh >/dev/null 2>&1; then
-            files=$(gh api --paginate "repos/${GITHUB_REPOSITORY}/pulls/${PR_NUMBER}/files" --jq '.[] | .filename, (.previous_filename // empty)' || true)
-          else
+          # Pull requests list the PR's files; pushes list the commits the push added to main.
+          # Anything else (a new branch, a force push, a comparison GitHub cuts at 300 files)
+          # lists nothing, and an empty list runs every suite.
+          files=""
+          if [ "$EVENT_NAME" = "pull_request" ] || [ "$EVENT_NAME" = "push" ]; then
             files=$(python3 -c '
           import json, os, urllib.request
-          repo, pr, token = os.environ["GITHUB_REPOSITORY"], os.environ["PR_NUMBER"], os.environ["GH_TOKEN"]
-          page = 1
-          while True:
+          repo, token = os.environ["GITHUB_REPOSITORY"], os.environ["GH_TOKEN"]
+
+          def get(path):
               req = urllib.request.Request(
-                  f"https://api.github.com/repos/{repo}/pulls/{pr}/files?per_page=100&page={page}",
+                  f"https://api.github.com/repos/{repo}/{path}",
                   headers={"Authorization": f"Bearer {token}", "Accept": "application/vnd.github+json"},
               )
               with urllib.request.urlopen(req, timeout=20) as resp:
-                  batch = json.loads(resp.read().decode())
-              if not batch:
-                  break
-              for item in batch:
+                  return json.loads(resp.read().decode())
+
+          def show(items):
+              for item in items:
                   print(item["filename"])
                   # A renamed file also counts against the folder it left.
                   if item.get("previous_filename"):
                       print(item["previous_filename"])
-              if len(batch) < 100:
-                  break
-              page += 1
+
+          if os.environ["EVENT_NAME"] == "pull_request":
+              pr, page = os.environ["PR_NUMBER"], 1
+              while True:
+                  batch = get(f"pulls/{pr}/files?per_page=100&page={page}")
+                  show(batch)
+                  if len(batch) < 100:
+                      break
+                  page += 1
+          else:
+              before, after = os.environ["PUSH_BEFORE"], os.environ["PUSH_AFTER"]
+              if before.strip("0"):
+                  diff = get(f"compare/{before}...{after}")
+                  if diff.get("status") == "ahead" and len(diff.get("files", [])) < 300:
+                      show(diff["files"])
           ' || true)
           fi
 
           if [ -z "$files" ]; then
-            echo "::warning::Could not list PR files; running every suite."
-            echo "run_linux=true" >> "$GITHUB_OUTPUT"
-            echo "linux_suites=$all_linux" >> "$GITHUB_OUTPUT"
-            echo "run_windows=true" >> "$GITHUB_OUTPUT"
-            echo "windows_suites=$all_windows" >> "$GITHUB_OUTPUT"
+            echo "::warning::Could not list the changed files; running every suite."
+            write true "$all_linux" true "$( [ "$EVENT_NAME" = "push" ] && echo "$full_windows" || echo "$all_windows" )"
             exit 0
           fi
 
@@ -131,40 +204,37 @@ jobs:
           done <<< "$files"
 
           if [ "$need_all" = "true" ]; then
-            echo "run_linux=true" >> "$GITHUB_OUTPUT"
-            echo "linux_suites=$all_linux" >> "$GITHUB_OUTPUT"
-            echo "run_windows=true" >> "$GITHUB_OUTPUT"
-            echo "windows_suites=$all_windows" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-
-          linux=()
-          [ "$need_backend" = "true" ] && linux+=('"backend-1"' '"backend-2"')
-          [ "$need_desktop" = "true" ] && linux+=('"desktop"')
-          [ "$need_bridge" = "true" ] && linux+=('"bridge"')
-          [ "$need_client" = "true" ] && linux+=('"client"')
-
-          if [ ${#linux[@]} -gt 0 ]; then
-            echo "run_linux=true" >> "$GITHUB_OUTPUT"
-            echo "linux_suites=[$(IFS=,; echo "${linux[*]}")]" >> "$GITHUB_OUTPUT"
+            linux_out=$all_linux
+            windows_out=$all_windows
           else
-            echo "run_linux=false" >> "$GITHUB_OUTPUT"
-            echo "linux_suites=[]" >> "$GITHUB_OUTPUT"
+            linux=()
+            [ "$need_backend" = "true" ] && linux+=('"backend-1"' '"backend-2"')
+            [ "$need_desktop" = "true" ] && linux+=('"desktop"')
+            [ "$need_bridge" = "true" ] && linux+=('"bridge"')
+            [ "$need_client" = "true" ] && linux+=('"client"')
+            linux_out="[$(IFS=,; echo "${linux[*]}")]"
+            if [ "$need_win_bridge" = "true" ]; then
+              windows_out=$all_windows
+            elif [ "$need_win_other" = "true" ]; then
+              windows_out='["win-other"]'
+            else
+              windows_out='[]'
+            fi
           fi
-
-          if [ "$need_win_bridge" = "true" ]; then
-            echo "run_windows=true" >> "$GITHUB_OUTPUT"
-            echo "windows_suites=$all_windows" >> "$GITHUB_OUTPUT"
-          elif [ "$need_win_other" = "true" ]; then
-            echo "run_windows=true" >> "$GITHUB_OUTPUT"
-            echo 'windows_suites=["win-other"]' >> "$GITHUB_OUTPUT"
-          else
-            echo "run_windows=false" >> "$GITHUB_OUTPUT"
-            echo "windows_suites=[]" >> "$GITHUB_OUTPUT"
+          # Pushes to main run every Windows suite, including the two pull requests never run,
+          # so a Windows-only failure outside the bridge still shows up after merge.
+          if [ "$EVENT_NAME" = "push" ]; then
+            windows_out=$full_windows
           fi
+          run_linux=false
+          run_windows=false
+          if [ "$linux_out" != "[]" ]; then run_linux=true; fi
+          if [ "$windows_out" != "[]" ]; then run_windows=true; fi
+          write "$run_linux" "$linux_out" "$run_windows" "$windows_out"
 
   check-linux-static:
-    name: check (linux-static)
+    name: "${{ inputs.job && inputs.job != 'all' && 'manual: check (linux-static)' || 'check (linux-static)' }}"
+    if: ${{ !inputs.job || inputs.job == 'all' || inputs.job == 'check (linux-static)' }}
     runs-on: ${{ fromJSON(github.event_name != 'pull_request' && vars.CI_RUNS_ON || '"ubuntu-latest"') }}
     container: ${{ contains(fromJSON(github.event_name != 'pull_request' && vars.CI_RUNS_ON || '"ubuntu-latest"'), 'fleet') && fromJSON('{"image":"node:24-bookworm@sha256:9d266751ca3d7fdbe651c878ffd5ad0a42fed49a18c283509267c97f025b7496","options":"--init"}') || '' }}
     env:
@@ -260,9 +330,21 @@ jobs:
           key: convex-local-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('pnpm-lock.yaml') }}
       - name: Run ${{ matrix.suite }} tests
         shell: bash
+        env:
+          TEST_FILES: ${{ inputs.test }}
         run: |
           set -euo pipefail
           run_suite() {
+            # A manual run's test input runs only those files, in the suite's package.
+            if [ -n "$TEST_FILES" ]; then
+              read -r -a tests <<< "$TEST_FILES"
+              case "${{ matrix.suite }}" in
+                backend-*) pnpm --filter @uplink-room/backend exec vitest run "${tests[@]}" ;;
+                desktop) pnpm --filter @uplink-room/desktop exec vitest run "${tests[@]}" ;;
+                bridge) pnpm --filter @uplink-room/bridge exec vitest run "${tests[@]}" ;;
+              esac
+              return
+            fi
             case "${{ matrix.suite }}" in
               backend-1)
                 pnpm --filter @uplink-room/backend exec vitest run --shard=1/2
@@ -302,7 +384,7 @@ jobs:
           fi
 
   check-linux:
-    name: check (linux)
+    name: "${{ inputs.job && inputs.job != 'all' && 'manual: check (linux)' || 'check (linux)' }}"
     needs: [changes, linux-test]
     if: always()
     runs-on: ${{ fromJSON(github.event_name != 'pull_request' && vars.CI_RUNS_ON || '"ubuntu-latest"') }}
@@ -369,31 +451,40 @@ jobs:
       # Heavy ConPTY/console files are balanced across 3 shards; shard 4 runs every remaining
       # (and any newly added) bridge test plus the Windows-sensitive non-bridge tests and bundle check.
       - name: Run Windows console recheck test
-        if: matrix.suite == 'win-bridge-1'
+        if: matrix.suite == 'win-bridge-1' && !inputs.test
         run: pnpm --filter @uplink-room/bridge exec vitest run test/windowsConsolesRecheck.test.ts
       - name: Run bridge heavy group A
-        if: matrix.suite == 'win-bridge-2'
+        if: matrix.suite == 'win-bridge-2' && !inputs.test
         run: pnpm --filter @uplink-room/bridge exec vitest run test/windowsConsoles.test.ts test/runMessages.test.ts
       - name: Run bridge heavy group B
-        if: matrix.suite == 'win-bridge-3'
+        if: matrix.suite == 'win-bridge-3' && !inputs.test
         run: pnpm --filter @uplink-room/bridge exec vitest run test/bridge.test.ts test/spaces.test.ts test/bridgeProfiles.test.ts
       - name: Run remaining bridge tests
-        if: matrix.suite == 'win-bridge-4'
+        if: matrix.suite == 'win-bridge-4' && !inputs.test
         run: pnpm --filter @uplink-room/bridge exec vitest run --exclude test/windowsConsolesRecheck.test.ts --exclude test/windowsConsoles.test.ts --exclude test/runMessages.test.ts --exclude test/bridge.test.ts --exclude test/spaces.test.ts --exclude test/bridgeProfiles.test.ts
       - name: Run Windows-sensitive non-bridge tests
-        if: matrix.suite == 'win-bridge-4' || matrix.suite == 'win-other'
+        if: (matrix.suite == 'win-bridge-4' || matrix.suite == 'win-other') && !inputs.test
         run: pnpm --filter @uplink-room/bridge exec vitest run --root ../.. packages/room-client/test/processes.test.ts apps/desktop/src/main/bridgeCli.test.ts apps/desktop/src/main/shellQuote.test.ts
       - name: Bundle the bridge
-        if: matrix.suite == 'win-bridge-4'
+        if: matrix.suite == 'win-bridge-4' && !inputs.test
         run: pnpm --filter @uplink-room/bridge build
       - name: Smoke-test the bridge bundle
-        if: matrix.suite == 'win-bridge-4'
+        if: matrix.suite == 'win-bridge-4' && !inputs.test
         run: node packages/bridge/dist/uplink-bridge.mjs limits
+      # A manual run's test input runs only those files, in the suite's package. The detect job
+      # allows it only for the bridge and desktop suites.
+      - name: Run the tests named in the test input
+        if: inputs.test
+        shell: pwsh
+        env:
+          TEST_FILES: ${{ inputs.test }}
+          TEST_PACKAGE: ${{ startsWith(matrix.suite, 'win-bridge-') && '@uplink-room/bridge' || '@uplink-room/desktop' }}
+        run: pnpm --filter $env:TEST_PACKAGE exec vitest run @($env:TEST_FILES -split '\s+' | Where-Object { $_ })
       # Pushes to main and manual runs also run every other suite on Windows, as before the PR
       # routing, so a Windows-only failure outside the bridge still shows up after merge.
       # One command per step: PowerShell reports only the last command's exit code.
       - name: Run desktop tests
-        if: matrix.suite == 'win-desktop'
+        if: matrix.suite == 'win-desktop' && !inputs.test
         run: pnpm --filter @uplink-room/desktop test
       - name: Lint
         if: matrix.suite == 'win-packages'
@@ -406,7 +497,7 @@ jobs:
         run: pnpm --filter @uplink-room/backend --filter @uplink-room/room-client --filter @uplink-room/notetaker --filter @uplink-room/site --no-bail test
 
   check-windows:
-    name: check (windows)
+    name: "${{ inputs.job && inputs.job != 'all' && 'manual: check (windows)' || 'check (windows)' }}"
     needs: [changes, windows-test]
     if: always()
     runs-on: ${{ fromJSON(github.event_name != 'pull_request' && vars.CI_RUNS_ON || '"ubuntu-latest"') }}
@@ -426,7 +517,7 @@ jobs:
 
   check-macos:
     name: check (macos-latest)
-    if: github.event_name == 'workflow_dispatch'
+    if: github.event_name == 'workflow_dispatch' && (inputs.job == 'all' || inputs.job == 'check (macos-latest)')
     runs-on: macos-latest
     env:
       ELECTRON_SKIP_BINARY_DOWNLOAD: "1"
@@ -457,7 +548,8 @@ jobs:
           node packages/bridge/dist/uplink-bridge.mjs limits
 
   specs:
-    name: Check the TLA+ models
+    name: "${{ inputs.job && inputs.job != 'all' && 'manual: Check the TLA+ models' || 'Check the TLA+ models' }}"
+    if: ${{ !inputs.job || inputs.job == 'all' || inputs.job == 'Check the TLA+ models' }}
     runs-on: ${{ fromJSON(github.event_name != 'pull_request' && vars.CI_RUNS_ON || '"ubuntu-latest"') }}
     container: ${{ contains(fromJSON(github.event_name != 'pull_request' && vars.CI_RUNS_ON || '"ubuntu-latest"'), 'fleet') && 'node:24-bookworm@sha256:9d266751ca3d7fdbe651c878ffd5ad0a42fed49a18c283509267c97f025b7496' || '' }}
     steps:
