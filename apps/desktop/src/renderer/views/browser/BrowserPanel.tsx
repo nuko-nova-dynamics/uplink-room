@@ -99,20 +99,20 @@ const ACCESS_LABEL: Record<Access, string> = {
 };
 /** What each level lets teammates do in a shared browser. */
 const ACCESS_HELP: Record<Access, string> = {
-  watch: "Teammates see the page and can't click or type.",
-  suggest: "Teammates suggest URLs. Whoever is in control decides whether to open them.",
-  drive: "One person is in control. Teammates ask them for control.",
-  open: "Anyone can take control. Only one mouse and keyboard work at a time.",
+  watch: "Teammates can view only.",
+  suggest: "Teammates can suggest URLs.",
+  drive: "Teammates can ask for control.",
+  open: "Anyone can take control.",
 };
 
 const END_REASON: Record<NonNullable<BrowserRow["endReason"]>, (b: BrowserRow) => string> = {
   ended: (b) => `${b.endedBy?.name ?? "Someone"} ended the browser.`,
-  idle: (b) => `Nobody used the browser for ${b.idleMinutes} minutes, so it ended.`,
-  nobody_connected: () => "Everyone left the browser, so it ended.",
+  idle: (b) => `Ended after ${b.idleMinutes} min idle.`,
+  nobody_connected: () => "Ended with no viewers.",
   longest_session: (b) =>
-    `The browser reached its longest session (${hours(b.longestMinutes)}) and ended.`,
-  timed_out: () => "Hyperbeam ended the browser after a timeout.",
-  failed: (b) => `The browser couldn't start${b.failReason ? `: ${b.failReason}` : "."}`,
+    `Ended after reaching the ${hours(b.longestMinutes)} limit.`,
+  timed_out: () => "Ended by Hyperbeam timeout.",
+  failed: (b) => `Couldn't start browser${b.failReason ? `: ${b.failReason}` : "."}`,
 };
 
 function hours(minutes: number) {
@@ -144,22 +144,22 @@ export function BrowserPanel({
         </h1>
         <span className="grow" />
         {live ? (
-          <Tip label={size === "full" ? "Back to the conversation" : "Full size"}>
+          <Tip label={size === "full" ? "Back to chat" : "Full size"}>
             <button
               className="btn icon"
               type="button"
-              aria-label={size === "full" ? "Back to the conversation" : "Full size"}
+              aria-label={size === "full" ? "Back to chat" : "Full size"}
               onClick={onToggleSize}
             >
               <Icon name={size === "full" ? "shrink" : "expand"} />
             </button>
           </Tip>
         ) : null}
-        <Tip label="Close the browser panel">
+        <Tip label="Close browser">
           <button
             className="btn icon"
             type="button"
-            aria-label="Close the browser panel"
+            aria-label="Close browser"
             onClick={onClose}
           >
             <Icon name="close" />
@@ -185,11 +185,11 @@ function NotConfigured({ envVar, isAdmin }: { envVar: string; isAdmin: boolean }
       <h2>Shared browsers aren't set up</h2>
       <p className="muted">
         {isAdmin
-          ? "They run on Hyperbeam. Set its API key in this team's Convex environment, and the button here starts one."
-          : "They run on Hyperbeam, and an admin needs to add its API key to this team's Convex environment first."}
+          ? "Add your Hyperbeam API key to this team's Convex environment."
+          : "Ask an admin to add a Hyperbeam API key to this team's Convex environment."}
       </p>
       <code className="browser-cmd mono">npx convex env set {envVar} &lt;key&gt;</code>
-      <p className="hint">Hyperbeam's free plan includes 10,000 participant-minutes a month.</p>
+      <p className="hint">Hyperbeam's free tier includes 10,000 participant-minutes per month.</p>
     </div>
   );
 }
@@ -228,13 +228,13 @@ function StartBrowser({ data, actions }: { data: BrowserPanelData; actions: Brow
           <div className={`note ${data.ended.endReason === "failed" ? "warn" : ""}`}>
             {END_REASON[data.ended.endReason](data.ended)}
             {data.ended.status === "stopping"
-              ? " It's shutting down at Hyperbeam and counts toward the team's limit until it's gone."
+              ? " Shutting down at Hyperbeam; still counts toward the team limit."
               : null}
           </div>
         ) : null}
         <h2>Browse together in #{data.channelName}</h2>
         <p className="muted">
-          Everyone in the channel can watch. You're in control first and can hand off.
+          Everyone in this channel can watch. You start in control.
         </p>
         <Field className="field">
           <FieldLabel className="label">Open at</FieldLabel>
@@ -265,7 +265,7 @@ function StartBrowser({ data, actions }: { data: BrowserPanelData; actions: Brow
           onChange={setLogins}
         />
         {/* Focusable while disabled, so its hint can say what's missing; the form's submit checks it too. */}
-        <Tip label={needsName ? "Name the logins to keep them." : undefined}>
+        <Tip label={needsName ? "Enter a name to keep logins." : undefined}>
           <Button
             className="btn primary surface-btn"
             type="submit"
@@ -277,7 +277,7 @@ function StartBrowser({ data, actions }: { data: BrowserPanelData; actions: Brow
           </Button>
         </Tip>
         <p className="hint">
-          It ends after {data.idleMinutes} minutes without input, or 5 minutes with nobody watching.
+          Ends after {data.idleMinutes} min idle or 5 min with no viewers.
         </p>
       </form>
       <SavedLoginsList
@@ -327,9 +327,9 @@ function AccessSeg({
             key={level}
             label={
               blocked
-                ? `This team allows shared browsers at most ${ACCESS_LABEL[limit]}.`
+                ? `Team limit: ${ACCESS_LABEL[limit]}.`
                 : !allowed
-                  ? "Only whoever started this browser can open it up; an admin can lower it."
+                  ? "Only the starter can raise access; admins can lower it."
                   : ACCESS_HELP[level]
             }
           >
@@ -367,7 +367,7 @@ function LiveBrowser({
   const status = connectionFailed
     ? "Connection lost"
     : connecting
-      ? "Connecting to browser…"
+      ? "Connecting…"
       : null;
   const canSuggest = isDriver || accessRank(browser.access) >= accessRank("suggest");
 
@@ -405,11 +405,11 @@ function LiveBrowser({
       <div className="browser-stage">
         {starting ? (
           <div className="browser-stage-note" role="status">
-            Starting the browser…
+            Starting browser…
           </div>
         ) : connectionFailed ? (
           <div className="browser-stage-note" role="status">
-            Connection lost. Reconnect to continue browsing.
+            Connection lost.
           </div>
         ) : (
           data.stage
@@ -447,7 +447,7 @@ function LiveBrowser({
                 type="button"
                 onClick={() => actions.answerWheelRequest(r.requestId, true)}
               >
-                Hand it over
+                Hand off
               </button>
               <button
                 className="btn ghost"
@@ -492,7 +492,7 @@ function LiveBrowser({
                 </>
               ) : (
                 <span className="muted">
-                  {s.from.memberId === data.me ? "Waiting for whoever is in control" : s.from.name}
+                  {s.from.memberId === data.me ? "Pending" : s.from.name}
                 </span>
               )}
             </div>
@@ -515,7 +515,7 @@ function LiveBrowser({
         ) : (
           <span
             className="chip"
-            title={`${browser.startedBy.name} started this browser and sets its access.`}
+            title={`Access set by ${browser.startedBy.name}.`}
           >
             <Icon name={ACCESS_ICON[browser.access]} size={14} /> {ACCESS_LABEL[browser.access]}
           </span>
@@ -561,7 +561,7 @@ function LiveBrowser({
           "browser",
           isDriver ? { me: true } : { me: false, name: browser.driver.name },
         )}{" "}
-        It ends after {browser.idleMinutes} minutes without input.
+        Ends after {browser.idleMinutes} min idle.
       </p>
     </>
   );
@@ -585,7 +585,7 @@ function StageStatus({
     return (
       <div className="browser-status needs">
         <Icon name="clock" />{" "}
-        <span className="grow">Ends in {seconds} seconds unless someone uses it</span>
+        <span className="grow">Ends in {seconds}s unless used.</span>
         <VolumeControl volume={data.volume} onChange={actions.setVolume} />
       </div>
     );
@@ -594,7 +594,7 @@ function StageStatus({
     return (
       <div className="browser-status">
         <Icon name="alert" />{" "}
-        <span className="grow">{c.message ?? "Lost the connection to the browser."}</span>
+        <span className="grow">{c.message ?? "Connection lost."}</span>
         <button className="btn" type="button" onClick={actions.reconnect}>
           Reconnect
         </button>
@@ -606,8 +606,8 @@ function StageStatus({
       <Icon name={isDriver ? "wheel" : "eye"} />
       <span className="grow">
         {isDriver
-          ? "Your mouse and keyboard reach the page."
-          : `You're watching. Only ${driverName}'s input reaches the page.`}
+          ? "You have control."
+          : `Viewing only. ${driverName} has control.`}
       </span>
       <VolumeControl volume={data.volume} onChange={actions.setVolume} />
     </div>
@@ -623,7 +623,7 @@ function VolumeControl({
   onChange: (volume: BrowserVolume) => void;
 }) {
   const silent = volume.muted || volume.level === 0;
-  const muteLabel = volume.muted ? "Unmute the browser for you" : "Mute the browser for you";
+  const muteLabel = volume.muted ? "Unmute browser" : "Mute browser";
   return (
     <div className="browser-volume" data-muted={silent || undefined}>
       <Tip label={muteLabel}>
@@ -650,7 +650,7 @@ function VolumeControl({
         <SliderControl>
           <SliderTrack>
             <SliderIndicator />
-            <SliderThumb aria-label="Browser volume for you" />
+            <SliderThumb aria-label="Browser volume" />
           </SliderTrack>
         </SliderControl>
       </Slider>
@@ -693,10 +693,10 @@ function UrlRow({
         aria-label={isDriver ? "Open a URL" : "Suggest a URL"}
         placeholder={
           isDriver
-            ? "Open a URL"
+            ? "Enter a URL"
             : can
-              ? "Suggest a URL to whoever is in control"
-              : `This browser is set to ${ACCESS_LABEL[access]}, so only whoever is in control opens pages`
+              ? "Suggest a URL"
+              : `View only (${ACCESS_LABEL[access]})`
         }
         disabled={disabled || !can}
         value={url}
@@ -763,7 +763,7 @@ function WheelButton({
           <MenuGroupLabel className="pop-title">Hand off to</MenuGroupLabel>
           {candidates.length === 0 ? (
             <div className="muted" style={{ padding: "6px 9px" }}>
-              Nobody can take it at this access level.
+              No one can take control at this access level.
             </div>
           ) : null}
           {candidates.map((m) => (
