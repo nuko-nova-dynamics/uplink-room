@@ -48,6 +48,7 @@ vi.mock("../lib/call", () => ({
 vi.mock("../lib/desktop", () => ({ fakeMedia: true, desktop: { platform: "darwin" } }));
 
 const { CallBar, CallStage } = await import("./Call");
+const { callLayout, reloadStageLayout } = await import("../lib/stageLayout");
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -76,6 +77,8 @@ const live = {
 
 const roots: Root[] = [];
 beforeEach(() => {
+  localStorage.clear();
+  reloadStageLayout();
   calls.length = 0;
   state.call = {
     callId: null,
@@ -151,7 +154,7 @@ test("outside the call: three faces and +N, the time, who's taking notes, and Jo
   ).toEqual(["Rosa Vega", "Ana Ruiz", "Ben Okafor", "Chloe Martin", "Notetaker"]);
 });
 
-test("in the call: whoever talks comes first, and the menu holds the camera, devices, voice quality and agents", async () => {
+test("in the call: whoever talks comes first, and the menu holds the camera, devices, the layout, voice quality and agents", async () => {
   state.call = {
     ...state.call,
     callId: "call1",
@@ -178,6 +181,7 @@ test("in the call: whoever talks comes first, and the menu holds the camera, dev
   expect(items).toEqual([
     "Turn camera on",
     "Microphone, speaker and camera",
+    "Reset layout",
     "Voice qualityStandard",
     "Scout",
   ]);
@@ -305,4 +309,85 @@ test("someone muted for you from their tile can be unmuted from their row once t
     level: 1,
     muted: false,
   });
+});
+
+test("a camera pinned from its menu becomes the big one, moves in the strip by its menu, and Reset layout puts it all back", async () => {
+  const camera = () => ({ isMuted: false, attach: () => {}, detach: () => [] });
+  const withCamera = (i: number) => ({ ...live.participants[i]!, camera: true });
+  const call = { ...live, participants: [withCamera(0), withCamera(1), withCamera(2)] };
+  state.call = {
+    ...state.call,
+    callId: "call1",
+    channelId: "cgeneral",
+    status: "connected",
+    muted: false,
+    camera: true,
+    screen: false,
+    tiles: [
+      { identity: "mrosa", join: "mrosa.j1", isLocal: true, camera: camera() },
+      { identity: "mana", join: "mana.j1", isLocal: false, camera: camera() },
+      { identity: "mben", join: "mben.j1", isLocal: false, camera: camera() },
+    ],
+    videoViews: new Map(),
+    videoChoicesFor: () => [{ view: "auto", label: "Auto", hint: "" }],
+    volumes: new Map(),
+  };
+  const host = await mount(
+    <>
+      <CallBar call={call as never} channelId={"cgeneral" as never} />
+      <CallStage call={call as never} />
+    </>,
+  );
+  const names = (where: string) =>
+    [...host.querySelectorAll(`${where} .tile-name .truncate`)].map((n) => n.textContent);
+  const openMenu = async (name: string) => {
+    const tile = [...host.querySelectorAll<HTMLElement>(".call-stage .tile")].find((t) =>
+      t.textContent?.includes(name),
+    )!;
+    await act(async () => {
+      tile.dispatchEvent(
+        new MouseEvent("contextmenu", { bubbles: true, cancelable: true, clientX: 10, clientY: 10 }),
+      );
+    });
+    await act(() => settle());
+  };
+  expect(names(".call-stage")).toEqual(["Rosa Vega", "Ana Ruiz", "Ben Okafor"]);
+  // Each camera has a handle the arrow keys move.
+  expect(button(host, "Move Ana Ruiz's camera")).toBeDefined();
+  expect(button(host, "Move your camera")).toBeDefined();
+
+  // Pin Ben: he's the big one, and the rest are one strip under him.
+  await openMenu("Ben Okafor");
+  await click(menuItem("Pin"));
+  expect(names(".stage-screens")).toEqual(["Ben Okafor"]);
+  expect(names(".stage-strip")).toEqual(["Rosa Vega", "Ana Ruiz"]);
+
+  // Move Rosa (your own tile, whose menu holds only the layout) right, past Ana.
+  await openMenu("Rosa Vega");
+  expect(menuItem("Move left")?.getAttribute("aria-disabled")).toBe("true");
+  await click(menuItem("Move right"));
+  expect(names(".stage-strip")).toEqual(["Ana Ruiz", "Rosa Vega"]);
+  expect(callLayout().order.slice(0, 2)).toEqual(["mana", "mrosa"]);
+
+  // Unpin: back to a grid of cameras, in the order the viewer chose.
+  await openMenu("Ben Okafor");
+  await click(menuItem("Unpin"));
+  expect(host.querySelector(".stage-screens")).toBeNull();
+  expect(names(".call-stage")).toEqual(["Ana Ruiz", "Rosa Vega", "Ben Okafor"]);
+
+  // The arrow keys on a handle move a camera too.
+  const handle = button(host, "Move Ben Okafor's camera")!;
+  await act(async () => handle.focus());
+  await key(handle, "ArrowLeft");
+  expect(names(".call-stage")).toEqual(["Ana Ruiz", "Ben Okafor", "Rosa Vega"]);
+  expect(document.activeElement).toBe(button(host, "Move Ben Okafor's camera"));
+
+  // Reset layout: join order again.
+  await openMenu("Ben Okafor");
+  await click(menuItem("Pin"));
+  await click(button(host, "More call controls"));
+  await click(menuItem("Reset layout"));
+  expect(host.querySelector(".stage-screens")).toBeNull();
+  expect(names(".call-stage")).toEqual(["Rosa Vega", "Ana Ruiz", "Ben Okafor"]);
+  expect(callLayout()).toMatchObject({ order: [], pinned: null, pill: "top" });
 });
