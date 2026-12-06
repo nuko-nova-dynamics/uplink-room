@@ -1,7 +1,7 @@
 {
   "name": "@uplink-room/bridge",
   "license": "MIT",
-  "version": "0.2.32",
+  "version": "0.2.33",
   "private": true,
   "description": "The Uplink Room bridge: shares this machine's terminals with the room.",
   "type": "module",
