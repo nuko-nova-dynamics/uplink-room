@@ -1,4 +1,5 @@
 import { api } from "@uplink-room/backend/api";
+import type { Id } from "@uplink-room/backend/dataModel";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { writeFile } from "node:fs/promises";
@@ -6,8 +7,8 @@ import { join } from "node:path";
 import { expect, test } from "vitest";
 import { RoomClient } from "../src/client.ts";
 import { main } from "../src/cli.ts";
-import { createRoomMcpServer, mcpConfig, RUN_TOOL, toolName, UPLOAD_TOOL, WAIT_TOOL } from "../src/mcp.ts";
-import { bridgeSays, browserFor, fetchTo, fetchToRoomAndClerk, newBackend, newTeamWithAgent, personInTwoTeams, SITE_URL, tempDir, useFakeClerk } from "./support.ts";
+import { createRoomMcpServer, mcpConfig, RUNS_WAIT_TOOL, RUN_TOOL, toolName, UPLOAD_TOOL, WAIT_TOOL } from "../src/mcp.ts";
+import { bridgeSays, browserFor, fetchTo, fetchToRoomAndClerk, linkMachine, newBackend, newTeamWithAgent, personInTwoTeams, SITE_URL, tempDir, useFakeClerk } from "./support.ts";
 
 async function connect(t: ReturnType<typeof newBackend>, key: string, tools?: string) {
   const server = createRoomMcpServer(new RoomClient({ url: SITE_URL, key, fetch: fetchTo(t) }), { tools });
@@ -34,6 +35,32 @@ test("the MCP server lists a tool per function and returns the function's result
   expect(JSON.parse((result.content as { text: string }[])[0]!.text)).toEqual(
     JSON.parse(JSON.stringify(fromApp)),
   );
+});
+
+test("the CLI and MCP page the same task board using a cursor", async () => {
+  const t = newBackend();
+  const { admin, teamId, key } = await newTeamWithAgent(t);
+  const first = await admin.mutation(api.tasks.create, { teamId, title: "First" });
+  const last = await admin.mutation(api.tasks.create, { teamId, title: "Last" });
+  let stdout = "";
+  expect(await main(["tasks", "boardPage", "--mine", "--limit", "1", "--json"], {
+    fetch: fetchTo(t),
+    stdout: (s) => void (stdout += s),
+    env: { UPLINK_URL: SITE_URL, UPLINK_AGENT_KEY: key, UPLINK_HOME: await tempDir("uplink-board-") },
+  })).toBe(0);
+  const page = JSON.parse(stdout);
+  expect(page).toMatchObject({ page: [{ taskId: first }], isDone: false });
+
+  const client = await connect(t, key);
+  try {
+    const { tools } = await client.listTools();
+    expect(tools.find((tool) => tool.name === "tasks_boardPage")?.inputSchema.properties).toHaveProperty("cursor");
+    const next = await client.callTool({ name: "tasks_boardPage", arguments: { mine: true, limit: 1, cursor: page.continueCursor } });
+    expect(next.isError).toBeFalsy();
+    expect(JSON.parse((next.content as { text: string }[])[0]!.text)).toMatchObject({ page: [{ taskId: last }], isDone: true });
+  } finally {
+    await client.close();
+  }
 });
 
 test("a Room API error becomes a tool error with the code and message", async () => {
@@ -225,4 +252,210 @@ test("a person in two teams uses run_in_terminal, wait_for_terminal and upload_a
   const uploaded = await client.callTool({ name: UPLOAD_TOOL, arguments: { path: file, teamId: sideTeamId } });
   expect(uploaded.isError).toBeFalsy();
   expect(JSON.parse(text(uploaded))).toMatchObject({ name: "notes.txt", uploadId: expect.any(String) });
+});
+
+test("the timestamp wait rejects malformed arguments without opening a different watch", async () => {
+  const calls: { fn: string; args: Record<string, unknown> }[] = [];
+  const room = new RoomClient({ url: SITE_URL, key: "urk_test", fetch: async (input, init) => {
+    const body = await new Request(input, init).json();
+    calls.push(body);
+    const after = body.args.after;
+    return Response.json({ ok: true, result: {
+      changes: after === undefined ? [] : [{ state: "done" }], cursor: (after ?? 0) + 1, more: false,
+    } });
+  } });
+  const server = createRoomMcpServer(room);
+  const [serverSide, clientSide] = InMemoryTransport.createLinkedPair();
+  const client = new Client({ name: "test", version: "0.0.0" });
+  await Promise.all([server.connect(serverSide), client.connect(clientSide)]);
+  const wait = (args: Record<string, unknown>) => client.callTool({ name: RUNS_WAIT_TOOL, arguments: args });
+  try {
+    for (const args of [
+      { after: "opaque" }, { after: null }, { runIds: "a" }, { runIds: ["a", 7] },
+      { runIds: [""] }, { runIds: Array<string>(51).fill("a") },
+      { teamId: "" }, { teamId: 9 }, { waitMs: "1000" },
+    ]) {
+      const result = await wait(args);
+      expect(result.isError, JSON.stringify(args)).toBe(true);
+      expect((result.content as { text: string }[])[0]!.text).toMatch(/^invalid: /);
+    }
+    expect(calls).toEqual([]);
+
+    // Absent IDs select driven/started runs. An explicit empty set and zero cursor must survive.
+    expect((await wait({})).isError).toBeFalsy();
+    expect((await wait({ runIds: [], after: 0, teamId: "team", waitMs: 1000 })).isError).toBeFalsy();
+    expect(calls).toEqual([
+      { fn: "runs.changes", args: {} },
+      { fn: "runs.changes", args: { after: 1 } },
+      { fn: "runs.changes", args: { runIds: [], after: 0, teamId: "team" } },
+    ]);
+  } finally {
+    await client.close();
+    await server.close();
+  }
+});
+
+test("CLI and MCP resume the same named run checkpoint without converting it to a timestamp", async () => {
+  const t = newBackend();
+  const { admin, key, teamId } = await newTeamWithAgent(t, ["room.read", "runs.start", "terminals.drive"]);
+  const { machineId, token } = await linkMachine(t, admin, teamId);
+  const room = new RoomClient({ url: SITE_URL, key, fetch: fetchTo(t) });
+  const { runId, terminalId } = await room.call("runs.start", { machineId, harness: "shell", command: "example" }) as { runId: string; terminalId: string };
+  await bridgeSays(t, token, { type: "terminal_started", terminalId, localRef: "test", title: "Test", tool: "shell", access: "watch" });
+  const { cursor } = await room.call("runs.changesNamed", { runIds: [runId] }) as { cursor: string };
+  await bridgeSays(t, token, { type: "terminal_ended", terminalId, reason: "exited", exitCode: 0 });
+
+  let stdout = "";
+  expect(await main(["wait-for-named-runs", runId, "--after", cursor, "--wait-ms", "1000", "--json"], {
+    env: { UPLINK_URL: SITE_URL, UPLINK_AGENT_KEY: key }, fetch: fetchTo(t), stdout: s => void (stdout += s),
+  })).toBe(0);
+  const cli = JSON.parse(stdout);
+  expect(cli).toMatchObject({ changes: [{ runId, state: "done" }], cursor: expect.any(String), stopped: "changed" });
+  const client = await connect(t, key);
+  try {
+    const { tools } = await client.listTools();
+    expect(tools.find(t => t.name === "wait_for_runs")?.inputSchema.properties?.after).toMatchObject({ type: "number" });
+    expect(tools.find(t => t.name === "wait_for_named_runs")?.inputSchema.properties?.after).toMatchObject({ type: "string" });
+    const resumed = await client.callTool({ name: "wait_for_named_runs", arguments: { runIds: [runId], after: cursor, waitMs: 1000 } });
+    expect(resumed.isError).toBeFalsy();
+    expect(JSON.parse((resumed.content as { text: string }[])[0]!.text)).toMatchObject({ stopped: "changed", changes: cli.changes, cursor: cli.cursor });
+    for (const after of [123, ""]) {
+      const invalid = await client.callTool({ name: "wait_for_named_runs", arguments: { runIds: [runId], after, waitMs: 1000 } });
+      expect(invalid.isError).toBe(true);
+    }
+  } finally {
+    await client.close();
+  }
+});
+
+test("a task handoff survives a lost bridge receipt and CLI-to-MCP resume without dispatching twice", async () => {
+  const t = newBackend();
+  const { admin, teamId, key } = await newTeamWithAgent(t, ["room.read"]);
+  const { machineId, token } = await linkMachine(t, admin, teamId);
+  const scopedMachineId = machineId as Id<"machines">;
+  await admin.mutation(api.machines.updateSettings, { teamId, machineId: scopedMachineId, slots: 1 });
+  const predecessor = await admin.mutation(api.tasks.create, { teamId, title: "Prepare the change" });
+  const dependent = await admin.mutation(api.tasks.create, { teamId, title: "Review the change", needs: [predecessor] });
+  const queue = (taskId: Id<"tasks">) => admin.mutation(api.tasks.queue, { teamId, taskId, machineId: scopedMachineId, harness: "claude-code" });
+  const read = (taskId: Id<"tasks">) => admin.query(api.tasks.get, { teamId, taskId });
+  const history = async (taskId: Id<"tasks">) =>
+    (await admin.query(api.activity.list, { teamId, target: taskId, limit: 10 })).map(({ action }) => action);
+  // Drain only work due now; the synthetic machine's future heartbeat remains scheduled.
+  const drain = async () => {
+    for (let i = 0; i < 10; i++) {
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      await t.finishInProgressScheduledFunctions();
+    }
+  };
+  const launches = async () =>
+    (await t.query(api.bridge.inbox, { token, afterSeq: 0 })).messages
+      .map(({ message }) => message).filter((message) => message.type === "start_terminal");
+  await queue(dependent);
+  await queue(predecessor);
+  await drain();
+  const before = await read(predecessor);
+  expect(before.runs).toHaveLength(1);
+  const { runId, terminalId } = before.runs[0]!;
+  expect(terminalId).toBeDefined();
+  expect(await launches()).toMatchObject([{ terminalId }]);
+  expect((await read(dependent)).runs).toEqual([]);
+  await bridgeSays(t, token, { type: "terminal_started", terminalId, localRef: terminalId, title: "work", tool: "claude-code", access: "watch" });
+
+  let stdout = "";
+  const fetch = fetchTo(t);
+  expect(await main(["wait-for-named-runs", runId, "--wait-ms", "1000", "--json"], {
+    env: { UPLINK_URL: SITE_URL, UPLINK_AGENT_KEY: key }, fetch, stdout: (s) => void (stdout += s),
+  })).toBe(0);
+  const baseline = JSON.parse(stdout);
+  expect(baseline).toMatchObject({ cursor: expect.any(String), changes: [], stopped: "timeout" });
+
+  // The room committed the bridge report, but the bridge did not see its receipt and sends it again.
+  const ended = { type: "terminal_ended", terminalId, reason: "exited", exitCode: 0 };
+  await bridgeSays(t, token, ended);
+  const reader = new RoomClient({ url: SITE_URL, key, fetch });
+  const completed = await reader.call("runs.changesNamed", { runIds: [runId], after: baseline.cursor }) as { cursor: string };
+  await bridgeSays(t, token, ended);
+  expect(await reader.call("runs.changesNamed", { runIds: [runId], after: completed.cursor })).toEqual({ changes: [], cursor: completed.cursor });
+  await drain();
+  expect((await read(predecessor)).runs).toMatchObject([{ runId, state: "done" }]);
+  expect((await read(predecessor)).closedAt).toBeUndefined();
+  expect(await history(predecessor)).toEqual(["task.queue_started", "task.queued"]);
+  expect(await history(dependent)).toEqual(["task.queued"]);
+  expect(await launches()).toMatchObject([{ terminalId }]);
+
+  const attempted: string[] = [];
+  const disconnected: typeof globalThis.fetch = async (input, init) => {
+    const request = new Request(input, init);
+    if (request.method === "POST" && new URL(request.url).pathname.endsWith("/call")) {
+      const { fn, args } = await request.clone().json();
+      if (fn === "runs.changesNamed" && typeof args?.after === "string") {
+        attempted.push(args.after);
+        if (attempted.length === 1) throw new TypeError("synthetic reconnect");
+      }
+    }
+    return fetch(request);
+  };
+  const server = createRoomMcpServer(new RoomClient({ url: SITE_URL, key, fetch: disconnected }), {});
+  const [serverSide, clientSide] = InMemoryTransport.createLinkedPair();
+  const client = new Client({ name: "handoff-test", version: "0.0.0" });
+  await Promise.all([server.connect(serverSide), client.connect(clientSide)]);
+  try {
+    const result = await client.callTool({
+      name: "wait_for_named_runs", arguments: { runIds: [runId], after: baseline.cursor, waitMs: 2000 },
+    });
+    expect(result.isError).toBeFalsy();
+    expect(attempted).toEqual([baseline.cursor, baseline.cursor]);
+    expect(JSON.parse((result.content as { text: string }[])[0]!.text)).toMatchObject({
+      stopped: "changed", changes: [{ runId, state: "done" }], cursor: completed.cursor,
+    });
+  } finally {
+    await client.close();
+    await server.close();
+  }
+
+  expect((await read(dependent)).runs).toEqual([]);
+  await admin.mutation(api.tasks.keepRun, { teamId, taskId: predecessor, runId });
+  await drain();
+  const after = await read(dependent);
+  expect(after.runs).toHaveLength(1);
+  expect(await launches()).toMatchObject([{ terminalId }, { terminalId: after.runs[0]!.terminalId }]);
+  expect(await history(predecessor)).toEqual(["task.run_kept", "task.queue_started", "task.queued"]);
+  expect(await history(dependent)).toEqual(["task.queue_started", "task.queued"]);
+});
+
+test("cancelling an MCP terminal wait aborts the output request without stopping the terminal", async () => {
+  const entered = Promise.withResolvers<AbortSignal>();
+  const pending = Promise.withResolvers<Response>();
+  const calls: string[] = [];
+  const server = createRoomMcpServer(new RoomClient({
+    url: SITE_URL, key: "synthetic-agent",
+    fetch: async (input, init) => {
+      const request = new Request(input, init);
+      const { fn } = await request.json();
+      calls.push(fn);
+      if (fn !== "terminals.output") throw new Error(`Unexpected Room call: ${fn}`);
+      entered.resolve(request.signal);
+      request.signal.addEventListener("abort", () => pending.reject(new Error("output read aborted")), { once: true });
+      return pending.promise;
+    },
+  }));
+  const [serverSide, clientSide] = InMemoryTransport.createLinkedPair();
+  const client = new Client({ name: "test", version: "0.0.0" });
+  try {
+    await Promise.all([server.connect(serverSide), client.connect(clientSide)]);
+    const cancel = new AbortController();
+    const result = client.callTool({ name: WAIT_TOOL, arguments: { terminalId: "fake-terminal" } }, undefined, { signal: cancel.signal });
+    const outputSignal = await entered.promise;
+    expect(outputSignal.aborted).toBe(false);
+    cancel.abort(new Error("observer cancelled"));
+    await expect(result).rejects.toThrow(/observer cancelled/);
+    // A rejected call alone only tells us that the MCP *client* stopped waiting.
+    expect(outputSignal.aborted).toBe(true);
+    expect(calls).toEqual(["terminals.output"]);
+  } finally {
+    // Let even a broken server finish its pending read without a timer or a real connection.
+    pending.resolve(Response.json({ ok: true, result: { chunks: [], cursor: 0, more: false, status: "ended", exitCode: 0 } }));
+    await client.close();
+    await server.close();
+  }
 });

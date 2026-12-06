@@ -1,6 +1,9 @@
 import { expect, test } from "vitest";
 import {
+  answerDetail,
+  answerLocked,
   answerState,
+  legacyAnswerDeadline,
   DELIVERY_MS,
   previewTerminal,
   runClock,
@@ -263,4 +266,75 @@ test("a T3 Code pairing that ended or was refused needs pairing again, one endin
   });
   expect(t3PairingText({ state: "connected", expiresAt: now + 20 * day }, now)).toBeUndefined();
   expect(t3PairingText(undefined, now)).toBeUndefined();
+});
+
+test("Room closure keeps the stop icon and age without claiming the machine ended the run", () => {
+  const unverified = run({ state: "stopped", stopConfirmation: "unverified", endedAt: 40 * MIN });
+  const confirmed = run({ state: "stopped", endedAt: 40 * MIN });
+  expect(showRun(unverified, 88 * MIN, true)).toEqual({
+    icon: "stopped",
+    label: "Closed in Room",
+    detail: "The machine hasn’t confirmed this run ended.",
+    time: "48m ago",
+  });
+  expect(showRun(confirmed, 88 * MIN, true)).toEqual({
+    icon: "stopped",
+    label: "Stopped",
+    time: "48m ago",
+  });
+  expect(showRun({ ...unverified, state: "working" }, 45 * MIN).label).toBe("Working");
+});
+
+test("a task's run summary keeps unverified closures separate and does not reorder live work", () => {
+  const unverified = run({ state: "stopped", stopConfirmation: "unverified" });
+  expect(stateSummary([unverified, unverified])).toBe("2 runs closed in Room");
+  expect(stateSummary([run({ state: "stopped" }), unverified, run({}), run({ state: "done" })]))
+    .toBe("4 runs: 1 working, 1 closed in Room, 1 done, 1 stopped");
+});
+
+test("a stop in flight is not a machine result, online or offline", () => {
+  const pending = run({ state: "waiting", stopConfirmation: "pending" });
+  expect(stateLabel(pending)).toBe("Stopping…");
+  expect(showRun(pending, 88 * MIN)).toMatchObject({ label: "Stopping…", time: "" });
+  expect(showRun(pending, 88 * MIN, true)).toMatchObject({ label: "Stop pending, machine offline", glyph: "offline" });
+  expect(stateSummary([pending, run({ state: "stopped" })])).toBe("2 runs: 1 stopping, 1 stopped");
+});
+
+test("a stop failure explains the request outcome, not the state of the work", () => {
+  expect(showRun(run({ stopFailure: "refused" }), 88 * MIN)).toMatchObject({
+    label: "Working", detail: "The harness refused to stop this run.",
+  });
+  expect(showRun(run({ state: "waiting", stopFailure: "unavailable" }), 88 * MIN, true)).toMatchObject({
+    label: "Waiting, machine offline", detail: "The bridge couldn’t send the stop to the harness.",
+  });
+  expect(showRun(run({ state: "unknown", terminalId: undefined, stopFailure: "not_confirmed" }), 88 * MIN))
+    .toMatchObject({ label: "Status unknown", detail: "The machine did not confirm the stop." });
+});
+
+test("confirmed approval delivery follows its exact prompt and never ages into a retry", () => {
+  const run = {
+    state: "waiting",
+    stateChangedAt: 1000,
+    prompt: { kind: "approval", promptId: "first" },
+    lastAnswer: { at: 1000 },
+  };
+  for (const status of ["pending", "delivered", "unknown", "obsolete", "refused", "unavailable"] as const) {
+    const attempt = { ...run, approvalAttempt: { promptId: "first", status } };
+    expect(answerState(attempt, 1000)).toBe(status);
+    expect(answerState(attempt, 1000 + DELIVERY_MS * 4)).toBe(status);
+    expect(legacyAnswerDeadline(attempt)).toBeUndefined();
+    expect(answerLocked(status)).toBe(status !== "refused" && status !== "unavailable");
+  }
+  const sameMillisecondNewPrompt = {
+    ...run,
+    prompt: { kind: "approval", promptId: "second" },
+    approvalAttempt: { promptId: "first", status: "unknown" as const },
+  };
+  expect(answerState(sameMillisecondNewPrompt, 1000)).toBe("none");
+  expect(answerLocked(answerState(sameMillisecondNewPrompt, 1000))).toBe(false);
+  expect(answerDetail("unknown")).toContain("Check it in T3 Code");
+  expect(answerDetail("pending")).not.toContain("accepted");
+  expect(answerDetail("delivered")).toBe(
+    "T3 Code accepted the answer. Room hasn't verified that the coding agent received it.",
+  );
 });

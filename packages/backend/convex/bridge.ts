@@ -26,7 +26,7 @@ import { canonicalPairCode } from "./lib/pairs";
 import { roomError } from "./lib/errors";
 import { capToLimits, defaultSettings, handWheelsToOwner, markSeen } from "./lib/machines";
 import { lowerThreadsAbove } from "./lib/threads";
-import { closeThreads, endTerminal, handleBridgeMessage } from "./lib/bridgeMessages";
+import { closeThreads, endTerminal, handleBridgeMessage, scheduleThreadStopExpiry } from "./lib/bridgeMessages";
 import { liveTerminalsOn } from "./lib/terminals";
 import { endLiveSpaces, handleSpaceMessage, type SpaceMessage } from "./lib/spaces";
 import { forgetFoundTabs, handleRexMessage, REX_MESSAGES, type RexMessage } from "./lib/rex";
@@ -290,7 +290,10 @@ export const ack = publicMutation({
       .query("bridgeOutbox")
       .withIndex("by_machine_seq", (q) => q.eq("machineId", machine._id).lte("seq", upToSeq))
       .collect();
-    for (const row of rows) await ctx.db.delete(row._id);
+    for (const row of rows) {
+      await scheduleThreadStopExpiry(ctx, machine, row);
+      await ctx.db.delete(row._id);
+    }
     return null;
   },
 });
@@ -332,6 +335,7 @@ async function register(
     // A new bridge process says again what it handles and where T3 Code stands; an older one
     // started there must not be sent what only the last one handled (ADR 0021).
     bridgeFeatures: undefined,
+    bridgeRegistration: crypto.randomUUID(),
     t3: undefined,
   });
   await markSeen(ctx, machine._id);
@@ -354,7 +358,10 @@ async function register(
       .query("bridgeOutbox")
       .withIndex("by_machine_seq", (q) => q.eq("machineId", machine._id).lte("seq", message.afterSeq!))
       .collect();
-    for (const row of passed) await ctx.db.delete(row._id);
+    for (const row of passed) {
+      await scheduleThreadStopExpiry(ctx, machine, row);
+      await ctx.db.delete(row._id);
+    }
   }
   for (const terminal of await liveTerminalsOn(ctx, machine._id)) {
     if (terminal.status === "starting" && queuedStarts.has(terminal._id)) continue;

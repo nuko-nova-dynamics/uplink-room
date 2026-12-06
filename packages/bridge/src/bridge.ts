@@ -6,6 +6,7 @@ import type { Socket } from "node:net";
 import { ThreadDeliveryError, ThreadStartError, type Adapter, type AdapterHandle, type RunUpdate, type T3Selection, type T3Status, type ThreadControl, type ThreadUpdate } from "./adapters/types.ts";
 import { loadT3Sharing, parseShareRequest, saveT3Sharing, type SavedT3Sharing, type SavedT3Thread, type T3SharingView } from "./t3Sharing.ts";
 import { batches, newestThatFit } from "./adapters/t3thread.ts";
+import { T3Error } from "./adapters/t3client.ts";
 import { available } from "./adapters/process.ts";
 import {
   BRIDGE_FEATURES,
@@ -20,6 +21,7 @@ import {
   type Access,
   type ActorRef,
   type BridgeMessage,
+  type BridgeMessageOf,
   type MachineLimits,
   type RoomFeature,
   type RoomMessage,
@@ -97,6 +99,8 @@ const NEEDS_FEATURE: Partial<Record<BridgeMessage["type"], RoomFeature>> = {
   thread_history_page: "thread_view",
   thread_diff: "thread_view",
   thread_message_result: "thread_messages",
+  thread_stop_result: "thread_stop_confirmation",
+  thread_approval_result: "thread_approval_confirmation",
   thread_closed: "thread_closed",
   run_message_result: "run_messages",
   run_hearing: "run_messages",
@@ -378,6 +382,8 @@ export class Bridge {
   private threadModes = new Map<string, { mode: RuntimeMode; modes: RuntimeMode[] | undefined }>();
   /** What the room takes beyond the first protocol (ROOM_FEATURES), from `bridge.send`'s answers. */
   private roomFeatures = new Set<string>();
+  // Approvals use one identity format for this bridge process, even if its Room upgrades live.
+  private threadApprovalConfirmation = false;
   /** Claims a hook got and hasn't acknowledged yet, by claim id. */
   private claims = new Map<string, Claim>();
   /** The workspaces this bridge saved files in for runs (ADR 0043). */
@@ -635,7 +641,7 @@ export class Bridge {
         const { questions: _questions, promptId: _promptId, ...prompt } = sent.prompt;
         sent = { ...sent, prompt };
       }
-      this.learn(await this.options.link.send(sent));
+      this.learn(await this.options.link.send(sent), sent.type === "register_machine");
     });
     void this.outgoing.catch((error) => {
       this.sharing = false;
@@ -648,13 +654,17 @@ export class Bridge {
    * Notes what the room says it takes. Once it names `bridge_features`, the bridge says what it
    * handles; once it names `t3_status`, the T3 Code pairing's status goes again.
    */
-  private learn(reply: RoomReply) {
+  private learn(reply: RoomReply, registering: boolean) {
     const features = reply && Array.isArray(reply.features) ? reply.features : undefined;
     if (!features) return;
+    if (registering) this.threadApprovalConfirmation = features.includes("thread_approval_confirmation");
     const fresh = features.filter((f) => !this.roomFeatures.has(f));
     if (!fresh.length) return;
     for (const f of fresh) this.roomFeatures.add(f);
-    if (fresh.includes("bridge_features")) void this.emit({ v: 1, type: "bridge_features", features: [...BRIDGE_FEATURES] });
+    if (fresh.includes("bridge_features")) void this.emit({
+      v: 1, type: "bridge_features",
+      features: BRIDGE_FEATURES.filter((feature) => feature !== "thread_approval_confirmation" || this.threadApprovalConfirmation),
+    });
     if (fresh.includes("t3_status") && this.t3Status && this.sharing) void this.emit({ v: 1, type: "t3_status", ...this.t3Status });
   }
   async start() {
@@ -709,11 +719,19 @@ export class Bridge {
             // Stopped in T3 Code: as when the room stops it, nothing on its way starts it again.
             if (update.state === "stopped") this.stopDeliveries(source.threadRef);
           }
-          if (this.sharing)
-            void this.emit({ v: 1, type: "run_state_changed", source, ...update, ...info });
+          if (this.sharing) {
+            const { fromThreadSnapshot, ...details } = info ?? {};
+            void this.emit({
+              v: 1, type: "run_state_changed", source, ...update, ...details,
+              ...(fromThreadSnapshot && source.kind === "thread" && update.state !== "unknown" &&
+                  this.roomFeatures.has("thread_stop_confirmation") ? { fromThreadSnapshot: true as const } : {}),
+            });
+          }
         },
         { launched: new Map(this.launchedThreads), ...(this.t3Applied ? { shared: this.t3Applied } : {}) },
         {
+          threadSnapshotReports: () => this.roomFeatures.has("thread_stop_confirmation"),
+          threadApprovalReports: () => this.threadApprovalConfirmation,
           t3Status: (status) => {
             this.t3Status = status;
             if (this.sharing) void this.emit({ v: 1, type: "t3_status", ...status });
@@ -1398,6 +1416,8 @@ export class Bridge {
         await this.emit({ v: 1, type: "terminal_start_failed", terminalId: message.terminalId, reason: "sharing_stopped" });
       if (message.type === "start_thread")
         await this.emit({ v: 1, type: "thread_start_failed", runId: message.runId, reason: "sharing_stopped" });
+      if (message.type === "stop_thread") return this.reportThreadStop(message, "unavailable");
+      if (message.type === "answer_prompt") return this.reportThreadApproval(message, "unavailable");
       if (message.type === "send_thread_message")
         await this.emit({ v: 1, type: "thread_message_result", threadRef: this.roomThreadRef(message.threadRef), messageId: message.messageId, status: "failed", error: "sharing_stopped" });
       // A run's messages stay in the room, which fails them once the terminal ends.
@@ -1666,6 +1686,25 @@ export class Bridge {
     };
     await writeFile(this.options.threadsFile, JSON.stringify(saved), { mode: 0o600 });
   }
+  private reportThreadStop(message: RoomMessageOf<"stop_thread">, status: BridgeMessageOf<"thread_stop_result">["status"]) {
+    const { threadRef, requestId } = message;
+    if (requestId !== undefined && this.roomFeatures.has("thread_stop_confirmation")) {
+      return this.emit({ v: 1, type: "thread_stop_result", threadRef, requestId, status });
+    }
+    if (status === "accepted" || status === "stopped") return;
+    return this.emit({
+      v: 1,
+      type: "input_rejected",
+      terminalId: threadRef,
+      memberId: this.threadDriver(threadRef) ?? "local",
+      reason: "stop_failed",
+    });
+  }
+  private reportThreadApproval(message: RoomMessageOf<"answer_prompt">, status: BridgeMessageOf<"thread_approval_result">["status"]) {
+    const { source, promptId, requestId } = message;
+    if (source.kind !== "thread" || requestId === undefined || !this.threadApprovalConfirmation) return;
+    return this.emit({ v: 1, type: "thread_approval_result", threadRef: source.threadRef, promptId, requestId, status });
+  }
   private async threadMessage(
     message: Extract<
       RoomMessage,
@@ -1741,25 +1780,30 @@ export class Bridge {
     if (message.type === "stop_thread") {
       // Nothing on its way into the thread may start it again once it is stopped (ADR 0037).
       this.stopDeliveries(this.launchedThreads.get(message.threadRef) ?? message.threadRef);
-      // The room has marked the run Stopped. A stop T3 Code refuses or can't receive (it's
-      // restarting, or the connection is down) is this thread's failure, never the bridge's: it's
-      // reported as `input_rejected` (`stop_failed`), which the room records, and the thread is left
-      // to T3 Code. It must not reach `onError`, which closes the room link and every terminal.
+      // A failed stop affects this thread, not the link or unrelated terminals. Legacy rooms
+      // record `stop_failed`; newer rooms reconcile a result only for the request it names.
+      if (!threads) return this.reportThreadStop(message, "unavailable");
+      let stopped: "stopped" | void;
       try {
-        await threads?.stop(message.threadRef);
-      } catch {
-        await this.emit({
-          v: 1,
-          type: "input_rejected",
-          terminalId: message.threadRef,
-          memberId: this.threadDriver(message.threadRef) ?? "local",
-          reason: "stop_failed",
-        });
+        const requestId = this.roomFeatures.has("thread_stop_confirmation") ? message.requestId : undefined;
+        stopped = await threads.stop(message.threadRef, requestId);
+      } catch (error) {
+        const status = error instanceof T3Error && error.reason === "rpc" ? "refused" : "unavailable";
+        return this.reportThreadStop(message, status);
       }
-      return;
+      return this.reportThreadStop(message, stopped ?? "accepted");
     }
     if (message.source.kind !== "thread") return;
     const threadRef = message.source.threadRef;
+    if (message.requestId !== undefined && this.threadApprovalConfirmation) {
+      if (!threads) return this.reportThreadApproval(message, "unavailable");
+      if (this.threadDriver(threadRef) !== message.from.memberId) return this.reportThreadApproval(message, "refused");
+      const outcome = await threads.answer(threadRef, message.promptId, message.answer, message.requestId).catch(() => "unknown" as const);
+      // An adapter using the old return shape has not proved delivery for this attempt.
+      const status = outcome === "stale_prompt" || outcome === "no_pending_approval" || outcome === "answer_failed" || outcome === undefined
+        ? "unknown" : outcome;
+      return this.reportThreadApproval(message, status);
+    }
     // As with terminals, only the driver's answer counts, and only for the approval pending now.
     // `input_rejected` names the thread in `terminalId`. An answer that fails is reported the same
     // way (`answer_failed`), not as a bridge error.

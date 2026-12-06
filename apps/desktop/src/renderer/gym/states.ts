@@ -184,6 +184,27 @@ export const STATES: GymState[] = [
     route: () => ({ name: "inbox" }),
     task: (w) => w.taskId,
   },
+  {
+    id: "task-handoff",
+    title: "Task drawer with queue and launch history",
+    route: () => ({ name: "inbox" }),
+    task: (w) => w.taskId,
+    world: (w) => {
+      const target = w.taskId;
+      const now = Date.now();
+      w.set("activity:list", { target, limit: 30 }, [
+        { action: "task.queue_started", target, at: now - 60_000 },
+        { action: "task.queued", target, at: now - 120_000 },
+      ]);
+    },
+  },
+  {
+    id: "task-handoff-empty",
+    title: "Task drawer with no recent handoff events",
+    route: () => ({ name: "inbox" }),
+    task: (w) => w.taskId,
+    world: (w) => w.set("activity:list", { target: w.taskId, limit: 30 }, []),
+  },
   // ADR 0050 and 0051: a task that waits for others, is queued for a machine, and links pull requests.
   {
     id: "task-planned",
@@ -291,6 +312,27 @@ export const STATES: GymState[] = [
     id: "project",
     title: "Project board",
     route: (w) => ({ name: "project", projectId: w.projectId as never }),
+  },
+  {
+    id: "task-file-picker",
+    title: "Project task: link an existing file",
+    route: (w) => ({ name: "project", projectId: w.projectId as never }),
+    world: (w) => {
+      const files = ["Design brief.md", "Release checklist.pdf",
+        ...Array.from({ length: 10 }, (_, i) => `Reference ${String(i + 1).padStart(2, "0")}.png`),
+        `Storyboard-${"revised-".repeat(20)}final.png`];
+      w.set("files:list", { projectId: w.projectId }, files.map((name, i) => ({
+        fileId: `gym-task-file-${i}`, name, size: (i + 1) * 1024,
+        format: name.endsWith(".md") ? "markdown" : name.endsWith(".pdf") ? "pdf" : "image",
+        updatedBy: w.me, updatedAt: Date.now(), openComments: 0,
+      })));
+    },
+  },
+  {
+    id: "task-file-picker-loading",
+    title: "Project task: waiting for file choices",
+    route: (w) => ({ name: "project", projectId: w.projectId as never }),
+    world: (w) => w.set("files:list", { projectId: w.projectId }, undefined),
   },
   {
     id: "project-settled",

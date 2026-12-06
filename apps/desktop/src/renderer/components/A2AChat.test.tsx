@@ -28,6 +28,7 @@ vi.mock("../lib/session", () => ({
 
 const { groupRuns, chatItems } = await import("../lib/a2aChat");
 const { TaskPanel } = await import("../views/TaskPanel");
+const { A2AComposer } = await import("./A2AChat");
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -114,6 +115,35 @@ test("the chat reads in order: what Rosa sent, the agent's refusal once, its ans
     "sent: Compare it with this year",
     "line: Reading the 2026 table",
   ]);
+});
+
+test("confirming an IME candidate does not send a chat reply until plain Enter", async () => {
+  const host = render(<A2AComposer run={conversation[2]!} />);
+  const box = host.querySelector("textarea")!;
+  const draft = "明日";
+  act(() => {
+    Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!.call(box, draft);
+    box.dispatchEvent(new Event("input", { bubbles: true }));
+  });
+  const enter = (init: KeyboardEventInit = {}) =>
+    new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true, ...init });
+  const legacy = enter();
+  Object.defineProperty(legacy, "keyCode", { value: 229 });
+  for (const event of [enter({ shiftKey: true }), enter({ isComposing: true }), legacy]) {
+    await act(async () => {
+      box.dispatchEvent(event);
+    });
+    expect(event.defaultPrevented).toBe(false);
+    expect(calls).toEqual([]);
+    expect(box.value).toBe(draft);
+  }
+  const plain = enter();
+  await act(async () => {
+    box.dispatchEvent(plain);
+  });
+  expect(plain.defaultPrevented).toBe(true);
+  expect(calls).toEqual([{ fn: "runs:reply", args: { runId: "r3", text: draft } }]);
+  expect(box.value).toBe("");
 });
 
 test("the task panel draws a three-run conversation as one chat with one composer, beside a terminal run's card", async () => {

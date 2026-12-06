@@ -17,6 +17,7 @@
  *   follow     SubscribeToTask for a few minutes, or GetTask (polling)
  */
 import { v } from "convex/values";
+import { runStateStamp } from "./lib/runStateRevision";
 import { internal } from "./_generated/api";
 import type { Doc, Id } from "./_generated/dataModel";
 import { internalMutation, internalQuery, type MutationCtx } from "./_generated/server";
@@ -452,7 +453,7 @@ export const sendFailed = internalMutation({
           state: "failed" as const,
           failReason: args.error,
           prompt: undefined,
-          stateChangedAt: now,
+          ...runStateStamp(ctx, run, now),
           endedAt: now,
         };
         await ctx.db.patch(run._id, patch);

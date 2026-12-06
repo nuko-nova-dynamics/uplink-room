@@ -1,4 +1,4 @@
-import { v } from "convex/values";
+import { compareValues, v } from "convex/values";
 import { publicMutation, publicQuery } from "./lib/refusals";
 import { personForIdentity, requireAdmin } from "./lib/actor";
 import { audit } from "./lib/members";
@@ -103,21 +103,19 @@ export const { person: roster, agent: rosterAgent } = roomQuery({
   scope: "room.read",
   args: {},
   handler: async (ctx, actor) => {
-    const runs = await ctx.db
-      .query("runs")
-      .withIndex("by_team", (q) => q.eq("teamId", actor.teamId))
-      .collect();
-    // A closed run (ADR 0044) counts only for its person and their agents.
+    // This live roster does not depend on finished history. Count all active runs, even if
+    // many are working at once; a closed run counts only for its person and their agents.
     const active: Doc<"runs">[] = [];
-    for (const r of runs) {
-      if (
-        r.state !== "done" &&
-        r.state !== "stopped" &&
-        r.state !== "failed" &&
-        (await seesRun(ctx, r, actor))
-      )
-        active.push(r);
+    for (const state of ["working", "waiting", "unknown"] as const) {
+      const runs = ctx.db
+        .query("runs")
+        .withIndex("by_team_state", (q) => q.eq("teamId", actor.teamId).eq("state", state));
+      for await (const run of runs) {
+        if (await seesRun(ctx, run, actor)) active.push(run);
+      }
     }
+    // Restore the previous by_team index order for harness rows and equally urgent titles.
+    active.sort((a, b) => a._creationTime - b._creationTime || compareValues(a._id, b._id));
     const members = await ctx.db
       .query("members")
       .withIndex("by_team", (q) => q.eq("teamId", actor.teamId))

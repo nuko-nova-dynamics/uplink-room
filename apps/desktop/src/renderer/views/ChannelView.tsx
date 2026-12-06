@@ -53,14 +53,14 @@ import { useCall, useLiveCalls } from "../lib/call";
 import { callActionsPlace } from "../lib/timeline";
 import type { Nav } from "../Shell";
 import { Empty } from "../components/Empty";
-import { MessageItem, MessageRows } from "../components/chat/MessageItem";
+import { ChannelMessageRows, MessageItem } from "../components/chat/MessageItem";
 import { Composer, fileDrop, type ComposerHandle } from "../components/chat/Composer";
 import { OutputHeadNote } from "../components/chat/OutputWarning";
 import { NewDivider } from "../components/chat/InlineEditor";
 import { ChannelMembers } from "../components/chat/ChannelMembers";
 import { PeoplePanel } from "../components/People";
 import { useStoredFlag } from "../lib/storedFlag";
-import { ResultPage, type SearchSpec } from "./SearchView";
+import { SearchPages, type SearchSpec } from "./SearchView";
 import { presenceLabel, usePresence } from "../lib/presence";
 import { useNow } from "../components/useNow";
 import {
@@ -228,20 +228,15 @@ export function ChannelView({
   // Who can be mentioned here: a direct message's or private channel's members, or the whole team,
   // and the live runs that can be messaged here (ADR 0026).
   const liveRuns = useRoomQuery(api.runs.live, {});
+  const listed = channel?.kind === "direct" || channel?.kind === "private";
+  const listedMembers = listed ? channel.members : undefined;
+  const openedWithRuns = channel?.kind === "direct" ? channel.runs : undefined;
   const members = useMemo<MentionMember[]>(() => {
-    const listed = channel?.kind === "direct" || channel?.kind === "private";
-    const people = memberMentionables(
-      listed ? (channel.members ?? []) : session.members,
-      session.members,
-    );
-    const place = listed
-      ? {
-          members: channel.members ?? [],
-          runs: channel.kind === "direct" ? channel.runs : undefined,
-        }
-      : null;
+    const placeMembers = listedMembers ?? [];
+    const people = memberMentionables(listed ? placeMembers : session.members, session.members);
+    const place = listed ? { members: placeMembers, runs: openedWithRuns } : null;
     return [...people, ...runMentionables(liveRuns ?? [], place)];
-  }, [channel, session.members, liveRuns]);
+  }, [listed, listedMembers, openedWithRuns, session.members, liveRuns]);
   // The app is used by people, and people may write @everyone.
   const everyone = true;
 
@@ -752,7 +747,7 @@ export function ChannelView({
 
   return (
     // Every conversation reads as Grok Bot's: bubbles, yours on the right (DESIGN.md, Conversations).
-    <MessageRows.Provider value={false}>
+    <ChannelMessageRows channels={channels}>
       <div
         className={`channel-layout ${layout}`}
         {...fileDrop((files) => composer.current?.addFiles(files))}
@@ -1278,7 +1273,7 @@ export function ChannelView({
           />
         ) : null}
       </div>
-    </MessageRows.Provider>
+    </ChannelMessageRows>
   );
 }
 
@@ -1599,9 +1594,6 @@ function SearchPanel({
 }) {
   const session = useSession();
   const channels = useRoomQuery(api.channels.list, {});
-  const [cursors, setCursors] = useState<(string | null)[]>([null]);
-  const key = JSON.stringify(spec);
-  useEffect(() => setCursors([null]), [key]);
   const names = useMemo(
     () => new Map(session.members.map((m) => [m.memberId as string, m.name])),
     [session.members],
@@ -1681,19 +1673,7 @@ function SearchPanel({
         </SegmentedControl>
       </div>
       <div className="messages search-results">
-        {cursors.map((cursor, i) => (
-          <ResultPage
-            key={`${key}-${i}-${cursor}`}
-            args={{ ...spec, cursor }}
-            names={names}
-            compact
-            current={current}
-            first={i === 0}
-            last={i === cursors.length - 1}
-            onMore={(next) => setCursors((all) => [...all, next])}
-            onOpen={onOpen}
-          />
-        ))}
+        <SearchPages spec={spec} names={names} compact current={current} onOpen={onOpen} />
       </div>
       <footer className="search-panel-foot">
         <button

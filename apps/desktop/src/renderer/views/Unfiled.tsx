@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useLayoutEffect, useRef, useState, useSyncExternalStore } from "react";
 import { Button } from "@ui-sdk/react/button";
 import { Field, FieldDescription, FieldLabel } from "@ui-sdk/react/field";
 import { Input } from "@ui-sdk/react/input";
@@ -7,12 +7,12 @@ import { Select, SelectTrigger, SelectValue } from "@ui-sdk/react/select";
 import { api, type Id, type UnfiledRow } from "../lib/api";
 import { ChoiceList, NO_PROJECT } from "../components/NewWork";
 import { runLabel } from "../lib/format";
-import { useAct, useRoomQuery, useSession } from "../lib/session";
+import { useAct, useRoomQuery, useSession, useSoftRoomQuery } from "../lib/session";
 import { offlineMachines, showRun } from "../lib/work";
 import { Face, HarnessMark, StateIcon } from "../components/Faces";
 import { Icon } from "../components/Icon";
 import { Dialog } from "../components/Dialog";
-import { useNow } from "../components/useNow";
+import { createRunCardClock, type RunCardClock } from "../components/useNow";
 import type { Nav } from "../Shell";
 import { Empty } from "../components/Empty";
 import "./work.css";
@@ -28,7 +28,7 @@ export function Unfiled({ nav }: { nav: Nav }) {
   const offline = offlineMachines(machines);
   const file = useAct(api.runs.file, { success: "Filed" });
   const [filing, setFiling] = useState<UnfiledRow | null>(null);
-  const now = useNow(1000);
+  const [clock] = useState(createRunCardClock);
 
   return (
     <>
@@ -82,33 +82,17 @@ export function Unfiled({ nav }: { nav: Nav }) {
                       {suggestion ? `. ${suggestion.name} lists this repo.` : ""}
                     </div>
                   </div>
-                  <div className="right">
-                    {(() => {
-                      const shown = showRun(
-                        run,
-                        now,
-                        Boolean(run.machine && offline.has(run.machine.machineId)),
-                      );
-                      return (
-                        <>
-                          <StateIcon state={shown.icon} glyph={shown.glyph} />
-                          <span>
-                            {shown.label}{" "}
-                            {shown.time ? (
-                              <span className={shown.ticking ? "mono" : undefined}>
-                                {shown.time}
-                              </span>
-                            ) : null}
-                          </span>
-                        </>
-                      );
-                    })()}
-                  </div>
+                  <UnfiledRunStatus
+                    run={run}
+                    clock={clock}
+                    machineOffline={Boolean(run.machine && offline.has(run.machine.machineId))}
+                  />
                   <div className="unfiled-actions">
                     {suggestion ? (
-                      <button
+                      <Button
                         className="btn file-suggest"
                         type="button"
+                        pendingAnnouncement="Filing run"
                         onClick={() =>
                           file({
                             runId: run.runId,
@@ -117,7 +101,7 @@ export function Unfiled({ nav }: { nav: Nav }) {
                         }
                       >
                         <span className="unfiled-action-label">File in {suggestion.name}</span>
-                      </button>
+                      </Button>
                     ) : null}
                     <button className="btn" type="button" onClick={() => setFiling(run)}>
                       <span className="unfiled-action-label">File under a task…</span>
@@ -145,6 +129,26 @@ export function Unfiled({ nav }: { nav: Nav }) {
   );
 }
 
+/** A clock tick reaches the status alone, and only redraws it if the time it shows changed. */
+function UnfiledRunStatus({ run, clock, machineOffline }: {
+  run: UnfiledRow;
+  clock: RunCardClock;
+  machineOffline: boolean;
+}) {
+  const show = () => showRun(run, clock.read(), machineOffline);
+  const time = useSyncExternalStore(clock.subscribe, () => show().time);
+  const shown = show();
+  return (
+    <div className="right">
+      <StateIcon state={shown.icon} glyph={shown.glyph} label={shown.label} />
+      <span>
+        {shown.label}{" "}
+        {time ? <span className={shown.ticking ? "mono" : undefined}>{time}</span> : null}
+      </span>
+    </div>
+  );
+}
+
 /** Files a run under an existing task or a new one. `onFiled` runs once it's filed. */
 export function FileDialog({
   run,
@@ -155,13 +159,18 @@ export function FileDialog({
   onClose: () => void;
   onFiled?: () => void;
 }) {
-  const tasks = useRoomQuery(api.tasks.board, {});
-  const projects = useRoomQuery(api.projects.list, {});
-  const file = useAct(api.runs.file, { success: "Filed" });
+  // Filing still applies to the original run. A picker that has closed or changed runs
+  // must not close the current picker or navigate its parent when that write finishes.
+  const generation = useRef(0);
+  useLayoutEffect(() => () => { generation.current += 1; }, [run.runId]);
   const [mode, setMode] = useState<"existing" | "new">("existing");
+  const tasks = useSoftRoomQuery(api.tasks.openChoices, mode === "existing" ? {} : "skip", null);
+  const projects = useRoomQuery(api.projects.list, mode === "new" ? {} : "skip");
+  const file = useAct(api.runs.file, { success: "Filed" });
   const [taskId, setTaskId] = useState<string>("");
   const [title, setTitle] = useState(run.title ?? `${runLabel(run)} run`);
   const [projectId, setProjectId] = useState<string>(run.suggestedProjects[0]?.projectId ?? "");
+  const selectedTask = tasks?.find((task) => task.taskId === taskId);
   const taskChoices = (tasks ?? []).map((task) => ({
     value: task.taskId as string,
     label: task.title,
@@ -174,15 +183,19 @@ export function FileDialog({
     })),
   ];
 
+  // A preselected suggestion (or a user's earlier choice) may disappear while the picker is closed.
+  const selectedProject = projectChoices.find((item) => item.value === (projectId || NO_PROJECT));
+  const canFile = mode === "existing" ? Boolean(selectedTask) : Boolean(title.trim() && selectedProject);
   const submit = async () => {
-    const done =
-      mode === "existing"
-        ? await file({ runId: run.runId, taskId: taskId as Id<"tasks"> })
-        : await file({
-            runId: run.runId,
-            newTask: { title, ...(projectId ? { projectId: projectId as Id<"projects"> } : {}) },
-          });
-    if (done !== undefined) {
+    if (!canFile) return;
+    const opened = generation.current;
+    const done = mode === "existing" && selectedTask
+      ? await file({ runId: run.runId, taskId: selectedTask.taskId })
+      : await file({
+          runId: run.runId,
+          newTask: { title, ...(projectId ? { projectId: projectId as Id<"projects"> } : {}) },
+        });
+    if (done !== undefined && opened === generation.current) {
       onClose();
       onFiled?.();
     }
@@ -200,7 +213,7 @@ export function FileDialog({
           {/* Pending while the room files it, so a second press can't file it twice. */}
           <Button
             className="btn primary"
-            disabled={mode === "existing" ? !taskId : !title.trim()}
+            disabled={!canFile}
             onClick={submit}
           >
             File run
@@ -236,9 +249,15 @@ export function FileDialog({
           <FieldLabel className="label">Task</FieldLabel>
           <Select
             items={taskChoices}
-            value={taskId || null}
+            value={selectedTask?.taskId ?? null}
             onValueChange={(next) => setTaskId(next ? String(next) : "")}
-            placeholder="Choose a task"
+            placeholder={
+              tasks === null
+                ? "Couldn’t load tasks"
+                : tasks === undefined
+                  ? "Loading tasks"
+                  : taskChoices.length ? "Choose a task" : "No open tasks"
+            }
           >
             <SelectTrigger id="file-task" className="select">
               <SelectValue />
@@ -256,7 +275,8 @@ export function FileDialog({
             <FieldLabel className="label">Project</FieldLabel>
             <Select
               items={projectChoices}
-              value={projectId || NO_PROJECT}
+              value={selectedProject?.value ?? null}
+              placeholder={projects === undefined ? "Loading projects" : "Choose a project"}
               onValueChange={(next) =>
                 setProjectId(next && next !== NO_PROJECT ? String(next) : "")
               }
@@ -266,7 +286,11 @@ export function FileDialog({
               </SelectTrigger>
               <ChoiceList choices={projectChoices} />
             </Select>
-            <FieldDescription className="hint">You will own the new task.</FieldDescription>
+            <FieldDescription className="hint">
+              {!selectedProject && projects !== undefined
+                ? "That project is no longer available. Choose another project or No project."
+                : "You will own the new task."}
+            </FieldDescription>
           </Field>
         </>
       )}

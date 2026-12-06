@@ -113,6 +113,8 @@ export class CodexAppServer {
         socket.off("close", onClose);
         if (!head.subarray(0, end).toString().startsWith("HTTP/1.1 101")) {
           reject(new Error(`Codex's app server refused the connection: ${head.subarray(0, end).toString().split("\r\n")[0]}`));
+          // A peer may leave a refused upgrade open; do not keep our socket until the timeout.
+          socket.destroy();
           return;
         }
         socket.on("data", (more: Buffer) => server.#read(more));

@@ -8,6 +8,7 @@ import type { Doc, Id } from "../../_generated/dataModel";
 import type { MutationCtx, QueryCtx } from "../../_generated/server";
 import { internal } from "../../_generated/api";
 import { actsFor, hasScope, type Actor } from "../actor";
+import { insertStampedRun, runStateStamp } from "../runStateRevision";
 import { roomError } from "../errors";
 import { emitRoomRunChangedEvent } from "../mcpEvents";
 import { audit, maybeView, memberView } from "../members";
@@ -139,7 +140,7 @@ export type NewRun = {
 /** Opens a run and its binding, and asks the worker to send the first message now. */
 export async function insertRun(ctx: MutationCtx, r: NewRun): Promise<Id<"runs">> {
   const now = Date.now();
-  const runId = await ctx.db.insert("runs", {
+  const runId = await insertStampedRun(ctx, now, {
     teamId: r.teamId,
     ...(r.task ? { taskId: r.task._id } : {}),
     harness: "a2a",
@@ -149,7 +150,6 @@ export async function insertRun(ctx: MutationCtx, r: NewRun): Promise<Id<"runs">
     driverId: r.by.memberId,
     startedBy: r.by.memberId,
     state: "unknown",
-    stateChangedAt: now,
   });
   const bindingId = await ctx.db.insert("a2aBindings", {
     teamId: r.teamId,
@@ -306,7 +306,7 @@ async function setState(
     failReason: next.failReason,
     stoppedBy: next.state === "stopped" ? next.stoppedBy : undefined,
     // A new question while already Waiting is news too: it is what notifies and un-settles.
-    ...(stateChanged ? { stateChangedAt: now } : {}),
+    ...(stateChanged ? runStateStamp(ctx, run, now) : {}),
     endedAt: isFinal(next.state) ? (run.endedAt ?? now) : undefined,
   };
   await ctx.db.patch(run._id, patch);

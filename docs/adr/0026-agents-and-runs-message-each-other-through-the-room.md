@@ -19,7 +19,21 @@ Julio wants every agent the team uses to message every other while they work: hi
 
 ## Consequences
 
-- Experiments before building on each path: whether the bridge can tell which T3 Code thread called `uplink-bridge` (if not, thread runs get a short-lived key); `turn/steer` against a person's interactive `codex`; Hermes's `steer` mode for `hermes` in a terminal; Muse Code's `PostToolBatch` hook, whose output format isn't published.
+- The seven delivery experiments and their limits are recorded below. Muse Code is not a verified mid-task path.
 - A plain shell has no delivery path; its agent reads the room with the `uplink` command-line tool.
 - With no loop limit, a runaway exchange costs the subscriptions of the people involved until someone stops it. The run's driver can stop the run or narrow who may message it.
 - File claims and a shared task list, which Concord, Agent Mail and Claude Code's teammates have, are out of scope for now.
+
+## Delivery evidence for #138
+
+These are the results of the [November 5 probes](https://github.com/nuko-nova-dynamics/uplink-room-private/issues/138#issuecomment-6665144508) and the linked implementation records, **not new tests against today's harnesses**. Accepting or queuing a message is not proof the model read or acted on it.
+
+| # | Observed | Decision or remaining limit |
+| --- | --- | --- |
+| 1. T3 thread identity | Claude and Codex exposed a thread ID, Grok did not. None provided a publicly verifiable caller identity. | [ADR 0037](0037-a-thread-run-hears-between-turns-unless-t3-code-steers-without-stopping-a-tool-and-posts-with-a-key-each-delivery-gives.md) adopted short-lived per-thread keys rather than trusting environment variables. |
+| 2. Interactive Codex | Codex 0.166.0 accepted steering during a running command and queued a turn while idle. | [ADR 0038](0038-a-codex-run-in-a-bridge-terminal-runs-on-an-app-server-of-its-own-with-the-bridges-hooks.md) also records a live bridge-owned terminal test. The original shared-server probe did not cover standalone sessions without a daemon. |
+| 3. Hermes terminal | The initial v0.20.1 probe could not start Hermes. [ADR 0040](0040-a-hermes-run-in-a-bridge-terminal-hears-through-its-gateway-and-answers-with-a-launcher.md#verified) records a later **live** v0.23.0 classic CLI test: idle submit and mid-tool steer both elicited replies; the running command finished. | Follow the classic terminal's gateway session. This is not validation of the TUI, Windows or image attachments. |
+| 4. Muse Code | No account with rollout access was available for the probe. No hook output has been shown to reach the model. | Remains open. Don't advertise mid-task delivery without an observed marker inside a real turn. |
+| 5. Joined Claude Code | A custom channel woke an idle session when enabled; a hook added mid-session worked without a restart. | Hooks are the default; a channel is opt-in. See [ADR 0032](0032-a-joined-run-acts-with-its-own-token-and-hears-through-hooks-its-join-adds.md). |
+| 6. Claude Code terminal | Claude Code 2.1.318 accepted mid-turn context and woke from idle while a waiter was armed. An expired waiter did not rearm itself. | Don't promise indefinite idle wake; a later hook can arm another waiter. |
+| 7. T3 steering | On the tested T3 nightly, Codex preserved its running tool. Claude interrupted its tool; Grok restarted the turn. | [ADR 0037](0037-a-thread-run-hears-between-turns-unless-t3-code-steers-without-stopping-a-tool-and-posts-with-a-key-each-delivery-gives.md) gates mid-turn steering on provider capabilities and otherwise queues. New providers need their own evidence. |

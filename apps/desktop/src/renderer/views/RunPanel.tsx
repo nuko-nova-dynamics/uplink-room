@@ -5,13 +5,14 @@ import "../components/agentWork.css";
  * opened from its mention in chat (ADR 0026). It shows what the room knows about the run, lets you
  * file it under a task, answer it or stop it, and for a live run, its messages (RunMessages).
  */
-import { useState } from "react";
+import { useLayoutEffect, useMemo, useRef, useState } from "react";
+import { repoKey } from "@uplink-room/backend/repos";
 import { Button } from "@ui-sdk/react/button";
 import { DialogClose } from "@ui-sdk/react/dialog";
 import { api, type Id } from "../lib/api";
 import { harnessLabel, runLabel } from "../lib/format";
 import { useAct, useRoomQuery, useSession } from "../lib/session";
-import { answerState, failText, offlineMachines, showRun } from "../lib/work";
+import { answerDetail, answerLocked, answerState, failText, isStopPending, offlineMachines, showRun, stopStatusDetail } from "../lib/work";
 import { T3PairingNote } from "../components/T3PairingNote";
 import { MemberFace, StateIcon } from "../components/Faces";
 import { Icon } from "../components/Icon";
@@ -47,46 +48,82 @@ export function RunPanel({
 }) {
   const session = useSession();
   const run = useRoomQuery(api.runs.get, { runId });
-  const unfiled = useRoomQuery(api.runs.unfiled, {});
-  const machines = useRoomQuery(api.machines.list, {});
+  // Suggest projects from this run's repo without watching the room-wide unfiled list.
+  const repo = run?.taskId ? undefined : run?.repo;
+  const projects = useRoomQuery(api.projects.list, repo ? {} : "skip");
+  const suggestedProjects = useMemo(() => {
+    if (!repo) return [];
+    const key = repoKey(repo);
+    return (projects ?? [])
+      .filter((project) => project.repos.some((listed) => repoKey(listed) === key))
+      .map(({ projectId, name }) => ({ projectId, name }));
+  }, [projects, repo]);
+  const finished =
+    run && (run.state === "done" || run.state === "failed" || run.state === "stopped");
+  // A finished run doesn't show machine presence, but its T3 thread can still need pairing.
+  const machines = useRoomQuery(
+    api.machines.list,
+    run?.machine && (!finished || run.threadRef) ? {} : "skip",
+  );
   const offline = offlineMachines(machines);
+  // A new watch can still be loading when the run starts waiting. Unknown isn't online.
+  const machinePresencePending = Boolean(run?.machine && machines === undefined);
   const file = useAct(api.runs.file, { success: "Filed" });
-  const stop = useAct(api.runs.stop, { success: "Run stopped" });
+  const stop = useAct(api.runs.stop, {
+    success: run?.threadRef && run.machine ? "Stop requested" : "Run stopped",
+  });
   const answer = useAct(api.inbox.answer);
   // A live run can be messaged (ADR 0026): how it hears, who may, and what it was sent.
-  const live = useRoomQuery(api.runs.live, {})?.find((r) => r.runId === runId);
+  // Skip the room-wide watch when this row cannot be live. Done and Failed can still be
+  // addressable between turns; the backend knows whether their terminal or thread is open.
+  const couldBeLive = Boolean(
+    run?.driver && !isStopPending(run) && run.harness !== "a2a" && !run.a2a && run.state !== "stopped" &&
+      (run.joined ? run.endedAt === undefined : run.terminalId !== undefined || run.threadRef !== undefined),
+  );
+  const live = useRoomQuery(api.runs.live, couldBeLive ? {} : "skip")?.find((r) => r.runId === runId);
   const inbox = useRoomQuery(api.runs.inbox, live ? { runId } : "skip");
   const setHears = useAct(api.runs.setHears);
   const openDirect = useAct(api.channels.openDirect);
   const [filing, setFiling] = useState(false);
-  const now = useNow(1000);
+  // A dispatched mutation may finish after close. Only its original drawer may close or navigate.
+  const mounted = useRef(false);
+  useLayoutEffect(() => {
+    mounted.current = true;
+    return () => { mounted.current = false; };
+  }, []);
+  const closeAfterFiling = () => {
+    if (mounted.current) onClose();
+  };
+  const now = useNow(1000, Boolean(run));
 
   const me = session.me.memberId;
-  const row = unfiled?.find((r) => r.runId === runId);
-  const suggestion = row?.suggestedProjects[0];
-  const finished =
-    run && (run.state === "done" || run.state === "failed" || run.state === "stopped");
+  const suggestion = suggestedProjects[0];
   const title = run ? (run.title ?? `${runLabel(run)} run`) : "Run";
   const why = run?.state === "failed" && !run.a2a ? failText(run.failReason) : undefined;
+  const stopDetail = run ? stopStatusDetail(run) : undefined;
   const canAnswer = Boolean(run && (session.isAdmin || run.driver?.memberId === me));
-  // Names the approval on screen; a stale one is refused and `useAct` says why. The panel opens
-  // from an Inbox row, so the answer counts as one given from the Inbox.
-  // One answer at a time: the buttons are off from the first click until the room has it.
-  const [answering, setAnswering] = useState(false);
-  const answerRun = async (value: "allow" | "deny") => {
-    if (answering) return;
-    setAnswering(true);
-    try {
-      const done = await answer({ runId, answer: value, promptId: run?.prompt?.promptId ?? "" });
-      if (done !== undefined) track("approval_answered", { answer: value, from: "inbox" });
-    } finally {
-      setAnswering(false);
-    }
-  };
-  // The same rule as the Inbox and the task panel: no answer to a machine that's offline, and none
-  // while an earlier answer to this prompt is on its way.
   const machineOffline = Boolean(run?.machine && offline.has(run.machine.machineId));
   const delivery = run ? answerState(run, now) : "none";
+  const deliveryDetail = answerDetail(delivery);
+  // The exact prompt is what the buttons submit. A new approval can arrive before the
+  // mutation for the previous one returns, including in the same millisecond.
+  const promptId = run?.prompt?.promptId ?? "";
+  const answerKey = `${runId}:${promptId}`;
+  const out = useRef(new Set<string>());
+  const [answersOut, setAnswersOut] = useState<ReadonlySet<string>>(() => new Set());
+  const answering = answersOut.has(answerKey);
+  const answerRun = async (value: "allow" | "deny") => {
+    if (out.current.has(answerKey) || machinePresencePending || machineOffline || answerLocked(delivery)) return;
+    out.current.add(answerKey);
+    setAnswersOut(new Set(out.current));
+    try {
+      const done = await answer({ runId, answer: value, promptId });
+      if (done !== undefined) track("approval_answered", { answer: value, from: "inbox" });
+    } finally {
+      out.current.delete(answerKey);
+      setAnswersOut(new Set(out.current));
+    }
+  };
   // A thread's machine whose T3 Code pairing broke: say why the run reads Unknown, and what fixes it.
   const machineRow = run?.threadRef
     ? machines?.find((m) => m.machineId === run.machine?.machineId)
@@ -116,7 +153,7 @@ export function RunPanel({
                 );
                 return (
                   <>
-                    <StateIcon state={shown.icon} glyph={shown.glyph} />
+                    <StateIcon state={shown.icon} glyph={shown.glyph} label={shown.label} />
                     <span className={`state-${shown.icon}`}>{shown.label}</span>
                     {shown.time ? <span className="mono muted">{shown.time}</span> : null}
                   </>
@@ -171,7 +208,7 @@ export function RunPanel({
             </div>
           </div>
 
-          {run.state === "waiting" && run.prompt ? (
+          {!isStopPending(run) && run.state === "waiting" && run.prompt ? (
             <div className="prompt-box">
               <div>
                 {run.prompt.action ? (
@@ -183,7 +220,11 @@ export function RunPanel({
                   run.prompt.text
                 )}
               </div>
-              {run.prompt.kind !== "approval" || !canAnswer || run.a2a ? null : machineOffline ? (
+              {run.prompt.kind !== "approval" || run.a2a ? null : deliveryDetail && answerLocked(delivery) ? (
+                <span className="hint" role="status">{deliveryDetail}</span>
+              ) : !canAnswer ? null : machinePresencePending ? (
+                <span className="hint">Checking whether {run.machine?.name ?? "its machine"} is online…</span>
+              ) : machineOffline ? (
                 <span className="hint">
                   {run.machine?.name ?? "Its machine"} is offline, so an answer can't reach it.
                 </span>
@@ -195,12 +236,10 @@ export function RunPanel({
                 </span>
               ) : (
                 <>
-                  {delivery === "failed" ? (
-                    <span className="hint state-failed">
-                      Couldn't deliver your answer, try again.
-                    </span>
+                  {deliveryDetail ? (
+                    <span className="hint state-failed" role="status">{deliveryDetail}</span>
                   ) : null}
-                  <div className="row-flex">
+                  <div className="row-flex" key={answerKey}>
                     <Button
                       className="btn primary"
                       disabled={answering}
@@ -221,6 +260,7 @@ export function RunPanel({
             </div>
           ) : null}
           {why ? <div className="run-fail">{why}</div> : null}
+          {stopDetail ? <p className="hint">{stopDetail}</p> : null}
           {run.joined ? <JoinedNote finished={Boolean(finished)} /> : null}
           {/* Opened from a run's mention in chat: where it works. */}
           {run.terminalId || (run.taskId && !run.a2a) ? (
@@ -251,7 +291,7 @@ export function RunPanel({
               onSetHears={(hears) => void setHears({ runId, hears })}
               onMessage={async () => {
                 const opened = await openDirect({ memberIds: [], runIds: [runId] });
-                if (opened) nav.go({ name: "channel", channelId: opened.channelId });
+                if (opened && mounted.current) nav.go({ name: "channel", channelId: opened.channelId });
               }}
             />
           ) : null}
@@ -282,19 +322,20 @@ export function RunPanel({
           {run.taskId ? null : (
             <div className="run-card-actions">
               {suggestion ? (
-                <button
+                <Button
                   className="btn primary"
                   type="button"
+                  pendingAnnouncement="Filing run"
                   onClick={async () => {
                     const done = await file({
                       runId,
-                      newTask: { title, projectId: suggestion.projectId as Id<"projects"> },
+                      newTask: { title, projectId: suggestion.projectId },
                     });
-                    if (done !== undefined) onClose();
+                    if (done !== undefined) closeAfterFiling();
                   }}
                 >
                   <span className="control-label">File in {suggestion.name}</span>
-                </button>
+                </Button>
               ) : null}
               <button
                 className={suggestion ? "btn" : "btn primary"}
@@ -303,25 +344,30 @@ export function RunPanel({
               >
                 <span className="control-label">File under a task…</span>
               </button>
-              {!finished && !run.a2a ? (
+              {!finished && !run.a2a && !machinePresencePending && !isStopPending(run) ? (
                 <Tip
                   label={
-                    run.machine && offline.has(run.machine.machineId)
-                      ? `${run.machine.name} is offline: the run is marked stopped here now, and the machine gets the stop when its bridge is back.`
-                      : ""
+                    run.threadRef && run.machine
+                      ? machineOffline
+                        ? "Marks the run closed in Room. Its machine hasn’t confirmed it stopped."
+                        : "Asks the machine to stop this run."
+                      : run.machine && offline.has(run.machine.machineId)
+                        ? `${run.machine.name} is offline: the run is marked stopped here now, and the machine gets the stop when its bridge is back.`
+                        : ""
                   }
                 >
-                  <button
+                  <Button
                     className="btn stop-run"
                     type="button"
-                    onClick={() => void stop({ runId })}
+                    pendingAnnouncement="Requesting stop"
+                    onClick={async () => { await stop({ runId }); }}
                   >
                     <Icon name="stop" />
                     <span className="control-label">
                       {" "}
                       {run.machine && offline.has(run.machine.machineId) ? "Mark stopped" : "Stop"}
                     </span>
-                  </button>
+                  </Button>
                 </Tip>
               ) : null}
             </div>
@@ -335,9 +381,9 @@ export function RunPanel({
       ) : null}
       {filing && run ? (
         <FileDialog
-          run={{ ...run, suggestedProjects: row?.suggestedProjects ?? [] }}
+          run={{ ...run, suggestedProjects }}
           onClose={() => setFiling(false)}
-          onFiled={onClose}
+          onFiled={closeAfterFiling}
         />
       ) : null}
     </Drawer>

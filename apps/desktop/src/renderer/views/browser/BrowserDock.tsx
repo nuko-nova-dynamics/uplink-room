@@ -102,8 +102,13 @@ export function BrowserDock({
   };
 
   // Join once the browser is live: a one-time ticket for the frame, then a heartbeat while it's open.
-  const [connect, setConnect] = useState<{ embedUrl: string; ticket: string } | null>(null);
+  const [connect, setConnect] = useState<{
+    browserId: Id<"browsers">;
+    embedUrl: string;
+    ticket: string;
+  } | null>(null);
   const [connection, setConnection] = useState<BrowserPanelData["connection"]>(null);
+  const joinAttempt = useRef(0);
   const isLive = browser?.status === "live";
   const join = act.join;
   const watch = act.watch;
@@ -112,12 +117,18 @@ export function BrowserDock({
   const opened = useRef<string | null>(null);
   const rejoin = useCallback(async () => {
     if (!browserId) return;
-    setConnection(null);
+    const attempt = ++joinAttempt.current;
+    // Tickets work once. Don't remount the failed frame while its replacement is on the way.
+    setConnect(null);
+    setConnection({ state: "connecting" });
     const joined = await join({ browserId });
+    if (attempt !== joinAttempt.current) return;
     if (joined && typeof joined === "object") {
-      setConnect({ embedUrl: joined.embedUrl, ticket: joined.ticket });
+      setConnect({ browserId, embedUrl: joined.embedUrl, ticket: joined.ticket });
       if (opened.current !== browserId) track("shared_browser_opened");
       opened.current = browserId;
+    } else {
+      setConnection({ state: "error", message: "Couldn't connect to the browser." });
     }
   }, [browserId, join]);
 
@@ -129,6 +140,7 @@ export function BrowserDock({
     void rejoin();
     const id = setInterval(() => void watch({ browserId }), WATCH_EVERY_MS);
     return () => {
+      ++joinAttempt.current;
       clearInterval(id);
       void leave({ browserId });
     };
@@ -162,13 +174,18 @@ export function BrowserDock({
     me: session.me.memberId,
     isAdmin: session.isAdmin,
     members: session.members,
-    stage: (
-      <BrowserFrame
-        connect={connect}
-        onEvent={onFrame}
-        title={`Shared browser in #${channelName}`}
-      />
-    ),
+    stage:
+      connect && connect.browserId === browserId ? (
+        <BrowserFrame
+          connect={connect}
+          onEvent={onFrame}
+          title={`Shared browser in #${channelName}`}
+        />
+      ) : (
+        <div className="browser-stage-note" role="status">
+          Connecting to the browser…
+        </div>
+      ),
     connection,
     savedLogins: savedLogins ?? [],
   };

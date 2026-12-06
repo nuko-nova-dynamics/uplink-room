@@ -50,21 +50,35 @@ function sizeText(bytes: number): string {
 const UPLOAD_ACCEPT = ".pdf,.png,.jpg,.jpeg,.gif,.webp";
 
 /** A project's files: the list, a viewer for the open file, and its pinned comments (spec #9). */
-export function FilesView({ projectId }: { projectId: Id<"projects"> }) {
+export function FilesView({ projectId, initialFileId }: { projectId: Id<"projects">; initialFileId?: Id<"files"> | undefined }) {
   const { teamId, members, me, isAdmin } = useSession();
   const toast = useToast();
   const files = useRoomQuery(api.files.list, { projectId });
-  const [openId, setOpenId] = useState<Id<"files"> | null>(null);
+  const [openId, setOpenId] = useState<Id<"files"> | null>(initialFileId ?? null);
+  const selectionRevision = useRef(0);
+  const selectFile = (fileId: Id<"files">) => {
+    selectionRevision.current++;
+    setOpenId(fileId);
+  };
   const [creating, setCreating] = useState(false);
   const [uploading, setUploading] = useState<string | null>(null);
   const picker = useRef<HTMLInputElement>(null);
+  const uploadPending = useRef(false);
+  const chooseUpload = () => {
+    if (!uploadPending.current) picker.current?.click();
+  };
   const selectedId =
-    openId && files?.some((f) => f.fileId === openId) ? openId : (files?.[0]?.fileId ?? null);
+    openId && files?.some((f) => f.fileId === openId) ? openId :
+    initialFileId && openId === initialFileId ? null : (files?.[0]?.fileId ?? null);
 
   const uploadUrl = useMutation(api.files.uploadUrl);
   const addUpload = useMutation(api.files.addUpload);
 
   const upload = async (file: File) => {
+    // Both pickers use this lock, including file changes that arrive before React renders busy.
+    if (uploadPending.current) return;
+    uploadPending.current = true;
+    const selectionAtStart = selectionRevision.current;
     setUploading(file.name);
     try {
       const { uploadUrl: url, uploadId } = await uploadUrl({ teamId });
@@ -76,11 +90,13 @@ export function FilesView({ projectId }: { projectId: Id<"projects"> }) {
       if (!response.ok) throw new Error(`The upload failed (${response.status}).`);
       const { storageId } = (await response.json()) as { storageId: Id<"_storage"> };
       const fileId = await addUpload({ teamId, projectId, name: file.name, uploadId, storageId });
-      setOpenId(fileId);
+      // The upload still finishes if the person starts working in another file while it runs.
+      if (selectionRevision.current === selectionAtStart) selectFile(fileId);
       toast.show(`Uploaded ${file.name}`, true);
     } catch (error) {
       toast.show(errorMessage(error));
     } finally {
+      uploadPending.current = false;
       setUploading(null);
     }
   };
@@ -96,7 +112,7 @@ export function FilesView({ projectId }: { projectId: Id<"projects"> }) {
             className="btn"
             type="button"
             disabled={uploading !== null}
-            onClick={() => picker.current?.click()}
+            onClick={chooseUpload}
           >
             <Icon name="upload" /> {uploading ? "Uploading…" : "Upload"}
           </button>
@@ -118,7 +134,7 @@ export function FilesView({ projectId }: { projectId: Id<"projects"> }) {
             className="file-item"
             type="button"
             aria-current={f.fileId === selectedId ? "page" : undefined}
-            onClick={() => setOpenId(f.fileId)}
+            onClick={() => selectFile(f.fileId)}
           >
             <Icon name={KIND[f.format].icon} />
             <span className="truncate">{f.name}</span>
@@ -152,13 +168,13 @@ export function FilesView({ projectId }: { projectId: Id<"projects"> }) {
         />
       ) : (
         <div className="empty files-empty">
-          <p>No file open.</p>
+          <p>{initialFileId && files && openId === initialFileId ? "That linked file is no longer in this project." : "No file open."}</p>
           <div className="row-flex" style={{ justifyContent: "center" }}>
             <button className="btn" type="button" onClick={() => setCreating(true)}>
               <Icon name="plus" /> New doc or canvas
             </button>
-            <button className="btn" type="button" onClick={() => picker.current?.click()}>
-              <Icon name="upload" /> Upload a PDF or image
+            <button className="btn" type="button" disabled={uploading !== null} onClick={chooseUpload}>
+              <Icon name="upload" /> {uploading ? "Uploading…" : "Upload a PDF or image"}
             </button>
           </div>
         </div>
@@ -170,7 +186,7 @@ export function FilesView({ projectId }: { projectId: Id<"projects"> }) {
           onClose={() => setCreating(false)}
           onCreated={(fileId) => {
             setCreating(false);
-            setOpenId(fileId);
+            selectFile(fileId);
           }}
         />
       ) : null}
@@ -193,8 +209,13 @@ function OpenFile({
 }) {
   const file = useRoomQuery(api.files.get, { fileId });
   const [status, setStatus] = useState<"open" | "resolved">("open");
-  const threads = useRoomQuery(api.comments.list, { fileId, status });
+  // The default query lists open comments. Use it for both the open list and its badge.
   const openThreads = useRoomQuery(api.comments.list, { fileId });
+  const resolvedThreads = useRoomQuery(
+    api.comments.list,
+    status === "resolved" ? { fileId, status } : "skip",
+  );
+  const threads = status === "open" ? openThreads : resolvedThreads;
   const scene = useRoomQuery(api.canvas.scene, file?.format === "canvas" ? { fileId } : "skip");
   const [selected, setSelected] = useState<string | null>(null);
   const [placing, setPlacing] = useState(false);

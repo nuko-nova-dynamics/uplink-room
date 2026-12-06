@@ -58,23 +58,31 @@ function mount() {
   // Done starts folded; open it, as a person does, so its rows take the keys.
   localStorage.setItem("uplink.inbox.doneOpen", "1");
   const calls: { path: string; args: Record<string, unknown> }[] = [];
+  const listeners = new Set<() => void>();
+  const inboxArgs = new Set<string>();
+  let doneRows = [done(1), done(2)];
   const convex = new FakeConvex(
-    (udfPath) =>
-      ({
+    (udfPath, args) => {
+      if (udfPath === "inbox:get") inboxArgs.add(JSON.stringify(args));
+      return ({
         "teams:members": [julio, ana],
-        "inbox:get": { needsYou: [], working: [], done: [done(1), done(2)] },
+        "inbox:get": { needsYou: [], working: [], done: doneRows },
         "projects:list": [],
         "machines:list": [],
         "teams:roster": [],
         "channels:list": [],
         "members:link": null,
-        "tasks:board": [],
-      })[udfPath],
+        "tasks:boardPresence": { hasAny: false, hasOpen: false },
+      })[udfPath];
+    },
     (udfPath, args) => {
       calls.push({ path: udfPath, args });
       return Promise.resolve(null);
     },
-    () => () => {},
+    (listener) => {
+      listeners.add(listener);
+      return () => listeners.delete(listener);
+    },
   );
   const nav = { openTask: vi.fn(), openRun: vi.fn() } as unknown as Nav;
   const host = document.createElement("div");
@@ -99,7 +107,13 @@ function mount() {
       </ConvexProvider>,
     ),
   );
-  return { host, nav, calls };
+  function updateDone(...ids: number[]) {
+    act(() => {
+      doneRows = ids.map(done);
+      for (const listener of [...listeners]) listener();
+    });
+  }
+  return { host, nav, calls, inboxArgs, updateDone };
 }
 
 /** A key as a person presses it: on whatever has focus, bubbling to the window. */
@@ -136,11 +150,12 @@ test("Z opens Snooze with its first item active, J and K move through it, and En
   expect(pendingActions.ids().has("task1")).toBe(true);
 });
 
-test("the filter menu picks Team in one press and closes", async () => {
-  const { host } = mount();
+test("Mine shares the default Inbox arguments and the filter can switch to a separate Team query", async () => {
+  const { host, inboxArgs } = mount();
   await act(() => settle());
   const trigger = host.querySelector<HTMLButtonElement>(".inbox-filter .btn")!;
   expect(trigger.getAttribute("aria-label")).toBe("Showing Mine");
+  expect([...inboxArgs].map((args) => JSON.parse(args))).toEqual([{ teamId: "team1" }]);
   act(() => trigger.click());
   await act(() => settle());
   const team = [...document.querySelectorAll<HTMLElement>('[role="menuitemradio"]')].find(
@@ -150,6 +165,7 @@ test("the filter menu picks Team in one press and closes", async () => {
   await act(() => settle());
   expect(document.querySelector('[role="menu"][aria-label="Show"]')).toBeNull();
   expect(trigger.getAttribute("aria-label")).toBe("Showing Team");
+  expect([...inboxArgs].map((args) => JSON.parse(args))).toEqual([{ teamId: "team1" }, { teamId: "team1", view: "team" }]);
 });
 
 test("Escape closes the row menu and the row keys work again", async () => {
@@ -190,4 +206,65 @@ test("keys in a popup over the Inbox stay in the popup: its letters and Enter do
     "Finished task 1",
   );
   menu.remove();
+});
+
+
+test("Enter opens the actual focused row after a live insertion", async () => {
+  const { host, nav, updateDone } = mount();
+  await act(() => settle());
+  const button = host.querySelector<HTMLButtonElement>('.inbox-open[data-entry="done:task2"]')!;
+  act(() => button.focus());
+  updateDone(3, 1, 2);
+  expect(document.activeElement).toBe(button);
+
+  await press("Enter");
+
+  expect(nav.openTask).toHaveBeenCalledExactlyOnceWith("task2");
+});
+
+test("arrows move from the actual focused row after a live insertion", async () => {
+  const { host, updateDone } = mount();
+  await act(() => settle());
+  const button = host.querySelector<HTMLButtonElement>('.inbox-open[data-entry="done:task2"]')!;
+  act(() => button.focus());
+  updateDone(3, 1, 2);
+  expect(document.activeElement).toBe(button);
+
+  await press("ArrowUp");
+
+  expect(document.activeElement?.getAttribute("data-entry")).toBe("done:task1");
+});
+
+test("Snooze stays on the focused row across another live insertion while open", async () => {
+  const { host, updateDone } = mount();
+  await act(() => settle());
+  const button = host.querySelector<HTMLButtonElement>('.inbox-open[data-entry="done:task2"]')!;
+  act(() => button.focus());
+  updateDone(3, 1, 2);
+  expect(document.activeElement).toBe(button);
+  await press("z");
+  expect(snooze()).not.toBeNull();
+
+  updateDone(3, 1, 4, 2);
+  await act(() => settle());
+  await press("Enter");
+
+  expect([...pendingActions.ids()]).toEqual(["task2"]);
+});
+
+test("a removed row does not reopen its Snooze menu on another row or when it returns", async () => {
+  const { host, updateDone } = mount();
+  await act(() => settle());
+  const button = host.querySelector<HTMLButtonElement>('.inbox-open[data-entry="done:task1"]')!;
+  act(() => button.focus());
+  await press("z");
+  expect(snooze()).not.toBeNull();
+
+  updateDone(2);
+  await act(() => settle());
+  expect(snooze()).toBeNull();
+
+  updateDone(1, 2);
+  await act(() => settle());
+  expect(snooze()).toBeNull();
 });

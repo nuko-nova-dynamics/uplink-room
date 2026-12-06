@@ -8,7 +8,8 @@
     "room/convex-calls-accept-refusals": "error",
     "room/run-by-name-through-catalog": "error",
     "room/room-api-reads-runs-through-access": "error",
-    "room/child-process-reports-start-failure": "error"
+    "room/child-process-reports-start-failure": "error",
+    "room/room-inserts-stamped-runs": "error"
   },
   "overrides": [
     {

@@ -272,6 +272,7 @@ export function EmojiPicker({
           aria-label="Search emoji"
           onValueChange={setQuery}
           onKeyDown={(event) => {
+            if (event.nativeEvent.isComposing || event.keyCode === 229) return;
             if (event.key === "Enter" && found?.[0]) {
               event.preventDefault();
               pick(found[0], true);

@@ -1,6 +1,7 @@
-import { expect, test } from "vitest";
+import { expect, test, vi } from "vitest";
 import { api } from "../convex/_generated/api";
 import type { Id } from "../convex/_generated/dataModel";
+import { THREAD_STOP_CONFIRMATION_MS } from "../convex/lib/bridgeMessages";
 import { addAgent, addTeammate, bridgeInbox, bridgeSays, callAsAgent, LIMITS, linkMachine, newRoom, newTeam } from "./setup";
 
 async function teamWithTask() {
@@ -83,11 +84,13 @@ test("a run can be stopped from the room", async () => {
   const { machineId, token } = await linkMachine(t, teamId, admin, "julio-mbp");
   const { runId, terminalId } = await admin.as.mutation(api.runs.start, { teamId, taskId, harness: "codex", machineId });
 
-  await admin.as.mutation(api.runs.stop, { teamId, runId });
+  const stopped = await admin.as.mutation(api.runs.stop, { teamId, runId });
+  expect(stopped).toEqual({ runId, terminalId, state: "stopped" });
 
   expect(await bridgeInbox(t, token)).toContainEqual({ v: 1, type: "stop_terminal", terminalId });
   const task = await admin.as.query(api.tasks.get, { teamId, taskId });
   expect(task.runs[0]).toMatchObject({ state: "stopped" });
+  expect(task.runs[0]!.stopConfirmation).toBeUndefined();
 });
 
 test("an agent's terminal uses a slot even on its person's machine, as the bridge counts it", async () => {
@@ -159,9 +162,12 @@ test("stopping a T3 Code thread run asks the bridge to stop the bound thread", a
 
   expect((await bridgeInbox(t, token)).map((m: any) => m.type)).toEqual(["start_thread", "stop_thread"]);
   expect((await bridgeInbox(t, token))[1]).toMatchObject({ type: "stop_thread", threadRef: "t3-thread-1" });
-  // A late report from the thread doesn't bring a stopped run back.
+  const task = await admin.as.query(api.tasks.get, { teamId, taskId });
+  expect(task.runs[0]).toMatchObject({ state: "stopped", stopConfirmation: "unverified" });
+  // A late state report does not acknowledge a specific Room stop or revive its run.
   await bridgeSays(t, token, { type: "run_state_changed", source: { kind: "thread", threadRef: "t3-thread-1" }, state: "working" });
-  expect(await admin.as.query(api.runs.get, { teamId, runId })).toMatchObject({ state: "stopped" });
+  await bridgeSays(t, token, { type: "run_state_changed", source: { kind: "thread", threadRef: "t3-thread-1" }, state: "stopped" });
+  expect(await admin.as.query(api.runs.get, { teamId, runId })).toMatchObject({ state: "stopped", stopConfirmation: "unverified" });
 });
 
 /** A run launched in T3 Code and bound to a thread, with a way to read its state. */
@@ -176,12 +182,193 @@ async function boundThreadRun() {
   return { t, teamId, admin, taskId, runId, report, get, token, machineId };
 }
 
+async function confirmableThread() {
+  const f = await boundThreadRun();
+  await bridgeSays(f.t, f.token, { type: "bridge_features", features: ["thread_stop_confirmation"] });
+  const stop = () => f.admin.as.mutation(api.runs.stop, { teamId: f.teamId, runId: f.runId });
+  const command = async () => {
+    const { messages } = await f.t.query(api.bridge.inbox, { token: f.token, afterSeq: 0 });
+    const row = messages.findLast(({ message }) => message.type === "stop_thread")!;
+    if (row.message.type !== "stop_thread" || !row.message.requestId) throw Error("missing correlated stop");
+    return { ...row.message, seq: row.seq, requestId: row.message.requestId };
+  };
+  const result = (requestId: string, status: string, token = f.token) =>
+    bridgeSays(f.t, token, { type: "thread_stop_result", threadRef: "t3-thread-1", requestId, status });
+  return { ...f, stop, command, result };
+}
+
+test("a modern Stop stays pending through stale reports and a mere dispatch acknowledgement", async () => {
+  const f = await confirmableThread();
+  await f.report("working");
+  expect(await f.stop()).toMatchObject({ state: "working", stopConfirmation: "pending" });
+  expect(await f.stop()).toMatchObject({ state: "working", stopConfirmation: "pending" });
+  const { requestId } = await f.command();
+  expect((await bridgeInbox(f.t, f.token)).filter((m) => m.type === "stop_thread")).toHaveLength(1);
+  await f.report("stopped"); // not known to be from this request
+  await f.report("unknown");
+  await f.result("not-the-request", "stopped");
+  await f.result(requestId, "accepted");
+  expect(await f.get()).toMatchObject({ state: "working", stopConfirmation: "pending" });
+  await f.report("stopped");
+  expect(await f.get()).toMatchObject({ state: "stopped" });
+  expect((await f.get()).stopConfirmation).toBeUndefined();
+  await f.report("working");
+  expect((await f.get()).state).toBe("stopped");
+});
+
+test("natural completion before dispatch acknowledgment is Done, not Stopped", async () => {
+  const f = await confirmableThread();
+  await f.report("working");
+  await f.stop();
+  const { requestId } = await f.command();
+  await f.report("done");
+  expect((await f.get()).stopConfirmation).toBe("pending");
+  await f.result(requestId, "accepted");
+  expect((await f.get()).state).toBe("done");
+  expect((await f.get()).stopConfirmation).toBeUndefined();
+});
+
+test("a matched refusal preserves the provider state and allows retry without stale results", async () => {
+  const f = await confirmableThread();
+  await f.report("waiting", { prompt: { kind: "question", text: "Which branch?" } });
+  await f.stop();
+  const { requestId } = await f.command();
+  const other = await linkMachine(f.t, f.teamId, f.admin, "other-machine");
+  await f.result(requestId, "stopped", other.token);
+  expect((await f.get()).stopConfirmation).toBe("pending");
+  await f.result(requestId, "refused");
+  expect(await f.get()).toMatchObject({ state: "waiting", stopFailure: "refused", prompt: { text: "Which branch?" } });
+  expect((await f.get()).stopConfirmation).toBeUndefined();
+  const teammate = await addTeammate(f.t, f.teamId, f.admin, "Ana");
+  const directChannelId = await f.admin.as.mutation(api.channels.createPrivate, { teamId: f.teamId, name: "Private work" });
+  await f.t.run((ctx) => ctx.db.patch(f.runId, { directChannelId }));
+  const hidden = await teammate.as.query(api.runs.get, { teamId: f.teamId, runId: f.runId });
+  expect(hidden.private).toBe(true);
+  expect(hidden.stopFailure).toBeUndefined();
+  await f.stop();
+  const next = await f.command();
+  expect(next.requestId).not.toBe(requestId);
+  await f.result(requestId, "refused");
+  expect((await f.get()).stopConfirmation).toBe("pending");
+  await f.result(next.requestId, "stopped");
+  expect((await f.get()).state).toBe("stopped");
+  expect((await f.get()).stopFailure).toBeUndefined();
+});
+
+test("an approval cannot restart a thread while its Stop is pending", async () => {
+  const f = await confirmableThread();
+  await f.report("waiting", { prompt: { kind: "approval", text: "Apply the change?", promptId: "approval-1" } });
+  const answer = () => f.admin.as.mutation(api.inbox.answer, {
+    teamId: f.teamId, runId: f.runId, answer: "allow", promptId: "approval-1",
+  });
+  await f.stop();
+  await expect(answer()).rejects.toThrow(/waiting for its stop result/);
+  const { requestId } = await f.command();
+  await f.result(requestId, "refused");
+  await expect(answer()).resolves.toBeNull();
+});
+
+test.each(["working", "stopped"] as const)("an offline mark reconciles a fresh reconnect snapshot of %s once the command is no longer queued", async (state) => {
+  const f = await confirmableThread();
+  await f.report("working");
+  await f.t.run((ctx) => ctx.db.patch(f.machineId, { offlineSince: Date.now() }));
+  expect(await f.stop()).toMatchObject({ state: "stopped", stopConfirmation: "unverified" });
+  const { seq } = await f.command();
+  await f.report("working"); // ordinary buffered status is not reconciliation evidence
+  expect((await f.get()).stopConfirmation).toBe("unverified");
+  await f.t.mutation(api.bridge.ack, { token: f.token, upToSeq: seq });
+  await f.report(state, { fromThreadSnapshot: true });
+  const view = await f.get();
+  expect(view.state).toBe(state);
+  expect(view.stopConfirmation).toBeUndefined();
+  expect(view.stopFailure).toBe(state === "working" ? "not_confirmed" : undefined);
+  expect(view.endedAt === undefined).toBe(state === "working");
+});
+
+test("a fresh working snapshot before outbox replay does not drop the correlated stop", async () => {
+  const f = await confirmableThread();
+  await f.report("working");
+  await f.t.run((ctx) => ctx.db.patch(f.machineId, { offlineSince: Date.now() }));
+  await f.stop();
+  await f.report("working", { fromThreadSnapshot: true });
+  expect(await f.get()).toMatchObject({ state: "working", stopConfirmation: "pending" });
+  const { requestId } = await f.command();
+  await f.result(requestId, "unavailable");
+  expect(await f.get()).toMatchObject({ state: "working", stopFailure: "unavailable" });
+  expect((await f.get()).stopConfirmation).toBeUndefined();
+});
+
+test("a handled stop with no lifecycle evidence expires honestly and allows retry", async () => {
+  vi.useFakeTimers();
+  try {
+    const f = await confirmableThread();
+    await f.report("working");
+    await f.stop();
+    const { requestId, seq } = await f.command();
+    await f.result(requestId, "accepted");
+    await f.t.mutation(api.bridge.ack, { token: f.token, upToSeq: seq });
+    const job = await f.t.run(async (ctx) => (await ctx.db.system.query("_scheduled_functions").collect())
+      .find((j) => j.name.endsWith("expireThreadStop")));
+    expect(job?.state.kind).toBe("pending");
+    vi.advanceTimersByTime(THREAD_STOP_CONFIRMATION_MS + 1);
+    await f.t.finishInProgressScheduledFunctions();
+    expect(await f.get()).toMatchObject({ state: "working", stopFailure: "not_confirmed" });
+    expect((await f.get()).stopConfirmation).toBeUndefined();
+    await f.stop();
+    expect((await f.command()).requestId).not.toBe(requestId);
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+test("a reachable bridge downgraded while a stop was queued can report a genuinely stopped thread", async () => {
+  const f = await confirmableThread();
+  await f.report("working");
+  await f.stop();
+  await bridgeSays(f.t, f.token, {
+    type: "register_machine", hostname: "legacy.local", os: "darwin", bridgeVersion: "0.1.0", tools: [], limits: LIMITS,
+  });
+  // Legacy run-state report precedes outbox ack. It has no optional confirmation metadata.
+  const { seq } = await f.command();
+  await f.report("stopped");
+  expect((await f.get()).stopConfirmation).toBe("pending");
+  await f.t.mutation(api.bridge.ack, { token: f.token, upToSeq: seq });
+  expect((await f.get()).state).toBe("stopped");
+  expect((await f.get()).stopConfirmation).toBeUndefined();
+});
+
+test("an old bridge without a request id can reconcile after registering again", async () => {
+  const f = await boundThreadRun();
+  await f.report("working");
+  await f.admin.as.mutation(api.runs.stop, { teamId: f.teamId, runId: f.runId });
+  await bridgeSays(f.t, f.token, {
+    type: "register_machine", hostname: "legacy.local", os: "darwin", bridgeVersion: "0.1.0", tools: [],
+    limits: { mostOpenAccess: "watch", slots: 1, longestProfileMs: 3600000 },
+  });
+  await f.report("working");
+  expect(await f.get()).toMatchObject({ state: "working", stopFailure: "not_confirmed" });
+});
+
+test("the agent API acknowledges a T3 stop only as a Room change", async () => {
+  const { t, teamId, admin, runId, get, token } = await boundThreadRun();
+  const { key } = await addAgent(t, teamId, admin, "Builder", ["runs.start"]);
+  const response = await callAsAgent(t, key, "runs.stop", { runId });
+  expect(response.status).toBe(200);
+  expect(response.result).toEqual({ runId, state: "stopped", stopConfirmation: "unverified" });
+  expect(await get()).toMatchObject({ runId, state: "stopped", stopConfirmation: "unverified" });
+  expect((await bridgeInbox(t, token)).filter((m) => m.type === "stop_thread")).toEqual([
+    { v: 1, type: "stop_thread", threadRef: "t3-thread-1" },
+  ]);
+});
+
 test("a run the bridge reports Stopped comes back when the thread is continued", async () => {
   const { report, get } = await boundThreadRun();
   await report("working");
   // Interrupted in T3 Code.
   await report("stopped");
-  expect(await get()).toMatchObject({ state: "stopped" });
+  const stopped = await get();
+  expect(stopped.state).toBe("stopped");
+  expect(stopped.stopConfirmation).toBeUndefined();
 
   // The person sends another message, and the agent works, asks, then finishes.
   await report("working");
@@ -193,6 +380,23 @@ test("a run the bridge reports Stopped comes back when the thread is continued",
   await report("stopped");
   await report("done");
   expect(await get()).toMatchObject({ state: "done" });
+});
+
+test("an unconfirmed Room stop is not inferred for old records or shown outside a private channel", async () => {
+  const { t, teamId, admin, runId, get } = await boundThreadRun();
+  const ana = await addTeammate(t, teamId, admin, "Ana");
+  const directChannelId = await admin.as.mutation(api.channels.createPrivate, { teamId, name: "Private work" });
+  await t.run((ctx) => ctx.db.patch(runId, { directChannelId }));
+  await admin.as.mutation(api.runs.stop, { teamId, runId });
+  expect(await get()).toMatchObject({ private: false, stopConfirmation: "unverified" });
+  const hidden = await ana.as.query(api.runs.get, { teamId, runId });
+  expect(hidden).toMatchObject({ private: true, state: "stopped" });
+  expect(hidden.stopConfirmation).toBeUndefined();
+
+  await t.run((ctx) => ctx.db.patch(runId, { stoppedBy: undefined, threadStop: undefined }));
+  const old = await get();
+  expect(old.state).toBe("stopped");
+  expect(old.stopConfirmation).toBeUndefined();
 });
 
 test("a bridge that loses T3 Code (Unknown) doesn't bring a run it reported Stopped back", async () => {

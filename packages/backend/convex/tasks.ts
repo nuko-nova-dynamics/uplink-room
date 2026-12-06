@@ -1,14 +1,19 @@
+import { paginationOptsValidator, type PaginationOptions, type PaginationResult } from "convex/server";
 import { v } from "convex/values";
-import { vAccess, vRuntimeMode } from "@uplink-room/protocol";
+import { MAX_MESSAGE_FILES, vAccess, vRuntimeMode } from "@uplink-room/protocol";
 import { internal } from "./_generated/api";
 import type { Doc, Id } from "./_generated/dataModel";
-import { internalMutation, type MutationCtx } from "./_generated/server";
-import { accountableId, actsFor, type Actor } from "./lib/actor";
+import { internalMutation, type MutationCtx, type QueryCtx } from "./_generated/server";
+import { accountableId, actsFor, personActor, type Actor } from "./lib/actor";
 import { roomError } from "./lib/errors";
 import { audit, inTeam, taskOutsideChannels, teamMember } from "./lib/members";
 import { roomMutation, roomQuery } from "./lib/room";
-import { taskCard } from "./lib/states";
-import { memberCanSee, whereLabel } from "./lib/channels";
+import { publicQuery } from "./lib/refusals";
+import { runsOfTask, taskCard, taskIsHidden, taskTitleFor } from "./lib/states";
+import { agentMember, bindingForRun } from "./lib/a2a/runs";
+import { isGiven } from "./lib/givenRuns";
+import { byteLength } from "./lib/files";
+import { canSeeId, memberCanSee, whereLabel } from "./lib/channels";
 import { IDEMPOTENCY_DOC, once, pruneIdempotentWrites as pruneKeys, vIdempotencyKey } from "./lib/idempotency";
 import {
   checkNeeds,
@@ -36,6 +41,43 @@ async function personOwner(ctx: MutationCtx, actor: Actor, ownerId: Id<"members"
 
 const NEEDS_DOC = `Tasks this one waits for (ADR 0050), at most ${MAX_NEEDS}: queued (tasks.queue), it starts only once each of them is closed (tasks.keepRun). Never itself, or a task that already waits for it`;
 
+/** A link never grants access or keeps bytes alive. The task and source project must both be visible. */
+async function taskFileLinks(ctx: QueryCtx, actor: Actor, projectId: Id<"projects"> | undefined, ids: Id<"files">[], strict: boolean) {
+  if (!ids.length) return [];
+  if (ids.length > MAX_MESSAGE_FILES) throw roomError("invalid", `Link at most ${MAX_MESSAGE_FILES} project files.`);
+  const project = projectId ? await ctx.db.get(projectId) : null;
+  if (!project || project.teamId !== actor.teamId || !(await canSeeId(ctx, actor, project.channelId))) {
+    if (strict) throw roomError("not_found", "Select files from this task's project.");
+    return [];
+  }
+  const refs = [];
+  for (const id of new Set(ids)) {
+    const file = await ctx.db.get(id);
+    if (!file || file.teamId !== actor.teamId || file.projectId !== project._id) {
+      if (strict) throw roomError("not_found", "Select files from this task's project.");
+      continue; // A project file may have been removed since the link was made.
+    }
+    refs.push({ fileId: id, name: file.name, format: file.format, size: file.size ?? byteLength(file.content ?? "") });
+  }
+  return refs;
+}
+
+/** A task dialog does not need every project file, its open comments, or its bytes. */
+export const projectFileChoices = publicQuery({
+  args: { teamId: v.id("teams"), projectId: v.id("projects"), prefix: v.string() },
+  handler: async (ctx, { teamId, projectId, prefix }) => {
+    const actor = await personActor(ctx, teamId);
+    await inTeam(ctx, actor, projectId);
+    const rows = await ctx.db.query("files").withIndex("by_project_name", (q) =>
+      q.eq("projectId", projectId).gte("name", prefix),
+    ).take(11);
+    const matches = rows.filter((file) => file.teamId === teamId && file.name.startsWith(prefix));
+    return { more: matches.length > 10, files: matches.slice(0, 10).map((file) => ({
+      fileId: file._id, name: file.name, size: file.size ?? byteLength(file.content ?? ""),
+    })) };
+  },
+});
+
 /** Inserts a task as tasks.create does; `needs` already checked. */
 async function insertTask(
   ctx: MutationCtx,
@@ -59,13 +101,14 @@ async function insertTask(
 export const { person: create, agent: createAgent } = roomMutation({
   name: "tasks.create",
   description:
-    "Create a task, with or without a project. Its owner is a person: you, or for an agent, the person accountable for it, unless ownerId names another person. needs makes it wait for other tasks: queued with tasks.queue, it starts only once they are closed. To create several that wait for each other in one call, use tasks.createMany.",
+    "Create a task, with or without a project. projectFileIds links existing files from that same project; it never copies bytes or changes who can read them. Its owner is a person: you, or for an agent, the person accountable for it, unless ownerId names another person. needs makes it wait for other tasks: queued with tasks.queue, it starts only once they are closed. To create several that wait for each other in one call, use tasks.createMany.",
   scope: "work.manage",
   args: {
     title: v.string(),
     description: v.optional(v.string()),
     projectId: v.optional(v.id("projects")),
     ownerId: v.optional(v.id("members")),
+    projectFileIds: v.optional(v.array(v.id("files"))),
     needs: v.optional(v.array(v.id("tasks"))),
     idempotencyKey: vIdempotencyKey,
   },
@@ -74,7 +117,11 @@ export const { person: create, agent: createAgent } = roomMutation({
     once(ctx, actor, "tasks.create", idempotencyKey, args, async () => {
       const needs = args.needs ? await checkNeeds(ctx, actor, null, args.needs) : [];
       const taskId = await insertTask(ctx, actor, args);
-      if (needs.length) await ctx.db.patch(taskId, { needs });
+      const links = await taskFileLinks(ctx, actor, args.projectId, args.projectFileIds ?? [], true);
+      if (needs.length || links.length) await ctx.db.patch(taskId, {
+        ...(needs.length ? { needs } : {}),
+        ...(links.length ? { projectFileIds: links.map((link) => link.fileId) } : {}),
+      });
       let created = (await ctx.db.get(taskId))!;
       const openNeeds = await openTaskNeeds(ctx, created);
       if (openNeeds.length === 0) {
@@ -90,7 +137,7 @@ export const { person: create, agent: createAgent } = roomMutation({
 export const { person: update, agent: updateAgent } = roomMutation({
   name: "tasks.update",
   description:
-    "Change a task's title, description, project, owner (a person), or the tasks it waits for (needs for full replacement, null for none; or addNeeds/removeNeeds for atomic dependency edits). A task that waits starts from the queue only once each task it needs is closed.",
+    "Change a task's title, description, project, owner (a person), the tasks it waits for (needs for full replacement, null for none; or addNeeds/removeNeeds for atomic dependency edits), or links to existing project files (addProjectFileIds/removeProjectFileIds). Remove linked files before moving a task to another project. A task that waits starts from the queue only once each task it needs is closed.",
   scope: "work.manage",
   args: {
     taskId: v.id("tasks"),
@@ -101,6 +148,8 @@ export const { person: update, agent: updateAgent } = roomMutation({
     needs: v.optional(v.union(v.array(v.id("tasks")), v.null())),
     addNeeds: v.optional(v.array(v.id("tasks"))),
     removeNeeds: v.optional(v.array(v.id("tasks"))),
+    addProjectFileIds: v.optional(v.array(v.id("files"))),
+    removeProjectFileIds: v.optional(v.array(v.id("files"))),
   },
   argDocs: {
     needs: NEEDS_DOC,
@@ -124,6 +173,19 @@ export const { person: update, agent: updateAgent } = roomMutation({
     if (args.projectId !== undefined) {
       if (args.projectId) await inTeam(ctx, actor, args.projectId);
       patch.projectId = args.projectId ?? undefined;
+    }
+    const moving = args.projectId !== undefined && (args.projectId ?? undefined) !== task.projectId;
+    if (moving || args.addProjectFileIds || args.removeProjectFileIds) {
+      if ((args.removeProjectFileIds?.length ?? 0) > MAX_MESSAGE_FILES) throw roomError("invalid", "Too many project file links.");
+      const removed = new Set(args.removeProjectFileIds ?? []);
+      const existing = await taskFileLinks(ctx, actor, task.projectId, task.projectFileIds ?? [], false);
+      const kept = existing.map((file) => file.fileId).filter((id) => !removed.has(id));
+      if (moving && kept.length) throw roomError("invalid", "Remove linked project files before moving this task.");
+      const projectId = moving ? args.projectId ?? undefined : task.projectId;
+      const added = await taskFileLinks(ctx, actor, projectId, args.addProjectFileIds ?? [], true);
+      const ids = [...new Set([...kept, ...added.map((file) => file.fileId)])];
+      if (ids.length > MAX_MESSAGE_FILES) throw roomError("invalid", `Link at most ${MAX_MESSAGE_FILES} project files.`);
+      patch.projectFileIds = ids.length ? ids : undefined;
     }
     if (args.ownerId !== undefined) {
       const owner = await personOwner(ctx, actor, args.ownerId);
@@ -191,36 +253,242 @@ export const { person: update, agent: updateAgent } = roomMutation({
   },
 });
 
+const boardArgs = {
+  projectId: v.optional(v.id("projects")),
+  includeClosed: v.optional(v.boolean()),
+  mine: v.optional(v.boolean()),
+};
+const MINE_DOC = "Only tasks owned by you, or by the person accountable for the calling agent. Can be combined with projectId and includeClosed.";
+
+type BoardFilters = { projectId?: Id<"projects">; includeClosed?: boolean; mine?: boolean; closedOnly?: boolean; unassigned?: boolean };
+
+function boardSelection(ctx: QueryCtx, teamId: Id<"teams">, projectId?: Id<"projects">, ownerId?: Id<"members">) {
+  const source = ctx.db.query("tasks");
+  if (projectId) return source.withIndex("by_project", (q) => q.eq("projectId", projectId));
+  if (ownerId) return source.withIndex("by_owner", (q) => q.eq("ownerId", ownerId));
+  return source.withIndex("by_team", (q) => q.eq("teamId", teamId));
+}
+
+/** Fixed index fields leave creation time as the ordering, without scanning completed history. */
+function openBoardSelection(ctx: QueryCtx, teamId: Id<"teams">, projectId?: Id<"projects">) {
+  const source = ctx.db.query("tasks");
+  return projectId
+    ? source.withIndex("by_project_closed", (q) => q.eq("projectId", projectId).eq("closedAt", undefined))
+    : source.withIndex("by_team_closed", (q) => q.eq("teamId", teamId).eq("closedAt", undefined));
+}
+
+async function visibleCards(ctx: QueryCtx, actor: Actor, tasks: Doc<"tasks">[], includeClosed?: boolean, ownerId?: Id<"members">) {
+  const visible: typeof tasks = [];
+  for (const task of tasks) {
+    if (task.teamId !== actor.teamId || (!includeClosed && task.closedAt !== undefined)) continue;
+    if (ownerId && task.ownerId !== ownerId) continue;
+    if (await taskOutsideChannels(ctx, actor, task)) continue;
+    visible.push(task);
+  }
+  return Promise.all(visible.map((task) => taskCard(ctx, task, actor)));
+}
+
 export const { person: board, agent: boardAgent } = roomQuery({
   name: "tasks.board",
   description:
-    "A board of tasks, oldest first: each with its state and column, both from its runs. column is not_started (no run yet), needs_someone (a run is waiting or failed: someone should look, not necessarily you; inbox.get says whom a waiting run waits on), working (a run is working or unknown) or done (every run done or stopped, or settled with every run finished; settled says so, until a run changes state again), owner (the person accountable for it), createdBy (who made or assigned it) and createdAt (ms), its runs, and who a waiting run is waiting on. Closed tasks are left out unless includeClosed. Pass projectId for one project's board.",
+    "A board of tasks, oldest first: each with its state and column, both from its runs. column is not_started (no run yet), needs_someone (a run is waiting or failed: someone should look, not necessarily you; inbox.get says whom a waiting run waits on), working (a run is working or unknown) or done (every run done or stopped, or settled with every run finished; settled says so, until a run changes state again), owner (the person accountable for it), createdBy (who made or assigned it) and createdAt (ms), its runs, and who a waiting run is waiting on. Closed tasks are left out unless includeClosed. Pass projectId for one project's board. On large boards, use tasks.boardPage instead.",
   scope: "room.read",
-  args: { projectId: v.optional(v.id("projects")), includeClosed: v.optional(v.boolean()) },
+  args: boardArgs,
+  argDocs: { mine: MINE_DOC },
   handler: async (ctx, actor, args) => {
-    const tasks = args.projectId
-      ? await ctx.db
-          .query("tasks")
-          .withIndex("by_project", (q) => q.eq("projectId", args.projectId))
-          .collect()
-      : await ctx.db
-          .query("tasks")
-          .withIndex("by_team", (q) => q.eq("teamId", actor.teamId))
-          .collect();
-    const visible: typeof tasks = [];
-    for (const task of tasks) {
-      if (task.teamId !== actor.teamId || (!args.includeClosed && task.closedAt !== undefined)) continue;
-      if (await taskOutsideChannels(ctx, actor, task)) continue;
-      visible.push(task);
-    }
-    return Promise.all(visible.map((task) => taskCard(ctx, task, actor)));
+    const ownerId = args.mine ? accountableId(actor) : undefined;
+    const { projectId } = args;
+    const selected = args.includeClosed || ownerId
+      ? boardSelection(ctx, actor.teamId, projectId, ownerId)
+      : openBoardSelection(ctx, actor.teamId, projectId);
+    const tasks = await selected.collect();
+    return visibleCards(ctx, actor, tasks, args.includeClosed, ownerId);
   },
+});
+
+/** Sidebar and onboarding only need to know whether a task exists, not hydrate the board. */
+export const boardPresence = publicQuery({
+  args: { teamId: v.id("teams") },
+  handler: async (ctx, { teamId }) => {
+    const actor = await personActor(ctx, teamId);
+    const hasOpen = (await ctx.db.query("tasks").withIndex("by_team_closed", (q) =>
+      q.eq("teamId", actor.teamId).eq("closedAt", undefined),
+    ).first()) !== null;
+    const hasAny = hasOpen || (await ctx.db.query("tasks").withIndex("by_team", (q) =>
+      q.eq("teamId", actor.teamId),
+    ).first()) !== null;
+    return { hasAny, hasOpen };
+  },
+});
+
+/** The full board and both choice lists use this order; omit closed tasks before reading them. */
+function openChoiceTasks(ctx: QueryCtx, teamId: Id<"teams">) {
+  return ctx.db
+    .query("tasks")
+    .withIndex("by_team_closed", (q) => q.eq("teamId", teamId).eq("closedAt", undefined))
+    .order("asc")
+    .collect();
+}
+
+async function openTaskChoice(ctx: QueryCtx, task: Doc<"tasks">, viewer: Actor) {
+  return {
+    taskId: task._id,
+    ...(task.projectId === undefined ? {} : { projectId: task.projectId }),
+    title: await taskTitleFor(ctx, task, await taskIsHidden(ctx, task, viewer)),
+  };
+}
+
+/** Oldest-first task choices, with the same open-task visibility as the full board. */
+export const openChoices = publicQuery({
+  args: { teamId: v.id("teams") },
+  handler: async (ctx, { teamId }) => {
+    const viewer = await personActor(ctx, teamId);
+    const tasks = await openChoiceTasks(ctx, viewer.teamId);
+    return Promise.all(tasks.map((task) => openTaskChoice(ctx, task, viewer)));
+  },
+});
+
+/** Only the inputs to the desktop's runLabel; keep runView's A2A then given-name fallback. */
+async function mentionRunChoice(ctx: QueryCtx, run: Doc<"runs">) {
+  const choice = { runId: run._id, harness: run.harness };
+  if (!run.agentId) return choice;
+  if (await bindingForRun(ctx, run._id)) {
+    const agent = await ctx.db.get(run.agentId);
+    return { ...choice, a2a: { agent: { name: agent?.name ?? "Former agent" } } };
+  }
+  if (!isGiven(run)) return choice;
+  const agent = await ctx.db.get(run.agentId);
+  const name = agent?.name ?? (await agentMember(ctx, run.agentId))?.name ?? "Former agent";
+  return { ...choice, given: { agent: { name } } };
+}
+
+/** Composer choices use task titles and run labels, not the full board cards or run histories. */
+export const mentionChoices = publicQuery({
+  args: { teamId: v.id("teams") },
+  handler: async (ctx, { teamId }) => {
+    const viewer = await personActor(ctx, teamId);
+    const tasks = await openChoiceTasks(ctx, viewer.teamId);
+    return Promise.all(
+      tasks.map(async (task) => {
+        const [choice, runs] = await Promise.all([openTaskChoice(ctx, task, viewer), runsOfTask(ctx, task._id)]);
+        return { ...choice, runs: await Promise.all(runs.map((run) => mentionRunChoice(ctx, run))) };
+      }),
+    );
+  },
+});
+
+const BOARD_PAGE_SIZE = 25;
+const MAX_BOARD_PAGE_SIZE = 50;
+const MAX_BOARD_ROWS_READ = 100;
+// Room API cursors are opaque to clients. Untagged cursors from older callers must
+// finish on by_team; its native cursor is not interchangeable with by_team_closed.
+const OPEN_TEAM_PAGE_PREFIX = "board-open-v1:";
+
+async function pageBoard(
+  ctx: QueryCtx,
+  actor: Actor,
+  args: BoardFilters,
+  paginationOpts: PaginationOptions,
+  indexedOpenTeam = false,
+): Promise<PaginationResult<Awaited<ReturnType<typeof taskCard>>>> {
+  if (!Number.isSafeInteger(paginationOpts.numItems) || paginationOpts.numItems < 1) {
+    throw roomError("invalid", "The task board page size must be a positive whole number.");
+  }
+  if (args.unassigned && (args.projectId || args.includeClosed)) {
+    throw roomError("invalid", "A No project page cannot include a projectId or includeClosed. Use closedOnly for its completed history.");
+  }
+  if (args.closedOnly && !args.projectId && !args.unassigned) {
+    throw roomError("invalid", "A completed history page requires a projectId or unassigned.");
+  }
+  // Scope the index before paging: its cursor and page boundaries must not reveal tasks the key cannot see.
+  if (actor.channelIds && !args.projectId) {
+    throw roomError("invalid", "A channel-limited key must pass projectId to page the task board.");
+  }
+  if (args.projectId) {
+    const project = await ctx.db.get(args.projectId);
+    if (!project || project.teamId !== actor.teamId || (actor.channelIds && !actor.channelIds.has(project.channelId))) {
+      return { page: [], continueCursor: "", isDone: true };
+    }
+  }
+  const ownerId = args.mine ? accountableId(actor) : undefined;
+  const projectId = args.projectId;
+  let selected = boardSelection(ctx, actor.teamId, projectId, ownerId).order("asc");
+  if (args.unassigned) {
+    // Bound both team and missing project in the index; neither project cards nor another team's
+    // No project cards can spend the page's read budget or affect its cursor.
+    const noProject = ctx.db.query("tasks").withIndex("by_team_project_closed", (q) =>
+      args.closedOnly
+        ? q.eq("teamId", actor.teamId).eq("projectId", undefined).gt("closedAt", undefined)
+        : q.eq("teamId", actor.teamId).eq("projectId", undefined).eq("closedAt", undefined),
+    );
+    selected = noProject.order(args.closedOnly ? "desc" : "asc");
+  } else if (projectId && args.closedOnly) {
+    selected = ctx.db.query("tasks").withIndex("by_project_closed", (q) =>
+      q.eq("projectId", projectId).gt("closedAt", undefined),
+    ).order("desc");
+  } else if (projectId && !args.includeClosed) {
+    selected = ctx.db.query("tasks").withIndex("by_project_closed", (q) =>
+      q.eq("projectId", projectId).eq("closedAt", undefined),
+    ).order("asc");
+  } else if (indexedOpenTeam) {
+    selected = openBoardSelection(ctx, actor.teamId).order("asc");
+  } else if (!projectId && !args.includeClosed) {
+    selected = selected.filter((q) => q.eq(q.field("closedAt"), undefined));
+  }
+  if ((projectId || args.unassigned) && ownerId) selected = selected.filter((q) => q.eq(q.field("ownerId"), ownerId));
+  const result = await selected.paginate({
+    ...paginationOpts,
+    numItems: Math.min(paginationOpts.numItems, MAX_BOARD_PAGE_SIZE),
+    maximumRowsRead: Math.min(paginationOpts.maximumRowsRead ?? MAX_BOARD_ROWS_READ, MAX_BOARD_ROWS_READ),
+  });
+  return { ...result, page: await visibleCards(ctx, actor, result.page, args.includeClosed || args.closedOnly, ownerId) };
+}
+
+export const { person: boardPage, agent: boardPageAgent } = roomQuery({
+  name: "tasks.boardPage",
+  description:
+    "Page through task cards oldest first, with the same project, owner and closed-task filters as tasks.board. Omit cursor for the first page, then pass continueCursor with the same filters until isDone, even after an empty page. A channel-limited key must pass a projectId. No task details are changed.",
+  scope: "room.read",
+  args: { ...boardArgs, cursor: v.optional(v.union(v.string(), v.null())), limit: v.optional(v.number()) },
+  argDocs: { mine: MINE_DOC, limit: `Page size (default ${BOARD_PAGE_SIZE}, at most ${MAX_BOARD_PAGE_SIZE})` },
+  handler: async (ctx, actor, args) => {
+    const cursor = args.cursor ?? null;
+    const openTeam = !args.projectId && !args.mine && !args.includeClosed;
+    const tagged = cursor?.startsWith(OPEN_TEAM_PAGE_PREFIX) === true;
+    if (tagged && (!openTeam || cursor === OPEN_TEAM_PAGE_PREFIX)) {
+      throw roomError("invalid", "Pass a valid cursor with the same board filters that returned it.");
+    }
+    const indexed = openTeam && (cursor === null || tagged);
+    const result = await pageBoard(ctx, actor, args, {
+      cursor: indexed && cursor !== null ? cursor.slice(OPEN_TEAM_PAGE_PREFIX.length) : cursor,
+      numItems: args.limit ?? BOARD_PAGE_SIZE,
+    }, indexed);
+    if (!indexed) return result;
+    return {
+      ...result,
+      continueCursor: result.continueCursor ? OPEN_TEAM_PAGE_PREFIX + result.continueCursor : result.continueCursor,
+      ...(result.splitCursor ? { splitCursor: OPEN_TEAM_PAGE_PREFIX + result.splitCursor } : {}),
+    };
+  },
+});
+
+/** Realtime Convex clients supply native cursor bounds and handle splitCursor on a page's re-run. */
+export const boardPaged = publicQuery({
+  args: {
+    ...boardArgs,
+    teamId: v.id("teams"),
+    paginationOpts: paginationOptsValidator,
+    closedOnly: v.optional(v.boolean()),
+    unassigned: v.optional(v.boolean()),
+  },
+  handler: async (ctx, { teamId, paginationOpts, ...filters }) =>
+    pageBoard(ctx, await personActor(ctx, teamId), filters, paginationOpts),
 });
 
 export const { person: get, agent: getAgent } = roomQuery({
   name: "tasks.get",
   description:
-    "One task with its runs, for the task panel. A task from a direct message or private channel you aren't in shows without its title and description (private: true), and only that channel's members can change it.",
+    "One task with its runs and any visible linked project files (read their content with files.get), for the task panel. A task from a direct message or private channel you aren't in shows without its title and description (private: true), and only that channel's members can change it.",
   scope: "room.read",
   args: { taskId: v.id("tasks") },
   handler: async (ctx, actor, args) => {
@@ -229,7 +497,9 @@ export const { person: get, agent: getAgent } = roomQuery({
     if (!task || task.teamId !== actor.teamId || (await taskOutsideChannels(ctx, actor, task))) {
       throw roomError("not_found", "Not found in this team.");
     }
-    return taskCard(ctx, task, actor);
+    const card = await taskCard(ctx, task, actor);
+    const projectFiles = card.private ? [] : await taskFileLinks(ctx, actor, task.projectId, task.projectFileIds ?? [], false);
+    return { ...card, ...(projectFiles.length ? { projectFiles } : {}) };
   },
 });
 

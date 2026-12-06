@@ -1,4 +1,4 @@
-import { v, type ObjectType } from "convex/values";
+import { ConvexError, v, type ObjectType } from "convex/values";
 import { accessRank, DEFAULT_RUNTIME_MODE, REX_TABS_TOOL, vAccess, vRuntimeMode } from "@uplink-room/protocol";
 import type { Doc, Id } from "./_generated/dataModel";
 import { internal } from "./_generated/api";
@@ -6,6 +6,9 @@ import { internalMutation, type MutationCtx, type QueryCtx } from "./_generated/
 import { actsFor, agentActorForKey, hasScope, memberStillActs, requireScope, type Actor } from "./lib/actor";
 import { roomError } from "./lib/errors";
 import { emitRoomRunChangedEvent, emitRoomTaskChangedEvent } from "./lib/mcpEvents";
+import { sha256 } from "./lib/crypto";
+import { runChangePage } from "./lib/runChangePage";
+import { insertStampedRun, runStateStamp } from "./lib/runStateRevision";
 import {
   commandFor,
   commandWithMode,
@@ -18,10 +21,11 @@ import {
   threadRefusal,
 } from "./lib/harnesses";
 import { aboveModeCap, bridgeHandles, modeCapText } from "./lib/threads";
-import { belongsToMember, requireMachineControl, requireMayStart } from "./lib/machines";
+import { belongsToMember, isOnline, requireMachineControl, requireMayStart } from "./lib/machines";
 import { audit, inTeam, memberView, viewOf } from "./lib/members";
 import { canSee, canSeeId, channelAccess, memberCanSee, messageAccess, privateTitle, whereLabel } from "./lib/channels";
-import { sendToBridge } from "./lib/outbox";
+import { resolveThreadStop } from "./lib/bridgeMessages";
+import { enqueueBridgeMessage, sendToBridge } from "./lib/outbox";
 import { normalizeRepo, repoKey } from "./lib/repos";
 import { roomMutation, roomQuery } from "./lib/room";
 import { runTitleFor, runView, taskIsHidden, taskTitleFor } from "./lib/states";
@@ -222,7 +226,7 @@ export async function startRun(ctx: MutationCtx, actor: Actor, args: StartRunArg
   const restricted = task?.directChannelId;
   // A terminal opened without a task is an unfiled run, named for what runs and where.
   const unfiledTitle = task ? undefined : (title ?? `${args.harness === "shell" ? "Terminal" : args.harness} on ${machine.name}`);
-  const runId = await ctx.db.insert("runs", {
+  const runId = await insertStampedRun(ctx, now, {
     teamId: actor.teamId,
     ...(task ? { taskId: task._id } : { title: unfiledTitle }),
     harness: args.harness,
@@ -231,7 +235,6 @@ export async function startRun(ctx: MutationCtx, actor: Actor, args: StartRunArg
     driverId: actor.member._id,
     startedBy: actor.member._id,
     state: "unknown",
-    stateChangedAt: now,
     ...(restricted ? { directChannelId: restricted } : {}),
     ...(runtimeMode && runtimeMode !== DEFAULT_RUNTIME_MODE
       ? { runtimeMode, runtimeModeSetBy: actor.member._id, runtimeModeSetAt: now }
@@ -386,7 +389,7 @@ export async function openTerminal(
 export const { person: stop, agent: stopAgent } = roomMutation({
   name: "runs.stop",
   description:
-    "Stop a run. It shows stopped at once (runs.get), and its terminal is ended on the machine, which frees the terminal's slot, or its T3 Code thread is stopped there. To finish a shell run as done instead, type exit in it (terminals.input). Returns runId and its state (stopped), with its terminalId; for an A2A run, what the agent was asked. A run through a Space ends that share: every view closes and the bridge stops sharing it, but the Space itself keeps running in Cua. A run sent to an agent over A2A is asked to cancel, and shows Stopped only once the agent confirms; an agent whose gateway can't cancel is refused (use runs.detach). A run given to an agent that reports on it itself (harness agent) shows stopped at once: nothing at the agent is canceled, and its later runs.report is refused.",
+    "Stop a run. For a terminal, Room records state: stopped immediately and queues a stop on the machine; the result includes runId and terminalId. To finish a shell run as done instead, type exit in it (terminals.input). For a T3 Code thread on an online bridge that confirms stops, Room queues a request and reports its current state with stopConfirmation: pending until the machine confirms. On an offline or older bridge it marks the run stopped in Room with stopConfirmation: unverified; this does not confirm that the thread stopped on the machine. A Space run ends the share, not the Space itself. A run sent to an agent over A2A returns what it asked the agent to cancel, and only shows Stopped once the agent confirms; an agent whose gateway can't cancel is refused (use runs.detach). A run given to an agent that reports on it itself (harness agent) shows stopped at once: nothing at the agent is canceled, and its later runs.report is refused.",
   scope: "runs.start",
   args: { runId: v.id("runs") },
   handler: async (ctx, actor, args) => {
@@ -411,11 +414,46 @@ export const { person: stop, agent: stopAgent } = roomMutation({
       await requireMachineControl(ctx, actor, machine);
     }
     const now = Date.now();
+    if (machine && run.threadRef !== undefined && !run.terminalId) {
+      if (run.threadStopConfirmed) return { runId: run._id, state: "stopped" as const };
+      if (run.runtimeModeOverCap && run.state === "stopped") {
+        return { runId: run._id, state: "stopped" as const, stopConfirmation: "unverified" as const };
+      }
+      if (run.threadStop) return {
+        runId: run._id, state: run.state,
+        stopConfirmation: run.threadStop.previous ? "unverified" as const : "pending" as const,
+      };
+      const modern = bridgeHandles(machine, "thread_stop_confirmation");
+      const marked = !modern || !isOnline(machine, now);
+      const id = crypto.randomUUID();
+      const outboxId = await enqueueBridgeMessage(ctx, machine._id, {
+        v: 1, type: "stop_thread", threadRef: run.threadRef, ...(modern ? { requestId: id } : {}),
+      });
+      const stopPatch = {
+        threadStop: {
+          id, phase: marked ? "marked" as const : "pending" as const, registration: machine.bridgeRegistration, outboxId,
+          ...(!modern ? { legacy: true as const } : {}),
+          ...(marked ? { previous: { state: run.state, prompt: run.prompt, endedAt: run.endedAt, stoppedBy: run.stoppedBy } } : {}),
+        },
+        threadStopFailure: undefined,
+        ...(marked ? {
+          state: "stopped" as const, stoppedBy: "room" as const, prompt: undefined, endedAt: now,
+          ...runStateStamp(ctx, run, now),
+        } : {}),
+      };
+      await ctx.db.patch(run._id, stopPatch);
+      if (marked) await emitRoomRunChangedEvent(ctx, { ...run, ...stopPatch }, run.state);
+      await audit(ctx, actor, "run.stop_requested", run._id, { marked });
+      return {
+        runId: run._id, state: marked ? "stopped" as const : run.state,
+        stopConfirmation: marked ? "unverified" as const : "pending" as const,
+      };
+    }
     const patch = {
       state: "stopped" as const,
       stoppedBy: "room" as const,
       prompt: undefined,
-      stateChangedAt: now,
+      ...runStateStamp(ctx, run, now),
       endedAt: now,
     };
     await ctx.db.patch(run._id, patch);
@@ -431,12 +469,6 @@ export const { person: stop, agent: stopAgent } = roomMutation({
         type: "stop_terminal",
         terminalId: run.terminalId,
       });
-    } else if (run.threadRef !== undefined) {
-      await sendToBridge(ctx, run.machineId, {
-        v: 1,
-        type: "stop_thread",
-        threadRef: run.threadRef,
-      });
     } else if (run.spaceId) {
       // A Space run is the share: stopping it unshares the Space. It never powers the Space off.
       const space = await ctx.db.get(run.spaceId);
@@ -447,8 +479,25 @@ export const { person: stop, agent: stopAgent } = roomMutation({
       }
     }
     await audit(ctx, actor, "run.stopped", run._id);
-    // What changed, so a caller needn't read the run back: the bridge ends its terminal next.
-    return { runId: run._id, state: "stopped" as const, ...(run.terminalId ? { terminalId: run.terminalId } : {}) };
+    // Report the Room state, not whether the machine has carried out the queued stop.
+    return {
+      runId: run._id,
+      state: "stopped" as const,
+      ...(run.terminalId ? { terminalId: run.terminalId } : {}),
+    };
+  },
+});
+
+/** Never leave a handled stop pending forever when the harness has no readable outcome. */
+export const expireThreadStop = internalMutation({
+  args: { runId: v.id("runs"), requestId: v.string() },
+  returns: v.null(),
+  handler: async (ctx, args) => {
+    const run = await ctx.db.get(args.runId);
+    if (run?.threadStop?.id === args.requestId && !run.runtimeModeOverCap) {
+      await resolveThreadStop(ctx, run, undefined, "not_confirmed");
+    }
+    return null;
   },
 });
 
@@ -778,24 +827,35 @@ export const { person: inbox, agent: inboxAgent } = roomQuery({
 
 /** At most this many changed runs come back from one runs.changes call, past runs that changed at the same moment. */
 export const CHANGES_PAGE = 50;
-/** At most this many runs of each kind (driven, started) are read for one call. */
+/** Normal scan size per role (driver/starter), plus one sentinel below. */
 const CHANGES_SCAN = 500;
+/** A numeric cursor cannot split a timestamp. Keep exceptional recovery bounded. */
+const CHANGES_TIE_READ = 600;
+const CHANGES_TIE_BYTES = 2 * 1024 * 1024;
 /** At most this many runIds can be followed by name. */
 const FOLLOWED_MAX = 50;
 
-/** Whether the actor may see this run the way inTeam checks it, without throwing. */
-async function runVisible(ctx: QueryCtx, actor: Actor, run: Doc<"runs">): Promise<boolean> {
+function tooManyAtCheckpoint() {
+  return roomError("conflict", "Too many runs share one timestamp to return safely. Check specific runs with runs.get and follow them with runs.changesNamed.");
+}
+
+function unionRunRows(driven: Doc<"runs">[], started: Doc<"runs">[]) {
+  return [...new Map([...driven, ...started].map((run) => [run._id, run])).values()];
+}
+
+async function runVisible(ctx: QueryCtx, actor: Actor, id: Id<"runs">): Promise<Doc<"runs"> | null> {
   try {
-    await inTeam(ctx, actor, run._id);
-    return true;
-  } catch {
-    return false;
+    return await inTeam(ctx, actor, id);
+  } catch (error) {
+    // Missing and no-longer-visible runs look alike; unexpected errors must not advance a checkpoint.
+    if (error instanceof ConvexError && (error.data as { code?: unknown })?.code === "not_found") return null;
+    throw error;
   }
 }
 
 export const { person: changes, agent: changesAgent } = roomQuery({
   name: "runs.changes",
-  description: `The runs you follow whose state changed after a point, oldest change first: by default the runs you drive or started (for an agent, the ones it drives or started), or the runs you name in runIds (at most ${FOLLOWED_MAX}). Each change is the run as runs.get shows it, with its state and stateChangedAt. Pass the cursor it returns as after next time, and nothing is missed between calls. Without after, it returns no changes and the cursor to start from. At most ${CHANGES_PAGE} come back; more says more changed, so call again from the cursor. wait_for_runs (uplink wait-for-runs) calls this until something changes, so an agent that started several runs waits on all of them at once instead of asking about each one.`,
+  description: `The runs you follow whose state changed after a point, oldest change first: by default the runs you drive or started (for an agent, the ones it drives or started), or the runs you name in runIds (at most ${FOLLOWED_MAX}). Each change is the run as runs.get shows it, with its state and stateChangedAt. Pass the returned timestamp cursor as after to resume. This reports latest snapshots, not every transition; a change at the same timestamp as the cursor may be missed. Use runs.get to confirm the current state of a specific run. Without after, it returns no changes and the cursor to start from. A page targets ${CHANGES_PAGE} results and keeps runs already recorded at one timestamp together. If the scan cuts a timestamp group and bounded recovery cannot finish it, the request returns a conflict instead of a partial checkpoint. When more is true, call again from the cursor. wait_for_runs (uplink wait-for-runs) calls this until something changes, so an agent that started several runs waits on all of them at once instead of asking about each one.`,
   scope: "room.read",
   args: { after: v.optional(v.number()), runIds: v.optional(v.array(v.id("runs"))) },
   argDocs: {
@@ -813,8 +873,8 @@ export const { person: changes, agent: changesAgent } = roomQuery({
       if (args.runIds) {
         // Only runs the caller may see: a named run it can't see says nothing, not even when it changed.
         for (const id of new Set(args.runIds)) {
-          const run = await ctx.db.get(id);
-          if (run && run.teamId === actor.teamId && (await runVisible(ctx, actor, run))) newest = Math.max(newest, run.stateChangedAt);
+          const run = await runVisible(ctx, actor, id);
+          if (run) newest = Math.max(newest, run.stateChangedAt);
         }
       } else {
         const driven = await ctx.db.query("runs").withIndex("by_driver_changed", (q) => q.eq("driverId", me)).order("desc").first();
@@ -824,13 +884,17 @@ export const { person: changes, agent: changesAgent } = roomQuery({
       return { changes: [], cursor: newest, more: false };
     }
     const after = args.after;
-    let raw: Doc<"runs">[];
-    let limit = Number.POSITIVE_INFINITY;
+    let usable: Doc<"runs">[];
+    let moreOutsidePage = false;
+    let recoveredTie = false;
     if (args.runIds) {
-      raw = [];
+      usable = [];
       for (const id of new Set(args.runIds)) {
         const run = await ctx.db.get(id);
-        if (run && run.teamId === actor.teamId && run.stateChangedAt > after && (await runVisible(ctx, actor, run))) raw.push(run);
+        if (run && run.teamId === actor.teamId && run.stateChangedAt > after) {
+          const visible = await runVisible(ctx, actor, id);
+          if (visible) usable.push(visible);
+        }
       }
     } else {
       const driven = await ctx.db
@@ -841,13 +905,33 @@ export const { person: changes, agent: changesAgent } = roomQuery({
         .query("runs")
         .withIndex("by_starter_changed", (q) => q.eq("startedBy", me).gt("stateChangedAt", after))
         .take(CHANGES_SCAN + 1);
-      // A list cut short says nothing past its last row: only rows before both cuts are complete.
-      for (const list of [driven, started]) if (list.length > CHANGES_SCAN) limit = Math.min(limit, list[CHANGES_SCAN - 1]!.stateChangedAt);
-      raw = [...new Map([...driven, ...started].map((r) => [r._id, r])).values()];
+      // The extra row is a sentinel, not part of our regular scan. Every timestamp before
+      // the earliest sentinel is complete in both indexes. Defer its group until the next call.
+      let limit = Number.POSITIVE_INFINITY;
+      for (const list of [driven, started]) {
+        if (list.length > CHANGES_SCAN) limit = Math.min(limit, list[CHANGES_SCAN]!.stateChangedAt);
+      }
+      usable = unionRunRows(driven, started).filter((run) => run.stateChangedAt < limit);
+      moreOutsidePage = Number.isFinite(limit);
+      if (moreOutsidePage && usable.length === 0) {
+        // The very first timestamp spans our scan. Read just its group with a separate hard cap.
+        // Never advance a numeric cursor across a group we couldn't read in full.
+        recoveredTie = true;
+        const [tieDriven, tieStarted] = await Promise.all([
+          ctx.db.query("runs").withIndex("by_driver_changed", (q) => q.eq("driverId", me).eq("stateChangedAt", limit)).take(CHANGES_TIE_READ + 1),
+          ctx.db.query("runs").withIndex("by_starter_changed", (q) => q.eq("startedBy", me).eq("stateChangedAt", limit)).take(CHANGES_TIE_READ + 1),
+        ]);
+        usable = unionRunRows(tieDriven, tieStarted);
+        if (usable.length > CHANGES_TIE_READ) throw tooManyAtCheckpoint();
+        // Both original prefixes can be full of the tie, hiding later timestamps entirely.
+        const [laterDriven, laterStarted] = await Promise.all([
+          ctx.db.query("runs").withIndex("by_driver_changed", (q) => q.eq("driverId", me).gt("stateChangedAt", limit)).first(),
+          ctx.db.query("runs").withIndex("by_starter_changed", (q) => q.eq("startedBy", me).gt("stateChangedAt", limit)).first(),
+        ]);
+        moreOutsidePage = Boolean(laterDriven || laterStarted);
+      }
     }
-    raw.sort(byTime);
-    const complete = raw.filter((r) => r.stateChangedAt < limit);
-    const usable = complete.length ? complete : raw.filter((r) => r.stateChangedAt <= limit);
+    usable.sort(byTime);
     const shown: Doc<"runs">[] = [];
     let cursor = after;
     let stopped = false;
@@ -857,14 +941,89 @@ export const { person: changes, agent: changesAgent } = roomQuery({
         stopped = true;
         break;
       }
+      const visible = args.runIds ? run : await runVisible(ctx, actor, run._id);
       cursor = run.stateChangedAt;
-      if (await runVisible(ctx, actor, run)) shown.push(run);
+      if (visible) shown.push(visible);
     }
-    return {
-      changes: await Promise.all(shown.map((r) => runView(ctx, r, actor))),
-      cursor,
-      more: stopped || usable.length < raw.length,
-    };
+    let changes: Awaited<ReturnType<typeof runView>>[];
+    if (!recoveredTie) {
+      changes = await Promise.all(shown.map((run) => runView(ctx, run, actor)));
+    } else {
+      // Return the full time group or none. Enrich in small batches to stop before materializing
+      // an oversized response; the common path doesn't pay for encoding a second time.
+      changes = [];
+      let bytes = 2; // Array brackets; count a comma per row conservatively.
+      const encoder = new TextEncoder();
+      for (let i = 0; i < shown.length; i += CHANGES_PAGE) {
+        const views = await Promise.all(shown.slice(i, i + CHANGES_PAGE).map((run) => runView(ctx, run, actor)));
+        for (const view of views) {
+          bytes += encoder.encode(JSON.stringify(view)).length + 1;
+          if (bytes > CHANGES_TIE_BYTES) throw tooManyAtCheckpoint();
+          changes.push(view);
+        }
+      }
+    }
+    return { changes, cursor, more: stopped || moreOutsidePage };
+  },
+});
+
+export const { person: changesPage, agent: changesPageAgent } = roomQuery({
+  name: "runs.changesPage",
+  description: "Page through the latest state of runs you drive or started, in database commit order. Omit after to start from now; then pass the returned cursor back unchanged. A page reports up to 50 visible changes (runId, state and stateChangedAt), not every transition. Keep paging while more is true, even on an empty page. A newer state can move into the next window, and access is checked on every page. Cursors expire after seven days; check important runs with runs.get before starting a new checkpoint. This is separate from the legacy numeric runs.changes and the explicit runs.changesNamed.",
+  scope: "room.read",
+  args: { after: v.optional(v.string()) },
+  argDocs: { after: "The opaque checkpoint from the same team and caller. Omit to start from now." },
+  handler: (ctx, actor, { after }) => runChangePage(ctx, actor, after, (id) => runVisible(ctx, actor, id)),
+});
+
+const NAMED_CURSOR_PREFIX = "r1";
+const NAMED_CURSOR_MAX = 1024;
+
+function readNamedCheckpoint(after: string, scope: string, count: number): (number | null)[] {
+  const invalid = () => roomError("invalid", "Use the checkpoint from the same caller, team and set of named runs.");
+  if (after.length > NAMED_CURSOR_MAX) throw invalid();
+  const [version, cursorScope, values, extra] = after.split(":");
+  if (version !== NAMED_CURSOR_PREFIX || cursorScope !== scope || values === undefined || extra !== undefined) {
+    throw invalid();
+  }
+  const entries = values.split(".");
+  if (entries.length !== count) throw invalid();
+  return entries.map((entry) => {
+    if (entry === "-") return null;
+    if (!/^[0-9a-z]+$/.test(entry)) throw invalid();
+    const revision = Number.parseInt(entry, 36);
+    if (!Number.isSafeInteger(revision) || revision.toString(36) !== entry) throw invalid();
+    return revision;
+  });
+}
+
+export const { person: changesNamed, agent: changesNamedAgent } = roomQuery({
+  name: "runs.changesNamed",
+  description:
+    `Follow the latest state of one to ${FOLLOWED_MAX} explicitly named runs. Without after, return an empty list and a baseline cursor. With after, report changed visible snapshots in run ID order, including state changes in the same millisecond. This is not a history of every transition. The cursor is scoped to the caller, team and the same set of run IDs and is independent of runs.changes' numeric cursor.`,
+  scope: "room.read",
+  args: { runIds: v.array(v.id("runs")), after: v.optional(v.string()) },
+  argDocs: {
+    runIds: `One to ${FOLLOWED_MAX} run IDs to follow; list order and duplicates do not change the set.`,
+    after: "The opaque string cursor from an earlier runs.changesNamed call; omit it to start from now.",
+  },
+  handler: async (ctx, actor, args) => {
+    if (args.runIds.length < 1 || args.runIds.length > FOLLOWED_MAX) {
+      throw roomError("invalid", `Follow one to ${FOLLOWED_MAX} runs by name.`);
+    }
+    const ids = [...new Set(args.runIds)].sort();
+    const scope = await sha256(JSON.stringify([actor.teamId, actor.member._id, ids]));
+    const prior = args.after === undefined ? undefined : readNamedCheckpoint(args.after, scope, ids.length);
+    const runs = await Promise.all(ids.map((id) => runVisible(ctx, actor, id)));
+    const revisions = runs.map((run) => (run === null ? null : (run.stateRevision ?? 0)));
+    const cursor = `${NAMED_CURSOR_PREFIX}:${scope}:${revisions.map((revision) => revision?.toString(36) ?? "-").join(".")}`;
+    // Inaccessible IDs contribute no revision or snapshot. The cursor is a checkpoint, not a grant.
+    const changes = prior === undefined
+      ? []
+      : await Promise.all(runs.flatMap((run, index) =>
+          run !== null && revisions[index] !== prior[index] ? [runView(ctx, run, actor)] : [],
+        ));
+    return { changes, cursor };
   },
 });
 
@@ -965,6 +1124,16 @@ async function reminderActor(ctx: MutationCtx, reminder: Doc<"runReminders">): P
   return { kind: "person", teamId: member.teamId, member, role: member.role, scopes: "all" };
 }
 
+/** Whether the actor may see this run the way inTeam checks it, without throwing. */
+async function reminderRunVisible(ctx: QueryCtx, actor: Actor, run: Doc<"runs">): Promise<boolean> {
+  try {
+    await inTeam(ctx, actor, run._id);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 export const fireReminder = internalMutation({
   args: { reminderId: v.id("runReminders") },
   handler: async (ctx, { reminderId }) => {
@@ -976,7 +1145,7 @@ export const fireReminder = internalMutation({
     const actor = await reminderActor(ctx, reminder);
     if (!actor || !hasScope(actor, "messages.post")) return skip("Whoever set it can no longer post.");
     // Only while they could still set it: the run's driver or an agent of theirs, who can still see the run.
-    if (!run.driverId || !actsFor(actor, run.driverId) || !(await runVisible(ctx, actor, run))) {
+    if (!run.driverId || !actsFor(actor, run.driverId) || !(await reminderRunVisible(ctx, actor, run))) {
       return skip("Whoever set it no longer drives the run.");
     }
     if (!(await canSeeId(ctx, actor, reminder.channelId))) return skip("Whoever set it can no longer see that channel.");

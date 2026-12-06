@@ -1,5 +1,5 @@
 import { spawnSync } from "node:child_process";
-import { createHash } from "node:crypto";
+import { ReleaseError, storedSha512, verifyUploadedFile } from "./releaseReadback.ts";
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
@@ -57,7 +57,6 @@ const SITE = "https://uplinkroom.com";
 const STORE_HOST = "4slsl7bmrg2qn9i3.public.blob.vercel-storage.com";
 const MULTIPART_FROM = 32 * 1024 * 1024;
 
-class ReleaseError extends Error {}
 const fail = (message: string): never => {
   throw new ReleaseError(message);
 };
@@ -118,30 +117,6 @@ function signingKeys(): string[] {
 
 /** electron-builder's file hash: sha512, base64. */
 const sha512 = sha512OfFile;
-
-/** The sha512 of what the store holds at `url`, or null when nothing is there. */
-/**
- * The sha512 of the file stored at `url`, read back in full, or null when it isn't there. A long
- * download can be cut off ("TypeError: terminated", an undici body timeout: v0.2.4's Windows
- * publish died that way six minutes into reading its installer back), so a network error starts
- * the download again, up to four tries.
- */
-async function storedSha512(url: string): Promise<string | null> {
-  for (let attempt = 1; ; attempt++) {
-    try {
-      const response = await fetch(`${url}?release-check=${Date.now()}`, { cache: "no-store" });
-      if (response.status === 404) return null;
-      if (!response.ok || !response.body) fail(`downloading ${url} answered ${response.status}.`);
-      const hash = createHash("sha512");
-      for await (const chunk of response.body as AsyncIterable<Uint8Array>) hash.update(chunk);
-      return hash.digest("base64");
-    } catch (error) {
-      if (error instanceof ReleaseError || attempt >= 4) throw error;
-      console.log(`Reading ${url} back failed (${String(error)}); trying again (${attempt + 1} of 4).`);
-      await new Promise((resolve) => setTimeout(resolve, 5_000 * attempt));
-    }
-  }
-}
 
 type FeedFile = { url: string; sha512: string; size?: number; [key: string]: unknown };
 type Feed = {
@@ -274,15 +249,7 @@ async function publishOnce(token: string, channel: UpdateChannel, dist: string, 
       await new Promise((resolve) => setTimeout(resolve, 5_000 * attempt));
     }
   }
-  // A path that was deleted shortly before can still answer 404 from the cache for a minute or so
-  // (v0.2.2's Linux rerun read its AppImage back as missing), so wait for the new file to appear.
-  let stored = await storedSha512(url);
-  for (let wait = 1; stored === null && wait <= 8; wait++) {
-    console.log(`${name} doesn't read back yet; checking again in 15 seconds (${wait} of 8).`);
-    await new Promise((resolve) => setTimeout(resolve, 15_000));
-    stored = await storedSha512(url);
-  }
-  if (stored !== local) fail(`${name} reads back with sha512 ${stored}, not ${local}.`);
+  await verifyUploadedFile(url, name, local);
   console.log(
     `Uploaded ${name} (${Math.round(body.length / 1024 / 1024)} MB), read back and checked.`,
   );

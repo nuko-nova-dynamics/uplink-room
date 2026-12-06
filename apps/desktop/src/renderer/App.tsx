@@ -252,7 +252,14 @@ function TeamsReady({
   if (current && !choosing) {
     return (
       <SessionProvider team={current}>
-        <Shell prefs={prefs} teams={teams} onSwitch={() => setChoosing(true)} onPick={pick} />
+        {/* A cached team can open without a loading gap. Don't carry the old room's drafts or drawers across. */}
+        <Shell
+          key={current.teamId}
+          prefs={prefs}
+          teams={teams}
+          onSwitch={() => setChoosing(true)}
+          onPick={pick}
+        />
         {joinDialog}
       </SessionProvider>
     );

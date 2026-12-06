@@ -56,6 +56,8 @@ async function visiblePairEntry(ctx: QueryCtx, actor: Actor, entry: Doc<"audit">
   return seen.get(key)!;
 }
 
+const MAX_TARGET_CANDIDATES = 1000;
+
 export const { person: list, agent: listAgent } = roomQuery({
   name: "activity.list",
   description:
@@ -64,18 +66,22 @@ export const { person: list, agent: listAgent } = roomQuery({
   args: { limit: v.optional(v.number()), target: v.optional(v.string()) },
   handler: async (ctx, actor, args) => {
     const limit = args.limit ?? 100;
-    const entries = await ctx.db
-      .query("audit")
-      .withIndex("by_team", (q) => q.eq("teamId", actor.teamId))
-      .order("desc")
-      .take(args.target ? 1000 : limit * 2);
+    const target = args.target;
+    const audit = ctx.db.query("audit");
+    // Restrict a targeted subscription to its own history, not the busiest entries in the room.
+    const entries = target
+      ? audit.withIndex("by_team_target", (q) => q.eq("teamId", actor.teamId).eq("target", target)).order("desc")
+      : await audit.withIndex("by_team", (q) => q.eq("teamId", actor.teamId)).order("desc").take(limit * 2);
     const seen = new Map<string, boolean>();
     const filtered = [];
-    for (const e of entries) {
-      if (args.target && e.target !== args.target) continue;
-      if (!(await visibleEntry(ctx, actor, e, seen))) continue;
-      filtered.push(e);
-      if (filtered.length >= limit) break;
+    let examined = 0;
+    for await (const e of entries) {
+      if (await visibleEntry(ctx, actor, e, seen)) {
+        filtered.push(e);
+        if (filtered.length >= limit) break;
+      }
+      // Even when most matching rows are private, do not scan without a bound.
+      if (target && ++examined === MAX_TARGET_CANDIDATES) break;
     }
     return Promise.all(
       filtered.map(async (e) => ({

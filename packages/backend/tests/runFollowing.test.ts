@@ -2,7 +2,7 @@
 import { afterEach, expect, test, vi } from "vitest";
 import { api } from "../convex/_generated/api";
 import type { Id } from "../convex/_generated/dataModel";
-import { addAgent, addTeammate, bridgeSays, callAsAgent, linkMachine, newRoom, newTeam } from "./setup";
+import { addAgent, addTeammate, bridgeSays, callAsAgent, linkMachine, newLimitedRoom, newRoom, newTeam } from "./setup";
 
 const realSetTimeout = globalThis.setTimeout;
 const realSleep = (ms: number) => new Promise((resolve) => realSetTimeout(resolve, ms));
@@ -92,4 +92,73 @@ test("a reminder is skipped once its setter no longer drives the run", async () 
   await julio.as.mutation(api.terminals.passWheel, { teamId, terminalId: terminalId!, to: ana.memberId });
   await advance(t, 60_000);
   expect(await t.run(async (ctx) => ctx.db.get(reminderId))).toMatchObject({ status: "skipped", why: "Whoever set it no longer drives the run." });
+});
+
+async function denseRoom(count: number, options: { before?: boolean; after?: boolean; overlap?: boolean; payload?: string; hideDense?: boolean } = {}) {
+  const t = newLimitedRoom();
+  const { teamId, admin } = await newTeam(t);
+  const other = options.hideDense ? await addTeammate(t, teamId, admin, "Other member") : undefined;
+  const directChannelId = other ? await other.as.mutation(api.channels.createPrivate, { teamId, name: "Private" }) : undefined;
+  const ids = await t.run(async (ctx) => {
+    const member = await ctx.db.query("members").withIndex("by_team", (q) => q.eq("teamId", teamId)).filter((q) => q.eq(q.field("personId"), admin.personId)).first();
+    expect(member?.personId).toBe(admin.personId);
+    const driverId = member!._id;
+    const insert = (time: number, overlap = false) => ctx.db.insert("runs", {
+      teamId, driverId, ...(overlap ? { startedBy: driverId } : {}), harness: "shell", state: "unknown", stateChangedAt: time,
+      ...(time === 10 && options.payload ? { failReason: options.payload } : {}),
+      ...(time === 10 && directChannelId ? { directChannelId } : {}),
+    });
+    const before = options.before ? await insert(9) : undefined;
+    const dense: Id<"runs">[] = [];
+    for (let i = 0; i < count; i++) dense.push(await insert(10, options.overlap));
+    const after = options.after ? await insert(11) : undefined;
+    return { before, dense, after };
+  });
+  const poll = (after: number) => admin.as.query(api.runs.changes, { teamId, after });
+  return { ids, poll };
+}
+
+test.each([500, 501, 502, 600])("the numeric feed drains all %i runs sharing a timestamp", async (count) => {
+  const { ids, poll } = await denseRoom(count);
+  const page = await poll(0);
+  expect(page.changes.map((run) => run.runId)).toEqual([...ids.dense].sort());
+  expect(page).toMatchObject({ cursor: 10, more: false });
+  expect(await poll(page.cursor)).toEqual({ changes: [], cursor: 10, more: false });
+});
+
+test("drains earlier groups and a dense dual-index group before the unscanned tail", async () => {
+  const { ids, poll } = await denseRoom(502, { before: true, after: true, overlap: true });
+  const first = await poll(0);
+  expect(first.changes.map((run) => run.runId)).toEqual([ids.before]);
+  expect(first).toMatchObject({ cursor: 9, more: true });
+  const dense = await poll(first.cursor);
+  expect(dense.changes.map((run) => run.runId)).toEqual([...ids.dense].sort());
+  expect(dense).toMatchObject({ cursor: 10, more: true });
+  const last = await poll(dense.cursor);
+  expect(last.changes.map((run) => run.runId)).toEqual([ids.after]);
+  expect(last).toMatchObject({ cursor: 11, more: false });
+});
+
+test("does not issue a checkpoint for a same-time group beyond the bounded recovery budget", async () => {
+  const { ids, poll } = await denseRoom(601, { before: true });
+  const first = await poll(0);
+  expect(first.changes.map((run) => run.runId)).toEqual([ids.before]);
+  expect(first).toMatchObject({ cursor: 9, more: true });
+  await expect(poll(first.cursor)).rejects.toThrow(/too many runs share one timestamp/i);
+});
+
+
+test("does not issue a checkpoint when a recovered group is too large to return", async () => {
+  const { poll } = await denseRoom(502, { payload: "é".repeat(2500) });
+  await expect(poll(0)).rejects.toThrow(/too many runs share one timestamp/i);
+});
+
+
+test("a fully hidden dense group is not returned and still leaves the later page reachable", async () => {
+  const { ids, poll } = await denseRoom(502, { hideDense: true, after: true });
+  const page = await poll(0);
+  expect(page).toEqual({ changes: [], cursor: 10, more: true });
+  const last = await poll(page.cursor);
+  expect(last.changes.map((run) => run.runId)).toEqual([ids.after]);
+  expect(last).toMatchObject({ cursor: 11, more: false });
 });

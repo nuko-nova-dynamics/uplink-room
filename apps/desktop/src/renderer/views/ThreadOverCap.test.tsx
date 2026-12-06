@@ -37,10 +37,10 @@ const thread = (overCap: boolean) => ({
 });
 const nav = { go() {}, openTask() {}, openTerminal() {}, openSpace() {}, openThread() {} };
 
-function mount(overCap: boolean) {
+function mount(overCap: boolean, stopConfirmation?: "unverified") {
   const convex = new FakeConvex((udfPath) => {
     if (udfPath === "teams:members") return [julio];
-    if (udfPath === "runs:get") return run;
+    if (udfPath === "runs:get") return stopConfirmation ? { ...run, stopConfirmation } : run;
     if (udfPath === "threads:get") return thread(overCap);
     if (udfPath === "machines:list") return [machine];
     if (udfPath === "threads:wheelRequests" || udfPath === "threads:suggestions") return [];
@@ -73,4 +73,21 @@ test("a thread the room stopped over its machine's cap keeps the amber mode chip
 
 test("another stopped thread shows no mode chip", () => {
   expect(mount(false).querySelector(".main-head .mode-chip")).toBeNull();
+});
+
+test("a Room-closed thread explains that its machine hasn't confirmed the stop", () => {
+  const host = mount(false, "unverified");
+  expect(host.querySelector(".main-head .driver-pill")?.textContent).toBe("Closed in Room");
+  expect(host.querySelector(".main-head .driver-pill")?.hasAttribute("aria-label")).toBe(false);
+  expect(host.querySelector(".thread-state .state-stopped:not(.state-icon)")?.textContent)
+    .toBe("Closed in Room");
+  expect(host.querySelector(".thread-foot-note")?.textContent)
+    .toBe("The machine hasn’t confirmed this run ended.");
+  expect(host.querySelector(".composer-send")).toBeNull();
+});
+
+test("a stopped thread with no stop metadata keeps its legacy label", () => {
+  const host = mount(false);
+  expect(host.querySelector(".main-head .driver-pill")?.textContent).toBe("Stopped");
+  expect(host.querySelector(".thread-foot-note")?.textContent).toBeUndefined();
 });

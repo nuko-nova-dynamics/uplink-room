@@ -116,3 +116,24 @@ test("a banner from another session (another team, or before a sign-out) neither
   // The session that asked for it still acts on it.
   expect(bannerAction("allow", request, live, "team-a", "team-a")).toEqual({ kind: "answer", runId: "r1", promptId: "p1" });
 });
+
+test("a native banner cannot answer after a modern approval is pending or unconfirmed", () => {
+  const row = waitingRow("r1");
+  const initial = snapshot(inbox([row]), [], ME);
+  const [banner] = changes(snapshot(inbox(), [], ME), initial, ME).banners;
+  const request = bannerRequest(banner!);
+  const run = row.runs[0]!;
+  const status = (status: "pending" | "unknown" | "refused", promptId = "p1") => snapshot({
+    needsYou: [{ ...row, runs: [{ ...run, approvalAttempt: { promptId, status } }] }],
+    done: [],
+  }, [], ME);
+  const pending = status("pending");
+  expect(changes(initial, pending, ME)).toEqual({ cues: [], banners: [], dismiss: ["r1:p1"] });
+  for (const state of [pending, status("unknown")]) {
+    expect(bannerAction("allow", request, state, "s", "s")).toEqual({
+      kind: "openRun", taskId: "task-1", terminalId: undefined,
+    });
+  }
+  expect(status("refused").waiting.get("r1:p1")?.canAllow).toBe(true);
+  expect(status("pending", "prior-prompt").waiting.get("r1:p1")?.canAllow).toBe(true);
+});

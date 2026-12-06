@@ -8,8 +8,28 @@ import { fixtureTable, keyOf, type Fixture } from "./fakeConvex";
  */
 type Json = Record<string, unknown>;
 type Row = Json & { memberId?: string; channelId?: string; name?: string };
+type TaskPage = { page: Json[]; isDone: boolean; continueCursor: string };
+const NO_TASKS: Json[] = [];
+// A fixture answer retains identity until its data changes, like a Convex query.
+const TASK_PRESENCE = {
+  empty: { hasAny: false, hasOpen: false },
+  closed: { hasAny: true, hasOpen: false },
+  open: { hasAny: true, hasOpen: true },
+};
 
 const recorded = fixtures as Fixture[];
+
+/** A run mention carries the harness or a visible agent name, never conversation or run details. */
+function mentionRun(run: Json): Json {
+  const a2a = (run["a2a"] as { agent?: Json } | undefined)?.agent?.["name"];
+  const given = (run["given"] as { agent?: Json } | undefined)?.agent?.["name"];
+  return {
+    runId: run["runId"],
+    harness: run["harness"],
+    ...(typeof a2a === "string" ? { a2a: { agent: { name: a2a } } } : {}),
+    ...(typeof given === "string" ? { given: { agent: { name: given } } } : {}),
+  };
+}
 
 /** Every timestamp in the recordings, moved by the same amount. */
 function shifted(value: unknown, by: number): unknown {
@@ -31,6 +51,10 @@ function newest(value: unknown, key = ""): number {
 
 export class World {
   readonly table: Map<string, unknown>;
+  private readonly taskPages = new WeakMap<Json[], Map<string, TaskPage>>();
+  private readonly fileChoices = new WeakMap<Json[], Map<string, { more: boolean; files: Json[] }>>();
+  private readonly taskChoices = new WeakMap<Json[], Json[]>();
+  private readonly mentionChoices = new WeakMap<Json[], Json[]>();
   /** #general's id, found by name before any state renames it. */
   readonly general: string;
   constructor() {
@@ -103,7 +127,81 @@ export class World {
     }
   }
   get<T = unknown>(udfPath: string, args: Json = {}): T {
+    if (udfPath === "tasks:projectFileChoices") {
+      const rows = this.get<Json[] | undefined>("files:list", { projectId: args["projectId"] });
+      if (!rows) return undefined as T;
+      const prefix = String(args["prefix"] ?? "");
+      const cache = this.fileChoices.get(rows) ?? new Map<string, { more: boolean; files: Json[] }>();
+      const previous = cache.get(prefix);
+      if (previous) return previous as T;
+      const matching = rows.filter((row) => String(row["name"]).startsWith(prefix))
+        .sort((a, b) => String(a["name"]) < String(b["name"]) ? -1 : 1);
+      const result = { more: matching.length > 10, files: matching.slice(0, 10)
+        .map((row) => ({ fileId: row["fileId"], name: row["name"], size: row["size"] ?? 0 })) };
+      cache.set(prefix, result);
+      this.fileChoices.set(rows, cache);
+      return result as T;
+    }
+    if (udfPath === "tasks:boardPaged") return this.taskPage(args) as T;
+    if (udfPath === "tasks:openChoices" || udfPath === "tasks:mentionChoices") {
+      const includeRuns = udfPath === "tasks:mentionChoices";
+      const cache = includeRuns ? this.mentionChoices : this.taskChoices;
+      const rows = this.get<Json[]>("tasks:board")
+        ?? this.get<Json[]>("tasks:board", { includeClosed: true })
+        ?? NO_TASKS;
+      const prior = cache.get(rows);
+      if (prior) return prior as T;
+      const choices = rows
+        .filter((row) => row["closedAt"] === undefined)
+        .map((row) => ({
+          taskId: row["taskId"],
+          title: row["title"],
+          ...(row["projectId"] !== undefined ? { projectId: row["projectId"] } : {}),
+          ...(includeRuns ? { runs: ((row["runs"] as Json[] | undefined) ?? []).map(mentionRun) } : {}),
+        }));
+      cache.set(rows, choices);
+      return choices as T;
+    }
+    if (udfPath === "tasks:boardPresence") {
+      const rows = this.get<Json[]>("tasks:board", { includeClosed: true })
+        ?? this.get<Json[]>("tasks:board")
+        ?? NO_TASKS;
+      const presence = rows.some((row) => row["closedAt"] === undefined)
+        ? TASK_PRESENCE.open
+        : rows.length > 0
+          ? TASK_PRESENCE.closed
+          : TASK_PRESENCE.empty;
+      return presence as T;
+    }
     return this.table.get(keyOf(udfPath, args)) as T;
+  }
+
+  /** Page the current fixture so project scenes and their mutations still exercise the real board. */
+  private taskPage(args: Json): TaskPage {
+    const scope = args["projectId"] ? { projectId: args["projectId"] } : {};
+    const rows = this.get<Json[]>("tasks:board", { ...scope, includeClosed: true })
+      ?? this.get<Json[]>("tasks:board", scope)
+      ?? NO_TASKS;
+    const options = args["paginationOpts"] as { numItems: number; cursor: string | null };
+    const key = keyOf("tasks:boardPaged", args);
+    const cached = this.taskPages.get(rows) ?? new Map<string, TaskPage>();
+    this.taskPages.set(rows, cached);
+    const prior = cached.get(key);
+    if (prior) return prior;
+    const closedOnly = args["closedOnly"] === true;
+    const visible = rows.filter((row) => {
+      if (args["unassigned"] === true && row["projectId"] !== undefined) return false;
+      const closed = row["closedAt"] !== undefined;
+      if (closedOnly ? !closed : !args["includeClosed"] && closed) return false;
+      if (!args["mine"]) return true;
+      return (row["owner"] as Row | undefined)?.memberId === this.me.memberId;
+    });
+    if (closedOnly) visible.sort((a, b) => Number(b["closedAt"]) - Number(a["closedAt"]));
+    const start = Number(options.cursor ?? 0);
+    const end = start + Math.min(options.numItems, 50);
+    const page = { page: visible.slice(start, end), isDone: end >= visible.length, continueCursor: String(end) };
+    cached.set(key, page);
+    return page;
   }
   set(udfPath: string, args: Json, value: unknown): void {
     this.table.set(keyOf(udfPath, args), value);

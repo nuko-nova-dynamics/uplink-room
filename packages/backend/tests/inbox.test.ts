@@ -1,6 +1,9 @@
+import { convexTest } from "convex-test";
+import schema from "../convex/schema";
 import { expect, test, vi } from "vitest";
 import { api } from "../convex/_generated/api";
-import { addTeammate, bridgeInbox, bridgeSays, linkMachine, newRoom, newTeam } from "./setup";
+import { APPROVAL_CONFIRMATION_MS } from "../convex/inbox";
+import { addTeammate, bridgeInbox, bridgeSays, linkMachine, modules, newRoom, newTeam } from "./setup";
 
 const approval = { kind: "approval", text: "Codex wants to run a command", action: "pnpm add -D tiled-map" } as const;
 
@@ -14,6 +17,33 @@ async function anaDrivesJuliosTask() {
   const { runId, terminalId } = await ana.as.mutation(api.runs.start, { teamId, taskId, harness: "codex", machineId });
   return { t, teamId, julio, ana, taskId, runId, terminalId: terminalId!, token };
 }
+
+test("personal Inbox skips other owners’ proposals and keeps the insertion order for the same call", async () => {
+  const t = convexTest({ schema, modules, transactionLimits: { documentsRead: 60 } });
+  const { teamId, admin } = await newTeam(t);
+  const [owner] = await admin.as.query(api.teams.members, { teamId });
+  const other = await addTeammate(t, teamId, admin, "Ana");
+  const [channel] = await admin.as.query(api.channels.list, { teamId });
+  const channelId = channel!.channelId;
+  const ids = await t.run(async (ctx) => {
+    const memberId = owner!.memberId;
+    const callId = await ctx.db.insert("calls", { teamId, channelId, startedBy: memberId, startedAt: 1, endedAt: 2 });
+    await ctx.db.insert("callParticipations", {
+      callId, memberId, kind: "person", takesNotes: false, joinedAt: 1, leftAt: 2,
+      lastSeenAt: 1, muted: true, camera: false, screen: false,
+    });
+    const propose = (title: string, ownerId?: typeof memberId) => ctx.db.insert("taskProposals", {
+      teamId, channelId, callId, title, status: "pending", proposedBy: memberId, ownerId,
+    });
+    const first = await propose("Unassigned first");
+    const second = await propose("Assigned second", memberId);
+    const third = await propose("Unassigned third");
+    for (let i = 0; i < 101; i++) await propose("Someone else's follow-up", other.memberId);
+    return [first, second, third];
+  });
+  const mine = await admin.as.query(api.inbox.get, { teamId });
+  expect(mine.proposals.map((p) => p.proposalId)).toEqual(ids);
+});
 
 test("a waiting run goes to its driver's inbox with what it asks, not to the task owner's", async () => {
   const { t, teamId, julio, ana, taskId, terminalId, token } = await anaDrivesJuliosTask();
@@ -182,19 +212,28 @@ test("an answer from the task's owner reaches the bridge as the driver's, and th
 });
 
 test("inbox rows carry the task's project, and none for a task without one or an unfiled run", async () => {
-  const { t, teamId, julio, ana, terminalId, token } = await anaDrivesJuliosTask();
+  const { t, teamId, julio, ana, taskId, runId, terminalId, token } = await anaDrivesJuliosTask();
   const projectId = await julio.as.mutation(api.projects.create, { teamId, name: "Billing", repos: [] });
   const filedTask = await julio.as.mutation(api.tasks.create, { teamId, title: "Export invoices", projectId });
   const { machineId, token: anaToken } = await linkMachine(t, teamId, ana, "ana-desktop");
   const filed = await ana.as.mutation(api.runs.start, { teamId, taskId: filedTask, harness: "codex", machineId });
+  const retry = await ana.as.mutation(api.runs.start, { teamId, taskId, harness: "claude-code", machineId });
   await bridgeSays(t, token, { type: "run_state_changed", source: { kind: "terminal", terminalId }, state: "waiting", prompt: approval });
   await bridgeSays(t, anaToken, { type: "run_state_changed", source: { kind: "terminal", terminalId: filed.terminalId }, state: "waiting", prompt: approval });
   await bridgeSays(t, anaToken, { type: "run_state_changed", source: { kind: "thread", threadRef: "t3-thread-1" }, state: "working", harness: "codex", title: "Loose thread" });
+  await bridgeSays(t, anaToken, {
+    type: "run_state_changed", source: { kind: "terminal", terminalId: retry.terminalId },
+    state: "waiting", prompt: { ...approval, text: "Second pending approval" },
+  });
 
   const inbox = await ana.as.query(api.inbox.get, { teamId });
 
   expect(inbox.needsYou.find((r) => r.taskId === filedTask)?.projectId).toBe(projectId);
-  expect(inbox.needsYou.find((r) => r.title === "Add the tile map")?.projectId).toBeUndefined();
+  expect(inbox.needsYou.find((r) => r.taskId === filedTask)?.runs.map((r) => r.runId)).toEqual([filed.runId]);
+  const original = inbox.needsYou.find((r) => r.taskId === taskId);
+  expect(original?.projectId).toBeUndefined();
+  expect(original?.reason).toBe(approval.text);
+  expect(original?.runs.map((r) => r.runId)).toEqual([runId, retry.runId]);
   const loose = inbox.working.find((r) => r.unfiled);
   expect(loose?.title).toBe("Loose thread");
   expect(loose?.projectId).toBeUndefined();
@@ -239,4 +278,154 @@ test("a task stays in Working while any run is still going, even after another r
 
   await bridgeSays(t, token, { type: "run_state_changed", source: { kind: "terminal", terminalId: retry! }, state: "done" });
   expect((await ana.as.query(api.inbox.get, { teamId })).done).toMatchObject([{ taskId }]);
+});
+
+
+const firstApproval = "approval-v1:" + "a".repeat(64);
+const secondApproval = "approval-v1:" + "b".repeat(64);
+
+async function confirmableApproval() {
+  const t = newRoom();
+  const { teamId, admin } = await newTeam(t);
+  const { token } = await linkMachine(t, teamId, admin, "approval-machine");
+  const source = { kind: "thread", threadRef: "confirmed-approval" } as const;
+  await bridgeSays(t, token, { type: "bridge_features", features: ["thread_approval_confirmation"] });
+  const prompt = (promptId: string) => bridgeSays(t, token, {
+    type: "run_state_changed", source, state: "waiting", prompt: { ...approval, promptId },
+  });
+  await prompt(firstApproval);
+  const [run] = await admin.as.query(api.runs.unfiled, { teamId });
+  const runId = run!.runId;
+  const get = () => admin.as.query(api.runs.get, { teamId, runId });
+  const answer = (decision: "allow" | "deny" = "allow", promptId = firstApproval) =>
+    admin.as.mutation(api.inbox.answer, { teamId, runId, promptId, answer: decision });
+  const command = async () => {
+    const sent = (await bridgeInbox(t, token)).findLast((m) => m.type === "answer_prompt");
+    if (sent?.type !== "answer_prompt" || !sent.requestId) throw Error("missing tracked approval");
+    return { ...sent, requestId: sent.requestId };
+  };
+  const result = (requestId: string, status: string, promptId = firstApproval, machineToken = token) =>
+    bridgeSays(t, machineToken, { type: "thread_approval_result", threadRef: source.threadRef, requestId, promptId, status });
+  return { t, teamId, admin, token, runId, get, prompt, answer, command, result };
+}
+
+test("negotiated approval only reports delivered on the matching bridge, prompt, and attempt", async () => {
+  const f = await confirmableApproval();
+  await f.answer();
+  const cmd = await f.command();
+  expect(await f.get()).toMatchObject({ approvalAttempt: { promptId: firstApproval, answer: "allow", status: "pending" } });
+  expect((await f.get()).lastAnswer).toBeUndefined();
+  await expect(f.answer("deny")).rejects.toThrow(/already requested/);
+  const other = await linkMachine(f.t, f.teamId, f.admin, "other-machine");
+  await f.result(cmd.requestId, "delivered", firstApproval, other.token);
+  await f.result(cmd.requestId, "delivered", "wrong");
+  await f.result("wrong", "delivered");
+  expect((await f.get()).approvalAttempt?.status).toBe("pending");
+  await f.result(cmd.requestId, "delivered");
+  await f.result(cmd.requestId, "refused");
+  const confirmed = await f.get();
+  expect(confirmed.approvalAttempt).toEqual({ promptId: firstApproval, answer: "allow", status: "delivered", receiptScope: "t3_code" });
+  expect(confirmed.lastAnswer).toMatchObject({ answer: "allow" });
+  expect(confirmed.state).toBe("waiting");
+  await expect(f.answer("deny")).rejects.toThrow(/already requested/);
+});
+
+test.each(["refused", "unavailable"] as const)("a definitive %s opens immediate retry without trusting the old request", async (status) => {
+  const f = await confirmableApproval();
+  await f.answer();
+  const before = await f.command();
+  await f.result(before.requestId, status);
+  expect((await f.get()).approvalAttempt?.status).toBe(status);
+  expect((await f.get()).lastAnswer).toBeUndefined();
+  await f.answer("deny");
+  const after = await f.command();
+  expect(after.requestId).not.toBe(before.requestId);
+  expect(after.answer).toBe("deny");
+  await f.result(before.requestId, "delivered");
+  expect((await f.get()).approvalAttempt?.status).toBe("pending");
+  await f.result(after.requestId, "obsolete");
+  await expect(f.answer("allow")).rejects.toThrow(/already requested/);
+});
+
+test("a timed-out approval is unknown, never failed or eligible for a conflicting retry", async () => {
+  vi.useFakeTimers();
+  try {
+    const f = await confirmableApproval();
+    await f.answer();
+    const cmd = await f.command();
+    const job = await f.t.run(async (ctx) => (await ctx.db.system.query("_scheduled_functions").collect())
+      .find((j) => j.name.endsWith("expireApprovalAttempt")));
+    expect(job?.state.kind).toBe("pending");
+    vi.advanceTimersByTime(APPROVAL_CONFIRMATION_MS + 1);
+    await f.t.finishInProgressScheduledFunctions();
+    expect((await f.get()).approvalAttempt?.status).toBe("unknown");
+    await expect(f.answer("deny")).rejects.toThrow(/already requested/);
+    await f.result(cmd.requestId, "unavailable");
+    expect((await f.get()).approvalAttempt?.status).toBe("unknown");
+    await expect(f.answer("deny")).rejects.toThrow(/already requested/);
+    await f.result(cmd.requestId, "delivered");
+    expect((await f.get()).approvalAttempt?.status).toBe("delivered");
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+test("a replay's definitive negative cannot unlock a decision after bridge registration changes", async () => {
+  const f = await confirmableApproval();
+  await f.answer();
+  const cmd = await f.command();
+  await bridgeSays(f.t, f.token, {
+    type: "register_machine", hostname: "approval-machine.local", os: "darwin",
+    bridgeVersion: "0.2", tools: [], limits: { mostOpenAccess: "watch", slots: 1, longestProfileMs: 3600000 },
+  });
+  await f.result(cmd.requestId, "unavailable");
+  expect((await f.get()).approvalAttempt?.status).toBe("unknown");
+  await expect(f.answer("deny")).rejects.toThrow(/already requested/);
+  await f.result(cmd.requestId, "delivered");
+  expect((await f.get()).approvalAttempt?.status).toBe("delivered");
+});
+
+test("a newer same-millisecond approval never inherits an older acknowledgment", async () => {
+  vi.useFakeTimers();
+  try {
+    const f = await confirmableApproval();
+    const first = await f.get();
+    await f.answer();
+    const cmd = await f.command();
+    await f.prompt(secondApproval);
+    await f.result(cmd.requestId, "delivered");
+    expect(await f.get()).toMatchObject({ stateChangedAt: first.stateChangedAt, prompt: { promptId: secondApproval } });
+    expect((await f.get()).approvalAttempt).toBeUndefined();
+    expect((await f.get()).lastAnswer).toBeUndefined();
+    await f.answer("deny", secondApproval);
+    expect((await f.get()).approvalAttempt).toEqual({ promptId: secondApproval, answer: "deny", status: "pending" });
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+test("approval delivery status and actor are redacted from a hidden run", async () => {
+  const f = await confirmableApproval();
+  const outsider = await addTeammate(f.t, f.teamId, f.admin, "Outsider");
+  const directChannelId = await f.admin.as.mutation(api.channels.createPrivate, { teamId: f.teamId, name: "Private approvals" });
+  await f.t.run((ctx) => ctx.db.patch(f.runId, { directChannelId }));
+  await f.answer();
+  await f.result((await f.command()).requestId, "delivered");
+  const hidden = await outsider.as.query(api.runs.get, { teamId: f.teamId, runId: f.runId });
+  expect(hidden.private).toBe(true);
+  expect(hidden.prompt).toBeUndefined();
+  expect(hidden.approvalAttempt).toBeUndefined();
+  expect(hidden.lastAnswer).toBeUndefined();
+});
+
+test("a cached pre-negotiation approval id still takes the legacy path", async () => {
+  const f = await confirmableApproval();
+  const oldPromptId = "cached-legacy-id";
+  await f.prompt(oldPromptId);
+  await f.answer("allow", oldPromptId);
+  const messages = await bridgeInbox(f.t, f.token);
+  const command = messages.findLast((m) => m.type === "answer_prompt");
+  expect(command).toMatchObject({ type: "answer_prompt", promptId: oldPromptId });
+  expect(command).not.toHaveProperty("requestId");
+  expect((await f.get()).approvalAttempt).toBeUndefined();
 });

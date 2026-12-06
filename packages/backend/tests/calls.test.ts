@@ -1,10 +1,12 @@
+import { convexTest } from "convex-test";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import { AccessToken, TokenVerifier } from "livekit-server-sdk";
 import { api, internal } from "../convex/_generated/api";
 import { REVOCATIONS_PRUNE_BATCH, REVOKE_BATCH, REVOKE_MAX_TRIES, REVOKE_WINDOW_MS } from "../convex/calls";
 import { isNotFound, setLiveKitRoomsForTests } from "../convex/lib/livekit";
 import type { Id } from "../convex/_generated/dataModel";
-import { addAgent, addTeammate, callAsAgent, DAY, listed, newRoom, newTeam, type Room } from "./setup";
+import schema from "../convex/schema";
+import { addAgent, addTeammate, callAsAgent, DAY, listed, modules, newRoom, newTeam, type Room } from "./setup";
 
 const LIVEKIT = { LIVEKIT_URL: "ws://127.0.0.1:7880", LIVEKIT_API_KEY: "devkey", LIVEKIT_API_SECRET: "secret-secret-secret-secret-secret" };
 
@@ -251,6 +253,152 @@ test("only someone in the call can ask an agent to join; the agent sees the invi
   expect((await callAsAgent(t, key, "calls.invitations")).result).toEqual([]);
 });
 
+/** Old reconnects deliberately outnumber the document-read limit of any one query or mutation. */
+async function busyLiveCall() {
+  const t = convexTest({ schema, modules, transactionLimits: { documentsRead: 60 } });
+  const { teamId, admin } = await newTeam(t);
+  const ana = await addTeammate(t, teamId, admin, "Ana");
+  const [channel] = await admin.as.query(api.channels.list, { teamId });
+  const ownerId = (await admin.as.query(api.teams.members, { teamId })).find((m) => m.name === "Julio")!.memberId;
+  const channelId = channel!.channelId;
+  const callId = await t.run(async (ctx) => {
+    const id = await ctx.db.insert("calls", { teamId, channelId, startedBy: ownerId, startedAt: 1 });
+    for (const memberId of [ownerId, ana.memberId]) {
+      for (let i = 0; i < 101; i++) {
+        await ctx.db.insert("callParticipations", {
+          callId: id, memberId, kind: "person", takesNotes: false, joinedAt: i, lastSeenAt: i,
+          leftAt: i + 1, muted: true, camera: false, screen: false,
+        });
+      }
+    }
+    return id;
+  });
+  const device = (memberId: Id<"members">, inCall = callId) => t.run((ctx) => ctx.db.insert("callParticipations", {
+    callId: inCall, memberId, kind: "person", takesNotes: false, joinedAt: 200, lastSeenAt: 200,
+    muted: true, camera: false, screen: false,
+  }));
+  const disconnect = (id: Id<"callParticipations">) => t.run((ctx) => ctx.db.patch(id, { leftAt: 201 }));
+  return { t, teamId, admin, ana, ownerId, callId, channelId, device, disconnect };
+}
+
+test("invite checks both people's live devices without reading ended reconnects", async () => {
+  const { teamId, admin, ana, ownerId, callId, device, disconnect } = await busyLiveCall();
+  const invite = () => admin.as.mutation(api.calls.invite, { teamId, callId, memberId: ana.memberId });
+  await expect(invite()).rejects.toThrow(/only someone in the call/i);
+  const laptop = await device(ownerId);
+  await device(ownerId);
+  await disconnect(laptop); // Another device still has the right to invite.
+  const phone = await device(ana.memberId);
+  await expect(invite()).rejects.toThrow(/already in the call/i);
+  await disconnect(phone);
+  const invitation = await invite();
+  expect(await invite()).toBe(invitation);
+});
+
+test("unfinished checks this call's last live device without reading ended reconnects", async () => {
+  const { t, teamId, admin, ownerId, callId, channelId, device, disconnect } = await busyLiveCall();
+  const otherCall = await t.run(async (ctx) => {
+    await ctx.db.insert("callInvites", { callId, memberId: ownerId, invitedBy: ownerId, status: "joined", at: Date.now() });
+    const otherChannel = await ctx.db.insert("channels", { teamId, name: "elsewhere" });
+    return await ctx.db.insert("calls", { teamId, channelId: otherChannel, startedBy: ownerId, startedAt: 1 });
+  });
+  await device(ownerId, otherCall); // A join elsewhere must not count as attending this call.
+  const unfinished = () => admin.as.query(api.calls.unfinished, { teamId });
+  expect(await unfinished()).toEqual([{ callId, channelId, ended: false }]);
+  const one = await device(ownerId);
+  const two = await device(ownerId);
+  await disconnect(one);
+  expect(await unfinished()).toEqual([]);
+  await disconnect(two);
+  expect(await unfinished()).toEqual([{ callId, channelId, ended: false }]);
+});
+
+test("the live dock only reads current devices, even with a long reconnect history", async () => {
+  const { t, teamId, admin, ana, ownerId, channelId, callId, device, disconnect } = await busyLiveCall();
+  // The first joins tie: preserve device creation order between Ana and Julio.
+  const anaPhone = await device(ana.memberId);
+  await device(ownerId);
+  const anaLaptop = await device(ana.memberId);
+  await t.run((ctx) => ctx.db.patch(anaLaptop, { camera: true, muted: false, screen: true, takesNotes: true }));
+  const dock = () => admin.as.query(api.calls.live, { teamId });
+  const [live] = await dock();
+  expect(live).toEqual({
+    callId, channelId, startedAt: 1, participants: [
+      expect.objectContaining({ name: "Ana", muted: false, camera: true, screen: true, takesNotes: true, joinedAt: 200 }),
+      expect.objectContaining({ name: "Julio", muted: true, camera: false, screen: false, takesNotes: false, joinedAt: 200 }),
+    ],
+  });
+  await disconnect(anaLaptop);
+  expect((await dock())[0]!.participants[0]).toMatchObject({ name: "Ana", muted: true, camera: false, screen: false, takesNotes: false });
+  // Rejoin on another device, then close the first. Julio's still-live device now comes first.
+  await device(ana.memberId);
+  await disconnect(anaPhone);
+  expect((await dock())[0]!.participants.map((p) => p.name)).toEqual(["Julio", "Ana"]);
+});
+
+test("leaving only reads live devices and the last person clears every agent and pending invite", async () => {
+  const { t, teamId, admin, ownerId, channelId, callId, device } = await busyLiveCall();
+  const { key, memberId } = await notetaker(t, teamId, admin);
+  const laptop = await device(ownerId);
+  const phone = await device(ownerId);
+  const notes = async () => {
+    const joined = await callAsAgent(t, key, "calls.join", { channelId, callId });
+    expect(joined.ok).toBe(true);
+    return joined.result.participationId as Id<"callParticipations">;
+  };
+  const firstAgent = await notes();
+  const secondAgent = await notes();
+  const pendingInvite = await t.run((ctx) => ctx.db.insert("callInvites", {
+    callId, memberId, invitedBy: ownerId, at: Date.now(), status: "pending",
+  }));
+  const joinedInvite = await t.run((ctx) => ctx.db.insert("callInvites", {
+    callId, memberId, invitedBy: ownerId, at: Date.now(), status: "joined",
+  }));
+  const leave = (participationId: Id<"callParticipations">) => admin.as.mutation(api.calls.leave, { teamId, participationId });
+  const state = () => t.run(async (ctx) => ({
+    call: await ctx.db.get(callId),
+    devices: await Promise.all([laptop, phone, firstAgent, secondAgent].map((id) => ctx.db.get(id))),
+    pending: await ctx.db.get(pendingInvite),
+    joined: await ctx.db.get(joinedInvite),
+  }));
+  await leave(laptop);
+  const stillLive = await state();
+  expect(stillLive.devices[0]!.leftAt).toEqual(expect.any(Number));
+  expect(stillLive.devices.slice(1).map((p) => p!.leftAt)).toEqual([undefined, undefined, undefined]);
+  expect(stillLive.call!.endedAt).toBeUndefined();
+  expect(stillLive.pending!.status).toBe("pending");
+
+  await leave(phone);
+  const ended = await state();
+  expect(ended.call!.endedAt).toEqual(expect.any(Number));
+  expect(ended.devices.slice(1).map((p) => p!.leftAt)).toEqual([
+    expect.any(Number), ended.call!.endedAt, ended.call!.endedAt,
+  ]);
+  expect(ended.devices.map((p) => p!.checkId)).toEqual([undefined, undefined, undefined, undefined]);
+  expect(ended.devices[0]!.leftAt).toBe(stillLive.devices[0]!.leftAt);
+  expect(ended.pending!.status).toBe("cleared");
+  expect(ended.joined!.status).toBe("joined");
+});
+
+test("a finished room closes its live devices without reading old reconnects", async () => {
+  const { t, ana, ownerId, callId, device } = await busyLiveCall();
+  const first = await device(ownerId);
+  const second = await device(ana.memberId);
+  const old = await t.run((ctx) => ctx.db
+    .query("callParticipations")
+    .withIndex("by_call_member", (q) => q.eq("callId", callId).eq("memberId", ownerId))
+    .first());
+  expect(old!.leftAt).toBe(1);
+  await t.mutation(internal.calls.liveKitRoomFinished, { callId });
+  await t.run(async (ctx) => {
+    const ended = (await ctx.db.get(callId))!.endedAt;
+    expect(ended).toEqual(expect.any(Number));
+    expect((await ctx.db.get(first))!.leftAt).toBe(ended);
+    expect((await ctx.db.get(second))!.leftAt).toBe(ended);
+    expect((await ctx.db.get(old!._id))!.leftAt).toBe(1);
+  });
+});
+
 test("pending invites clear when the call ends", async () => {
   const { t, teamId, julio, reef } = await team();
   const { key, memberId } = await notetaker(t, teamId, julio);
@@ -258,6 +406,98 @@ test("pending invites clear when the call ends", async () => {
   await julio.as.mutation(api.calls.invite, { teamId, callId, memberId });
   await julio.as.mutation(api.calls.leave, { teamId, participationId: julioIn });
   expect((await callAsAgent(t, key, "calls.invitations")).result).toEqual([]);
+});
+
+test("ending a call only reads its pending invites, not its invitation history", async () => {
+  const { t, teamId, admin, ana, ownerId, callId, device } = await busyLiveCall();
+  const phone = await device(ownerId);
+  const ids = await t.run(async (ctx) => {
+    const invite = (call: Id<"calls">, memberId: Id<"members">, status: "pending" | "joined" | "cleared") =>
+      ctx.db.insert("callInvites", { callId: call, memberId, invitedBy: ownerId, at: Date.now(), status });
+    const joined = await invite(callId, ana.memberId, "joined");
+    const cleared = await invite(callId, ana.memberId, "cleared");
+    for (let i = 0; i < 101; i++) await invite(callId, ana.memberId, "joined");
+    const pending = [
+      await invite(callId, ana.memberId, "pending"),
+      await invite(callId, ownerId, "pending"),
+    ];
+    const otherChannel = await ctx.db.insert("channels", { teamId, name: "other call" });
+    const otherCall = await ctx.db.insert("calls", { teamId, channelId: otherChannel, startedBy: ownerId, startedAt: 1 });
+    const other = await invite(otherCall, ana.memberId, "pending");
+    return [joined, cleared, ...pending, other];
+  });
+  await admin.as.mutation(api.calls.leave, { teamId, participationId: phone });
+  expect(await t.run(async (ctx) => Promise.all(ids.map(async (id) => (await ctx.db.get(id))!.status))))
+    .toEqual(["joined", "cleared", "cleared", "cleared", "pending"]);
+  expect((await t.run((ctx) => ctx.db.get(callId)))!.endedAt).toEqual(expect.any(Number));
+});
+
+/** Enough pending invites in other calls to fail when a query reads them all. */
+async function otherCallInvites(t: Room, teamId: Id<"teams">, ownerId: Id<"members">, memberId: Id<"members">) {
+  return t.run(async (ctx) => {
+    const ids: Id<"callInvites">[] = [];
+    for (let i = 0; i < 101; i++) {
+      const channelId = await ctx.db.insert("channels", { teamId, name: `Other channel ${i}` });
+      const otherCall = await ctx.db.insert("calls", { teamId, channelId, startedBy: ownerId, startedAt: 1 });
+      ids.push(await ctx.db.insert("callInvites", {
+        callId: otherCall, memberId, invitedBy: ownerId, at: Date.now(), status: "pending",
+      }));
+    }
+    return ids;
+  });
+}
+
+test("inviting only checks this member's pending invite to this call", async () => {
+  const { t, teamId, admin, ana, ownerId, callId, device } = await busyLiveCall();
+  await device(ownerId);
+  await otherCallInvites(t, teamId, ownerId, ana.memberId);
+  const historical = await t.run((ctx) => ctx.db.insert("callInvites", {
+    callId, memberId: ana.memberId, invitedBy: ownerId, at: Date.now(), status: "joined",
+  }));
+  const invite = () => admin.as.mutation(api.calls.invite, { teamId, callId, memberId: ana.memberId });
+  const pending = await invite();
+  expect(pending).not.toBe(historical);
+  expect(await invite()).toBe(pending);
+  expect((await t.run((ctx) => ctx.db.get(historical)))!.status).toBe("joined");
+});
+
+test("joining only accepts this member's pending invites to the call they're joining", async () => {
+  const { t, teamId, admin, ana, ownerId, callId, channelId, device } = await busyLiveCall();
+  await device(ownerId);
+  const other = await addTeammate(t, teamId, admin, "Other");
+  const elsewhere = await otherCallInvites(t, teamId, ownerId, ana.memberId);
+  const invite = (memberId: Id<"members">) => admin.as.mutation(api.calls.invite, { teamId, callId, memberId });
+  const mine = await invite(ana.memberId);
+  const theirs = await invite(other.memberId);
+  const joined = await ana.as.mutation(api.calls.join, { teamId, channelId, callId });
+  expect(joined.callId).toBe(callId);
+  expect(await t.run(async (ctx) => Promise.all([mine, theirs, elsewhere[0]!, elsewhere.at(-1)!]
+    .map(async (id) => (await ctx.db.get(id))!.status)))).toEqual(["joined", "pending", "pending", "pending"]);
+});
+
+test("leaving a private channel only clears pending invites to its own call", async () => {
+  const t = convexTest({ schema, modules, transactionLimits: { documentsRead: 60 } });
+  const { teamId, admin } = await newTeam(t);
+  const ownerId = (await admin.as.query(api.teams.members, { teamId })).find((m) => m.name === "Julio")!.memberId;
+  const ana = await addTeammate(t, teamId, admin, "Ana");
+  const ben = await addTeammate(t, teamId, admin, "Ben");
+  const channelId = await admin.as.mutation(api.channels.createPrivate, {
+    teamId, name: "launch", memberIds: [ana.memberId, ben.memberId],
+  });
+  const { callId } = await admin.as.mutation(api.calls.join, { teamId, channelId });
+  const elsewhere = await otherCallInvites(t, teamId, ownerId, ana.memberId);
+  const ids = await t.run(async (ctx) => {
+    const invite = (memberId: Id<"members">, status: "joined" | "pending") => ctx.db.insert("callInvites", {
+      callId, memberId, status, invitedBy: ownerId, at: Date.now(),
+    });
+    return [await invite(ana.memberId, "pending"), await invite(ana.memberId, "pending"),
+      await invite(ana.memberId, "joined"), await invite(ben.memberId, "pending")];
+  });
+  await ana.as.mutation(api.channels.leave, { teamId, channelId });
+  expect(await t.run(async (ctx) => Promise.all([...ids, elsewhere[0]!, elsewhere.at(-1)!]
+    .map(async (id) => (await ctx.db.get(id))!.status)))).toEqual([
+    "cleared", "cleared", "joined", "pending", "pending", "pending",
+  ]);
 });
 
 test("an agent can watch its invites live with its agent key", async () => {
@@ -366,6 +606,39 @@ test("the Inbox lists proposed tasks that need you: yours as suggested owner, or
   expect(await titles(julio)).toEqual(["Plan the launch"]);
 });
 
+const historicalCallChecks = ["inbox", "propose"] as const;
+
+test.each(historicalCallChecks)("%s only needs one historical join to know someone attended a call", async (check) => {
+  const t = convexTest({ schema, modules, transactionLimits: { documentsRead: 60 } });
+  const { teamId, admin } = await newTeam(t);
+  const teammate = await addTeammate(t, teamId, admin, "Ana");
+  const [channel] = await admin.as.query(api.channels.list, { teamId });
+  const [owner] = await admin.as.query(api.teams.members, { teamId });
+  const channelId = channel!.channelId;
+  const ownerId = owner!.memberId;
+  const { callId, proposalId } = await t.run(async (ctx) => {
+    const callId = await ctx.db.insert("calls", { teamId, channelId, startedBy: ownerId, startedAt: 1, endedAt: 500 });
+    for (let i = 0; i < 101; i++) {
+      await ctx.db.insert("callParticipations", {
+        callId, memberId: ownerId, kind: "person", takesNotes: false,
+        joinedAt: i + 1, lastSeenAt: i + 1, leftAt: i + 2, muted: true, camera: false, screen: false,
+      });
+    }
+    const proposalId = await ctx.db.insert("taskProposals", {
+      teamId, callId, channelId, title: "Unassigned follow-up", proposedBy: ownerId, status: "pending",
+    });
+    return { callId, proposalId };
+  });
+  if (check === "inbox") {
+    expect((await teammate.as.query(api.inbox.get, { teamId })).proposals).toEqual([]);
+    expect((await admin.as.query(api.inbox.get, { teamId })).proposals).toMatchObject([{ proposalId }]);
+  } else {
+    const args = { teamId, callId, tasks: [{ title: "A new follow-up" }] };
+    await expect(teammate.as.mutation(api.calls.propose, args)).rejects.toThrow(/only someone who was in the call/i);
+    await expect(admin.as.mutation(api.calls.propose, args)).resolves.toHaveLength(1);
+  }
+});
+
 test("an agent reading its person's Inbox sees no proposal from a channel its person left", async () => {
   const { t, teamId, julio, ana } = await team();
   const scout = await addAgent(t, teamId, ana, "Scout", ["room.read"]);
@@ -468,6 +741,45 @@ test("a channel lists its calls, with who started each and everyone who was in i
   const calls = await julio.as.query(api.calls.list, { teamId, channelId: reef });
   expect(calls).toMatchObject([{ callId, startedBy: { name: "Julio" }, endedAt: expect.any(Number), everyone: [{ name: "Julio" }, { name: "Ana" }] }]);
   expect(await julio.as.query(api.calls.list, { teamId, channelId: general })).toEqual([]);
+});
+
+test("a full transcript batch checks each distinct speaker without reading reconnect history", async () => {
+  const { t, teamId, admin, ana, ownerId, callId } = await busyLiveCall();
+  await t.run((ctx) => ctx.db.patch(callId, { endedAt: 500 }));
+  // More non-author lines than the read cap: one lookup per line would still fail.
+  const lines = Array.from({ length: 100 }, (_, i) => ({
+    speakerId: i % 5 === 0 ? ownerId : ana.memberId,
+    text: ` Line ${i} `,
+    at: i,
+  }));
+  expect(await admin.as.mutation(api.calls.addTranscript, { teamId, callId, lines })).toEqual({ added: 100 });
+  const first = await t.run((ctx) => ctx.db
+    .query("transcriptLines")
+    .withIndex("by_call_at", (q) => q.eq("callId", callId))
+    .take(2));
+  expect(first).toMatchObject([
+    { speakerId: ownerId, text: "Line 0", at: 0 },
+    { speakerId: ana.memberId, text: "Line 1", at: 1 },
+  ]);
+});
+
+test("transcript speaker checks still skip blanks and validate keyed resends in the correct call", async () => {
+  const { t, teamId, admin, ana, ownerId, channelId, callId, device } = await busyLiveCall();
+  const outsider = await addTeammate(t, teamId, admin, "Sam");
+  const otherCall = await t.run((ctx) =>
+    ctx.db.insert("calls", { teamId, channelId, startedBy: ownerId, startedAt: 0, endedAt: 1 }));
+  await device(outsider.memberId, otherCall);
+  const write = (lines: { speakerId: Id<"members">; text: string; at: number; key?: string }[]) =>
+    admin.as.mutation(api.calls.addTranscript, { teamId, callId, lines });
+  const line = { speakerId: ana.memberId, text: "First", at: 1, key: "first" };
+  expect(await write([{ ...line, speakerId: outsider.memberId, text: "  " }, line, line])).toEqual({ added: 1 });
+  expect(await write([line])).toEqual({ added: 0 });
+  await expect(write([
+    { ...line, text: "Roll back", at: 2, key: "next" },
+    { ...line, speakerId: outsider.memberId }, // An existing key must not bypass speaker validation.
+  ])).rejects.toThrow(/speaker must have been in the call/i);
+  const transcript = await admin.as.query(api.calls.transcript, { teamId, callId });
+  expect(transcript.lines.map((entry) => entry.text)).toEqual(["First"]);
 });
 
 test("a transcript batch sent again with the same line keys is added once", async () => {
@@ -1083,20 +1395,35 @@ test("narrowing an agent's key to other channels takes it out of the calls it is
   expect(await callAsAgent(t, key, "calls.join", { channelId: reef })).toMatchObject({ ok: false, error: { code: "not_found" } });
 });
 
-test("revoking an agent's key, or taking calls.join from it, takes it out of the calls it is in", async () => {
-  const { t, teamId, julio, reef } = await team();
-  const { agentId, key } = await notetaker(t, teamId, julio);
-  await julio.as.mutation(api.calls.join, { teamId, channelId: reef });
-  const keyId = (await julio.as.query(api.agents.keys, { teamId, agentId }))[0]!.keyId;
-  const inCall = async () => ((await julio.as.query(api.calls.live, { teamId }))[0]?.participants ?? []).map((p) => p.name).sort();
+test("revoking an agent's key, or taking calls.join from it, takes it out of the calls it joined with that key", async () => {
+  vi.useFakeTimers({ now: new Date("2026-11-02T12:00:00Z") });
+  try {
+    const { t, teamId, julio, reef } = await team();
+    const { agentId, key } = await notetaker(t, teamId, julio);
+    await julio.as.mutation(api.calls.join, { teamId, channelId: reef });
+    const keyId = (await julio.as.query(api.agents.keys, { teamId, agentId }))[0]!.keyId;
+    const inCall = async () => ((await julio.as.query(api.calls.live, { teamId }))[0]?.participants ?? []).map((p) => p.name).sort();
+    // The key's joins are retired by a scheduled job (calls.revokeKeyJoins); run it without
+    // jumping ahead to presence expiry.
+    const runQueued = async () => {
+      for (let i = 0; i < 15; i++) {
+        await vi.advanceTimersByTimeAsync(1);
+        await t.finishInProgressScheduledFunctions();
+      }
+    };
 
-  expect(await callAsAgent(t, key, "calls.join", { channelId: reef })).toMatchObject({ ok: true });
-  await julio.as.mutation(api.agents.setKeyScopes, { teamId, keyId, scopes: ["room.read", "messages.post"] });
-  expect(await inCall()).toEqual(["Julio"]);
+    expect(await callAsAgent(t, key, "calls.join", { channelId: reef })).toMatchObject({ ok: true });
+    await julio.as.mutation(api.agents.setKeyScopes, { teamId, keyId, scopes: ["room.read", "messages.post"] });
+    await runQueued();
+    expect(await inCall()).toEqual(["Julio"]);
 
-  await julio.as.mutation(api.agents.setKeyScopes, { teamId, keyId, scopes: ["room.read", "messages.post", "calls.join"] });
-  expect(await callAsAgent(t, key, "calls.join", { channelId: reef })).toMatchObject({ ok: true });
-  expect(await inCall()).toEqual(["Julio", "Notetaker"]);
-  await julio.as.mutation(api.agents.revokeKey, { teamId, keyId });
-  expect(await inCall()).toEqual(["Julio"]);
+    await julio.as.mutation(api.agents.setKeyScopes, { teamId, keyId, scopes: ["room.read", "messages.post", "calls.join"] });
+    expect(await callAsAgent(t, key, "calls.join", { channelId: reef })).toMatchObject({ ok: true });
+    expect(await inCall()).toEqual(["Julio", "Notetaker"]);
+    await julio.as.mutation(api.agents.revokeKey, { teamId, keyId });
+    await runQueued();
+    expect(await inCall()).toEqual(["Julio"]);
+  } finally {
+    vi.useRealTimers();
+  }
 });

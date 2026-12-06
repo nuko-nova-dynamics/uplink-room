@@ -1,3 +1,4 @@
+import { Button } from "@ui-sdk/react/button";
 import { PickOne, PickOneItem } from "./PickOne";
 import { teamRunWarning } from "../lib/chat";
 import { agoText } from "../lib/format";
@@ -91,7 +92,7 @@ export function RunMessages({
   inbox: RunInbox | undefined;
   onSetHears: (hears: "anyone" | "driver") => void;
   /** Opens a direct message with the run. */
-  onMessage: () => void;
+  onMessage: () => void | Promise<void>;
 }) {
   const person = run.accountable ?? run.driver;
   const drives = run.driver.memberId === me;
@@ -175,9 +176,9 @@ export function RunMessages({
             </p>
           ) : null}
           <div className="run-card-actions">
-            <button className="btn" type="button" onClick={onMessage}>
-              <Icon name="comment" /> Message this run
-            </button>
+            <Button className="btn" type="button" pendingAnnouncement="Opening direct chat" onClick={onMessage}>
+              <Icon name="comment" /><span className="control-label">Message this run</span>
+            </Button>
           </div>
         </div>
       ) : null}

@@ -1,6 +1,8 @@
 import {
   useCallback,
+  useContext,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -31,25 +33,32 @@ import {
   type MachineRow,
   type RunView,
 } from "../lib/api";
+import { inboxLayout, type InboxSection } from "../lib/inboxLayout";
 import { INBOX_HARNESS, taskTitle, threadMachine } from "../lib/inboxSend";
 import { LinkConversation, SendTarget, type SendTo } from "../components/LinkConversation";
 import { harnessName, runKind } from "../../main/analyticsSpec";
+import { Covered } from "../lib/covered";
 import { formatTime, runLabel } from "../lib/format";
-import { useAct, useRoomQuery, useSession, useToast } from "../lib/session";
+import { useAct, useRoomQuery, useSession, useSoftRoomQuery, useToast } from "../lib/session";
 import { LinkMascot } from "../characters/LinkMascot";
 import { Face, HarnessMark, StateIcon } from "../components/Faces";
 import { Icon } from "../components/Icon";
-import { useNow } from "../components/useNow";
 import { pendingActions, UNDO_MS, type PendingAction } from "../lib/pendingActions";
 import { NewTaskDialog } from "../components/NewWork";
 import { playCue } from "../lib/sound";
 import { STATE_META } from "../lib/states";
 import {
+  answerDetail,
+  answerLocked,
   answerState,
+  legacyAnswerDeadline,
   currentStep,
   dropTrailingPrompts,
   failedNote,
   failText,
+  isClosedInRoom,
+  isStopPending,
+  stopStatusDetail,
   lastSeen,
   offlineMachines,
   previewTerminal,
@@ -68,9 +77,8 @@ import { Tip } from "../components/Tip";
 import "./work.css";
 import "./shell.css";
 
-type SectionKey = "needsYou" | "working" | "offline" | "done";
 /** How long Undo stays on a Settled or Snoozed toast before it's sent. */
-const SECTIONS: { key: SectionKey; label: string }[] = [
+const SECTIONS: { key: InboxSection; label: string }[] = [
   { key: "needsYou", label: "Needs you" },
   { key: "working", label: "Working" },
   // Runs on machines whose bridge is offline: nobody can answer or reach them until it's back.
@@ -80,10 +88,40 @@ const SECTIONS: { key: SectionKey; label: string }[] = [
 
 type Entry = {
   row: InboxRow;
-  section: SectionKey;
+  section: InboxSection;
   id: string;
   projectId: Id<"projects"> | undefined;
 };
+
+/** One clock for the visible rows. A subscriber reads a label or delivery state so an unchanged
+ * display doesn't rerender, and a folded or empty list needs no clock. */
+function createInboxClock() {
+  let now = Date.now();
+  let timer: ReturnType<typeof setInterval> | undefined;
+  const listeners = new Set<() => void>();
+  return {
+    read: () => now,
+    subscribe(listener: () => void) {
+      listeners.add(listener);
+      if (timer === undefined) {
+        now = Date.now();
+        timer = setInterval(() => {
+          now = Date.now();
+          for (const changed of listeners) changed();
+        }, 1_000);
+      }
+      return () => {
+        listeners.delete(listener);
+        if (listeners.size === 0) {
+          clearInterval(timer);
+          timer = undefined;
+        }
+      };
+    },
+  };
+}
+type InboxClock = ReturnType<typeof createInboxClock>;
+const skipClock = () => () => {};
 
 function rowId(row: InboxRow): string {
   return row.taskId ?? row.runId ?? row.title;
@@ -98,8 +136,8 @@ function rowId(row: InboxRow): string {
  */
 function leadRun(row: InboxRow, me?: string): RunView | undefined {
   const waiting = (runs: RunView[]) =>
-    runs.find((r) => r.state === "waiting" && r.prompt?.kind === "approval") ??
-    runs.find((r) => r.state === "waiting");
+    runs.find((r) => r.state === "waiting" && !isStopPending(r) && r.prompt?.kind === "approval") ??
+    runs.find((r) => r.state === "waiting" && !isStopPending(r));
   return (
     (me ? waiting(row.runs.filter((r) => r.driver?.memberId === me)) : undefined) ??
     waiting(row.runs) ??
@@ -111,7 +149,7 @@ function leadRun(row: InboxRow, me?: string): RunView | undefined {
 /** The lead run when it is waiting on an approval; Allow and Deny act on it and nothing else. */
 function approvalRun(row: InboxRow, me?: string): RunView | undefined {
   const lead = leadRun(row, me);
-  return lead?.state === "waiting" && lead.prompt?.kind === "approval" ? lead : undefined;
+  return lead?.state === "waiting" && !isStopPending(lead) && lead.prompt?.kind === "approval" ? lead : undefined;
 }
 
 /** An open UI SDK menu, select, combobox or popover, in the top layer. */
@@ -143,13 +181,15 @@ export function Inbox({
   const [view, setView] = useState<"mine" | "team">("mine");
   /** Rows lead with waiting runs you drive, in Mine and Team alike. */
   const me = session.me.memberId;
-  const data = useRoomQuery(api.inbox.get, { view });
+  // Mine uses the default args so it shares the live query with the shell and notifications.
+  const data = useRoomQuery(api.inbox.get, view === "team" ? { view: "team" } : {});
   const projects = useRoomQuery(api.projects.list, {});
   const machines = useRoomQuery(api.machines.list, {});
   const offline = useMemo(() => offlineMachines(machines), [machines]);
   const seen = useMemo(() => lastSeen(machines), [machines]);
   // `useAct` shows the Room API's message if the approval changed meanwhile (a stale `promptId`).
   const answer = useAct(api.inbox.answer);
+  const answering = useRef(new Set<string>());
   const settle = useAct(api.inbox.settle);
   const snooze = useAct(api.inbox.snooze);
   const toast = useToast();
@@ -202,9 +242,9 @@ export function Inbox({
     }
   }, [data, toast]);
   const passWheel = useAct(api.terminals.passWheel, { success: "Handed off" });
-  const now = useNow(1000);
+  const [clock] = useState(createInboxClock);
   const [focus, setFocus] = useState(0);
-  const [menu, setMenu] = useState<"snooze" | "wheel" | null>(null);
+  const [menu, setMenu] = useState<{ entryId: string; kind: "snooze" | "wheel" } | null>(null);
   const [creating, setCreating] = useState(false);
   // What's typed in the Inbox's message box: sent to your Link, or as a new thread, or to an agent.
   const [draft, setDraft] = useState("");
@@ -218,21 +258,22 @@ export function Inbox({
   const roster = useRoomQuery(api.teams.roster, {});
   // Any roster agent that takes your work can be given a task (ADR 0044); an A2A agent may take
   // work only from its person. Only one the room can also reach can be your Link.
-  const rosterAgents = (roster ?? []).flatMap((entry) =>
-    entry.kind === "agent" && entry.agentId && entry.takesYourWork
-      ? [
-          {
-            memberId: entry.memberId as Id<"members">,
-            agentId: entry.agentId,
-            name: entry.name,
-            who: { name: entry.name, kind: "agent" as const, character: entry.character },
-          },
-        ]
-      : [],
-  );
-  const reachable = rosterAgents.filter((a) =>
-    (roster ?? []).some((e) => e.kind === "agent" && e.memberId === a.memberId && e.reach),
-  );
+  const { rosterAgents, reachable } = useMemo(() => {
+    const reachableMembers = new Set<string>();
+    const rosterAgents = (roster ?? []).flatMap((entry) => {
+      if (entry.kind !== "agent") return [];
+      const memberId = entry.memberId as Id<"members">;
+      if (entry.reach) reachableMembers.add(memberId);
+      if (!entry.agentId || !entry.takesYourWork) return [];
+      return [{
+        memberId,
+        agentId: entry.agentId,
+        name: entry.name,
+        who: { name: entry.name, kind: "agent" as const, character: entry.character },
+      }];
+    });
+    return { rosterAgents, reachable: rosterAgents.filter((a) => reachableMembers.has(a.memberId)) };
+  }, [roster]);
   // While any Link change is being saved, nothing sends: Enter would go to an older choice. A
   // count, not a flag, so an earlier save finishing doesn't reopen the box while a later one waits.
   const [linkSaves, setLinkSaves] = useState(0);
@@ -252,6 +293,22 @@ export function Inbox({
   const sendLabel =
     to.kind === "link" ? "Send" : to.kind === "agent" ? `Give to ${to.name}` : "Start a thread";
 
+  // Saving and starting work can finish anywhere. Only the Inbox visit that started it may
+  // auto-open the result. Settings and work drawers cover the Inbox without unmounting it.
+  const covered = useContext(Covered);
+  const navigationOwner = useRef<symbol | null>(null);
+  useLayoutEffect(() => {
+    if (covered || frozen) return;
+    navigationOwner.current = Symbol();
+    return () => {
+      navigationOwner.current = null;
+    };
+  }, [covered, frozen]);
+  const keepNavigation = () => {
+    const owner = navigationOwner.current;
+    return () => owner !== null && navigationOwner.current === owner;
+  };
+
   /** A new task in the project the Inbox shows, titled from the message. */
   const newTask = async (message: string) => {
     const title = taskTitle(message);
@@ -266,11 +323,12 @@ export function Inbox({
 
   /**
    * Starts work on a message as T3 Code starts a thread on Enter: no dialog. The message becomes a
-   * task, and a Claude Code thread starts on it with the message as its prompt, then opens. With no
-   * machine able to take a thread, the task is kept and opened to start it from there. False when
-   * the room refused the task.
+   * task, and a Claude Code thread starts on it with the message as its prompt. With no machine
+   * able to take a thread, the task is kept. The originating Inbox can open the result.
+   * False when the room refused the task.
    */
   const startThread = async (message: string): Promise<boolean> => {
+    const canOpen = keepNavigation();
     const made = await newTask(message);
     if (!made) return false;
     const mineOn = (m: MachineRow) =>
@@ -278,7 +336,7 @@ export function Inbox({
     const machine = threadMachine(machines ?? [], mineOn);
     if (!machine) {
       toast.show("Saved as a task. No machine has T3 Code connected to start a thread on it.");
-      nav.openTask(made.taskId);
+      if (canOpen()) nav.openTask(made.taskId);
       return true;
     }
     const repo = projects?.find((p) => p.projectId === made.projectId)?.repos[0];
@@ -292,7 +350,7 @@ export function Inbox({
     })) as { runId: Id<"runs"> } | undefined;
     if (!started) {
       // The task is kept: open it to start its run another way.
-      nav.openTask(made.taskId);
+      if (canOpen()) nav.openTask(made.taskId);
       return true;
     }
     track("run_started", {
@@ -301,35 +359,51 @@ export function Inbox({
       access: "none",
       has_profile: false,
     });
-    nav.openThread(started.runId);
+    if (canOpen()) nav.openThread(started.runId);
     return true;
   };
 
   /** Gives the message to an agent as a task (ADR 0044), and opens the task. */
   const giveToAgent = async (message: string, agentId: Id<"agents">): Promise<boolean> => {
+    const canOpen = keepNavigation();
     const made = await newTask(message);
     if (!made) return false;
     await startRun({ taskId: made.taskId, via: "agent", agentId, prompt: message });
-    nav.openTask(made.taskId);
+    if (canOpen()) nav.openTask(made.taskId);
     return true;
   };
 
-  /** Sends the box where the chip says. A send the room refuses puts the words back. */
-  const send = async () => {
-    const message = draft.trim();
-    if (!message || sending || linking) return;
+  // The form and Make it a task share one operation. Lock before React commits the disabled state.
+  const composePending = useRef(false);
+  const composeOnce = async (action: () => Promise<unknown>) => {
+    if (composePending.current) return;
+    composePending.current = true;
     setSending(true);
-    setDraft("");
-    const ok =
-      to.kind === "link" && link
-        ? (await post({ channelId: link.channelId, body: message, format: "markdown" })) !==
-          undefined
-        : to.kind === "agent"
-          ? await giveToAgent(message, to.agentId)
-          : await startThread(message);
-    // A refused send comes back ahead of anything typed since, so a late failure loses nothing.
-    if (!ok) setDraft((typed) => (typed.trim() ? `${message}\n${typed}` : message));
-    setSending(false);
+    try {
+      await action();
+    } finally {
+      composePending.current = false;
+      setSending(false);
+    }
+  };
+
+  /** Sends the box where the chip says. A send the room refuses puts the exact draft back. */
+  const send = () => {
+    const original = draft;
+    const message = original.trim();
+    if (!message || linking) return;
+    return composeOnce(async () => {
+      setDraft("");
+      const ok =
+        to.kind === "link" && link
+          ? (await post({ channelId: link.channelId, body: message, format: "markdown" })) !==
+            undefined
+          : to.kind === "agent"
+            ? await giveToAgent(message, to.agentId)
+            : await startThread(message);
+      // Preserve both drafts, including whitespace. Only the submitted payload is trimmed.
+      if (!ok) setDraft((typed) => (typed ? `${original}\n${typed}` : original));
+    });
   };
   const listRef = useRef<HTMLDivElement>(null);
   // While someone moves with the keys, the pointer's hover doesn't mark a second row.
@@ -354,7 +428,7 @@ export function Inbox({
   const entries = useMemo<Entry[]>(() => {
     if (!data) return [];
     const all: Entry[] = [];
-    const placed: Record<SectionKey, Entry[]> = {
+    const placed: Record<InboxSection, Entry[]> = {
       needsYou: [],
       working: [],
       offline: [],
@@ -365,7 +439,7 @@ export function Inbox({
         const projectId = row.projectId;
         if (projectFilter !== "all" && projectId !== projectFilter) continue;
         if (held.has(rowId(row))) continue;
-        const section: SectionKey = key !== "done" && away(row) ? "offline" : key;
+        const section: InboxSection = key !== "done" && away(row) ? "offline" : key;
         placed[section].push({ row, section, id: `${section}:${rowId(row)}`, projectId });
       }
     }
@@ -404,34 +478,46 @@ export function Inbox({
   }, [data, projectFilter, held, away]);
 
   const clamped = Math.min(focus, Math.max(0, entries.length - 1));
-  const current = entries[clamped];
+  // A menu belongs to the row that opened it, even if live updates move that row again.
+  const menuEntry = menu && entries.find((entry) => entry.id === menu.entryId);
+  useEffect(() => {
+    if (menu && !menuEntry) setMenu((open) => (open === menu ? null : open));
+  }, [menu, menuEntry]);
 
-  // Keyboard: arrows or j/k move; A, S, H, W and Enter act on the focused row.
+  // Keyboard: arrows or J/K move; A, S, Z, H and Enter act on the focused row.
   useEffect(() => {
     if (frozen) return;
     const onKey = (event: KeyboardEvent) => {
-      const target = event.target as HTMLElement | null;
+      const target = event.target instanceof Element ? event.target : null;
       // A popup (UI SDK) owns its keys: a letter there is typeahead, Enter picks. Send to is open
       // over the Inbox, and its typeahead "A" must not allow the focused row's approval.
       if (event.defaultPrevented || document.querySelector(OPEN_POPUP)) return;
       if (
         target &&
         (target.closest("input, textarea, select, [contenteditable]") ||
-          (!menu && target.closest("button:not(.inbox-open), a[href], [role=button]")) ||
+          target.closest("button:not(.inbox-open), a[href], [role=button]") ||
           target.closest(".overlay, .xterm"))
       )
         return;
       if (event.metaKey || event.ctrlKey || event.altKey) return;
       const key = event.key.toLowerCase();
       // An open row menu (UI SDK Menu) takes the keys itself: arrows, J and K, Enter and Escape.
-      if (menu) return;
+      if (menuEntry) return;
+      // A keyed button can keep DOM focus when a live update changes its index.
+      const rowButton = target?.closest<HTMLButtonElement>(".inbox-open[data-entry]");
+      if (rowButton && !listRef.current?.contains(rowButton)) return;
+      const index = rowButton
+        ? entries.findIndex((entry) => entry.id === rowButton.dataset.entry)
+        : clamped;
+      const current = entries[index];
+      if (!current) return;
       setKeyboard(true);
       if (key === "arrowdown" || key === "j" || key === "arrowup" || key === "k") {
         event.preventDefault();
         const next =
           key === "arrowdown" || key === "j"
-            ? Math.min(entries.length - 1, clamped + 1)
-            : Math.max(0, clamped - 1);
+            ? Math.min(entries.length - 1, index + 1)
+            : Math.max(0, index - 1);
         setFocus(next);
         // By entry, not by position: grouping by project renders rows in another order than entries.
         const target = entries[next];
@@ -439,7 +525,8 @@ export function Inbox({
           listRef.current
             ?.querySelector<HTMLButtonElement>(`.inbox-open[data-entry="${CSS.escape(target.id)}"]`)
             ?.focus();
-      } else if (current) {
+      } else {
+        if (rowButton) setFocus(index);
         const approval = approvalRun(current.row, me);
         if (
           key === "a" &&
@@ -447,7 +534,7 @@ export function Inbox({
           approval &&
           canAnswer(current.row, approval) &&
           !(approval.machine && offline.has(approval.machine.machineId)) &&
-          answerState(approval, Date.now()) !== "sending"
+          !answerLocked(answerState(approval, Date.now()))
         ) {
           event.preventDefault();
           void answerApproval(approval, "allow", "inbox_keyboard");
@@ -456,10 +543,10 @@ export function Inbox({
           void settleRow(current.row);
         } else if (key === "z" && current.section !== "needsYou") {
           event.preventDefault();
-          setMenu(menu === "snooze" ? null : "snooze");
+          setMenu({ entryId: current.id, kind: "snooze" });
         } else if (key === "h" && wheelRun(current.row)) {
           event.preventDefault();
-          setMenu(menu === "wheel" ? null : "wheel");
+          setMenu({ entryId: current.id, kind: "wheel" });
         } else if (key === "enter") {
           event.preventDefault();
           openRow(current.row);
@@ -469,7 +556,7 @@ export function Inbox({
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [frozen, entries, clamped, current, menu, me]);
+  }, [frozen, entries, clamped, menu, menuEntry, me]);
 
   useEffect(() => {
     listRef.current
@@ -490,13 +577,17 @@ export function Inbox({
     value: "allow" | "deny",
     from: "inbox" | "inbox_keyboard" = "inbox",
   ) {
-    const done = await answer({
-      runId: run.runId,
-      answer: value,
-      promptId: run.prompt?.promptId ?? "",
-    });
-    if (done !== undefined) track("approval_answered", { answer: value, from });
-    return done;
+    const promptId = run.prompt?.promptId ?? "";
+    const key = `${run.runId}:${promptId}`;
+    if (answering.current.has(key)) return undefined;
+    answering.current.add(key);
+    try {
+      const done = await answer({ runId: run.runId, answer: value, promptId });
+      if (done !== undefined) track("approval_answered", { answer: value, from });
+      return done;
+    } finally {
+      answering.current.delete(key);
+    }
   }
   /** A live terminal run you drive, on a machine that's online, whose wheel you can pass. */
   function wheelRun(row: InboxRow): RunView | undefined {
@@ -550,40 +641,18 @@ export function Inbox({
   const proposals = (data?.proposals ?? []).filter(
     (p) => projectFilter === "all" || p.channelProjectId === projectFilter,
   );
+  // Clock ticks, focus moves and composer keystrokes don't change where the rows belong.
+  const layout = useMemo(
+    () => inboxLayout(entries, projects, groupByProject),
+    [entries, projects, groupByProject],
+  );
   const counts = {
-    needsYou: entries.filter((e) => e.section === "needsYou").length + proposals.length,
+    needsYou: layout.needsYou.count + proposals.length,
     working: going.length,
     done: finished.length,
   };
   const zero = data !== undefined && counts.needsYou === 0 && counts.done === 0;
-
-  const grouped = (section: SectionKey) => {
-    const inSection = entries.filter((e) => e.section === section);
-    if (!groupByProject) return [{ name: null as string | null, items: inSection }];
-    const names = new Map<string, string>((projects ?? []).map((p) => [p.projectId, p.name]));
-    const groups = new Map<string, Entry[]>();
-    for (const entry of inSection) {
-      const key = entry.row.unfiled ? "unfiled" : (entry.projectId ?? "none");
-      groups.set(key, [...(groups.get(key) ?? []), entry]);
-    }
-    return (
-      [...groups.entries()]
-        // Projects by name, then tasks with no project, then runs with no task (as on Unfiled).
-        .sort(([a], [b]) => {
-          const rank = (k: string) => (k === "unfiled" ? 2 : k === "none" ? 1 : 0);
-          return rank(a) - rank(b) || (names.get(a) ?? "").localeCompare(names.get(b) ?? "");
-        })
-        .map(([key, items]) => ({
-          name:
-            key === "unfiled"
-              ? "Unfiled"
-              : key === "none"
-                ? "No project"
-                : (names.get(key) ?? "Project"),
-          items,
-        }))
-    );
-  };
+  const showSetup = zero && counts.working === 0 && projects?.length === 0;
 
   return (
     <>
@@ -638,10 +707,7 @@ export function Inbox({
                   me={me}
                   nav={nav}
                   onMakeTask={(message) => {
-                    // One task per press, as the box sends one message at a time.
-                    if (sending) return;
-                    setSending(true);
-                    void startThread(message).finally(() => setSending(false));
+                    void composeOnce(() => startThread(message));
                   }}
                 />
               ) : null}
@@ -651,10 +717,10 @@ export function Inbox({
                 working={going.length}
                 view={view}
                 zero={zero}
-                fresh={zero && counts.working === 0 && (projects ?? []).length === 0}
+                fresh={showSetup}
               />
 
-              {zero && counts.working === 0 && (projects ?? []).length === 0 ? (
+              {showSetup ? (
                 <GetStarted
                   hasAgent={session.members.some((m) => m.kind === "agent")}
                   hasMachine={(machines ?? []).length > 0}
@@ -694,9 +760,7 @@ export function Inbox({
                     />
                   );
                 }
-                const groups = grouped(key);
-                const total = groups.reduce((n, g) => n + g.items.length, 0);
-                const counted = total;
+                const { groups, count: total } = layout[key];
                 if (total === 0) return null;
                 // In Team, these runs wait on whoever drives them, not only on you.
                 const heading = key === "needsYou" && view === "team" ? "Needs someone" : label;
@@ -708,9 +772,9 @@ export function Inbox({
                       hidden={key === "needsYou" && view === "mine"}
                     >
                       <span>{heading}</span>
-                      {counted > 0 ? (
+                      {total > 0 ? (
                         <span className={`badge ${key === "needsYou" ? "amber" : ""}`}>
-                          {counted}
+                          {total}
                         </span>
                       ) : null}
                       <span className="grow" />
@@ -730,7 +794,7 @@ export function Inbox({
                           className="btn small"
                           type="button"
                           onClick={() =>
-                            settleAll(groups.flatMap((g) => g.items.map((e) => e.row)))
+                            settleAll(groups.flatMap((g) => g.items.map(({ entry }) => entry.row)))
                           }
                         >
                           Settle all
@@ -738,22 +802,21 @@ export function Inbox({
                       ) : null}
                     </div>
                     {groups.map((group) => (
-                      <div key={group.name ?? "all"}>
+                      <div key={group.key}>
                         {group.name ? <div className="group-head">{group.name}</div> : null}
-                        {group.items.map((entry) => {
-                          const index = entries.indexOf(entry);
-                          const focused = index === clamped;
+                        {group.items.map(({ entry, index }) => {
+                          const focused = menuEntry ? menuEntry.id === entry.id : index === clamped;
                           return (
                             <Row
                               key={entry.id}
                               entry={entry}
                               me={me}
                               focused={focused && !frozen}
-                              now={now}
+                              clock={clock}
                               offline={offline}
                               seen={seen}
                               mine={view === "mine"}
-                              menu={focused ? menu : null}
+                              menu={menu?.entryId === entry.id ? menu.kind : null}
                               canAnswer={canAnswer}
                               wheelRun={wheelRun}
                               onFocus={() => setFocus(index)}
@@ -765,7 +828,11 @@ export function Inbox({
                                 setMenu(null);
                                 return passWheel({ terminalId: run.terminalId!, to });
                               }}
-                              onMenu={(next) => setMenu(next)}
+                              onMenuClose={(kind) =>
+                                setMenu((open) =>
+                                  open?.entryId === entry.id && open.kind === kind ? null : open,
+                                )
+                              }
                             />
                           );
                         })}
@@ -836,8 +903,7 @@ export function Inbox({
               }}
             />
             <Tip label={sendLabel}>
-              {/* Native: Enter in the box submits the form without pressing it, and `sending`
-                  guards both, and Make it a task too. */}
+              {/* Native: Enter in the box submits the same form as this button. */}
               <button
                 className="icon-btn composer-send"
                 type="submit"
@@ -980,7 +1046,7 @@ function GetStarted({
   onNewTask: () => void;
 }) {
   // Any task the team made, closed ones too: a run that finished leaves nothing in the Inbox.
-  const tasks = useRoomQuery(api.tasks.board, { includeClosed: true });
+  const presence = useSoftRoomQuery(api.tasks.boardPresence, {});
   const steps: { done: boolean; title: string; line: string; open: () => void }[] = [
     {
       done: hasMachine,
@@ -1001,7 +1067,7 @@ function GetStarted({
       open: () => onSettings("members"),
     },
     {
-      done: (tasks ?? []).length > 0,
+      done: presence?.hasAny ?? false,
       title: "Make a task",
       line: "Start a run on it, and it shows here while it works.",
       open: onNewTask,
@@ -1058,7 +1124,7 @@ function Row({
   entry,
   me,
   focused,
-  now,
+  clock,
   menu,
   offline,
   seen,
@@ -1071,12 +1137,12 @@ function Row({
   onSettle,
   onSnooze,
   onPass,
-  onMenu,
+  onMenuClose,
 }: {
   entry: Entry;
   me: string | undefined;
   focused: boolean;
-  now: number;
+  clock: InboxClock;
   offline: Set<string>;
   seen: Map<string, number>;
   mine: boolean;
@@ -1089,7 +1155,7 @@ function Row({
   onSettle: () => unknown;
   onSnooze: (until: number) => unknown;
   onPass: (run: RunView, to: Id<"members">) => unknown;
-  onMenu: (menu: "snooze" | "wheel" | null) => void;
+  onMenuClose: (kind: "snooze" | "wheel") => void;
 }) {
   const { row, section } = entry;
   const session = useSession();
@@ -1098,10 +1164,14 @@ function Row({
   // A waiting run belongs to its driver's Inbox. Anyone else sees "Waiting on <driver>" and no buttons.
   // Answered after it arrived: the machine hasn't moved on yet, so there's nothing left to answer.
   // On its way: no buttons. Not delivered after a while: the buttons come back with a note.
-  const delivery = approval ? answerState(approval, now) : "none";
+  const delivery = useSyncExternalStore(
+    approval && legacyAnswerDeadline(approval) !== undefined ? clock.subscribe : skipClock,
+    () => (approval ? answerState(approval, clock.read()) : "none"),
+  );
   const answeredPending = delivery === "sending";
+  const deliveryDetail = answerDetail(delivery);
   const answerable =
-    section === "needsYou" && approval && canAnswer(row, approval) && !answeredPending;
+    section === "needsYou" && approval && canAnswer(row, approval) && !answerLocked(delivery);
   // An answer can't reach a machine whose bridge is offline; it would land whenever it comes back.
   const approvalOffline = Boolean(approval?.machine && offline.has(approval.machine.machineId));
   const wheel = wheelRun(row);
@@ -1123,7 +1193,7 @@ function Row({
   }, [menu, canPass, snoozeMenu, wheelMenu]);
   // A menu that closes itself (an item, Escape, a press outside) closes the row's menu state too.
   const closed = (which: "snooze" | "wheel") => (open: boolean) => {
-    if (!open && menuNow.current === which) onMenu(null);
+    if (!open && menuNow.current === which) onMenuClose(which);
   };
 
   // The face: an agent driving the lead run shows as its character. In Mine every task is yours,
@@ -1136,7 +1206,7 @@ function Row({
   const replyRun =
     section === "needsYou" &&
     leadOnline &&
-    lead?.state === "waiting" &&
+    lead?.state === "waiting" && !isStopPending(lead) &&
     lead.prompt?.kind === "question" &&
     !lead.prompt.questions?.length &&
     lead.canReply
@@ -1146,7 +1216,7 @@ function Row({
   const questionRun =
     section === "needsYou" &&
     leadOnline &&
-    lead?.state === "waiting" &&
+    lead?.state === "waiting" && !isStopPending(lead) &&
     lead.prompt?.questions?.length &&
     lead.prompt.promptId &&
     canAnswer(row, lead)
@@ -1180,6 +1250,10 @@ function Row({
   const reason = (() => {
     // Sent from a conversation you aren't in: its texts and output stay hidden (ADR 0015).
     if (row.private) return "Private run";
+    if (lead && isStopPending(lead)) return stopStatusDetail(lead);
+    if (deliveryDetail && answerLocked(delivery)) {
+      return <span role="status">{deliveryDetail}</span>;
+    }
     if (answeredPending && approval?.lastAnswer) {
       return (
         <>
@@ -1208,8 +1282,8 @@ function Row({
         moreWaiting > 0 ? <span className="muted">; {moreWaiting} more waiting</span> : null;
       // An answer that didn't land: the buttons are back, and the row says why.
       const retry =
-        delivery === "failed" ? (
-          <span className="state-failed">Couldn't deliver your answer, try again. </span>
+        deliveryDetail ? (
+          <span className="state-failed" role="status">{deliveryDetail} </span>
         ) : null;
       const gone =
         lead.machine && offline.has(lead.machine.machineId) ? (
@@ -1288,31 +1362,6 @@ function Row({
   // A row in Working shows its working run, even beside a failed attempt (named above); any other
   // row shows the run its state comes from. Same words and times as the run card (`showRun`).
   const shownRun = workingRun ?? row.runs.find((r) => r.state === state) ?? lead;
-  const shown = shownRun
-    ? showRun(
-        shownRun,
-        now,
-        Boolean(shownRun.machine && offline.has(shownRun.machine.machineId)),
-        shownRun.machine ? seen.get(shownRun.machine.machineId) : undefined,
-      )
-    : undefined;
-  const right = shown ? (
-    <>
-      <StateIcon state={shown.icon} glyph={shown.glyph} />
-      <span>
-        {shown.label}{" "}
-        {shown.time ? (
-          <span className={shown.ticking ? "mono" : undefined}>{shown.time}</span>
-        ) : null}
-      </span>
-    </>
-  ) : (
-    <>
-      <StateIcon state={state} />
-      <span>{STATE_META[state].label}</span>
-    </>
-  );
-
   // The text button is the row's Tab stop. Arrows and J/K move it, Enter opens it,
   // and A, S, Z and H act on it. The group tracks selection after a completed click.
   return (
@@ -1380,30 +1429,22 @@ function Row({
           </Tip>
         ) : null}
         {answerable && approval && !approvalOffline ? (
-          <span className="actions">
-            <Tip label={approvalOffline ? OFFLINE_ANSWER : ""}>
-              <button
-                className="btn primary"
-                type="button"
-                disabled={approvalOffline}
-                onClick={() => onAnswer(approval, "allow")}
-              >
-                Allow
-              </button>
-            </Tip>
-            <Tip label={approvalOffline ? OFFLINE_ANSWER : ""}>
-              <button
-                className="btn"
-                type="button"
-                disabled={approvalOffline}
-                onClick={() => onAnswer(approval, "deny")}
-              >
-                Deny
-              </button>
-            </Tip>
+          <span className="actions" key={`${approval.runId}:${approval.prompt?.promptId ?? ""}`}>
+            <Button className="btn primary" onClick={() => onAnswer(approval, "allow")}>
+              Allow
+            </Button>
+            <Button className="btn" onClick={() => onAnswer(approval, "deny")}>
+              Deny
+            </Button>
           </span>
         ) : null}
-        <span className="row-state">{right}</span>
+        <InboxRowState
+          run={shownRun}
+          state={state}
+          clock={clock}
+          machineOffline={Boolean(shownRun?.machine && offline.has(shownRun.machine.machineId))}
+          seenAt={shownRun?.machine ? seen.get(shownRun.machine.machineId) : undefined}
+        />
       </div>
       {focused ? (
         <div className="row-keys" aria-label="Keyboard keys for this row">
@@ -1516,6 +1557,43 @@ function agentOf(run: RunView | undefined) {
   return run?.driver?.kind === "agent" ? run.driver : undefined;
 }
 
+/** Subscribe below the row so a clock update can't repaint menus, controls or terminal previews. */
+function InboxRowState({
+  run,
+  state,
+  clock,
+  machineOffline,
+  seenAt,
+}: {
+  run: RunView | undefined;
+  state: InboxRow["state"];
+  clock: InboxClock;
+  machineOffline: boolean;
+  seenAt: number | undefined;
+}) {
+  const show = () => (run ? showRun(run, clock.read(), machineOffline, seenAt) : undefined);
+  const time = useSyncExternalStore(run ? clock.subscribe : skipClock, () => show()?.time ?? "");
+  const shown = show();
+  return (
+    <span className="row-state">
+      {shown ? (
+        <>
+          <StateIcon state={shown.icon} glyph={shown.glyph} label={shown.label} />
+          <span>
+            {shown.label}{" "}
+            {time ? <span className={shown.ticking ? "mono" : undefined}>{time}</span> : null}
+          </span>
+        </>
+      ) : (
+        <>
+          <StateIcon state={state} />
+          <span>{STATE_META[state].label}</span>
+        </>
+      )}
+    </span>
+  );
+}
+
 /** Finished work's state on its face: done, or failed or stopped when any of its runs was. */
 function finishedState(row: InboxRow) {
   return row.state === "failed" || row.state === "stopped" ? row.state : "done";
@@ -1543,8 +1621,10 @@ function WorkingFold({
   // Finished isn't always done: a failed or stopped run says so on the folded line too. The row's
   // state is its most urgent run's (inbox.ts), so a later failed run counts, not only the first.
   const failed = done ? rows.filter((row) => finishedState(row) === "failed").length : 0;
-  const stopped = done ? rows.filter((row) => finishedState(row) === "stopped").length : 0;
-  const unwell = failed + stopped;
+  const stopRows = done ? rows.filter((row) => finishedState(row) === "stopped") : [];
+  const unverified = stopRows.filter((row) => row.runs.some(isClosedInRoom)).length;
+  const stopped = stopRows.length - unverified;
+  const unwell = failed + stopRows.length;
   const names = [
     ...new Set(leads.map((run) => (run ? (agentOf(run)?.name ?? runLabel(run)) : "A run"))),
   ];
@@ -1583,7 +1663,7 @@ function WorkingFold({
           {unwell > 0 ? (
             <span className="state-failed">
               {", "}
-              {[failed > 0 ? `${failed} failed` : "", stopped > 0 ? `${stopped} stopped` : ""]
+              {[failed > 0 ? `${failed} failed` : "", stopped > 0 ? `${stopped} stopped` : "", unverified > 0 ? `${unverified} closed in Room` : ""]
                 .filter(Boolean)
                 .join(", ")}
             </span>
@@ -1651,7 +1731,6 @@ function QuickReply({ run }: { run: RunView }) {
 const asButton = (props: Record<string, unknown>) => <button type="button" {...props} />;
 
 /** Why Allow and Deny can't be pressed: an answer can't reach a machine whose bridge is offline. */
-const OFFLINE_ANSWER = "Its machine is offline, so the answer can't reach it.";
 
 /**
  * J and K move through an open row menu as the arrows do, as they move through the rows. They run

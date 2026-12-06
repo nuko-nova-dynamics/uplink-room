@@ -223,6 +223,7 @@ export function parseSummary(output: string, transcript: TranscriptLine[], langu
 
   const tasks: ProposedTask[] = [];
   for (const raw of Array.isArray(answer["tasks"]) ? answer["tasks"] : []) {
+    if (raw === null || typeof raw !== "object" || Array.isArray(raw)) continue;
     const task = raw as { title?: unknown; description?: unknown; owner?: unknown; lines?: unknown };
     const title = str(task.title, 200);
     if (!title) continue;
@@ -271,8 +272,9 @@ export function commandSummarizer(command: string, timeoutMs = 5 * 60_000): Summ
         killTree(child);
         settle(() => reject(new Error(`${command} timed out after ${Math.round(timeoutMs / 1000)}s`)));
       }, timeoutMs);
-      child.stdout.on("data", (chunk: Buffer) => (stdout += chunk.toString()));
-      child.stderr.on("data", (chunk: Buffer) => (stderr += chunk.toString()));
+      // Pipe boundaries can split a UTF-8 character; decode the stream, not each chunk on its own.
+      child.stdout.setEncoding("utf8").on("data", (chunk: string) => (stdout += chunk));
+      child.stderr.setEncoding("utf8").on("data", (chunk: string) => (stderr += chunk));
       child.on("error", (error) => settle(() => reject(error)));
       child.on("close", (code) =>
         settle(() => {

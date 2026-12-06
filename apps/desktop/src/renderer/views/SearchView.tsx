@@ -1,4 +1,6 @@
-import { useEffect, useState } from "react";
+import { memo, useEffect, useMemo, useState } from "react";
+import { useQueries } from "convex/react";
+import type { FunctionReturnType } from "convex/server";
 import { Input } from "@ui-sdk/react/input";
 import {
   Select,
@@ -135,13 +137,11 @@ export function SearchView({ initial, nav }: { initial: string; nav: Nav }) {
   const [query, setQuery] = useState(initial);
   const [typed, setTyped] = useState(initial);
   const [filters, setFilters] = useState<Filters>(NO_FILTERS);
-  const [cursors, setCursors] = useState<(string | null)[]>([null]);
   const [sort, setSort] = useState<"relevance" | "newest">("relevance");
   useEffect(() => {
     setQuery(initial.trim());
     setTyped(initial);
   }, [initial]);
-  useEffect(() => setCursors([null]), [query, filters, sort]);
 
   const args: SearchSpec = {
     query,
@@ -266,25 +266,19 @@ export function SearchView({ initial, nav }: { initial: string; nav: Nav }) {
         </div>
         {query ? (
           <div className="search-results">
-            {cursors.map((cursor, i) => (
-              <ResultPage
-                key={`${i}-${cursor}`}
-                args={{ ...args, cursor }}
-                names={names}
-                last={i === cursors.length - 1}
-                first={i === 0}
-                onMore={(next) => setCursors((all) => [...all, next])}
-                // The results stay beside the channel the result opens in, filters and order too.
-                onOpen={(r) =>
-                  nav.go({
-                    name: "channel",
-                    channelId: r.channelId,
-                    messageId: r.messageId,
-                    search: args,
-                  })
-                }
-              />
-            ))}
+            <SearchPages
+              spec={args}
+              names={names}
+              // The results stay beside the channel the result opens in, filters and order too.
+              onOpen={(r) =>
+                nav.go({
+                  name: "channel",
+                  channelId: r.channelId,
+                  messageId: r.messageId,
+                  search: args,
+                })
+              }
+            />
           </div>
         ) : (
           <Empty>
@@ -306,42 +300,99 @@ function placeOf(r: SearchResult): string {
       : `#${r.channel.name}`;
 }
 
-/** One page of results, in the Search view or in a channel's Search panel (`compact`). */
-export function ResultPage({
-  args,
-  names,
-  first,
-  last,
-  onMore,
-  onOpen,
-  compact = false,
-  current,
-}: {
-  args: { query: string; cursor: string | null } & Record<string, unknown>;
+type SearchPagesProps = {
+  spec: SearchSpec;
   names: Map<string, string>;
-  first: boolean;
-  last: boolean;
-  onMore: (cursor: string) => void;
   onOpen: (result: SearchResult) => void;
   compact?: boolean;
-  /** The result open now, marked in the list. */
   current?: string | undefined;
-}) {
-  const session = useSession();
-  const page = useRoomQuery(api.messages.search, args as never);
-  if (page === undefined)
-    return first ? <div className="muted search-count">Searching…</div> : null;
+};
+
+/** Rank cursors belong to the search that returned them, not to a later query or filter set. */
+export function SearchPages(props: SearchPagesProps) {
+  const { teamId } = useSession();
+  const { query, channelId, authorId, from, to, has, sort } = props.spec;
+  const key = JSON.stringify([teamId, query, channelId, authorId, from, to, has, sort]);
+  // Keep cursor state below this key so only page one subscribes as soon as the search changes.
+  return <PagesForSearch key={key} {...props} />;
+}
+
+type SearchPage = FunctionReturnType<typeof api.messages.search>;
+
+function PagesForSearch({ spec, names, onOpen, compact = false, current }: SearchPagesProps) {
+  const { teamId } = useSession();
+  const [cursors, setCursors] = useState<(string | null)[]>([null]);
+  // SearchPages remounts this component for every meaningful change to the search.
+  const [search] = useState(spec);
+  const requests = useMemo(
+    () => Object.fromEntries(cursors.map((cursor, i) => [
+      String(i), { query: api.messages.search, args: { teamId, ...search, cursor } },
+    ])),
+    [teamId, search, cursors],
+  );
+  const snapshots = useQueries(requests) as Record<string, SearchPage | Error | undefined>;
+  const pages = cursors.map((_, i) => {
+    const page = snapshots[String(i)];
+    if (page instanceof Error) throw page;
+    return page;
+  });
+  const last = pages.at(-1);
+  const requested = cursors.length > 1;
+  const next = !last?.isDone && last?.cursor && !cursors.includes(last.cursor) ? last.cursor : null;
+  const shown = pages.reduce((n, page) => n + (page?.results.length ?? 0), 0);
+  // A full page may return a conservative cursor even when there are no more matches.
+  // Count what is shown, rather than treating that cursor as proof of a larger total.
+  const resultCount = `${shown} result${shown === 1 ? "" : "s"} shown`;
+  const status = !last
+    ? (requested ? "Loading more results…" : "Searching…")
+    : requested
+      ? `${resultCount}.${last.isDone ? " No more results." : ""}`
+      : "";
   return (
     <>
-      {first && page.results.length === 0 ? <Empty>No messages match "{args.query}".</Empty> : null}
-      {first && page.results.length > 0 ? (
+      {shown > 0 ? (
         <div className="search-count muted">
-          {page.isDone
-            ? `${page.results.length} result${page.results.length === 1 ? "" : "s"}`
-            : `More than ${page.results.length} results`}
-          , {args["sort"] === "newest" ? "newest first" : "best match first"}
+          {resultCount}, {search.sort === "newest" ? "newest first" : "best match first"}
         </div>
+      ) : pages[0] && last ? (
+        <Empty>No messages match "{search.query}".</Empty>
       ) : null}
+      {pages.map((page, i) => page && (
+        <ResultPage
+          key={cursors[i] ?? "first"}
+          page={page}
+          query={search.query}
+          names={names}
+          compact={compact}
+          current={current}
+          onOpen={onOpen}
+        />
+      ))}
+      <div role="status" className={status ? "muted search-count" : "sr-only"}>{status}</div>
+      {next || requested ? (
+        <button
+          className="btn small"
+          type="button"
+          aria-disabled={!next}
+          data-disabled={!next ? "" : undefined}
+          onClick={() => {
+            if (next) setCursors((all) => all.includes(next) ? all : [...all, next]);
+          }}
+        >
+          {last?.isDone ? "End of results" : "More results"}
+        </button>
+      ) : null}
+    </>
+  );
+}
+
+/** Render only the changed page when the shared search subscription updates. */
+const ResultPage = memo(function ResultPage({
+  page, query, names, onOpen, compact = false, current,
+}: Omit<SearchPagesProps, "spec"> & { page: SearchPage; query: string }) {
+  const session = useSession();
+  return (
+    <>
       {page.results.map((r: SearchResult) => (
         <button
           key={r.messageId}
@@ -382,7 +433,7 @@ export function ResultPage({
               ) : null}
             </span>
             <span className="search-result-body">
-              {searchExcerpt(r.body, args.query, (id) => names.get(id), session.me.memberId).map(
+              {searchExcerpt(r.body, query, (id) => names.get(id), session.me.memberId).map(
                 (part, i) =>
                   part.mention ? (
                     <mark
@@ -403,11 +454,6 @@ export function ResultPage({
           </span>
         </button>
       ))}
-      {last && !page.isDone && page.cursor ? (
-        <button className="btn small" type="button" onClick={() => onMore(page.cursor!)}>
-          More results
-        </button>
-      ) : null}
     </>
   );
-}
+});

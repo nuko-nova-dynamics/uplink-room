@@ -1,6 +1,6 @@
 import { api } from "@uplink-room/backend/api";
-import { expect, test } from "vitest";
-import { clientUrlFor, MAX_COLLECTED_CHARS, RoomApiError, RoomClient, runInTerminal, waitForRuns, waitForTerminal } from "../src/client.ts";
+import { expect, test, vi } from "vitest";
+import { clientUrlFor, MAX_COLLECTED_CHARS, RoomApiError, RoomClient, runInTerminal, waitForRuns, waitForNamedRuns, waitForTerminal } from "../src/client.ts";
 import { bridgeSays, fetchTo, linkMachine, newBackend, newTeamWithAgent, personInTwoTeams, SITE_URL } from "./support.ts";
 
 test("the client reaches the same function as the app and returns the same result", async () => {
@@ -337,4 +337,357 @@ test("waitForRuns returns once a run the agent started changes state, with the c
   expect(result).toMatchObject({ stopped: "changed", changes: [{ runId, state: "done" }] });
   const quiet = await waitForRuns(client, { after: result.cursor, waitMs: 4000 }, { now: () => now, sleep: async (ms) => void (now += ms) });
   expect(quiet).toMatchObject({ stopped: "timeout", changes: [] });
+});
+
+test("waitForRuns keeps the current checkpoint and scope across a temporary fetch interruption", async () => {
+  const calls: unknown[] = [];
+  const teamId = "team-id";
+  const scope = { teamId, runIds: ["run-id"] };
+  const runIds = [...scope.runIds];
+  const done = { runId: runIds[0], state: "done" };
+  const client = new RoomClient({
+    url: SITE_URL,
+    key: "fake-key",
+    fetch: async (_input, init) => {
+      calls.push(JSON.parse(String(init?.body)));
+      if (calls.length === 3) throw new TypeError("disconnected");
+      const result = calls.length === 1
+        ? { changes: [], cursor: 10, more: false }
+        : calls.length === 2
+          ? { changes: [], cursor: 11, more: true }
+          : { changes: [done], cursor: 12, more: false };
+      return Response.json({ ok: true, result });
+    },
+  });
+  let now = 0;
+  const clock = { now: () => now, sleep: async (ms: number) => { now += ms; runIds[0] = "other-run"; } };
+  await expect(waitForRuns(client, { teamId, runIds, waitMs: 1000 }, clock)).resolves.toEqual({
+    changes: [done], cursor: 12, more: false, stopped: "changed", waitedMs: 500,
+  });
+  expect(calls).toEqual([
+    { fn: "runs.changes", args: scope },
+    { fn: "runs.changes", args: { ...scope, after: 10 } },
+    { fn: "runs.changes", args: { ...scope, after: 11 } },
+    { fn: "runs.changes", args: { ...scope, after: 11 } },
+  ]);
+});
+
+test.each([
+  { label: "baseline missing cursor", after: undefined, result: '{"changes":[],"more":false}' },
+  { label: "baseline null result", after: undefined, result: "null" },
+  { label: "resume with a string cursor", after: 10, result: '{"changes":[],"cursor":"11","more":false}' },
+  { label: "resume with a nonfinite cursor", after: 10, result: '{"changes":[],"cursor":1e999,"more":false}' },
+  { label: "resume with non-array changes", after: 10, result: '{"changes":"done","cursor":11,"more":false}' },
+  { label: "resume without a backlog flag", after: 10, result: '{"changes":[],"cursor":11}' },
+])("waitForRuns rejects a malformed $label without polling again", async ({ after, result }) => {
+  const requests: unknown[] = [];
+  const client = new RoomClient({ url: SITE_URL, key: "fake-key", fetch: async (_input, init) => {
+    requests.push(JSON.parse(String(init?.body)));
+    if (requests.length === 1) return new Response(`{"ok":true,"result":${result}}`);
+    return Response.json({ ok: true, result: { changes: [{ state: "done" }], cursor: 12, more: false } });
+  } });
+  await expect(waitForRuns(client, { after }, fakeClock())).rejects.toMatchObject({ code: "bad_response", status: 200 });
+  expect(requests).toEqual([{ fn: "runs.changes", args: after === undefined ? {} : { after } }]);
+});
+
+test.each([
+  { label: "backward checkpoint", page: { changes: [], cursor: 10, more: false } },
+  { label: "backward checkpoint with changes", page: { changes: [{ state: "done" }], cursor: 10, more: false } },
+  { label: "repeated checkpoint with backlog", page: { changes: [], cursor: 11, more: true } },
+  { label: "repeated checkpoint with backlog and changes", page: { changes: [{ state: "done" }], cursor: 11, more: true } },
+])("waitForRuns rejects a $label without reading another page", async ({ page }) => {
+  const afters: number[] = [];
+  const client = new RoomClient({ url: SITE_URL, key: "fake-key", fetch: async (_input, init) => {
+    afters.push(JSON.parse(String(init?.body)).args.after);
+    const result = afters.length === 1
+      // The server may scan past invisible runs without returning changes.
+      ? { changes: [], cursor: 11, more: true }
+      : afters.length === 2 ? page : { changes: [{ state: "done" }], cursor: 12, more: false };
+    return Response.json({ ok: true, result });
+  } });
+  await expect(waitForRuns(client, { after: 10 }, fakeClock())).rejects.toMatchObject({ code: "bad_response", status: 200 });
+  expect(afters).toEqual([10, 11]);
+});
+
+test("waitForRuns preserves a filtered page's backlog when the deadline expires", async () => {
+  let now = 0;
+  const afters: number[] = [];
+  const done = { runId: "visible-run", state: "done" };
+  const client = new RoomClient({ url: SITE_URL, key: "fake-key", fetch: async (_input, init) => {
+    const after = JSON.parse(String(init?.body)).args.after;
+    afters.push(after);
+    if (after === 10) {
+      now += 1000; // Reading the filtered page used the remaining wait.
+      return Response.json({ ok: true, result: { changes: [], cursor: 11, more: true } });
+    }
+    return Response.json({ ok: true, result: { changes: [done], cursor: 12, more: false } });
+  } });
+  const clock = { now: () => now, sleep: async () => { throw new Error("Unexpected poll delay"); } };
+  const timedOut = await waitForRuns(client, { after: 10, waitMs: 1000 }, clock);
+  expect(timedOut).toEqual({ changes: [], cursor: 11, more: true, stopped: "timeout", waitedMs: 1000 });
+  expect(afters).toEqual([10]); // Don't read past the deadline just to resolve the backlog.
+  await expect(waitForRuns(client, { after: timedOut.cursor }, clock)).resolves.toEqual({
+    changes: [done], cursor: 12, more: false, stopped: "changed", waitedMs: 0,
+  });
+  expect(afters).toEqual([10, 11]);
+});
+
+test("waitForRuns keeps polling from a quiet checkpoint that has not moved", async () => {
+  const checkpoint = 11;
+  const afters: number[] = [];
+  const client = new RoomClient({ url: SITE_URL, key: "fake-key", fetch: async (_input, init) => {
+    afters.push(JSON.parse(String(init?.body)).args.after);
+    return Response.json({ ok: true, result: { changes: [], cursor: checkpoint, more: false } });
+  } });
+  await expect(waitForRuns(client, { after: checkpoint, waitMs: 1000 }, fakeClock())).resolves.toEqual({
+    changes: [], cursor: checkpoint, more: false, stopped: "timeout", waitedMs: 1000,
+  });
+  expect(afters).toEqual([checkpoint, checkpoint]);
+});
+
+test("waitForRuns reports an unresolved fetch interruption at the original deadline", async () => {
+  let now = 0;
+  const attempts: number[] = [];
+  const client = new RoomClient({
+    url: SITE_URL,
+    key: "fake-key",
+    fetch: async () => {
+      attempts.push(now);
+      throw new TypeError(`disconnected attempt ${attempts.length}`);
+    },
+  });
+  const clock = { now: () => now, sleep: async (ms: number) => void (now += ms) };
+  await expect(waitForRuns(client, { after: 10, waitMs: 3300 }, clock)).rejects.toMatchObject({
+    code: "network_error", status: 0, message: expect.stringContaining("disconnected attempt 3"),
+  });
+  expect(now).toBe(3300);
+  expect(attempts).toEqual([0, 500, 2500]);
+});
+
+test.each([
+  { code: "unauthenticated", status: 401 },
+  { code: "forbidden", status: 403 },
+  { code: "invalid", status: 400 },
+  { code: "network_error", status: 503 },
+])("waitForRuns does not retry HTTP errors: $code ($status)", async ({ code, status }) => {
+  let calls = 0;
+  const client = new RoomClient({
+    url: SITE_URL,
+    key: "fake-key",
+    fetch: async () => {
+      calls++;
+      return Response.json({ error: { code, message: "test refusal" } }, { status });
+    },
+  });
+  const clock = { now: () => 0, sleep: async () => { throw new Error("unexpected retry"); } };
+  await expect(waitForRuns(client, { after: 10 }, clock)).rejects.toMatchObject({ code, status });
+  expect(calls).toBe(1);
+});
+
+test("waitForRuns surfaces an interrupted first snapshot before it has a checkpoint", async () => {
+  let calls = 0;
+  const client = new RoomClient({
+    url: SITE_URL,
+    key: "fake-key",
+    fetch: async () => {
+      calls++;
+      throw new TypeError("disconnected");
+    },
+  });
+  const clock = { now: () => 0, sleep: async () => { throw new Error("unexpected retry"); } };
+  await expect(waitForRuns(client, {}, clock)).rejects.toMatchObject({ code: "network_error", status: 0 });
+  expect(calls).toBe(1);
+});
+
+test("waitForRuns cancels a pending retry without reading or advancing its checkpoint", async () => {
+  let now = 0;
+  let calls = 0;
+  const controller = new AbortController();
+  const client = new RoomClient({
+    url: SITE_URL,
+    key: "fake-key",
+    fetch: async () => {
+      calls++;
+      throw new TypeError("disconnected");
+    },
+  });
+  const clock = {
+    now: () => now,
+    sleep: async (ms: number) => {
+      now += ms;
+      controller.abort();
+    },
+  };
+  await expect(waitForRuns(client, { after: 10, signal: controller.signal }, clock)).resolves.toEqual({
+    changes: [], cursor: 10, more: false, stopped: "cancelled", waitedMs: 500,
+  });
+  expect(calls).toBe(1);
+});
+
+test.each([
+  { delay: "normal poll", disconnected: false, cursor: 11 },
+  { delay: "transport retry", disconnected: true, cursor: 10 },
+])("waitForRuns cancels the real $delay timer immediately", async ({ disconnected, cursor }) => {
+  vi.useFakeTimers({ now: 0 });
+  const controller = new AbortController();
+  let calls = 0;
+  const client = new RoomClient({
+    url: SITE_URL,
+    key: "fake-key",
+    fetch: async () => {
+      calls++;
+      if (disconnected) throw new TypeError("disconnected");
+      return Response.json({ ok: true, result: { changes: [], cursor: 11, more: false } });
+    },
+  });
+  let result: Awaited<ReturnType<typeof waitForRuns>> | undefined;
+  const pending = waitForRuns(client, { after: 10, signal: controller.signal }).then((answer) => { result = answer; });
+  try {
+    await vi.advanceTimersByTimeAsync(100);
+    expect(vi.getTimerCount()).toBe(1);
+    expect(result).toBeUndefined();
+    controller.abort();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(result).toEqual({ changes: [], cursor, more: false, stopped: "cancelled", waitedMs: 100 });
+    expect(vi.getTimerCount()).toBe(0);
+    expect(calls).toBe(1);
+  } finally {
+    controller.abort();
+    // Drain the old timer as well if the assertions fail against the non-abortable wait.
+    try {
+      await vi.runAllTimersAsync();
+      await pending;
+    } finally {
+      vi.useRealTimers();
+    }
+  }
+});
+
+test("a named wait establishes one baseline and retries the same opaque checkpoint and named scope", async () => {
+  const calls: unknown[] = [];
+  const runIds = ["b", "a"];
+  const changed = { runId: "a", state: "done" };
+  const client = new RoomClient({ url: SITE_URL, key: "fake-key", fetch: async (_input, init) => {
+    calls.push(JSON.parse(String(init?.body)));
+    if (calls.length === 2) throw new TypeError("connection lost");
+    return Response.json({ ok: true, result: calls.length === 1
+      ? { changes: [], cursor: "opaque-1" } : { changes: [changed], cursor: "opaque-2" } });
+  } });
+  let elapsed = 0;
+  const clock = { now: () => elapsed, sleep: async (ms: number) => { elapsed += ms; runIds.pop(); } };
+  await expect(waitForNamedRuns(client, { runIds, teamId: "team", waitMs: 1000 }, clock)).resolves.toEqual({
+    changes: [changed], cursor: "opaque-2", more: false, stopped: "changed", waitedMs: 500,
+  });
+  const scope = { teamId: "team", runIds: ["b", "a"] };
+  expect(calls).toEqual([
+    { fn: "runs.changesNamed", args: scope },
+    { fn: "runs.changesNamed", args: { ...scope, after: "opaque-1" } },
+    { fn: "runs.changesNamed", args: { ...scope, after: "opaque-1" } },
+  ]);
+});
+
+test.each([undefined, "opaque-resume"])("cancelled named wait preserves its real checkpoint (%s), never a timestamp", async after => {
+  const abort = new AbortController();
+  const fetch = vi.fn(async () => { abort.abort(); throw new TypeError("aborted"); });
+  const client = new RoomClient({ url: SITE_URL, key: "fake-key", fetch });
+  await expect(waitForNamedRuns(client, { after, runIds: ["r"], signal: abort.signal })).resolves.toMatchObject({
+    changes: [], stopped: "cancelled", cursor: after ?? null,
+  });
+  expect(fetch).toHaveBeenCalledTimes(1);
+});
+
+test("a named wait rejects a disconnected baseline, unsupported server, or malformed cursor without polling the legacy feed", async () => {
+  for (const [mode, code] of [["offline", "network_error"], ["old", "not_found"], ["bad cursor", "bad_response"]]) {
+    const calls: unknown[] = [];
+    const client = new RoomClient({ url: SITE_URL, key: "fake-key", fetch: async (_input, init) => {
+      calls.push(JSON.parse(String(init?.body)));
+      if (mode === "offline") throw new TypeError("disconnected");
+      if (mode === "old") return Response.json({ error: { code: "not_found", message: "unknown function" } }, { status: 404 });
+      return Response.json({ ok: true, result: { changes: [], cursor: 123 } });
+    } });
+    await expect(waitForNamedRuns(client, { runIds: ["r"] })).rejects.toMatchObject({ code });
+    expect(calls).toEqual([{ fn: "runs.changesNamed", args: { runIds: ["r"] } }]);
+  }
+});
+
+test("a named wait at a saved checkpoint does not restart its timeout after a disconnect", async () => {
+  let now = 0;
+  const calls: unknown[] = [];
+  const client = new RoomClient({ url: SITE_URL, key: "fake-key", fetch: async (_input, init) => {
+    calls.push([now, JSON.parse(String(init?.body))]);
+    throw new TypeError("offline");
+  } });
+  await expect(waitForNamedRuns(client, { runIds: ["r"], after: "checkpoint", waitMs: 1200 }, {
+    now: () => now, sleep: async (ms) => void (now += ms),
+  })).rejects.toMatchObject({ code: "network_error" });
+  const body = { fn: "runs.changesNamed", args: { runIds: ["r"], after: "checkpoint" } };
+  expect(calls).toEqual([[0, body], [500, body]]);
+  expect(now).toBe(1200);
+});
+
+test("a cancelled terminal wait returns its supplied position without looking up a team or reading output", async () => {
+  const fetch = vi.fn<typeof globalThis.fetch>();
+  const client = new RoomClient({ url: SITE_URL, key: "urs_fake", fetch });
+  const result = await waitForTerminal(client, { terminalId: "t", afterSeq: 4, afterOffset: 7, signal: AbortSignal.abort() }, fakeClock());
+  expect(result).toMatchObject({ stopped: "cancelled", finished: false, text: "", cursor: 4, cursorOffset: 7 });
+  expect(fetch).not.toHaveBeenCalled();
+});
+
+test("cancelling an idle terminal wait clears the polling timer and makes no follow-up read", async () => {
+  vi.useFakeTimers({ now: 0 });
+  const controller = new AbortController();
+  const fetch = vi.fn<typeof globalThis.fetch>(async () => Response.json({ ok: true, result: {
+    status: "live", chunks: [{ seq: 1, data: "hello" }], cursor: 1, more: false,
+  } }));
+  const client = new RoomClient({ url: SITE_URL, key: "fake-key", fetch });
+  const pending = waitForTerminal(client, { terminalId: "t", signal: controller.signal, waitMs: 1000 });
+  try {
+    await vi.advanceTimersByTimeAsync(100);
+    expect(fetch).toHaveBeenCalledTimes(1);
+    expect(vi.getTimerCount()).toBe(1);
+    controller.abort();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(vi.getTimerCount()).toBe(0);
+    expect(await pending).toMatchObject({ stopped: "cancelled", finished: false, text: "hello", cursor: 1, cursorOffset: 0, waitedMs: 100 });
+    expect(fetch).toHaveBeenCalledTimes(1);
+  } finally {
+    controller.abort();
+    await vi.runAllTimersAsync();
+    vi.useRealTimers();
+  }
+});
+
+test("cancelling an in-flight output page preserves the safe resume offset", async () => {
+  const controller = new AbortController();
+  const calls: string[] = [];
+  const client = new RoomClient({ url: SITE_URL, key: "fake-key", fetch: async (_input, init) => {
+    const body = JSON.parse(String(init?.body));
+    calls.push(body.fn);
+    expect(init?.signal).toBe(controller.signal);
+    if (calls.length === 1) return Response.json({ ok: true, result: {
+      status: "live", chunks: [{ seq: 1, data: "ok \u001b[3" }], cursor: 1, more: true,
+    } });
+    return new Promise<Response>((_resolve, reject) => {
+      init!.signal!.addEventListener("abort", () => reject(init!.signal!.reason), { once: true });
+      controller.abort();
+    });
+  } });
+  const result = await waitForTerminal(client, { terminalId: "t", signal: controller.signal }, fakeClock());
+  expect(calls).toEqual(["terminals.output", "terminals.output"]);
+  expect(result).toMatchObject({ stopped: "cancelled", finished: false, truncated: true, text: "ok ", cursor: 0, cursorOffset: 3 });
+});
+
+test("cancelling terminal team lookup aborts the fetch and never starts output polling", async () => {
+  const controller = new AbortController();
+  const fetch = vi.fn<typeof globalThis.fetch>(async (_input, init) => {
+    expect(JSON.parse(String(init?.body)).fn).toBe("people.me");
+    expect(init?.signal).toBe(controller.signal);
+    return new Promise<Response>((_resolve, reject) => {
+      init!.signal!.addEventListener("abort", () => reject(init!.signal!.reason), { once: true });
+      controller.abort();
+    });
+  });
+  const client = new RoomClient({ url: SITE_URL, key: "urs_fake", fetch });
+  expect(await waitForTerminal(client, { terminalId: "t", signal: controller.signal }, fakeClock())).toMatchObject({ stopped: "cancelled", cursor: 0 });
+  expect(fetch).toHaveBeenCalledTimes(1);
 });

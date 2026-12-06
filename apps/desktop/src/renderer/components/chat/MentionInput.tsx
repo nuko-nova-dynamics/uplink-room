@@ -142,6 +142,8 @@ export function MentionInput({
   };
 
   const onKeyDown = (event: KeyboardEvent<HTMLTextAreaElement>) => {
+    // The IME owns candidate navigation and confirmation, even with a mention list open.
+    if (event.nativeEvent.isComposing || event.keyCode === 229) return;
     if (open) {
       if (event.key === "ArrowDown" || event.key === "ArrowUp") {
         event.preventDefault();
@@ -161,8 +163,6 @@ export function MentionInput({
         return;
       }
     }
-    // An IME still composing (Japanese, Chinese, Korean input) owns Enter.
-    if (event.nativeEvent.isComposing || event.keyCode === 229) return;
     // A held Enter, or the press that just picked a suggestion or an emoji, never sends.
     if (event.key === "Enter" && (event.repeat || enterLatched())) {
       if (!event.shiftKey) event.preventDefault();

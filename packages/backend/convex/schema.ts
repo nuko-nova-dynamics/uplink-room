@@ -358,7 +358,8 @@ export default defineSchema({
   /**
    * A short-lived link to one Pair attachment (ADR 0048), for whoever asked: one of the Pair's people,
    * one of its agents, or one of its runs. `/attachments/pair/<token>` serves the bytes only until it
-   * expires, and only while that person, agent or run is still in the Pair.
+   * expires, and only while that person, agent or run is still in the Pair. An agent's link also
+   * needs its issuing key to still have Pair access.
    */
   pairAttachmentGrants: defineTable({
     attachmentId: v.id("pairAttachments"),
@@ -367,7 +368,10 @@ export default defineSchema({
       v.object({
         kind: v.literal("agent"),
         pairAgentId: v.id("pairAgents"),
-        /** The key the link was made with: the link works only while it isn't revoked and holds pairs.join. */
+        /**
+         * The key the link was made with: the link works only while it isn't revoked and holds
+         * pairs.join. Older agent links without one stop working; their TTL cleanup removes them.
+         */
         agentKeyId: v.optional(v.id("agentKeys")),
       }),
       v.object({ kind: v.literal("run"), pairRunId: v.id("pairRuns") }),
@@ -494,6 +498,7 @@ export default defineSchema({
     // A team's admins, read without its other members (accounts.ts, when its only admin's account is deleted).
     .index("by_team_role", ["teamId", "role"])
     .index("by_person", ["personId"])
+    .index("by_person_team_removed", ["personId", "teamId", "removedAt"])
     .index("by_agent", ["agentId"]),
 
   invites: defineTable({
@@ -611,6 +616,8 @@ export default defineSchema({
     hash: v.string(),
     prefix: v.string(),
     scopes: v.array(v.string()),
+    /** Advances on loss of call access. Absent means the original generation. */
+    callAccessGeneration: v.optional(v.number()),
     /**
      * The only channels this key may read and post in, and the tasks of the projects they belong
      * to (ADR 0049). Absent: every channel its person can see.
@@ -958,12 +965,15 @@ export default defineSchema({
     kind: v.union(v.literal("image"), v.literal("pdf"), v.literal("file")),
     contentType: v.string(),
     size: v.number(),
-    /** The unguessable part of its download link (`/attachments/<token>`), which serves it as a download. */
-    token: v.string(),
+    /** Legacy download credential, cleared by the gated migration after key setup. */
+    token: v.optional(v.string()),
+    tokenHash: v.optional(v.string()),
+    sealedToken: v.optional(v.object({ iv: v.string(), data: v.string() })),
   })
     .index("by_message", ["messageId"])
     .index("by_storage", ["storageId"])
-    .index("by_token", ["token"]),
+    .index("by_token", ["token"])
+    .index("by_token_hash", ["tokenHash"]),
 
   /**
    * A short-lived link to one attachment in a direct message or private channel, for one member
@@ -1068,6 +1078,8 @@ export default defineSchema({
     projectId: v.optional(v.id("projects")),
     title: v.string(),
     description: v.optional(v.string()),
+    /** Links to existing files in this task's project, not copies or storage capabilities (#113). */
+    projectFileIds: v.optional(v.array(v.id("files"))),
     /** Always a person. */
     ownerId: v.id("members"),
     createdBy: v.id("members"),
@@ -1092,6 +1104,8 @@ export default defineSchema({
     .index("by_team", ["teamId"])
     .index("by_team_closed", ["teamId", "closedAt"])
     .index("by_project", ["projectId"])
+    .index("by_project_closed", ["projectId", "closedAt"])
+    .index("by_team_project_closed", ["teamId", "projectId", "closedAt"])
     .index("by_owner", ["ownerId"]),
 
   runs: defineTable({
@@ -1201,24 +1215,57 @@ export default defineSchema({
      * canceled its task without the room asking.
      */
     stoppedBy: v.optional(v.union(v.literal("room"), v.literal("bridge"), v.literal("agent"))),
+    /** A T3 stop awaiting provider evidence. Legacy/local marks preserve the former state to reconcile. */
+    threadStop: v.optional(v.object({
+      id: v.string(),
+      phase: v.union(v.literal("pending"), v.literal("marked"), v.literal("accepted"), v.literal("marked_accepted")),
+      registration: v.optional(v.string()),
+      legacy: v.optional(v.literal(true)),
+      outboxId: v.optional(v.id("bridgeOutbox")),
+      observedFinal: v.optional(v.union(v.literal("done"), v.literal("failed"), v.literal("stopped"))),
+      previous: v.optional(v.object({
+        state: vRunState, prompt: v.optional(vPrompt), endedAt: v.optional(v.number()),
+        stoppedBy: v.optional(v.union(v.literal("room"), v.literal("bridge"), v.literal("agent"))),
+      })),
+    })),
+    threadStopConfirmed: v.optional(v.literal(true)),
+    threadStopFailure: v.optional(v.union(v.literal("refused"), v.literal("unavailable"), v.literal("not_confirmed"))),
     /**
      * Why a thread run failed to start, from the bridge's `thread_start_failed`. For an A2A run: why
      * it failed, or why its state is Unknown (delivery not confirmed, contact lost, no longer followed).
      */
     failReason: v.optional(v.string()),
     prompt: v.optional(vPrompt),
+    /** One tracked answer for the current T3 approval; attempt identity and actor stay server-side. */
+    approvalAttempt: v.optional(v.object({
+      promptId: v.string(),
+      requestId: v.string(),
+      by: v.id("members"),
+      action: v.optional(v.string()),
+      registration: v.optional(v.string()),
+      answer: v.union(v.literal("allow"), v.literal("deny")),
+      status: v.union(v.literal("pending"), v.literal("delivered"), v.literal("refused"),
+        v.literal("unavailable"), v.literal("unknown"), v.literal("obsolete")),
+    })),
     /** The last approval answered for this run, for the "Julio allowed …" line. */
     lastAnswer: v.optional(
       v.object({
         by: v.id("members"),
         answer: v.union(v.literal("allow"), v.literal("deny")),
         action: v.optional(v.string()),
+        promptId: v.optional(v.string()),
         at: v.number(),
       }),
     ),
     /** The last answer sent from the room to a thread's question (ADR 0023): by whom, for which prompt. */
     questionAnswer: v.optional(v.object({ by: v.id("members"), promptId: v.string(), at: v.number() })),
     stateChangedAt: v.number(),
+    /** Increments on state or prompt changes, even within one millisecond. Absent means zero. */
+    stateRevision: v.optional(v.number()),
+    /** Latest state/prompt write in database commit order. Older rows join on their next transition. */
+    stateCommitTs: v.optional(v.commitTs()),
+    /** Non-identifying tie breaker within this commit; regenerated on each state/prompt change. */
+    stateCommitTie: v.optional(v.string()),
     endedAt: v.optional(v.number()),
     settledAt: v.optional(v.number()),
     snoozedUntil: v.optional(v.number()),
@@ -1270,6 +1317,8 @@ export default defineSchema({
     // runs.changes: the runs a member drives or started whose state changed after a point.
     .index("by_driver_changed", ["driverId", "stateChangedAt"])
     .index("by_starter_changed", ["startedBy", "stateChangedAt"])
+    .index("by_driver_commit", ["teamId", "driverId", "stateCommitTs", "stateCommitTie"])
+    .index("by_starter_commit", ["teamId", "startedBy", "stateCommitTs", "stateCommitTie"])
     .index("by_terminal", ["terminalId"])
     .index("by_machine_thread", ["machineId", "threadRef"])
     .index("by_agent", ["agentId"])
@@ -1860,6 +1909,8 @@ export default defineSchema({
      * Cleared when a bridge registers, so an older bridge started there later isn't sent them.
      */
     bridgeFeatures: v.optional(v.array(v.string())),
+    /** Changes on bridge registration, even for older bridges and same-millisecond reconnects. */
+    bridgeRegistration: v.optional(v.string()),
     /**
      * The bridge's T3 Code pairing, from its last `t3_status` (GLOSSARY.md, "T3 Code pairing").
      * Absent: the bridge never reported one (not paired, or a bridge from before ADR 0021).
@@ -2645,6 +2696,10 @@ export default defineSchema({
     callId: v.id("calls"),
     memberId: v.id("members"),
     kind: v.union(v.literal("person"), v.literal("agent")),
+    /** Issuing key for a new agent join. Absent for people and older agent participations. */
+    agentKeyId: v.optional(v.id("agentKeys")),
+    /** The key's call access generation when it joined. Absent is the original generation. */
+    callAccessGeneration: v.optional(v.number()),
     /** An agent whose key holds `calls.notes`: the dock says it's taking notes. */
     takesNotes: v.boolean(),
     joinedAt: v.number(),
@@ -2657,9 +2712,13 @@ export default defineSchema({
     checkId: v.optional(v.id("_scheduled_functions")),
   })
     .index("by_call", ["callId"])
+    .index("by_call_left", ["callId", "leftAt"])
     .index("by_call_member", ["callId", "memberId"])
+    .index("by_call_member_left", ["callId", "memberId", "leftAt"])
     // A member's live joins (no leftAt) and the ones that ended lately, to revoke (calls.removeFromCalls).
-    .index("by_member_left", ["memberId", "leftAt"]),
+    .index("by_member_left", ["memberId", "leftAt"])
+    // Immutable per join: ending it during a sweep doesn't move it under that sweep's cursor.
+    .index("by_key_generation", ["agentKeyId", "callAccessGeneration"]),
 
   /**
    * A LiveKit identity to disconnect and refuse, after its member left the team (calls.ts,
@@ -2700,7 +2759,8 @@ export default defineSchema({
     status: v.union(v.literal("pending"), v.literal("joined"), v.literal("cleared")),
   })
     .index("by_member_status", ["memberId", "status"])
-    .index("by_call", ["callId"]),
+    .index("by_call", ["callId"])
+    .index("by_call_status_member", ["callId", "status", "memberId"]),
 
   /** One line of a call's transcript: who said what. Deleted 30 days after the call ends. */
   transcriptLines: defineTable({
@@ -2733,8 +2793,9 @@ export default defineSchema({
   })
     .index("by_call", ["callId"])
     .index("by_call_key", ["callId", "key"])
-    // The Inbox lists a team's pending proposals (inbox.get).
-    .index("by_team_status", ["teamId", "status"]),
+    // Team Inbox uses creation order; personal Inbox reads only its owner and unassigned ranges.
+    .index("by_team_status", ["teamId", "status"])
+    .index("by_team_status_owner", ["teamId", "status", "ownerId"]),
 
   /** Who changed access, slots, the driver or machine settings, and when. */
   audit: defineTable({
@@ -2752,7 +2813,9 @@ export default defineSchema({
      * only to someone who can see that channel, even after its message is deleted.
      */
     channelId: v.optional(v.id("channels")),
-  }).index("by_team", ["teamId"]),
+  })
+    .index("by_team", ["teamId"])
+    .index("by_team_target", ["teamId", "target"]),
 
   /**
    * A connected GitHub account (ADR 0020): a GitHub organization an admin connected, or a person's

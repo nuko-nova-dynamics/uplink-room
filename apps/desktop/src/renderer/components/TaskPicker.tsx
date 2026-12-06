@@ -7,10 +7,18 @@ import {
   MenuGroupLabel,
   MenuItem,
 } from "@ui-sdk/react/menu";
-import { api, type Id, type TaskCard } from "../lib/api";
+import { api, type Id } from "../lib/api";
 import { runLabel } from "../lib/format";
-import { useRoomQuery } from "../lib/session";
+import { useSoftRoomQuery } from "../lib/session";
 import { Icon } from "./Icon";
+
+type TaskChoice = {
+  taskId: Id<"tasks">;
+  title: string;
+  projectId?: Id<"projects"> | undefined;
+};
+type MentionRun = Parameters<typeof runLabel>[0] & { runId: Id<"runs"> };
+type PickerTask = TaskChoice & { runs?: MentionRun[] };
 
 export type TaskOrRun =
   | { kind: "task"; id: Id<"tasks">; label: string }
@@ -38,8 +46,8 @@ function placement(style: CSSProperties | undefined) {
 }
 
 /**
- * The team's open tasks as a menu (tasks.board): the composer's "Mention a task or run", with each
- * task's runs under it, and a roster agent's "Give it a task", tasks only (`runs` false). It's a
+ * The team's open tasks as a menu: the composer's "Mention a task or run" reads each task's run
+ * references, while a roster agent's "Give it a task" reads just tasks (`runs` false). It's a
  * UI SDK Menu, open while it's rendered: Escape, a press outside or Tab close it through `onClose`.
  * `focus` puts the keys on its first item when it opens; the arrows, Home, End and typing move
  * through the items.
@@ -62,16 +70,18 @@ export function TaskPicker({
   className?: string;
   style?: CSSProperties;
   onClose: () => void;
-  onPick: (item: TaskOrRun, task: TaskCard) => void;
+  onPick: (item: TaskOrRun, task: TaskChoice) => void;
 }) {
-  const tasks = useRoomQuery(api.tasks.board, {});
+  const mentions = useSoftRoomQuery(api.tasks.mentionChoices, runs ? {} : "skip", null);
+  const choices = useSoftRoomQuery(api.tasks.openChoices, runs ? "skip" : {}, null);
+  const tasks: PickerTask[] | null | undefined = runs ? mentions : choices;
   const [menu] = useState(() => createMenuController());
   // Marks where the menu was rendered, so it can open against the element around it.
   const spot = useRef<HTMLSpanElement>(null);
   const close = useRef(onClose);
   close.current = onClose;
   const { point, side, offset } = placement(style);
-  const loaded = tasks !== undefined;
+  const loaded = tasks != null;
   // Opens on mount, and again once the tasks arrive, so the keys land on the first one.
   useEffect(() => {
     void menu.open({
@@ -79,7 +89,7 @@ export function TaskPicker({
       focus: focus && loaded ? "first" : "none",
     });
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [loaded]);
+  }, [loaded, runs]);
   return (
     <>
       <span ref={spot} hidden />
@@ -104,7 +114,11 @@ export function TaskPicker({
         >
           <MenuGroup>
             <MenuGroupLabel className="pop-title">{title}</MenuGroupLabel>
-            {tasks === undefined ? <div className="muted pop-note">Loading tasks</div> : null}
+            {tasks === null ? (
+              <div className="muted pop-note" role="status">Couldn’t load tasks</div>
+            ) : tasks === undefined ? (
+              <div className="muted pop-note">Loading tasks</div>
+            ) : null}
             {tasks?.length === 0 ? <div className="muted pop-note">{empty}</div> : null}
             {(tasks ?? []).map((task) => (
               <Fragment key={task.taskId}>
@@ -118,22 +132,20 @@ export function TaskPicker({
                   <Icon name="board" /> <span className="truncate">{task.title}</span>
                 </MenuItem>
                 {runs
-                  ? task.runs.map((run) => (
-                      <MenuItem
-                        key={run.runId}
-                        render={asButton}
-                        className="sub"
-                        label={`${runLabel(run)} run`}
-                        onSelect={() =>
-                          onPick(
-                            { kind: "run", id: run.runId, label: `${runLabel(run)} run` },
-                            task,
-                          )
-                        }
-                      >
-                        <Icon name="terminal" /> {runLabel(run)} run
-                      </MenuItem>
-                    ))
+                  ? task.runs?.map((run) => {
+                      const label = `${runLabel(run)} run`;
+                      return (
+                        <MenuItem
+                          key={run.runId}
+                          render={asButton}
+                          className="sub"
+                          label={label}
+                          onSelect={() => onPick({ kind: "run", id: run.runId, label }, task)}
+                        >
+                          <Icon name="terminal" /> {label}
+                        </MenuItem>
+                      );
+                    })
                   : null}
               </Fragment>
             ))}

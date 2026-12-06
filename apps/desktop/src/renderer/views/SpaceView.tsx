@@ -562,13 +562,30 @@ function SuggestForm({
   onSuggest(text: string): Promise<boolean>;
 }) {
   const [text, setText] = useState("");
+  const draft = useRef({ text: "" });
+  const updateDraft = (next: string) => {
+    draft.current = { text: next };
+    setText(next);
+  };
+  const sending = useRef(false);
+  const [pending, setPending] = useState(false);
   const canSuggest = accessRank(access) >= accessRank("suggest");
   return (
     <form
       className="side-block space-suggest"
       onSubmit={async (event) => {
         event.preventDefault();
-        if (text.trim() && (await onSuggest(text))) setText("");
+        const submitted = draft.current;
+        if (!canSuggest || !submitted.text.trim() || sending.current) return;
+        sending.current = true;
+        setPending(true);
+        try {
+          // A draft edited while sending is newer, even if the user retypes the same text.
+          if ((await onSuggest(submitted.text)) && draft.current === submitted) updateDraft("");
+        } finally {
+          sending.current = false;
+          setPending(false);
+        }
       }}
     >
       <h2>Suggest to whoever is in control</h2>
@@ -578,10 +595,15 @@ function SuggestForm({
         disabled={!canSuggest}
         value={text}
         maxLength={500}
-        onValueChange={setText}
+        onValueChange={updateDraft}
         aria-label="Suggest to whoever is in control"
       />
-      <button className="btn" type="submit" disabled={!canSuggest || !text.trim()}>
+      <button
+        className="btn"
+        type="submit"
+        disabled={!canSuggest || !text.trim() || pending}
+        aria-busy={pending}
+      >
         <Icon name="suggest" /> Suggest
       </button>
       {!canSuggest ? (

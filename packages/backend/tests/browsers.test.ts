@@ -456,6 +456,49 @@ test("revoking an agent's key refuses its tickets and cuts its connections", asy
   expect(await hyperbeamAsks(t, 0, "hb-hermes-2", spare)).toMatchObject({ authorized: false });
 });
 
+test("editing browser scope only retires connections of keys that lose it", async () => {
+  const { t, teamId, julio, browserId } = await liveBrowser("open");
+  const { agentId } = await addAgent(t, teamId, julio, "Hermes", ["room.read", "browsers.use"]);
+  const [first] = await julio.as.query(api.agents.keys, { teamId, agentId });
+  const spare = await julio.as.mutation(api.agents.createKey, {
+    teamId, agentId, name: "spare", scopes: ["browsers.use"],
+  });
+  // Two active connections for the same member, each attributable to its own key.
+  await t.run(async (ctx) => {
+    const member = await ctx.db.query("members").withIndex("by_agent", (q) => q.eq("agentId", agentId)).unique();
+    await ctx.db.patch(browserId, { driverId: member!._id });
+    for (const keyId of [first!.keyId, spare.keyId]) {
+      await ctx.db.insert("browserConnections", {
+        browserId, memberId: member!._id, agentKeyId: keyId, providerUserId: String(keyId), joinedAt: Date.now(),
+      });
+    }
+  });
+  const retirements = () => fake.disconnected.map((d) => d.userId);
+  const driver = async () => (await julio.as.query(api.browsers.get, { teamId, browserId })).driver.name;
+  const connectionKeys = () => t.run(async (ctx) =>
+    (await ctx.db.query("browserConnections").withIndex("by_browser", (q) => q.eq("browserId", browserId)).collect())
+      .map((connection) => connection.agentKeyId),
+  );
+
+  // Dropping a different scope does not disturb either connection.
+  await julio.as.mutation(api.agents.setKeyScopes, { teamId, keyId: first!.keyId, scopes: ["browsers.use"] });
+  await settle(t);
+  expect(await connectionKeys()).toHaveLength(2);
+  expect(retirements()).toEqual([]);
+
+  await julio.as.mutation(api.agents.setKeyScopes, { teamId, keyId: first!.keyId, scopes: ["room.read"] });
+  await settle(t);
+  expect(await connectionKeys()).toEqual([spare.keyId]);
+  expect(retirements()).toEqual([first!.keyId]);
+  expect(await driver()).toBe("Hermes");
+
+  await julio.as.mutation(api.agents.setKeyScopes, { teamId, keyId: spare.keyId, scopes: ["room.read"] });
+  await settle(t);
+  expect(await connectionKeys()).toEqual([]);
+  expect(retirements()).toEqual([first!.keyId, spare.keyId]);
+  expect(await driver()).toBe("Julio");
+});
+
 test("lowering access below Drive gives the wheel back to whoever started the browser", async () => {
   const { t, teamId, julio, ana, browserId } = await liveBrowser("open");
   await joins(t, julio, teamId, browserId, "hb-julio");

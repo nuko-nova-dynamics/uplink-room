@@ -1,6 +1,7 @@
 import { useState } from "react";
 import { createRoot } from "react-dom/client";
 import { BrowserFrame, type FrameEvent } from "./components/BrowserFrame";
+import { Attachments } from "./components/chat/Attachments";
 import { MessageBody } from "./components/MessageBody";
 import { PdfFrame } from "./components/files/PdfFrame";
 
@@ -15,14 +16,18 @@ import { PdfFrame } from "./components/files/PdfFrame";
  * hands it a link that isn't Hyperbeam's, so the frame answers without going
  * to the network. The test probes that frame from inside.
  */
+const pdfKeyboard = window.location.hash === "#pdf-keyboard";
+
 const SECRET = "app-session-secret-8f3a";
 
-try {
-  localStorage.setItem("uplink.session", SECRET);
-} catch {
-  // The test fails later if the app can't plant its own secret.
+if (!pdfKeyboard) {
+  try {
+    localStorage.setItem("uplink.session", SECRET);
+  } catch {
+    // The test fails later if the app can't plant its own secret.
+  }
+  document.cookie = `uplink_session=${SECRET}; path=/`;
 }
-document.cookie = `uplink_session=${SECRET}; path=/`;
 
 const HOSTILE = `<!doctype html>
 <html><body style="font:13px sans-serif">
@@ -57,7 +62,10 @@ function BrowserFrameCheck() {
         Reconnect
       </button>
       <BrowserFrame
-        connect={{ embedUrl: "https://example.com/not-hyperbeam?token=x", ticket: `hbt_isolation_check_${attempt}` }}
+        connect={{
+          embedUrl: "https://example.com/not-hyperbeam?token=x",
+          ticket: `hbt_isolation_check_${attempt}`,
+        }}
         onEvent={(event) => setEvents((all) => [...all, event])}
         title="Shared browser frame"
       />
@@ -93,22 +101,45 @@ function hostilePdf(): ArrayBuffer {
   return new TextEncoder().encode(pdf).buffer as ArrayBuffer;
 }
 
-createRoot(document.getElementById("root")!).render(
-  <div style={{ padding: 16, maxWidth: 720 }}>
-    <h1 id="app-title">Message renderer harness</h1>
-    <MessageBody format="html" body={HOSTILE} title="Hostile page" />
-    <BrowserFrameCheck />
-    <div style={{ height: 420, display: "flex", marginTop: 16 }}>
-      <PdfFrame
-        data={hostilePdf()}
-        title="Posted PDF"
-        pins={[{ commentId: "c1", n: 1, pin: { kind: "page", page: 1, x: 0.2, y: 0.1 } }]}
-        selected={null}
-        draft={null}
-        placing={false}
-        onPlace={() => {}}
-        onSelect={() => {}}
+// A separate benign page for the keyboard check. The test fulfills this local fixture URL.
+if (pdfKeyboard) {
+  void import("./styles.css");
+  createRoot(document.getElementById("root")!).render(
+    <main>
+      <button type="button">Outside the viewer</button>
+      <Attachments
+        attachments={[
+          {
+            index: 0,
+            name: "Keyboard test.pdf",
+            kind: "pdf",
+            contentType: "application/pdf",
+            size: 512,
+            url: "http://127.0.0.1:9876/pdf-keyboard.pdf",
+            downloadUrl: null,
+          },
+        ]}
       />
-    </div>
-  </div>,
-);
+    </main>,
+  );
+} else {
+  createRoot(document.getElementById("root")!).render(
+    <div style={{ padding: 16, maxWidth: 720 }}>
+      <h1 id="app-title">Message renderer harness</h1>
+      <MessageBody format="html" body={HOSTILE} title="Hostile page" />
+      <BrowserFrameCheck />
+      <div style={{ height: 420, display: "flex", marginTop: 16 }}>
+        <PdfFrame
+          data={hostilePdf()}
+          title="Posted PDF"
+          pins={[{ commentId: "c1", n: 1, pin: { kind: "page", page: 1, x: 0.2, y: 0.1 } }]}
+          selected={null}
+          draft={null}
+          placing={false}
+          onPlace={() => {}}
+          onSelect={() => {}}
+        />
+      </div>
+    </div>,
+  );
+}

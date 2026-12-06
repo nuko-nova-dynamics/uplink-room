@@ -1,4 +1,5 @@
-import { useEffect, useMemo, useRef, useState, type ReactElement, type ReactNode } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactElement, type ReactNode } from "react";
+import { Button } from "@ui-sdk/react/button";
 import { Input } from "@ui-sdk/react/input";
 import { Popover, PopoverContent } from "@ui-sdk/react/popover";
 import { Toggle } from "@ui-sdk/react/toggle";
@@ -130,6 +131,11 @@ export function NewDirectMessage({
 }) {
   const session = useSession();
   const open = useAct(api.channels.openDirect);
+  const mounted = useRef(false);
+  useLayoutEffect(() => {
+    mounted.current = true;
+    return () => { mounted.current = false; };
+  }, []);
   const [picked, setPicked] = useState<Id<"members">[]>([]);
   const [picks, setPickedRuns] = useState<Id<"runs">[]>([]);
   const live = (useRoomQuery(api.runs.live, {}) ?? []) as LiveRun[];
@@ -247,8 +253,9 @@ export function NewDirectMessage({
               ? null
               : "Only the people in it can see it."}
         </span>
-        <button
+        <Button
           className="btn primary"
+          pendingAnnouncement="Opening direct message"
           type="button"
           disabled={picked.length + pickedRuns.length === 0}
           onClick={async () => {
@@ -256,11 +263,12 @@ export function NewDirectMessage({
               memberIds: picked,
               ...(pickedRuns.length ? { runIds: pickedRuns } : {}),
             });
-            if (opened) onOpened(opened.channelId);
+            // The request may succeed after this picker was dismissed or replaced.
+            if (opened && mounted.current) onOpened(opened.channelId);
           }}
         >
           Open
-        </button>
+        </Button>
       </div>
     </AnchoredPopover>
   );

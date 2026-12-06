@@ -47,6 +47,35 @@ import { Deliveries } from "./Deliveries";
  */
 export const MessageRows = createContext(false);
 
+const ChannelReferences = createContext<Map<string, string> | undefined>(undefined);
+type ReferenceChannel = Pick<FunctionReturnType<typeof api.channels.list>[number], "kind" | "name" | "channelId">;
+
+/** Channels a `#name` can open: team channels and private ones you're in, not direct messages. */
+function channelReferenceEntries(channels: readonly ReferenceChannel[] | undefined): [string, string][] {
+  return (channels ?? [])
+    .filter((channel) => channel.kind !== "direct")
+    .map((channel) => [channel.name.toLowerCase(), channel.channelId]);
+}
+
+/** Share the view's channel lookup across its messages, replies, and pinned messages. */
+export function ChannelMessageRows({
+  channels,
+  children,
+}: {
+  channels: readonly ReferenceChannel[] | undefined;
+  children: ReactNode;
+}) {
+  // A read count refresh changes the channel rows, not the lookup. Keep order so the same
+  // visible channel still wins if names collide, and let any access/ID/name change rebuild it.
+  const key = useMemo(() => JSON.stringify(channelReferenceEntries(channels)), [channels]);
+  const refs = useMemo(() => new Map(JSON.parse(key) as [string, string][]), [key]);
+  return (
+    <ChannelReferences.Provider value={refs}>
+      <MessageRows.Provider value={false}>{children}</MessageRows.Provider>
+    </ChannelReferences.Provider>
+  );
+}
+
 /** A time without its day, for a message under a day separator that already names the day. */
 function clockTime(at: number): string {
   return new Date(at).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
@@ -123,7 +152,16 @@ export function MessageItem({
 }) {
   const session = useSession();
   const me = session.me.memberId;
-  const projects = useRoomQuery(api.projects.list, {});
+  // Only images and PDFs can be kept in a project's files. Plain message rows never need the list.
+  const canSaveAttachment =
+    !message.system &&
+    message.deletedAt === undefined &&
+    message.attachments.some((attachment) => attachment.kind === "image" || attachment.kind === "pdf");
+  const projects = useRoomQuery(api.projects.list, canSaveAttachment ? {} : "skip");
+  const saveProjects = useMemo(
+    () => projects?.map((project) => ({ projectId: project.projectId, name: project.name })),
+    [projects],
+  );
   const rows = useContext(MessageRows);
   // An agent's answer over A2A: its run's state shows on the message (working, waiting on you).
   const agentRun = useRoomQuery(
@@ -188,16 +226,12 @@ export function MessageItem({
     for (const run of message.addressedRuns ?? []) names.set(run.runId, run.label);
     return (id: string) => names.get(id);
   }, [members, message.addressedRuns]);
-  // Channels a `#name` can open: team channels and private ones you're in, not direct messages.
-  const channelList = useRoomQuery(api.channels.list, {});
+  const sharedRefs = useContext(ChannelReferences);
+  // Outside ChannelView (for example a standalone row), keep the same live lookup.
+  const channelList = useRoomQuery(api.channels.list, sharedRefs === undefined ? {} : "skip");
   const channels = useMemo(
-    () =>
-      new Map(
-        (channelList ?? [])
-          .filter((c) => c.kind !== "direct")
-          .map((c) => [c.name.toLowerCase(), c.channelId as string]),
-      ),
-    [channelList],
+    () => sharedRefs ?? new Map(channelReferenceEntries(channelList)),
+    [sharedRefs, channelList],
   );
   const mentions = useMemo<MentionNames>(
     () => ({ nameOf, runName: nameOf, me, channels }),
@@ -477,7 +511,7 @@ export function MessageItem({
           from={{ name: author.name, at: message.postedAt }}
           attachments={message.attachments}
           link={attachmentLink}
-          projects={projects?.map((p) => ({ projectId: p.projectId, name: p.name }))}
+          projects={saveProjects}
           onSave={(index, projectId) =>
             void saveAttachment({
               messageId: id,

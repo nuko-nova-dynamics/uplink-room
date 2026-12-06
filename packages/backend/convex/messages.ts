@@ -65,6 +65,7 @@ import { roomMutation, roomQuery } from "./lib/room";
 import { IDEMPOTENCY_DOC, once, vIdempotencyKey } from "./lib/idempotency";
 import { setTyping } from "./lib/typing";
 import { sha256 } from "./lib/crypto";
+import { migrationTokenProtection } from "./lib/attachmentTokens";
 import {
   address,
   alertOnce,
@@ -1183,45 +1184,20 @@ export const { person: search, agent: searchAgent } = roomQuery({
       const isDone = offset + pageSize >= fitting.length;
       return { results: await viewOf(page), cursor: isDone ? null : String(offset + pageSize), isDone };
     }
-    // A search index filters only by equality, so the rest (including direct-message access) is
-    // checked here, reading further into the ranked matches until a page is full.
+    if (offset >= SEARCH_SCAN) return { results: [], cursor: null, isDone: true };
+    // The cursor counts ranked candidates, including ones filtered out after ranking. Walk the
+    // index once instead of reading ever-larger prefixes of those same candidates.
     const found: Doc<"messages">[] = [];
-    let consumed = offset;
-    let exhausted = false;
-    let want = offset + pageSize * 3;
-    while (found.length < pageSize && !exhausted) {
-      const take = Math.min(want, SEARCH_SCAN);
-      const batch = await ctx.db
-        .query("messages")
-        .withSearchIndex("search_body", (q) => {
-          const base = q.search("body", text).eq("teamId", actor.teamId);
-          const inChannel = args.channelId ? base.eq("channelId", args.channelId) : base;
-          return args.authorId ? inChannel.eq("authorId", args.authorId) : inChannel;
-        })
-        .take(take);
-      for (const m of batch.slice(consumed)) {
-        consumed++;
-        if (await fits(m)) found.push(m);
-        if (found.length >= pageSize) break;
-      }
-      exhausted = batch.length < take || take >= SEARCH_SCAN;
-      want = take * 2;
+    let consumed = 0;
+    for await (const m of searched()) {
+      consumed++;
+      if (consumed > offset && (await fits(m))) found.push(m);
+      if (found.length >= pageSize || consumed >= SEARCH_SCAN) break;
     }
-    const isDone = exhausted && found.length < pageSize ? true : consumed >= SEARCH_SCAN;
-    const viewer = await viewerFor(ctx, actor);
-    return {
-      results: await Promise.all(
-        found.map(async (m) => {
-          const channel = (await ctx.db.get(m.channelId))!;
-          return {
-            ...(await messageView(ctx, viewer, m)),
-            channel: { channelId: channel._id, kind: kindOf(channel), name: channel.name },
-          };
-        }),
-      ),
-      cursor: isDone ? null : String(consumed),
-      isDone,
-    };
+    // A short page exhausted the stream (or reached the cap). A full page before the cap keeps
+    // the old conservative continuation, without reading ahead for a possible next match.
+    const isDone = found.length < pageSize || consumed >= SEARCH_SCAN;
+    return { results: await viewOf(found), cursor: isDone ? null : String(consumed), isDone };
   },
 });
 
@@ -1664,14 +1640,35 @@ export async function insertNotes(
 export const attachmentForDownload = internalQuery({
   args: { token: v.string() },
   handler: async (ctx, { token }) => {
-    const row = await ctx.db
-      .query("attachments")
+    const hash = await sha256(token);
+    const row = await ctx.db.query("attachments")
+      .withIndex("by_token_hash", (q) => q.eq("tokenHash", hash))
+      .unique() ?? await ctx.db.query("attachments")
       .withIndex("by_token", (q) => q.eq("token", token))
       .unique();
     if (!row) return null;
     const channel = await ctx.db.get(row.channelId);
     if (!channel || hasMemberList(channel)) return null;
     return { storageId: row.storageId, name: row.name, kind: row.kind, contentType: row.contentType };
+  },
+});
+
+const ATTACHMENT_TOKEN_BATCH = 50;
+
+/** Explicit post-key-setup step; run repeatedly until no legacy rows remain. Never scheduled by deploy. */
+export const protectLegacyAttachmentTokens = internalMutation({
+  args: {},
+  handler: async (ctx) => {
+    const protect = await migrationTokenProtection();
+    const rows = await ctx.db.query("attachments")
+      .withIndex("by_token", (q) => q.gt("token", undefined))
+      .take(ATTACHMENT_TOKEN_BATCH);
+    for (const row of rows) {
+      if (row.token === undefined) continue;
+      const protectedFields = await protect({ ...row, token: row.token });
+      await ctx.db.patch(row._id, { token: undefined, ...protectedFields });
+    }
+    return { protectedCount: rows.length };
   },
 });
 

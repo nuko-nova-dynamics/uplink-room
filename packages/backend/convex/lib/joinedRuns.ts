@@ -15,6 +15,7 @@ import type { Doc, Id } from "../_generated/dataModel";
 import type { MutationCtx, QueryCtx } from "../_generated/server";
 import { emitRoomRunChangedEvent } from "./mcpEvents";
 import { internal } from "../_generated/api";
+import { runStateStamp } from "./runStateRevision";
 import { postMessage } from "../messages";
 import type { Actor, JoinedRun, TeamJoinedRun } from "./actor";
 import type { NewAttachment } from "./attachments";
@@ -65,7 +66,7 @@ export async function endJoinedSession(ctx: MutationCtx, session: Doc<"joinedSes
   await ctx.db.patch(session._id, { endedAt: now, endReason: reason });
   const run = session.runId ? await ctx.db.get(session.runId) : null;
   if (run && run.endedAt === undefined) {
-    const patch = { state: "done" as const, stateChangedAt: now, endedAt: now };
+    const patch = { state: "done" as const, ...runStateStamp(ctx, run, now), endedAt: now };
     await ctx.db.patch(run._id, patch);
     await emitRoomRunChangedEvent(ctx, { ...run, ...patch }, run.state);
   }

@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useLayoutEffect, useMemo, useState } from "react";
 import type { FunctionReturnType } from "convex/server";
 import { api, type Access } from "../../lib/api";
 import { ACCESS_LEVELS } from "../../lib/format";
@@ -29,6 +29,7 @@ export function Browsers() {
   if (!settings) return null;
   return (
     <BrowserSettingsView
+      key={session.teamId}
       settings={settings}
       isAdmin={session.isAdmin}
       onSave={(next) => void save(next)}
@@ -45,9 +46,15 @@ export function BrowserSettingsView({
   isAdmin: boolean;
   onSave: (next: Limits) => void;
 }) {
-  const [draft, setDraft] = useState<Limits>(settings);
-  useEffect(() => setDraft(settings), [settings]);
-  const changed = (Object.keys(draft) as (keyof Limits)[]).some((k) => draft[k] !== settings[k]);
+  const { mostOpenAccess, maxLive, idleMinutes, longestMinutes } = settings;
+  // Only these fields belong in the mutation. Live usage updates shouldn't reset unfinished edits.
+  const saved = useMemo<Limits>(
+    () => ({ mostOpenAccess, maxLive, idleMinutes, longestMinutes }),
+    [mostOpenAccess, maxLive, idleMinutes, longestMinutes],
+  );
+  const [draft, setDraft] = useState(saved);
+  useLayoutEffect(() => setDraft(saved), [saved]);
+  const changed = (Object.keys(saved) as (keyof Limits)[]).some((key) => draft[key] !== saved[key]);
   const number = (
     key: "maxLive" | "idleMinutes" | "longestMinutes",
     label: string,
@@ -65,7 +72,7 @@ export function BrowserSettingsView({
           disabled={!isAdmin}
           value={draft[key]}
           onValueChange={(value) => {
-            if (value !== null) setDraft({ ...draft, [key]: value });
+            if (value !== null) setDraft((prior) => ({ ...prior, [key]: value }));
           }}
         >
           <NumberInputGroup className="row-flex" style={{ gap: 8 }}>
@@ -118,7 +125,7 @@ export function BrowserSettingsView({
           className="panel-section"
           onSubmit={(event) => {
             event.preventDefault();
-            onSave(draft);
+            if (isAdmin && changed) onSave(draft);
           }}
         >
           <div className="field">
@@ -130,7 +137,7 @@ export function BrowserSettingsView({
               disabled={!isAdmin}
               value={draft.mostOpenAccess}
               onValueChange={(level) => {
-                if (level) setDraft({ ...draft, mostOpenAccess: level as Access });
+                if (level) setDraft((prior) => ({ ...prior, mostOpenAccess: level as Access }));
               }}
             >
               {ACCESS_LEVELS.map((level) => (

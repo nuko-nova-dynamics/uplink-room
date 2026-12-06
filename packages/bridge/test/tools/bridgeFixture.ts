@@ -9,15 +9,15 @@ import type { TerminalHost } from "../../src/terminal.ts";
 
 export class FakeRoom implements RoomLink {
   messages: BridgeMessage[] = [];
-  handler?: (message: RoomMessage) => void;
+  handler?: (message: RoomMessage) => void | Promise<void>;
   send(message: BridgeMessage) {
     this.messages.push(message);
   }
-  onMessage(handler: (message: RoomMessage) => void) {
+  onMessage(handler: (message: RoomMessage) => void | Promise<void>) {
     this.handler = handler;
   }
   deliver(message: RoomMessage) {
-    this.handler!(message);
+    return this.handler!(message);
   }
 }
 export const cleanups: (() => Promise<void>)[] = [];

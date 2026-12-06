@@ -4,6 +4,7 @@
  */
 import { v } from "convex/values";
 import { accessRank, vAccess, vSpaceAction, type SpaceAction } from "@uplink-room/protocol";
+import { insertStampedRun } from "./lib/runStateRevision";
 import type { Doc, Id } from "./_generated/dataModel";
 import { internalMutation, type MutationCtx, type QueryCtx } from "./_generated/server";
 import { actsFor, type Actor } from "./lib/actor";
@@ -218,7 +219,7 @@ export const { person: share, agent: shareAgent } = roomMutation({
     });
     if (task) {
       // Cua reports no run state, so a Space run is Unknown until it ends (spec #6).
-      const runId = await ctx.db.insert("runs", {
+      const runId = await insertStampedRun(ctx, Date.now(), {
         teamId: actor.teamId,
         taskId: task._id,
         harness: "space",
@@ -228,7 +229,6 @@ export const { person: share, agent: shareAgent } = roomMutation({
         driverId: actor.member._id,
         startedBy: actor.member._id,
         state: "unknown",
-        stateChangedAt: Date.now(),
         // A task from a private channel keeps its runs to that channel's members (ADR 0016).
         ...(task.directChannelId ? { directChannelId: task.directChannelId } : {}),
       });

@@ -737,6 +737,7 @@ export const { person: send, agent: sendAgent } = roomMutation({
   args: { runId: v.id("runs"), text: v.string(), attachments: v.optional(v.array(vNewAttachment)) },
   handler: async (ctx, actor, args) => {
     const run = await openThread(ctx, actor, args.runId);
+    if (run.threadStop) throw roomError("conflict", "This thread is waiting for its stop result.");
     const machine = await requireDriverThere(ctx, actor, run);
     return { messageId: await sendMessage(ctx, actor, run, machine, args.text, undefined, args.attachments) };
   },
@@ -750,6 +751,7 @@ export const { person: interrupt, agent: interruptAgent } = roomMutation({
   args: { runId: v.id("runs") },
   handler: async (ctx, actor, args) => {
     const run = await openThread(ctx, actor, args.runId);
+    if (run.threadStop) throw roomError("conflict", "This thread is waiting for its stop result.");
     const machine = await requireDriverThere(ctx, actor, run);
     requireMessages(machine);
     await sendToBridge(ctx, machine._id, { v: 1, type: "interrupt_thread", threadRef: run.threadRef, from: actorRef(actor.member) });
@@ -838,6 +840,7 @@ export const { person: sendSuggestion, agent: sendSuggestionAgent } = roomMutati
     const suggestion = await ctx.db.get(args.suggestionId);
     if (!suggestion) throw roomError("not_found", "No such suggestion.");
     const run = await openThread(ctx, actor, suggestion.runId);
+    if (run.threadStop) throw roomError("conflict", "This thread is waiting for its stop result.");
     const machine = await requireDriverThere(ctx, actor, run);
     if (suggestion.status !== "pending") throw roomError("conflict", "This suggestion was already answered.");
     const text = args.text ?? suggestion.text;

@@ -12,6 +12,7 @@
  * messages it takes with the same `joined.take`, and answers with the same `joined.say`.
  */
 import { v } from "convex/values";
+import { insertStampedRun } from "./lib/runStateRevision";
 import type { Doc } from "./_generated/dataModel";
 import { internalMutation, type MutationCtx } from "./_generated/server";
 import { memberForPerson, teamRunOf, type Actor, type JoinedRun } from "./lib/actor";
@@ -127,14 +128,13 @@ export const { person: start, signIn: startBySignIn } = accountMutation({
       createdAt: now,
       lastSeenAt: now,
     });
-    const runId = await ctx.db.insert("runs", {
+    const runId = await insertStampedRun(ctx, now, {
       teamId,
       harness,
       ...(title ? { title } : {}),
       driverId: member._id,
       startedBy: member._id,
       state: "unknown",
-      stateChangedAt: now,
       hearing: args.hearing,
       joinedSessionId: joinId,
       // Closed until its person opens it (ADR 0044).

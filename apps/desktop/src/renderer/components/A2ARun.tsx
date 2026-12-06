@@ -4,7 +4,7 @@ import "./agentWork.css";
  * reply, stop and stop-following. The run state is the agent's own report;
  * nothing here sets it.
  */
-import { useState } from "react";
+import { useLayoutEffect, useRef, useState } from "react";
 import { Button } from "@ui-sdk/react/button";
 import { Textarea } from "@ui-sdk/react/textarea";
 import { api, type RunView } from "../lib/api";
@@ -166,6 +166,10 @@ export function A2ARunActions({
   const stop = useAct(api.runs.stop, { success: "Asked the agent to stop" });
   const detach = useAct(api.runs.detach, { success: "No longer followed" });
   const [text, setText] = useState("");
+  const sendButton = useRef<HTMLButtonElement>(null);
+  // A completed reply must not reopen a retired drawer or take the user away from a new draft.
+  const replyRevision = useRef(0);
+  useLayoutEffect(() => () => { replyRevision.current++; }, [run.runId]);
   const a2a = run.a2a;
   if (!a2a) return null;
   const stopping = a2a.cancel?.status === "pending" || a2a.cancel?.status === "sent";
@@ -179,8 +183,9 @@ export function A2ARunActions({
 
   const send = async () => {
     if (!text.trim()) return;
+    const revision = replyRevision.current;
     const sent = await reply({ runId: run.runId, text });
-    if (sent === undefined) return;
+    if (sent === undefined || revision !== replyRevision.current) return;
     setText("");
     if (sent && sent.runId !== run.runId) onOpenRun?.(sent.runId);
   };
@@ -204,11 +209,16 @@ export function A2ARunActions({
                   : `Tell ${name} more`
             }
             value={text}
-            onChange={(event) => setText(event.target.value)}
+            onChange={(event) => {
+              replyRevision.current++;
+              setText(event.target.value);
+            }}
             onKeyDown={(event) => {
+              if (event.nativeEvent.isComposing || event.keyCode === 229) return;
               if (event.key === "Enter" && (event.metaKey || event.ctrlKey)) {
                 event.preventDefault();
-                void send();
+                // Use the same pending gate and announcement as a click.
+                if (!event.repeat) sendButton.current?.click();
               }
             }}
           />
@@ -220,7 +230,7 @@ export function A2ARunActions({
             </span>
           ) : null}
           <div className="row-flex">
-            <Button className="btn primary" disabled={!text.trim()} onClick={send}>
+            <Button ref={sendButton} className="btn primary" disabled={!text.trim()} onClick={send}>
               <span className="control-label">Send reply</span>
             </Button>
             {a2a.place && onOpenPlace ? (

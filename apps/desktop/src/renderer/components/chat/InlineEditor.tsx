@@ -44,6 +44,7 @@ export function InlineEditor({
   const [text, setText] = useState(initial);
   const [picks, setPicks] = useState(opened.picks);
   const [busy, setBusy] = useState(false);
+  const saving = useRef(false);
   const box = useRef<HTMLTextAreaElement>(null);
   useEffect(() => {
     const el = box.current;
@@ -53,14 +54,22 @@ export function InlineEditor({
   }, []);
   const changed = text.trim() !== initial.trim();
   const save = async () => {
+    // The disabled Save button can't stop Enter in the textarea from submitting again.
+    if (saving.current) return;
     if (!changed) return onCancel();
     if (!text.trim()) return;
+    saving.current = true;
     setBusy(true);
-    const done = await onSave(
-      html ? text : encodeMentions(text, members, picks, { kept: addressedRuns }).body,
-    );
-    setBusy(false);
-    if (done) onCancel();
+    try {
+      const done = await onSave(
+        html ? text : encodeMentions(text, members, picks, { kept: addressedRuns }).body,
+      );
+      // The original input detaches on Cancel. A late save must not close a reopened editor.
+      if (done && box.current) onCancel();
+    } finally {
+      saving.current = false;
+      setBusy(false);
+    }
   };
   return (
     <div className="inline-editor">

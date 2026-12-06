@@ -2,6 +2,7 @@ import { useEffect, useId, useState } from "react";
 import { PickOne, PickOneItem } from "./PickOne";
 import type { Access, MemberRow } from "../lib/api";
 import { ACCESS_LEVELS, ACCESS_META, accessRank } from "../lib/format";
+import { ROOM_CLOSED_LABEL } from "../lib/work";
 import { MemberFace } from "./Faces";
 import { Icon } from "./Icon";
 import { Tip } from "./Tip";
@@ -11,12 +12,13 @@ const ACCESS_ICON = { watch: "eye", suggest: "suggest", drive: "wheel", open: "o
 type Who = { memberId: string; name: string; kind: "person" | "agent" };
 
 /** How a screen that's no longer live ended: its run's own state when it has one. */
-export type Ended = "didnt_start" | "failed" | "done" | "stopped" | "ended";
+export type Ended = "didnt_start" | "failed" | "done" | "stopped" | "closed_in_room" | "ended";
 const ENDED: Record<Ended, { icon: "x" | "check" | "stop"; label: string; tone: string }> = {
   didnt_start: { icon: "x", label: "Didn't start", tone: "failed" },
   failed: { icon: "x", label: "Failed", tone: "failed" },
   done: { icon: "check", label: "Done", tone: "done" },
   stopped: { icon: "stop", label: "Stopped", tone: "stopped" },
+  closed_in_room: { icon: "stop", label: ROOM_CLOSED_LABEL, tone: "stopped" },
   ended: { icon: "stop", label: "Ended", tone: "stopped" },
 };
 
@@ -38,7 +40,7 @@ export function DriverPill({
   if (ended) {
     const how = ENDED[ended];
     return (
-      <div className={`driver-pill ended ${how.tone}`} aria-label="In control">
+      <div className={`driver-pill ended ${how.tone}`}>
         <Icon name={how.icon} />
         <span>{how.label}</span>
       </div>

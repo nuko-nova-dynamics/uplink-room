@@ -166,12 +166,12 @@ test("a subcommand takes key=value pairs, and a module's help lists each functio
   expect(listed).toContain("list channelId=ID [+2 more] Page through a channel's messages, newest first, without replies (see messages.replies).");
   expect(listed).not.toContain("Returns { page, continueCursor, isDone }");
   expect((await run(t, ["inbox", "--help"], env)).stdout).toMatch(/get \[view=mine\|person\|team\]/);
-  expect((await run(t, ["--help"], env)).stdout).toMatch(/tasks +Room API: board, create, createMany, get, keepRun, linkPullRequest, queue, unlinkPullRequest, unqueue, update/);
+  expect((await run(t, ["--help"], env)).stdout).toMatch(/tasks +Room API: board, boardPage, create, createMany, get, keepRun, linkPullRequest, queue, unlinkPullRequest, unqueue, update/);
 
   // An unknown function shows its module's commands, and the guide is one command away.
   const unknown = await run(t, ["tasks", "list"], env);
   expect(unknown.stderr).toContain("unknown command 'list'");
-  expect(unknown.stderr).toMatch(/board \[\+2 more\]/);
+  expect(unknown.stderr).toMatch(/board \[\+3 more\]/);
   expect((await run(t, ["guide"], env)).stdout).toMatch(/^Start here\. You are a member of the team\./);
 
   const runHelp = await run(t, ["runs", "start", "--help"], env);

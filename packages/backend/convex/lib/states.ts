@@ -85,6 +85,13 @@ export async function runTitleFor(ctx: QueryCtx, run: Doc<"runs">, hidden: boole
 export async function runView(ctx: QueryCtx, run: Doc<"runs">, viewer: Actor) {
   const machine = run.machineId ? await ctx.db.get(run.machineId) : null;
   const hidden = await runIsHidden(ctx, run, viewer);
+  // Older bridges and offline Mark stopped only closed the Room view, not necessarily the process.
+  const stopUnconfirmed =
+    run.state === "stopped" && run.stoppedBy === "room" && !run.threadStopConfirmed &&
+    run.machineId !== undefined && run.threadRef !== undefined && run.terminalId === undefined;
+  const activeApproval = run.state === "waiting" && run.prompt?.kind === "approval" ? run.prompt : undefined;
+  const attempt = run.approvalAttempt;
+  const lastAnswer = run.lastAnswer;
   return {
     runId: run._id,
     taskId: run.taskId,
@@ -92,6 +99,8 @@ export async function runView(ctx: QueryCtx, run: Doc<"runs">, viewer: Actor) {
     title: await runTitleFor(ctx, run, hidden),
     repo: run.repo,
     state: run.state,
+    stopConfirmation: hidden ? undefined : stopUnconfirmed ? "unverified" as const : run.threadStop ? "pending" as const : undefined,
+    stopFailure: hidden ? undefined : run.threadStopFailure,
     failReason: hidden ? undefined : run.failReason,
     prompt: hidden ? undefined : run.prompt,
     private: hidden,
@@ -102,13 +111,23 @@ export async function runView(ctx: QueryCtx, run: Doc<"runs">, viewer: Actor) {
     threadRef: run.threadRef,
     /** A session that joined by itself (uplink join, ADR 0032): chat only, with no terminal, thread or machine. */
     ...(run.joinedSessionId !== undefined ? { joined: true as const } : {}),
-    // The approved action is the question's text by another name: hidden with it.
-    lastAnswer: run.lastAnswer && !hidden
+    approvalAttempt: !hidden && attempt && activeApproval?.promptId === attempt.promptId
       ? {
-          answer: run.lastAnswer.answer,
-          action: run.lastAnswer.action,
-          at: run.lastAnswer.at,
-          by: await memberView(ctx, run.lastAnswer.by),
+          promptId: attempt.promptId,
+          answer: attempt.answer,
+          status: attempt.status,
+          ...(attempt.status === "delivered" ? { receiptScope: "t3_code" as const } : {}),
+        }
+      : undefined,
+    // The approved action is the question's text by another name: hidden with it. A same-ms
+    // answer must not appear to apply to a newer prompt.
+    lastAnswer: lastAnswer && !hidden && (!activeApproval || lastAnswer.promptId === undefined ||
+      activeApproval.promptId === lastAnswer.promptId)
+      ? {
+          answer: lastAnswer.answer,
+          action: lastAnswer.action,
+          at: lastAnswer.at,
+          by: await memberView(ctx, lastAnswer.by),
         }
       : undefined,
     /** The last answer sent from the room to a thread's question: for which prompt, and when. */

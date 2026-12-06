@@ -21,7 +21,7 @@ import { fileURLToPath } from "node:url";
 import { Server, type CallToolResult, type Tool, type Transport } from "@modelcontextprotocol/server";
 import { serveStdio, type StdioServerHandle } from "@modelcontextprotocol/server/stdio";
 import { onClosedOutput } from "@uplink-room/protocol/closedOutput";
-import { isCliSignInToken, RoomApiError, RoomClient, runInTerminal, waitForRuns, waitForTerminal, type RoomFunction } from "./client.ts";
+import { isCliSignInToken, RoomApiError, RoomClient, runInTerminal, waitForRuns, waitForNamedRuns, waitForTerminal, type RoomFunction } from "./client.ts";
 import { BUILT_IN_URL, roomCredentials, type Env } from "./config.ts";
 import {
   INSTRUCTIONS,
@@ -181,15 +181,31 @@ export function createRoomMcpServer(client: RoomClient, options: RoomMcpOptions 
   // Not a Room API function: runs.changes until a run you follow changes state.
   const runsWaitTool: Tool = {
     name: RUNS_WAIT_TOOL,
-    description: `Wait until a run you follow changes state: the runs you drive or started, or those you name in runIds. It returns once one changes, with changes (each run as runs_get shows it, oldest change first) and cursor, or at waitMs (default 50000, at most 600000) with stopped "timeout"; wait again from cursor to keep waiting. Pass cursor as after next time, so a change that happened between two waits is never missed; without after, it waits from now. Use it to follow several runs at once instead of asking about each. Needs the room.read scope.`,
+    description: `Wait until a run you follow changes state: the runs you drive or started, or those you name in runIds. It returns once one changes, with changes (each run as runs_get shows it, oldest change first) and cursor, or at waitMs (default 50000, at most 600000) with stopped "timeout"; wait again from cursor to keep waiting. Pass cursor as after to resume; without after, it waits from now. This is a timestamp checkpoint, not a complete event history: changes at the checkpoint timestamp may be missed. Confirm a specific run's current state with runs_get. Use it to follow several runs at once instead of asking about each. Needs the room.read scope.`,
     inputSchema: {
       type: "object",
       properties: {
         after: { type: "number", description: "The cursor an earlier result returned (default: from now)" },
-        runIds: { type: "array", items: { type: "string" }, description: "Follow these runs (at most 50) instead of the ones you drive or started" },
+        runIds: { type: "array", maxItems: 50, items: { type: "string", minLength: 1 }, description: "Follow these runs (at most 50) instead of the ones you drive or started" },
         waitMs: { type: "number", description: "The longest to wait, in ms (default 50000, at most 600000). Keep it under your MCP client's request timeout" },
         teamId: teamIdProperty(""),
       },
+    },
+    annotations: { readOnlyHint: true },
+  };
+
+  const namedRunsWaitTool: Tool = {
+    name: "wait_for_named_runs",
+    description: "Wait for changes to the latest visible snapshots of 1 to 50 named runs, including changes in the same millisecond. Not an event history: intermediate states may coalesce. Pass the opaque cursor back as after with the same team and run set; omit it to wait from now. Needs room.read.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        runIds: { type: "array", minItems: 1, maxItems: 50, items: { type: "string", minLength: 1 } },
+        after: { type: "string", description: "The opaque cursor returned by an earlier named wait" },
+        waitMs: { type: "number", description: "The longest to wait, in ms (default 50000, at most 600000)" },
+        teamId: teamIdProperty(""),
+      },
+      required: ["runIds"],
     },
     annotations: { readOnlyHint: true },
   };
@@ -208,7 +224,7 @@ export function createRoomMcpServer(client: RoomClient, options: RoomMcpOptions 
     const tools = functions.map(
       (f) => roomTool(f, scopes?.lacks.has(f.scope) ? { addedBy: scopes.addedBy } : undefined) as Tool,
     );
-    return { tools: [...tools, uploadTool, runTool, waitTool, runsWaitTool] };
+    return { tools: [...tools, uploadTool, runTool, waitTool, runsWaitTool, namedRunsWaitTool] };
   });
 
   server.setRequestHandler("tools/call", async (request, ctx): Promise<CallToolResult> => {
@@ -238,19 +254,33 @@ export function createRoomMcpServer(client: RoomClient, options: RoomMcpOptions 
           ...(typeof args.waitMs === "number" ? { waitMs: args.waitMs } : {}),
           ...(typeof args.afterSeq === "number" ? { afterSeq: args.afterSeq } : {}),
           ...(typeof args.afterOffset === "number" ? { afterOffset: args.afterOffset } : {}),
+          signal: ctx.mcpReq.signal,
         });
         return { content: [{ type: "text", text: JSON.stringify(result, null, 2) }] };
       }
       if (name === RUNS_WAIT_TOOL) {
         const args = request.params.arguments ?? {};
-        const runIds = Array.isArray(args.runIds) ? args.runIds.filter((id): id is string => typeof id === "string") : undefined;
+        const { after, runIds, teamId, waitMs } = args;
+        // Do not turn an incompatible saved cursor or explicit scope into a fresh default watch.
+        if (after !== undefined && (typeof after !== "number" || !Number.isFinite(after))) return toolError("invalid: Pass the numeric timestamp checkpoint as after.");
+        if (runIds !== undefined && (!Array.isArray(runIds) || runIds.length > 50 || !runIds.every((id): id is string => typeof id === "string" && id.length > 0))) {
+          return toolError("invalid: Pass runIds as a list of at most 50 nonempty run IDs.");
+        }
+        if (teamId !== undefined && (typeof teamId !== "string" || !teamId)) return toolError("invalid: Pass teamId as a nonempty string.");
+        if (waitMs !== undefined && (typeof waitMs !== "number" || !Number.isFinite(waitMs))) return toolError("invalid: Pass waitMs as a number.");
         const result = await waitForRuns(client, {
-          ...(typeof args.after === "number" ? { after: args.after } : {}),
-          ...(runIds ? { runIds } : {}),
-          ...(typeof args.teamId === "string" && args.teamId ? { teamId: args.teamId } : {}),
-          ...(typeof args.waitMs === "number" ? { waitMs: args.waitMs } : {}),
+          after, runIds, teamId, waitMs,
           signal: ctx.mcpReq.signal,
         });
+        return { content: [{ type: "text", text: JSON.stringify(result, null, 2) }] };
+      }
+      if (name === namedRunsWaitTool.name) {
+        const args = request.params.arguments ?? {};
+        if (!Array.isArray(args.runIds) || !args.runIds.every((id): id is string => typeof id === "string")) return toolError("invalid: Pass runIds as a list of run IDs.");
+        if (args.after !== undefined && typeof args.after !== "string") return toolError("invalid: Pass the opaque named checkpoint as after.");
+        if (args.teamId !== undefined && (typeof args.teamId !== "string" || !args.teamId)) return toolError("invalid: Pass teamId as a nonempty string.");
+        if (args.waitMs !== undefined && (typeof args.waitMs !== "number" || !Number.isFinite(args.waitMs))) return toolError("invalid: Pass waitMs as a number.");
+        const result = await waitForNamedRuns(client, { runIds: args.runIds, after: args.after, teamId: args.teamId, waitMs: args.waitMs, signal: ctx.mcpReq.signal });
         return { content: [{ type: "text", text: JSON.stringify(result, null, 2) }] };
       }
       if (!known.has(name)) await refresh();

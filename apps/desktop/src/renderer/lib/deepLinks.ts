@@ -177,7 +177,9 @@ export function openLinkTeamStep(
 /** In the open team's Shell: goes where an open link for this team points, once, if it can. */
 export function useOpenLink(nav: Nav, teamId: string): void {
   const { open } = useDeepLinks();
-  const channels = useRoomQuery(api.channels.list, {});
+  // Only a valid channel or message route needs this team's channel list to resolve.
+  const needsChannels = open?.teamId === teamId && resolveOpen(open.path, undefined) === undefined;
+  const channels = useRoomQuery(api.channels.list, needsChannels ? {} : "skip");
   const toast = useToast();
   useEffect(() => {
     if (!open || open.teamId !== teamId) return;

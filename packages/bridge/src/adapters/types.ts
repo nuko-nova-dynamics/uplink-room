@@ -1,8 +1,14 @@
-import type { Prompt, ReportedRunState, RoomFile, RunMessageHow, RunSource, RuntimeMode, T3PairingState, ThreadItem } from "@uplink-room/protocol";
+import type { BridgeMessageOf, Prompt, ReportedRunState, RoomFile, RunMessageHow, RunSource, RuntimeMode, T3PairingState, ThreadItem } from "@uplink-room/protocol";
 import type { T3ThreadState } from "../t3ShareSpec.ts";
 export interface RunUpdate {
   state: ReportedRunState;
   prompt?: Prompt;
+}
+export interface BridgeRunInfo {
+  title?: string;
+  harness?: string;
+  repo?: string;
+  fromThreadSnapshot?: true;
 }
 export interface AdapterContext {
   command: string;
@@ -87,18 +93,20 @@ export interface ThreadControl {
    * or the thread's provider doesn't take the mode.
    */
   setMode?(threadRef: string, mode: RuntimeMode): Promise<void>;
-  /** Stops a thread by its id, or by the run id it was launched for. */
-  stop(threadRef: string): Promise<void>;
+  /** Stops a thread by its id, or by the run id it was launched for. Only return `stopped` from observed provider state. */
+  stop(threadRef: string, requestId?: string): Promise<"stopped" | void>;
   /**
    * Answers the approval a thread waits on, once. Returns why it can't: `stale_prompt` (an
    * earlier approval), `no_pending_approval`, or `answer_failed` (the answer didn't reach the tool,
-   * and the approval still waits for one).
+   * and the approval still waits for one). When a Room attempt id was negotiated, returns its
+   * delivery outcome without speculating about the thread state.
    */
   answer(
     threadRef: string,
     promptId: string,
     answer: "allow" | "deny",
-  ): Promise<"stale_prompt" | "no_pending_approval" | "answer_failed" | undefined>;
+    requestId?: string,
+  ): Promise<"stale_prompt" | "no_pending_approval" | "answer_failed" | BridgeMessageOf<"thread_approval_result">["status"] | undefined>;
   /**
    * Follows a thread's conversation (ADR 0022): `send` gets its newest items first (`reset`), then
    * each change, until `unwatch`. Following goes on across lost connections.
@@ -165,6 +173,10 @@ export interface T3Status {
 }
 /** What an adapter's machine-wide side tells the bridge besides run reports. */
 export interface BridgeEvents {
+  /** Whether this room can reconcile stops from fresh, complete T3 Code shell snapshots. */
+  threadSnapshotReports?(): boolean;
+  /** Whether this room correlates approval attempts across a bridge restart. */
+  threadApprovalReports?(): boolean;
   /** The T3 Code pairing changed state. */
   t3Status?(status: T3Status): void;
   /** T3 Code archived or deleted a thread the adapter reported (ADR 0026). */
@@ -188,7 +200,7 @@ export interface Adapter {
     report: (
       source: RunSource,
       update: RunUpdate,
-      info?: { title?: string; harness?: string; repo?: string },
+      info?: BridgeRunInfo,
     ) => void,
     saved?: BridgeSaved,
     events?: BridgeEvents,

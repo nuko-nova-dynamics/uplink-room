@@ -12,6 +12,7 @@ import {
   type BridgeFeature,
   type RuntimeMode,
 } from "@uplink-room/protocol";
+import { runStateStamp } from "./runStateRevision";
 import type { Doc, Id } from "../_generated/dataModel";
 import { emitRoomRunChangedEvent } from "./mcpEvents";
 import type { MutationCtx } from "../_generated/server";
@@ -196,10 +197,12 @@ export async function capLoweringRefused(ctx: MutationCtx, machine: Doc<"machine
     state: "stopped" as const,
     stoppedBy: "room" as const,
     prompt: undefined,
-    stateChangedAt: now,
+    ...runStateStamp(ctx, run, now),
     endedAt: now,
     runtimeModeRequested: undefined,
     runtimeModeOverCap: true as const,
+    threadStop: undefined,
+    threadStopFailure: undefined,
   };
   await ctx.db.patch(run._id, patch);
   await emitRoomRunChangedEvent(ctx, { ...run, ...patch }, run.state);

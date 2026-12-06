@@ -64,6 +64,33 @@ test("a point is kept when every line it cites exists, however short or paraphra
   expect(summary.dropped).toEqual(["Ship on Monday.", "Hire two engineers.", "Rename the product.", "Send everyone a bonus"]);
 });
 
+test("a malformed task entry does not discard its valid neighbors or the notes", () => {
+  const summary = parseSummary(
+    JSON.stringify({
+      ...answer,
+      tasks: [
+        ...answer.tasks,
+        null,
+        "not a task",
+        42,
+        false,
+        [],
+        { title: "Ignore an uncited task", lines: [9] },
+        { title: " Share the release plan ", description: " Send it to the team. ", owner: " Julio ", lines: [4] },
+      ],
+    }),
+    [...transcript, { speaker: "Julio", text: "I'll send the release plan to the team.", at: at + 9000 }],
+  );
+  expect(summary).toEqual({
+    notes: "We ship on Friday.",
+    tasks: [
+      { title: "Fix the save slot bug", owner: "Ana" },
+      { title: "Share the release plan", description: "Send it to the team.", owner: "Julio" },
+    ],
+    dropped: ["Ignore an uncited task"],
+  });
+});
+
 test("when no point of the notes is left, the notes say so in one line and the tasks are still proposed", () => {
   const nothingConfirmed = JSON.stringify({
     outcome: { text: "Everything shipped.", lines: [999] },

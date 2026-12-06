@@ -1,4 +1,4 @@
-import { useImperativeHandle, useRef, useState, type Ref } from "react";
+import { useImperativeHandle, useLayoutEffect, useRef, useState, type Ref } from "react";
 import { Checkbox, CheckboxIndicator } from "@ui-sdk/react/checkbox";
 import { Menu, MenuContent, MenuItem, MenuTrigger } from "@ui-sdk/react/menu";
 import { api, type Id } from "../../lib/api";
@@ -120,6 +120,11 @@ export function Composer({
 
   const canSend = !waiting && !uploading && (body.trim().length > 0 || ready.length > 0);
 
+  // A shortcut and a click can both use the same committed draft before React clears it.
+  // Only guard that commit, not the async queue: the next draft can still be sent immediately.
+  const queuedDraft = useRef(false);
+  useLayoutEffect(() => { queuedDraft.current = false; });
+
   const latest = useRef({ body, picks });
   latest.current = { body, picks };
 
@@ -135,7 +140,8 @@ export function Composer({
   };
 
   const send = () => {
-    if (!canSend) return;
+    if (!canSend || queuedDraft.current) return;
+    queuedDraft.current = true;
     const draft: Draft = {
       body,
       picks,
@@ -223,7 +229,10 @@ export function Composer({
                   className="icon-btn"
                   type="button"
                   aria-label={`Remove ${m.label}`}
-                  onClick={() => setRefs((all) => all.filter((x) => x.id !== m.id))}
+                  onClick={(event) => {
+                    if (event.detail === 0) box.current?.focus();
+                    setRefs((all) => all.filter((x) => x.id !== m.id));
+                  }}
                 >
                   <Icon name="close" size={14} />
                 </button>

@@ -195,6 +195,8 @@ export const ROOM_FEATURES = [
   "thread_modes",
   "run_message_files",
   "run_say_files",
+  "thread_stop_confirmation",
+  "thread_approval_confirmation",
 ] as const;
 export type RoomFeature = (typeof ROOM_FEATURES)[number];
 
@@ -235,6 +237,8 @@ export const BRIDGE_FEATURES = [
   "thread_modes",
   "thread_attachments",
   "run_message_files",
+  "thread_stop_confirmation",
+  "thread_approval_confirmation",
 ] as const;
 export type BridgeFeature = (typeof BRIDGE_FEATURES)[number];
 
@@ -523,6 +527,19 @@ export type RexTab = Infer<typeof vRexTab>;
 // Messages from the bridge to the room
 // ---------------------------------------------------------------------------
 
+/** Startup negotiation alone doesn't prove an already-stored prompt came from the new adapter. */
+export function isConfirmableApprovalPromptId(id: string | undefined): boolean {
+  return id !== undefined && /^approval-v1:[0-9a-f]{64}$/.test(id);
+}
+
+/**
+ * Delivered means T3 Code durably accepted the response, not that its downstream harness applied it.
+ * Only definitive refusal or a pre-dispatch unavailability can be retried on the same prompt.
+ */
+export const vThreadApprovalResultStatus = v.union(
+  v.literal("delivered"), v.literal("refused"), v.literal("unavailable"), v.literal("unknown"), v.literal("obsolete"),
+);
+
 export const vBridgeMessage = v.union(
   v.object({
     v: v.literal(1),
@@ -621,10 +638,28 @@ export const vBridgeMessage = v.union(
   }),
   v.object({
     v: v.literal(1),
+    type: v.literal("thread_approval_result"),
+    threadRef: v.string(),
+    promptId: v.string(),
+    requestId: v.string(),
+    status: vThreadApprovalResultStatus,
+  }),
+  v.object({
+    v: v.literal(1),
+    // Accepted means the harness accepted dispatch, not that work has stopped.
+    type: v.literal("thread_stop_result"),
+    threadRef: v.string(),
+    requestId: v.string(),
+    status: v.union(v.literal("accepted"), v.literal("stopped"), v.literal("refused"), v.literal("unavailable")),
+  }),
+  v.object({
+    v: v.literal(1),
     type: v.literal("run_state_changed"),
     source: vRunSource,
     state: vReportedRunState,
     prompt: v.optional(vPrompt),
+    /** This state is from a fresh T3 Code shell snapshot, not a buffered lifecycle update. */
+    fromThreadSnapshot: v.optional(v.literal(true)),
     /** For threads: what the room needs to show an unfiled run. */
     harness: v.optional(v.string()),
     repo: v.optional(v.string()),
@@ -1179,6 +1214,8 @@ export const vRoomMessage = v.union(
     /** The approval this answers (`Prompt.promptId`). The bridge rejects an answer to any other. */
     promptId: v.string(),
     answer: v.union(v.literal("allow"), v.literal("deny")),
+    /** Only negotiated T3 bridges: one id for this answer attempt, stable over outbox replay. */
+    requestId: v.optional(v.string()),
   }),
   v.object({
     v: v.literal(1),
@@ -1190,6 +1227,7 @@ export const vRoomMessage = v.union(
     /** Stop a T3 Code thread's run. `threadRef` is the run's `threadRef`: T3 Code's id, or the run id before `thread_bound`. */
     type: v.literal("stop_thread"),
     threadRef: v.string(),
+    requestId: v.optional(v.string()),
   }),
   v.object({
     v: v.literal(1),
