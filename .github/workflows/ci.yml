@@ -326,13 +326,19 @@ jobs:
                 desktop) pkg=@uplink-room/desktop dir=apps/desktop ;;
                 bridge) pkg=@uplink-room/bridge dir=packages/bridge ;;
               esac
-              # Vitest passes when a named file doesn't exist, so a typo would report success.
-              for t in "${tests[@]}"; do
-                if [ ! -f "$dir/$t" ]; then
-                  echo "::error::No test file $dir/$t"
-                  return 1
-                fi
-              done
+              # Vitest passes when it runs none of the named files (a typo, or a file its config
+              # excludes), so each one must be in the list of files Vitest collects.
+              listed="$RUNNER_TEMP/vitest-files.json"
+              pnpm --filter "$pkg" exec vitest list --filesOnly --json="$listed" "${tests[@]}"
+              python3 - "$listed" "$dir" "${tests[@]}" <<'PY'
+          import json, os, sys
+          listed, pkgdir, *tests = sys.argv[1:]
+          collected = {os.path.realpath(os.path.join(pkgdir, entry["file"])) for entry in json.load(open(listed))}
+          missing = [t for t in tests if os.path.realpath(os.path.join(pkgdir, t)) not in collected]
+          if missing:
+              print(f"::error::Vitest runs none of these files in {pkgdir}: {' '.join(missing)}")
+              sys.exit(1)
+          PY
               pnpm --filter "$pkg" exec vitest run "${tests[@]}"
               return
             fi
@@ -460,10 +466,16 @@ jobs:
           TEST_DIR: ${{ startsWith(matrix.suite, 'win-bridge-') && 'packages/bridge' || 'apps/desktop' }}
         run: |
           $tests = @($env:TEST_FILES -split '\s+' | Where-Object { $_ })
-          # Vitest passes when a named file doesn't exist, so a typo would report success.
-          $missing = @($tests | Where-Object { -not (Test-Path -LiteralPath (Join-Path ${env:TEST_DIR} $_) -PathType Leaf) })
+          # Vitest passes when it runs none of the named files (a typo, or a file its config
+          # excludes), so each one must be in the list of files Vitest collects.
+          $listed = Join-Path $env:RUNNER_TEMP 'vitest-files.json'
+          pnpm --filter ${env:TEST_PACKAGE} exec vitest list --filesOnly "--json=$listed" @tests
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $dir = [IO.Path]::GetFullPath(${env:TEST_DIR})
+          $collected = @((Get-Content -LiteralPath $listed -Raw | ConvertFrom-Json) | ForEach-Object { [IO.Path]::GetFullPath([IO.Path]::Combine($dir, $_.file)) })
+          $missing = @($tests | Where-Object { $collected -notcontains [IO.Path]::GetFullPath([IO.Path]::Combine($dir, $_)) })
           if ($missing.Count -gt 0) {
-            Write-Output "::error::No test file in ${env:TEST_DIR}: $($missing -join ', ')"
+            Write-Output "::error::Vitest runs none of these files in ${env:TEST_DIR}: $($missing -join ', ')"
             exit 1
           }
           pnpm --filter ${env:TEST_PACKAGE} exec vitest run @tests
