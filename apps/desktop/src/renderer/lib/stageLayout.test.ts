@@ -4,6 +4,7 @@ import { beforeEach, expect, test } from "vitest";
 import {
   anchor,
   callLayout,
+  fit,
   layoutChanged,
   moveTo,
   ordered,
@@ -142,5 +143,27 @@ test("Reset layout puts everything back to the default", () => {
     screen: null,
     strip: null,
     pill: "top",
+  });
+});
+
+test("a resize after the column shrank starts from the tile as shown, so it moves by the pointer only", () => {
+  const bounds = { w: 800, h: 500 };
+  const min = { w: 160, h: 90 };
+  // Saved in a wide window: 900 px from the left. In 800 px it's shown pulled back, at x 468.
+  const far = { side: "left", edge: "top", dx: 900, dy: 600, w: 320, h: 180 } as const;
+  expect(place(far, bounds, min)).toEqual({ x: 468, y: 308, w: 320, h: 180 });
+  // Narrowing it by 10 px from its free corner keeps it where it's shown, 10 px narrower.
+  expect(place(resize(fit(far, bounds, min), -10, -10, bounds, min), bounds, min)).toEqual({
+    x: 468,
+    y: 308,
+    w: 310,
+    h: 170,
+  });
+  // Widening past the column's edge holds it at what fits, still in place.
+  expect(place(resize(fit(far, bounds, min), 1, 1, bounds, min), bounds, min)).toEqual({
+    x: 468,
+    y: 308,
+    w: 320,
+    h: 180,
   });
 });

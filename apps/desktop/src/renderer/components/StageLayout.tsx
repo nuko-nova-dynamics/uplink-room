@@ -17,6 +17,7 @@ import {
 import {
   anchor,
   callLayout,
+  fit,
   MARGIN,
   moveCamera,
   moveTo,
@@ -204,10 +205,17 @@ export function Floating({
     );
   };
 
+  /** The place a resize starts from: as shown, not as saved, which may lie outside a smaller column. */
+  const resizeFrom = (): Float | null => {
+    if (!bounds) return null;
+    if (value) return fit(value, bounds, min);
+    const now = measure();
+    return now ? anchor(now, bounds, { snap: false }) : null;
+  };
+
   const startResize = (down: PointerEvent) => {
-    const start = measure();
-    if (!start || !bounds) return;
-    const from = value ?? anchor(start, bounds, { snap: false });
+    const from = resizeFrom();
+    if (!from || !bounds) return;
     let last = from;
     follow(
       down,
@@ -248,10 +256,10 @@ export function Floating({
   };
   const resizeKey = (event: KeyboardEvent) => {
     const step = arrow(event);
-    const now = measure();
-    if (!step || !now || !bounds) return;
+    const from = resizeFrom();
+    if (!step || !from || !bounds) return;
     event.preventDefault();
-    onChange(resize(value ?? anchor(now, bounds, { snap: false }), step.x, step.y, bounds, min));
+    onChange(resize(from, step.x, step.y, bounds, min));
   };
 
   const style = rect
@@ -333,6 +341,8 @@ export function useCameraOrder(ids: string[]) {
       if (target.closest(OWN_PRESS) && !target.closest("[data-move-camera]")) return;
       const container = event.currentTarget.parentElement;
       if (!container) return;
+      // The camera's drag owns this press: the floating strip around it doesn't move as well.
+      event.stopPropagation();
       let over = shown.current.indexOf(id);
       follow(event, {
         move: (_dx, _dy, move) => {

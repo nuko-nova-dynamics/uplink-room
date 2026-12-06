@@ -218,6 +218,22 @@ export function place(float: Float, bounds: Bounds, min: Bounds): Rect {
 }
 
 /**
+ * The saved place as it's shown now: held from the same corner, but at the clamped place and size
+ * `place` gives in these bounds. Resizing starts from this, so a place saved in a bigger window
+ * doesn't make the first move of a resize jump.
+ */
+export function fit(float: Float, bounds: Bounds, min: Bounds): Float {
+  const rect = place(float, bounds, min);
+  return {
+    ...float,
+    dx: float.side === "left" ? rect.x : bounds.w - rect.x - rect.w,
+    dy: float.edge === "top" ? rect.y : bounds.h - rect.y - rect.h,
+    w: rect.w,
+    h: rect.h,
+  };
+}
+
+/**
  * Where a tile dropped at `rect` stays: inside the column, snapped to an edge it was dropped near
  * (to a corner when near two), and held from the nearest corner. `snap: false` for arrow keys, which
  * move it a step at a time and would otherwise be pulled back to the edge they're leaving.

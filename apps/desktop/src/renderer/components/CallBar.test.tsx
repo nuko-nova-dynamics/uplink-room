@@ -48,7 +48,7 @@ vi.mock("../lib/call", () => ({
 vi.mock("../lib/desktop", () => ({ fakeMedia: true, desktop: { platform: "darwin" } }));
 
 const { CallBar, CallStage } = await import("./Call");
-const { callLayout, reloadStageLayout } = await import("../lib/stageLayout");
+const { callLayout, reloadStageLayout, updateCallLayout } = await import("../lib/stageLayout");
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -390,4 +390,88 @@ test("a camera pinned from its menu becomes the big one, moves in the strip by i
   expect(host.querySelector(".stage-screens")).toBeNull();
   expect(names(".call-stage")).toEqual(["Rosa Vega", "Ana Ruiz", "Ben Okafor"]);
   expect(callLayout()).toMatchObject({ order: [], pinned: null, pill: "top" });
+});
+
+/** Three people in the call with their cameras on, you (Rosa) among them. */
+function threeCameras() {
+  const camera = () => ({ isMuted: false, attach: () => {}, detach: () => [] });
+  const withCamera = (i: number) => ({ ...live.participants[i]!, camera: true });
+  state.call = {
+    ...state.call,
+    callId: "call1",
+    channelId: "cgeneral",
+    status: "connected",
+    muted: false,
+    camera: true,
+    screen: false,
+    tiles: [
+      { identity: "mrosa", join: "mrosa.j1", isLocal: true, camera: camera() },
+      { identity: "mana", join: "mana.j1", isLocal: false, camera: camera() },
+      { identity: "mben", join: "mben.j1", isLocal: false, camera: camera() },
+    ],
+    videoViews: new Map(),
+    videoChoicesFor: () => [{ view: "auto", label: "Auto", hint: "" }],
+    volumes: new Map(),
+  };
+  return { ...live, participants: [withCamera(0), withCamera(1), withCamera(2)] };
+}
+
+test("a pinned camera leads the minimized strip, and is still pinned when the stage comes back", async () => {
+  const call = threeCameras();
+  updateCallLayout({ pinned: "camera:mben" });
+  const host = await mount(
+    <>
+      <CallBar call={call as never} channelId={"cgeneral" as never} />
+      <CallStage call={call as never} />
+    </>,
+  );
+  const names = (where: string) =>
+    [...host.querySelectorAll(`${where} .tile-name .truncate`)].map((n) => n.textContent);
+  expect(names(".stage-screens")).toEqual(["Ben Okafor"]);
+
+  await click(button(host, "Minimize the stage"));
+  expect(names(".call-stage.minimized .stage-strip")).toEqual(["Ben Okafor", "Rosa Vega", "Ana Ruiz"]);
+
+  await click(button(host, "Show the stage"));
+  expect(names(".stage-screens")).toEqual(["Ben Okafor"]);
+  expect(callLayout().pinned).toBe("camera:mben");
+});
+
+test("dragging a camera inside the floating strip moves the camera, not the strip", async () => {
+  const call = threeCameras();
+  const strip = { side: "left", edge: "top", dx: 100, dy: 100, w: 400, h: 72 } as const;
+  updateCallLayout({ strip });
+  // happy-dom lays nothing out: give the column a size, so the strip can be dragged at all.
+  const width = vi.spyOn(HTMLElement.prototype, "clientWidth", "get").mockReturnValue(1000);
+  const height = vi.spyOn(HTMLElement.prototype, "clientHeight", "get").mockReturnValue(700);
+  try {
+    const host = await mount(
+      <>
+        <CallBar call={call as never} channelId={"cgeneral" as never} />
+        <CallStage call={call as never} />
+      </>,
+    );
+    await click(button(host, "Minimize the stage"));
+    const press = async (el: Element, dx: number) => {
+      const at = { bubbles: true, cancelable: true, button: 0, pointerId: 1 };
+      await act(async () => {
+        el.dispatchEvent(new PointerEvent("pointerdown", { ...at, clientX: 300, clientY: 130 }));
+        window.dispatchEvent(new PointerEvent("pointermove", { ...at, clientX: 300 + dx, clientY: 130 }));
+        window.dispatchEvent(new PointerEvent("pointerup", { ...at, clientX: 300 + dx, clientY: 130 }));
+      });
+      await act(() => settle());
+    };
+    const ana = [...host.querySelectorAll(".call-stage.minimized .tile")].find((t) =>
+      t.textContent?.includes("Ana Ruiz"),
+    )!;
+    await press(ana, 120);
+    expect(callLayout().strip).toEqual(strip);
+
+    // The strip's own body still drags it: the check above isn't empty.
+    await press(host.querySelector(".call-stage.minimized .stage-strip")!, 120);
+    expect(callLayout().strip).not.toEqual(strip);
+  } finally {
+    width.mockRestore();
+    height.mockRestore();
+  }
 });

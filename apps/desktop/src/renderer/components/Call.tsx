@@ -672,7 +672,8 @@ export function CallStage({ call }: { call: LiveCall }) {
   ) => {
     const key = `camera:${who.memberId}`;
     const at = reorder.order.indexOf(who.memberId);
-    const canMove = where !== "big" && movable.length > 1;
+    // A pinned camera keeps no place in the order, so it isn't dragged or moved; unpinned, it is.
+    const canMove = pinnedKey !== key && where !== "big" && movable.length > 1;
     const name = tile.isLocal ? "Your camera" : `${who.name}'s camera`;
     return (
       <TileWithMenu
@@ -763,6 +764,9 @@ export function CallStage({ call }: { call: LiveCall }) {
           resizeLabel="Resize the call strip"
         >
           <div className="stage-strip">
+            {/* A pinned camera has no place in the order, so it leads the strip; it's still pinned
+              when the stage comes back. */}
+            {pinned && !("join" in pinned) ? cameraTile(pinned, "strip") : null}
             {onStage.map((t) => screenTile(t, "strip"))}
             {cameraTiles("strip")}
           </div>
