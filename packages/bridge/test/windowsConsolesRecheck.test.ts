@@ -79,8 +79,8 @@ test.skipIf(!windows)(
       await run("powershell.exe", ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", join(import.meta.dirname, "tools/lock-process.ps1"), String(program), "-Unlock"], { windowsHide: true });
       if (alive(program)) process.kill(program);
     }
-    // A later recheck finds nothing attached and ends it. Rechecks come 8, 16, 32 and 64 s after the
-    // first look, so 90 s leaves room for some that can't settle.
+    // A later recheck finds nothing attached and ends it. Once unlocked, rechecks come 8, 16, 32 and
+    // 64 s after the shell exited, so 90 s leaves room for some that can't settle.
     await expect.poll(() => alive(conhost!), { timeout: 90_000 }).toBe(false);
   },
   150_000,
