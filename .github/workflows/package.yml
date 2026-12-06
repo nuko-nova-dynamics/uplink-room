@@ -135,10 +135,28 @@ jobs:
             exit 1
           fi
           if [ -n "$MAC_CSC_LINK" ]; then
-            {
-              echo "CSC_LINK=$MAC_CSC_LINK"
-              echo "CSC_KEY_PASSWORD=$MAC_CSC_KEY_PASSWORD"
-            } >> "$GITHUB_ENV"
+            # Import the certificate into a keychain of our own instead of passing CSC_LINK.
+            # electron-builder deletes the keychain it makes from CSC_LINK when its build ends,
+            # before the afterAllArtifactBuild hook signs the dmg (scripts/notarize-dmg.cjs), and
+            # that codesign then finds no identity. This keychain stays on the search list for
+            # the whole job, which ends with the runner.
+            kc="$RUNNER_TEMP/release-signing.keychain-db"
+            p12="$RUNNER_TEMP/developer-id.p12"
+            kc_pass=$(openssl rand -hex 24)
+            printf '%s' "$MAC_CSC_LINK" | base64 --decode > "$p12"
+            security create-keychain -p "$kc_pass" "$kc"
+            security set-keychain-settings -lut 21600 "$kc"
+            security unlock-keychain -p "$kc_pass" "$kc"
+            security import "$p12" -k "$kc" -P "$MAC_CSC_KEY_PASSWORD" -T /usr/bin/codesign
+            security set-key-partition-list -S apple-tool:,apple: -s -k "$kc_pass" "$kc" > /dev/null
+            rm -f "$p12"
+            # shellcheck disable=SC2046
+            security list-keychains -d user -s "$kc" $(security list-keychains -d user | tr -d '"')
+            grep -q '"Developer ID Application: ' <<< "$(security find-identity -v -p codesigning "$kc")" || {
+              echo "::error::MAC_CSC_LINK holds no Developer ID Application identity."
+              exit 1
+            }
+            echo "CSC_KEYCHAIN=$kc" >> "$GITHUB_ENV"
             echo "Signing with the Developer ID certificate."
           else
             # No certificate: build unsigned instead of signing ad hoc.
