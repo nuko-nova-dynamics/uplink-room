@@ -19,6 +19,7 @@ import { readStdin } from "../src/stdin.ts";
 import * as roomFiles from "../src/roomFiles.ts";
 import { FileServer } from "./tools/fileServer.ts";
 import { quoteCommand, socketPathFor } from "../src/platform.ts";
+import { nodePtyHost, type TerminalHost } from "../src/terminal.ts";
 
 const term = (...args: string[]) => quoteCommand([process.execPath, join(import.meta.dirname, "tools/term.mjs"), ...args]);
 
@@ -76,9 +77,30 @@ class Room implements RoomLink {
 }
 
 const cleanups: (() => Promise<unknown>)[] = [];
+/** How long a test's cleanup waits for its terminals' processes to exit after `bridge.close()`. */
+const EXIT_WAIT_MS = 60_000;
 afterEach(async () => {
   for (const cleanup of cleanups.splice(0).reverse()) await cleanup();
-});
+}, EXIT_WAIT_MS + 30_000);
+
+/**
+ * `nodePtyHost`, noting when each terminal's process exits. On Windows a process holds its working
+ * folder open, so the folder can't be removed while the shell runs; `bridge.close()` waits at most
+ * 2 s for kills, and a Windows kill (holder, tree kill, exit report) can take far longer.
+ */
+function trackedHost() {
+  const exits: Promise<void>[] = [];
+  const host: TerminalHost = {
+    ...nodePtyHost,
+    spawn(command, args, options) {
+      const terminal = nodePtyHost.spawn(command, args, options);
+      exits.push(new Promise<void>((resolve) => terminal.onExit(() => resolve())));
+      return terminal;
+    },
+  };
+  const exited = () => Promise.race([Promise.all(exits), new Promise((resolve) => setTimeout(resolve, EXIT_WAIT_MS).unref())]);
+  return { host, exited };
+}
 
 const driver = { memberId: "julio", name: "Julio" };
 /** The secret the test bridge puts in each terminal's environment (UPLINK_TERMINAL_SECRET). */
@@ -89,14 +111,21 @@ async function setup({ features, ...options }: { ackWaitMs?: number; features?: 
   const dir = await mkdtemp(join(tmpdir(), "uplink-runmsg-"));
   cleanups.push(() => rm(dir, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 }));
   const room = new Room(features);
+  const { host, exited } = trackedHost();
   const bridge = new Bridge({
     link: room,
     limits: { mostOpenAccess: "suggest", slots: 2, longestProfileMs: 1000 },
     profilesDir: join(dir, "profiles"),
     terminalSecret: () => SECRET,
+    terminalHost: host,
     ...options,
   });
-  cleanups.push(() => bridge.close());
+  // Terminals run in `dir`: it can go only once their processes have exited (the rm's retries cover
+  // the moment Windows takes to let go after that).
+  cleanups.push(async () => {
+    await bridge.close();
+    await exited();
+  });
   const socketPath = socketPathFor(dir);
   const socket = new LocalSocket(socketPath, bridge);
   await socket.start();

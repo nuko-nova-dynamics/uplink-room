@@ -1,4 +1,4 @@
-// Split from windowsConsoles.test.ts so this 30 s recheck test runs in its own worker/shard on Windows.
+// Split from windowsConsoles.test.ts so this recheck test runs in its own worker/shard on Windows.
 import { execFile } from "node:child_process";
 import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -6,8 +6,8 @@ import { join } from "node:path";
 import { promisify } from "node:util";
 import { afterEach, expect, test } from "vitest";
 import { quoteCommand, terminalShell } from "../src/platform.ts";
-import { nodePtyHost } from "../src/terminal.ts";
-import { CONSOLE_END_DELAY_MS, CONSOLE_RECHECK_MS } from "../src/windowsConsoles.ts";
+import { newConsoleCleanup, ptyHost } from "../src/terminal.ts";
+import { CONSOLE_END_DELAY_MS } from "../src/windowsConsoles.ts";
 
 const dirs: string[] = [];
 afterEach(() => {
@@ -22,6 +22,14 @@ function tempDir() {
 const windows = process.platform === "win32";
 const term = join(import.meta.dirname, "tools/term.mjs");
 const run = promisify(execFile);
+/**
+ * Terminals whose kept console host is looked at again 1 s later, then 2 s, 4 s and so on, instead
+ * of after the bridge's 30 s (`CONSOLE_RECHECK_MS`). With 30 s the test could wait for only one
+ * recheck: on a slow runner (PR #72), a recheck that couldn't settle (a holder request that timed
+ * out, a scan that stayed uncertain) kept the console host until the next one, 60 s later.
+ */
+const RECHECK_MS = 1000;
+const host = ptyHost(newConsoleCleanup({ recheckMs: RECHECK_MS }));
 
 /** `conhost.exe --headless` processes whose parent is `parent` (this process by default), by pid (CIM). */
 async function consoleHosts(parent = process.pid): Promise<number[]> {
@@ -40,7 +48,7 @@ function alive(pid: number) {
 }
 function start(...words: string[]) {
   const shell = terminalShell(quoteCommand([process.execPath, term, ...words]));
-  const terminal = nodePtyHost.spawn(shell.file, shell.args, { name: "xterm-256color", cols: 120, rows: 30, cwd: process.cwd(), env: process.env });
+  const terminal = host.spawn(shell.file, shell.args, { name: "xterm-256color", cols: 120, rows: 30, cwd: process.cwd(), env: process.env });
   const exited = new Promise<void>((resolve) => terminal.onExit(() => resolve()));
   return { terminal, exited };
 }
@@ -57,22 +65,23 @@ test.skipIf(!windows)(
     const locked = start("locked", pidFile);
     const program = await pidIn(pidFile);
     await locked.exited;
-    const [host] = (await consoleHosts()).filter((pid) => !before.includes(pid));
+    const [conhost] = (await consoleHosts()).filter((pid) => !before.includes(pid));
     // Windows 11 24H2 (build 26100) ends a console's programs when its shell exits; 21H2 (22000) doesn't.
     skip(!alive(program), "this Windows build ended the program with its shell, so nothing stays attached");
     try {
-      expect(host).toBeDefined();
-      // Past the first scans: the console host and the program both stay.
-      await new Promise((resolve) => setTimeout(resolve, CONSOLE_END_DELAY_MS + 4000));
-      expect(alive(host!)).toBe(true);
+      expect(conhost).toBeDefined();
+      // Past the first look and the two rechecks after it: the console host and the program both stay.
+      await new Promise((resolve) => setTimeout(resolve, CONSOLE_END_DELAY_MS + 3 * RECHECK_MS + 2000));
+      expect(alive(conhost!)).toBe(true);
       expect(alive(program)).toBe(true);
     } finally {
       // Node's process.kill needs the right to query it, so it gets that back first.
       await run("powershell.exe", ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", join(import.meta.dirname, "tools/lock-process.ps1"), String(program), "-Unlock"], { windowsHide: true });
       if (alive(program)) process.kill(program);
     }
-    // The next look, at most CONSOLE_RECHECK_MS after the first ones, finds nothing attached.
-    await expect.poll(() => alive(host!), { timeout: CONSOLE_RECHECK_MS + 30_000 }).toBe(false);
+    // A later recheck finds nothing attached and ends it. Once unlocked, rechecks come 8, 16, 32 and
+    // 64 s after the shell exited, so 90 s leaves room for some that can't settle.
+    await expect.poll(() => alive(conhost!), { timeout: 90_000 }).toBe(false);
   },
-  120_000,
+  150_000,
 );

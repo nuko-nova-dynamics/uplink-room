@@ -3,7 +3,7 @@ import { accessSync, chmodSync, constants } from "node:fs";
 import { createRequire } from "node:module";
 import { dirname, join, win32 } from "node:path";
 import * as pty from "node-pty";
-import { CONSOLE_HOLDER_SCRIPT, CONSOLE_REQUEST_MS, ConsoleCleanup } from "./windowsConsoles.ts";
+import { CONSOLE_HOLDER_SCRIPT, CONSOLE_REQUEST_MS, ConsoleCleanup, type ConsoleCleanupOptions } from "./windowsConsoles.ts";
 
 export type TerminalProcess = Pick<pty.IPty, "write" | "resize" | "onData" | "onExit"> & {
   /** On Windows the kill takes a moment (the process-tree kill), and the promise settles when it's done. */
@@ -658,33 +658,44 @@ export function withTreeKill(
 }
 
 /**
- * Ends Windows terminals' leftover console hosts (#66), one at a time, each step only while no kill
- * is running and the shell holder is idle.
+ * A cleanup of Windows terminals' leftover console hosts (#66) through this process's console
+ * holder, one step at a time, each only while no kill is running and the shell holder is idle.
+ * `recheckMs` is for tests; the bridge keeps `CONSOLE_RECHECK_MS`.
  */
-export const consoleCleanup = new ConsoleCleanup({
-  request: (verb, argument, id, first) => consoleHolder.request(verb, argument, id, first),
-  newId: () => consoleHolder.newId(),
-  turn: async () => {
-    await ptyGate.idle();
-    await holder.whenIdle();
-  },
-  bridgePid: process.pid,
-});
+export function newConsoleCleanup({ recheckMs }: Pick<ConsoleCleanupOptions, "recheckMs"> = {}) {
+  return new ConsoleCleanup({
+    request: (verb, argument, id, first) => consoleHolder.request(verb, argument, id, first),
+    newId: () => consoleHolder.newId(),
+    turn: async () => {
+      await ptyGate.idle();
+      await holder.whenIdle();
+    },
+    bridgePid: process.pid,
+    ...(recheckMs === undefined ? {} : { recheckMs }),
+  });
+}
 
-export const nodePtyHost: TerminalHost = {
-  spawn(command, args, options) {
-    ensureSpawnHelper();
-    // node-pty's spawn already blocks for a moment on Windows; the holders' first start goes with it.
-    startHolder();
-    const spawnStarted = Date.now();
-    const terminal = pty.spawn(command, args, options);
-    const spawnEnded = Date.now();
-    if (process.platform !== "win32") return terminal;
-    const shell = { pid: terminal.pid, spawnStarted, spawnEnded };
-    consoleCleanup.spawned(shell);
-    return withTreeKill(terminal, shell, { afterExit: (stopped) => void consoleCleanup.afterExit(shell, { stopped }) });
-  },
-  // A spawn changes node-pty's list of terminals, so it waits for kills that are ending a shell.
-  whenIdle: () => (process.platform === "win32" ? ptyGate.idle() : Promise.resolve()),
-  isIdle: () => process.platform !== "win32" || !ptyGate.busy,
-};
+export const consoleCleanup = newConsoleCleanup();
+
+/** node-pty terminals; on Windows each is tree-killed, and `cleanup` ends its console host after it exits. */
+export function ptyHost(cleanup: ConsoleCleanup): TerminalHost {
+  return {
+    spawn(command, args, options) {
+      ensureSpawnHelper();
+      // node-pty's spawn already blocks for a moment on Windows; the holders' first start goes with it.
+      startHolder();
+      const spawnStarted = Date.now();
+      const terminal = pty.spawn(command, args, options);
+      const spawnEnded = Date.now();
+      if (process.platform !== "win32") return terminal;
+      const shell = { pid: terminal.pid, spawnStarted, spawnEnded };
+      cleanup.spawned(shell);
+      return withTreeKill(terminal, shell, { afterExit: (stopped) => void cleanup.afterExit(shell, { stopped }) });
+    },
+    // A spawn changes node-pty's list of terminals, so it waits for kills that are ending a shell.
+    whenIdle: () => (process.platform === "win32" ? ptyGate.idle() : Promise.resolve()),
+    isIdle: () => process.platform !== "win32" || !ptyGate.busy,
+  };
+}
+
+export const nodePtyHost = ptyHost(consoleCleanup);
