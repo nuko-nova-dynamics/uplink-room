@@ -15,7 +15,7 @@ import { PLATFORM_NAMES, platformOf } from "../../lib/platform";
 
 export const metadata: Metadata = {
   title: "Download",
-  description: "Download Uplink Room for macOS (Apple silicon), Windows and Linux.",
+  description: "Download Uplink Room for macOS, Windows, and Linux.",
 };
 
 /**
@@ -47,18 +47,18 @@ export default async function DownloadPage({
         <h1>{channel === "test" ? "Test builds" : "Download Uplink Room"}</h1>
         <p>
           {channel === "test"
-            ? "Builds for checking a release before it ships. A test build keeps its data apart from the released app and updates only to newer test builds."
-            : "The desktop app for macOS, Windows and Linux. Once it's installed, it keeps itself up to date."}
+            ? "Preview builds for testing upcoming releases. Test builds keep separate data and update only to newer test builds."
+            : "For macOS, Windows, and Linux. Installed builds update automatically."}
         </p>
       </div>
 
       {published.length === 0 ? (
         <div className="empty">
-          <h2>{channel === "test" ? "No test build right now" : "No release is published yet"}</h2>
+          <h2>{channel === "test" ? "No test builds available" : "No release published yet"}</h2>
           <p>
             {channel === "test"
-              ? "The test channel is empty. A test build shows up here once it's published."
-              : "The first public version isn't out yet. Installers for each platform show up here as soon as it is."}
+              ? "No test build is published right now."
+              : "Installers for macOS, Windows, and Linux will appear here once published."}
           </p>
         </div>
       ) : (
@@ -116,7 +116,7 @@ function PlatformBlock({
             ))}
           </ul>
         ) : (
-          <p className="platform-meta">Not published for {PLATFORM_NAMES[platform]} yet.</p>
+          <p className="platform-meta">Not yet available for {PLATFORM_NAMES[platform]}.</p>
         )}
         <ul className="notes">{NOTES[platform]}</ul>
       </div>
@@ -134,40 +134,38 @@ function released(feed: Feed): string {
     day: "numeric",
     timeZone: "UTC",
   });
-  return `Version ${feed.version}, released ${day}`;
+  return `Version ${feed.version} · ${day}`;
 }
 
 const NOTES: Record<Platform, ReactNode> = {
   mac: (
     <>
-      <li>Open the dmg and drag Uplink Room to Applications.</li>
+      <li>Open the .dmg and drag Uplink Room to Applications.</li>
       <li>
-        Not sure which Mac you have? In the Apple menu, About This Mac lists a Chip on Apple silicon
-        and a Processor on Intel.
+        Check Apple menu → About This Mac: Chip means Apple silicon; Processor means Intel.
       </li>
     </>
   ),
   windows: (
     <>
       <li>
-        Run the installer. It installs for you alone, in{" "}
-        <code>%LOCALAPPDATA%\Programs\Uplink Room</code>.
+        Installs for your user in <code>%LOCALAPPDATA%\Programs\Uplink Room</code>.
       </li>
       <li>
-        The installer isn't code-signed yet, so SmartScreen asks first: choose More info, then Run
-        anyway.
+        Until code signing is complete, SmartScreen prompts on first launch: click More info, then
+        Run anyway.
       </li>
     </>
   ),
   linux: (
     <>
       <li>
-        AppImage: make it executable with <code>chmod +x</code> and run it. It needs FUSE 2 (
-        <code>sudo apt install libfuse2t64</code> on Ubuntu 24.04), and it keeps itself up to date.
+        AppImage: run <code>chmod +x</code> and launch. Requires FUSE 2 (
+        <code>sudo apt install libfuse2t64</code> on Ubuntu 24.04). Updates automatically.
       </li>
       <li>
-        .deb: install it with <code>sudo apt install ./</code> and the file name. A .deb install
-        doesn't update itself, so get new versions here.
+        .deb: install with <code>sudo apt install ./</code> and the filename. Download updates
+        manually from this page.
       </li>
     </>
   ),
