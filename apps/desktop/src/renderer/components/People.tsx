@@ -19,6 +19,7 @@ import { CHECKS_IN, MCP_EVENTS_REACH } from "../lib/chat";
 import { useNow } from "./useNow";
 import { Face, MemberFace } from "./Faces";
 import { Icon } from "./Icon";
+import { useJoinCall } from "./SwitchCall";
 import { Tip } from "./Tip";
 import type { Nav } from "../Shell";
 import "./people.css";
@@ -288,6 +289,7 @@ function PersonFace({ person, size }: { person: Person; size: number }) {
 /** Someone's card: who they are, what they're doing, and Message or Join; your own sets your status. */
 function PersonCard({ person, nav, onDone }: { person: Person; nav: Nav; onDone: () => void }) {
   const call = useCall();
+  const joinCall = useJoinCall();
   const openDirect = useAct(api.channels.openDirect);
   const { member } = person;
   const role =
@@ -346,7 +348,7 @@ function PersonCard({ person, nav, onDone }: { person: Person; nav: Nav; onDone:
                 const target = person.inCall!.channelId;
                 onDone();
                 nav.go({ name: "channel", channelId: target });
-                void call.join(target);
+                void joinCall(target);
               }}
             >
               <Icon name="volume" /> Join their call

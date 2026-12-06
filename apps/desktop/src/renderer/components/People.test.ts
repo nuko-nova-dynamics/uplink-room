@@ -5,6 +5,7 @@ vi.mock("../lib/session", () => ({}));
 vi.mock("../lib/presence", () => ({}));
 vi.mock("./Faces", () => ({}));
 vi.mock("./useNow", () => ({}));
+vi.mock("./SwitchCall", () => ({}));
 const { byPresence, doingOf, groupOf } = await import("./People");
 type Person = Parameters<typeof doingOf>[0];
 
