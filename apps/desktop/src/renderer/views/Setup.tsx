@@ -137,10 +137,10 @@ export function Setup({
           <div className="ob-main">
             {step === "welcome" ? (
               <>
-                <h2 id="setup-title">Welcome, {first}</h2>
+                <h2 id="setup-title">Hi {first}, I'm Link.</h2>
                 <p>
-                  Set up this computer for calls and your team's agents in <b>{team}</b>. You can
-                  change any of this later in Settings.
+                  Welcome to <b>{team}</b>. I'll get this computer ready for calls and your team's
+                  agents. You can change any of it later in Settings, Setup.
                 </p>
                 <ol className="setup-plan">
                   {steps.slice(1, -1).map((s) => (
@@ -149,7 +149,7 @@ export function Setup({
                         name={s === "devices" ? "mic" : s === "permissions" ? "lock" : "machine"}
                       />
                       {s === "devices"
-                        ? "Choose microphone, speaker, and camera"
+                        ? "Pick your microphone, speaker and camera"
                         : s === "permissions"
                           ? "Allow call and notification permissions"
                           : "Link this computer"}
@@ -161,8 +161,8 @@ export function Setup({
               <DevicesStep />
             ) : step === "permissions" ? (
               <>
-                <h2 id="setup-title">macOS permissions</h2>
-                <p>Needed for calls and notifications.</p>
+                <h2 id="setup-title">What I need on this Mac</h2>
+                <p>Calls and notifications use these four. I'll never ask for anything else.</p>
                 <PermissionList api={permissions} state={perms.state} onState={perms.setState} />
               </>
             ) : step === "pair" ? (
@@ -198,7 +198,7 @@ export function Setup({
               ) : null}
               {showContinue ? (
                 <button className="btn primary" type="button" onClick={forward}>
-                  {last ? "Open Inbox" : step === "welcome" ? "Get started" : "Continue"}
+                  {last ? "Open my Inbox" : step === "welcome" ? "Get started" : "Continue"}
                 </button>
               ) : pv === "form" ? (
                 // The form's own submit runs the link, so its busy flag disables this; it keeps focus.
@@ -382,10 +382,10 @@ function PairStep({
   const cli = useBridgeCli();
   return (
     <>
-      <h2 id="setup-title">Link this computer</h2>
+      <h2 id="setup-title">Can I link this computer?</h2>
       <p>
-        Lets your team's agents run terminals here within limits you set. Stop sharing anytime in
-        Settings → Machines.
+        Then your team's agents can run terminals here, within limits you set. You can stop sharing
+        any time in Settings, Machines.
       </p>
       {view === "checking" ? (
         <p className="hint setup-pair">Checking link status…</p>
@@ -474,7 +474,7 @@ function PairStep({
         </Field>
       ) : (
         <p className="note">
-          Link a computer anytime in Settings → Machines.
+          You can link it later in Settings, Machines.
         </p>
       )}
       {error && !linked ? (
@@ -483,7 +483,7 @@ function PairStep({
           <span>
             Couldn't link this computer:{" "}
             {error.charAt(0).toLowerCase() + error.slice(1).replace(/\.$/, "")}. Try again, or link
-            later in Settings → Machines.
+            it later in Settings, Machines.
           </span>
         </p>
       ) : null}
@@ -512,7 +512,7 @@ function DoneStep({
           <li className={allowed === media.length ? "set" : ""}>
             <Icon name={allowed === media.length ? "check" : "clock"} />
             {allowed === media.length
-              ? "Microphone, camera, and screen sharing allowed."
+              ? "Microphone, camera and screen sharing allowed."
               : `${allowed} of ${media.length} call permissions allowed.`}
           </li>
         ) : null}
@@ -520,7 +520,7 @@ function DoneStep({
           <Icon name={linked ? "check" : "clock"} />
           {linked
             ? `Linked as ${linked}.`
-            : "Not linked. Link anytime in Settings → Machines."}
+            : "Not linked. Link it any time in Settings, Machines."}
         </li>
       </ul>
       <h3 className="setup-subhead">How Uplink Room works</h3>
@@ -528,7 +528,7 @@ function DoneStep({
         <li>
           <Icon name="inbox" />
           <span>
-            <b>Inbox</b> tracks what needs you, what's running, and what's done.
+            <b>Your Inbox</b> holds what needs you, what's working and what's done.
           </span>
         </li>
         <li>
@@ -570,9 +570,9 @@ function DevicesStep() {
   });
   return (
     <>
-      <h2 id="setup-title">Audio and video</h2>
+      <h2 id="setup-title">How should I hear and see you?</h2>
       <p>
-        Choose your call devices. You can change these anytime in a call or Settings.
+        Pick what calls use on this computer. You can change it in any call, or in Settings, Calls.
       </p>
       <div className="setup-devices">
         <div className="setup-device">
@@ -588,7 +588,7 @@ function DevicesStep() {
           {testing ? (
             <MicLevel source={mic} label="Your microphone's level" />
           ) : (
-            <span className="hint">Click Test and speak to check your mic.</span>
+            <span className="hint">Click Test, then speak: the bar moves with your voice.</span>
           )}
         </div>
         <div className="setup-device">

@@ -305,8 +305,8 @@ function TeamGate({
         <div className="hello">
           <LinkMascot size={64} lively />
           <div>
-            <h1>Choose a team</h1>
-            <p className="muted">Select a team, create one, or join with an invite token.</p>
+            <h1>Hi, I'm Link</h1>
+            <p className="muted">Pick a team, make one, or join one with an invite token.</p>
           </div>
         </div>
 
