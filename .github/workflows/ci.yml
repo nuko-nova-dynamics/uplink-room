@@ -290,6 +290,12 @@ jobs:
             export VITEST_MAX_WORKERS=2
             setpriv --reuid=node --regid=node --init-groups bash -c "$(declare -f run_suite); run_suite"
           else
+            # Root ignores file modes, so tests of a refused socket or an unwritable folder would
+            # pass without checking anything (t3Sharing.test.ts returns early as root).
+            if [ "$(id -u)" = 0 ]; then
+              echo "::error::The tests must run as an unprivileged user, not root."
+              exit 1
+            fi
             run_suite
           fi
 
