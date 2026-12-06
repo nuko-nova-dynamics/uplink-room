@@ -53,8 +53,7 @@ jobs:
     name: deploy the backend
     if: github.ref_type == 'tag'
     environment: release
-    runs-on: ${{ fromJSON(vars.CI_RUNS_ON || '"ubuntu-latest"') }}
-    container: ${{ contains(fromJSON(vars.CI_RUNS_ON || '"ubuntu-latest"'), 'fleet') && 'node:24-bookworm@sha256:9d266751ca3d7fdbe651c878ffd5ad0a42fed49a18c283509267c97f025b7496' || '' }}
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -69,12 +68,7 @@ jobs:
           dest: ${{ runner.temp }}/setup-pnpm
           # A release installs from the registry, never from a cache another run could have written.
           cache: false
-      - name: Reuse the fleet's Linux pnpm store
-        if: job.container.id
-        shell: bash
-        run: echo "pnpm_config_store_dir=$(dirname "$(dirname "$GITHUB_WORKSPACE")")/.pnpm-store" >> "$GITHUB_ENV"
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
-        if: ${{ !job.container.id }}
         with:
           node-version: 24
       - run: pnpm --filter "@uplink-room/backend..." --fail-if-no-match install --frozen-lockfile
@@ -106,13 +100,10 @@ jobs:
     strategy:
       fail-fast: false
       # Version tags and manual runs (Actions tab) build all three; pull requests skip macOS.
-      # Pull requests run Linux packaging on instabox-large and Windows on GitHub-hosted runners.
-      # Version tags and manual runs (which read the release environment) stay on GitHub-hosted
-      # runners unless overridden by CI_RUNS_ON_LARGE / CI_RUNS_ON / CI_RUNS_ON_WINDOWS (AGENTS.md).
+      # Every leg runs on GitHub's hosted runners, free for this public repository.
       matrix:
         include: ${{ fromJSON(github.event_name != 'pull_request' && '[{"os":"macos-latest","target":"--mac"},{"os":"windows","target":"--win"},{"os":"linux","target":"--linux"}]' || '[{"os":"windows","target":"--win"},{"os":"linux","target":"--linux"}]') }}
-    runs-on: ${{ (matrix.os == 'linux' && (github.event_name == 'pull_request' && 'instabox-large' || fromJSON(vars.CI_RUNS_ON_LARGE || vars.CI_RUNS_ON || '"ubuntu-latest"'))) || (matrix.os == 'windows' && fromJSON(github.event_name != 'pull_request' && vars.CI_RUNS_ON_WINDOWS || '"windows-latest"')) || matrix.os }}
-    container: ${{ matrix.os == 'linux' && github.event_name != 'pull_request' && contains(fromJSON(vars.CI_RUNS_ON_LARGE || vars.CI_RUNS_ON || '"ubuntu-latest"'), 'fleet') && 'node:24-bookworm@sha256:9d266751ca3d7fdbe651c878ffd5ad0a42fed49a18c283509267c97f025b7496' || '' }}
+    runs-on: ${{ matrix.os == 'linux' && 'ubuntu-latest' || matrix.os == 'windows' && 'windows-latest' || matrix.os }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -123,7 +114,6 @@ jobs:
             !/design/
             !/research/
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
-        if: ${{ !job.container.id }}
         with:
           node-version: 24
       - uses: ./.github/actions/setup-pnpm
@@ -131,8 +121,6 @@ jobs:
           # A release installs from the registry, never from a cache another run could have written.
           cache: ${{ github.ref_type != 'tag' }}
           cache-scope: package-desktop
-          fleet-linux: ${{ job.container.id != '' }}
-          self-hosted-windows: ${{ runner.os == 'Windows' && runner.environment == 'self-hosted' }}
       # Include the root postinstall and the desktop app's workspace dependencies.
       - name: Install desktop build dependencies
         run: pnpm --filter uplink-room --filter "@uplink-room/desktop..." --fail-if-no-match install --frozen-lockfile ${{ github.event_name == 'pull_request' && '--trust-lockfile' || '' }}

@@ -10,14 +10,6 @@ inputs:
     description: Store cache partition key (e.g. full, backend, desktop, bridge, client).
     required: false
     default: "full"
-  fleet-linux:
-    description: Whether this job runs on a self-hosted fleet Linux runner with a shared store.
-    required: false
-    default: "false"
-  self-hosted-windows:
-    description: Whether this job runs on a self-hosted Windows runner with a shared store.
-    required: false
-    default: "false"
 
 runs:
   using: composite
@@ -95,25 +87,17 @@ runs:
     - name: Configure pnpm store path
       shell: bash
       env:
-        FLEET_LINUX: ${{ inputs.fleet-linux }}
-        SELF_HOSTED_WINDOWS: ${{ inputs.self-hosted-windows }}
         CACHE_SCOPE: ${{ inputs.cache-scope }}
       run: |
         set -euo pipefail
-        if [ "$FLEET_LINUX" = "true" ]; then
-          store="$(dirname "$(dirname "$GITHUB_WORKSPACE")")/.pnpm-store"
-        elif [ "$SELF_HOSTED_WINDOWS" = "true" ]; then
-          store="$RUNNER_TOOL_CACHE/pnpm-store"
-        else
-          store="$RUNNER_TEMP/pnpm-store-$CACHE_SCOPE"
-        fi
+        store="$RUNNER_TEMP/pnpm-store-$CACHE_SCOPE"
         if [ "$RUNNER_OS" = "Windows" ] && command -v cygpath >/dev/null 2>&1; then
           store=$(cygpath -w "$store")
         fi
         echo "pnpm_config_store_dir=$store" >> "$GITHUB_ENV"
 
     - name: Restore pnpm store cache
-      if: inputs.cache == 'true' && inputs.fleet-linux != 'true' && inputs.self-hosted-windows != 'true'
+      if: inputs.cache == 'true'
       uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
         path: ${{ runner.temp }}/pnpm-store-${{ inputs.cache-scope }}

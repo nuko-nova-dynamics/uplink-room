@@ -29,8 +29,7 @@ jobs:
     if: github.ref_type == 'tag' || github.ref == 'refs/heads/main'
     # The secrets live in the `release` environment, which only v* tags and main can use.
     environment: release
-    runs-on: ${{ fromJSON(vars.CI_RUNS_ON || '"ubuntu-latest"') }}
-    container: ${{ contains(fromJSON(vars.CI_RUNS_ON || '"ubuntu-latest"'), 'fleet') && 'node:24-bookworm@sha256:9d266751ca3d7fdbe651c878ffd5ad0a42fed49a18c283509267c97f025b7496' || '' }}
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -43,13 +42,8 @@ jobs:
       - uses: pnpm/action-setup@ea17c68df8912ef543352723c149a84f56e3d413 # v6.1.0
         with:
           dest: ${{ runner.temp }}/setup-pnpm
-          cache: ${{ !job.container.id }}
-      - name: Reuse the fleet's Linux pnpm store
-        if: job.container.id
-        shell: bash
-        run: echo "pnpm_config_store_dir=$(dirname "$(dirname "$GITHUB_WORKSPACE")")/.pnpm-store" >> "$GITHUB_ENV"
+          cache: true
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
-        if: ${{ !job.container.id }}
         with:
           node-version: 24
       # On Linux this compiles node-pty, which has no Linux prebuild.
