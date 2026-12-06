@@ -34,11 +34,11 @@ function deliveryNote(a2a: A2A): string | null {
   switch (a2a.delivery) {
     case "pending":
     case "sending":
-      return "Sending to the agent…";
+      return "Sending…";
     case "unconfirmed":
-      return "Delivery not confirmed. It wasn't sent again.";
+      return "Delivery unconfirmed. Not resent.";
     case "failed":
-      return "The agent didn't take it.";
+      return "Agent rejected the request.";
     default:
       return null;
   }
@@ -48,13 +48,13 @@ function cancelNote(a2a: A2A): string | null {
   switch (a2a.cancel?.status) {
     case "pending":
     case "sent":
-      return `${a2a.cancel.by.name} asked ${a2a.agent.name} to stop. Waiting for it to confirm.`;
+      return `${a2a.cancel.by.name} requested a stop. Waiting for ${a2a.agent.name}…`;
     case "unsupported":
-      return `${a2a.agent.name}'s gateway can't cancel from the room. Stop following the run, or stop it at the gateway.`;
+      return `${a2a.agent.name}'s gateway doesn't support cancel. Stop following here or stop it at the gateway.`;
     case "not_cancelable":
-      return "It had already finished when the stop arrived.";
+      return "Already finished before stop arrived.";
     case "failed":
-      return `The stop request failed: ${a2a.cancel.error ?? "no reason given"}`;
+      return `Stop failed: ${a2a.cancel.error ?? "unknown error"}`;
     default:
       return null;
   }
@@ -135,7 +135,7 @@ export function A2ARunDetails({
             </a>
           ))}
           {artifact.hasData ? (
-            <span className="muted">Also has data the room doesn't keep.</span>
+            <span className="muted">Includes extra data not stored here.</span>
           ) : null}
         </div>
       ))}
@@ -163,8 +163,8 @@ export function A2ARunActions({
   onOpenPlace?: ((place: NonNullable<A2A["place"]>) => void) | undefined;
 }) {
   const reply = useAct(api.runs.reply, { success: "Sent" });
-  const stop = useAct(api.runs.stop, { success: "Asked the agent to stop" });
-  const detach = useAct(api.runs.detach, { success: "No longer followed" });
+  const stop = useAct(api.runs.stop, { success: "Stop requested" });
+  const detach = useAct(api.runs.detach, { success: "Stopped following" });
   const [text, setText] = useState("");
   const sendButton = useRef<HTMLButtonElement>(null);
   // A completed reply must not reopen a retired drawer or take the user away from a new draft.
@@ -193,7 +193,7 @@ export function A2ARunActions({
   return (
     <div className="a2a-actions work-ui">
       {!canReply && !(a2a.place && onOpenPlace) && !a2a.following ? (
-        <p className="hint">No actions are available. The room is no longer following this run.</p>
+        <p className="hint">No longer following this run.</p>
       ) : null}
       {canReply ? (
         <div className="field">
@@ -225,8 +225,8 @@ export function A2ARunActions({
           {replies === "conversation" ? (
             <span className="hint">
               {a2a.place
-                ? `It's posted in the chat this run came from, and ${name} answers there with what was said before.`
-                : `${name} gets it with what was said before, as a new run.`}
+                ? `Posted in the original chat; ${name} replies with full context.`
+                : `Starts a new run with ${name} using prior context.`}
             </span>
           ) : null}
           <div className="row-flex">
@@ -255,10 +255,10 @@ export function A2ARunActions({
               type="button"
               onClick={() => void stop({ runId: run.runId })}
             >
-              <span className="control-label">Ask it to stop</span>
+              <span className="control-label">Request stop</span>
             </button>
           ) : null}
-          <Tip label="The room stops following the run. The agent may keep working on it.">
+          <Tip label="Stop tracking this run. The agent may keep running.">
             <button
               className="btn"
               type="button"

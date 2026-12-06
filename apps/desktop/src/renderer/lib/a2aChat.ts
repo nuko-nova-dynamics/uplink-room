@@ -129,7 +129,7 @@ export function chatItems(runs: readonly RunView[]): ChatItem[] {
       if (m.status === "failed" && m.error && m.error !== run.failReason) {
         items.push({ kind: "line", key: `${key}:failed`, run, text: `${name} didn't take this message: ${m.error}`, at: m.at, tone: "warn" });
       } else if (m.status === "unconfirmed") {
-        items.push({ kind: "line", key: `${key}:unconfirmed`, run, text: `This may not have reached ${name}. It wasn't sent again.`, at: m.at, tone: "info" });
+        items.push({ kind: "line", key: `${key}:unconfirmed`, run, text: `Delivery to ${name} unconfirmed. Not resent.`, at: m.at, tone: "info" });
       }
     });
     const given = run.given;
@@ -146,7 +146,7 @@ export function chatItems(runs: readonly RunView[]): ChatItem[] {
       });
     }
     if (run.private) {
-      items.push({ kind: "line", key: `${run.runId}:private`, run, text: "Sent from a conversation you aren't in, so what was said isn't shown.", at, tone: "info" });
+      items.push({ kind: "line", key: `${run.runId}:private`, run, text: "From a private conversation you're not in.", at, tone: "info" });
       continue;
     }
     const said = a2a.lastMessage?.trim() ?? "";
@@ -158,8 +158,8 @@ export function chatItems(runs: readonly RunView[]): ChatItem[] {
       if (said || artifacts.length) items.push({ kind: "answer", key: `${run.runId}:answer`, run, text: said, at, artifacts, asking: false });
       else line(`${name} finished without a message.`, "info");
     } else if (run.state === "waiting") {
-      if (ext === "TASK_STATE_AUTH_REQUIRED") line(run.prompt?.text ?? `${name} needs someone to sign in at its gateway before it can go on.`, "warn");
-      else items.push({ kind: "answer", key: `${run.runId}:answer`, run, text: said || run.prompt?.text || `${name} needs more from you to go on.`, at, artifacts, asking: true });
+      if (ext === "TASK_STATE_AUTH_REQUIRED") line(run.prompt?.text ?? `${name} requires sign-in at its gateway.`, "warn");
+      else items.push({ kind: "answer", key: `${run.runId}:answer`, run, text: said || run.prompt?.text || `${name} needs your reply.`, at, artifacts, asking: true });
     } else if (run.state === "working") {
       // Progress: only a status message with text, never the bare state; the writing line says it works.
       if (said) line(said, "working");
@@ -167,27 +167,27 @@ export function chatItems(runs: readonly RunView[]): ChatItem[] {
       line(
         run.failReason
           ? `${name} couldn't finish: ${run.failReason}`
-          : `${name} reported that the task failed.`,
+          : `${name} reported failure.`,
         "warn",
       );
     } else if (run.state === "stopped" && given) {
-      line(`Stopped. ${name} can't report on it any more.`, "info");
+      line(`Stopped. ${name} can no longer report.`, "info");
     } else if (run.state === "failed") {
       line(
         ext === "TASK_STATE_FAILED"
           ? said
             ? `${name} couldn't finish: ${said}`
-            : `${name} reported that the task failed.`
+            : `${name} reported failure.`
           : ext === "TASK_STATE_REJECTED"
             ? said
               ? `${name} declined: ${said}`
-              : `${name} won't do this task.`
+              : `${name} declined this task.`
             : // The agent never took the work (refused, unreachable): the room's reason says why.
-              (run.failReason ?? `${name} didn't take it.`),
+              (run.failReason ?? `${name} rejected the request.`),
         "warn",
       );
     } else if (run.state === "stopped") {
-      line(a2a.cancel ? `${name} stopped, as asked.` : `${name} stopped this work.`, "info");
+      line(a2a.cancel ? `${name} stopped.` : `${name} stopped work.`, "info");
     } else if (run.state === "unknown" && run.failReason) {
       line(run.failReason, "warn");
     }

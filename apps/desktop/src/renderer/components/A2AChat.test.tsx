@@ -172,7 +172,7 @@ test("the task panel draws a three-run conversation as one chat with one compose
   expect(calls).toContainEqual({ fn: "runs:reply", args: { runId: "r3", text: "and the 2024 one?" } });
 
   // Stop applies to the open run too.
-  await act(async () => [...host.querySelectorAll<HTMLButtonElement>(".a2a-chat-head button")].find((b) => b.textContent === "Ask it to stop")!.click());
+  await act(async () => [...host.querySelectorAll<HTMLButtonElement>(".a2a-chat-head button")].find((b) => b.textContent === "Request stop")!.click());
   expect(calls).toContainEqual({ fn: "runs:stop", args: { runId: "r3" } });
 });
 
@@ -256,7 +256,7 @@ test("a run given to an agent is a chat of its own, which says how far the send 
   ]);
   expect(lines(givenRun("g1", { state: "stopped", canReply: false }))).toEqual([
     "sent: Export tide tables as CSV",
-    "line: Stopped. Grok Bot can't report on it any more.",
+    "line: Stopped. Grok Bot can no longer report.",
   ]);
 });
 
@@ -289,7 +289,7 @@ test("the task panel draws a given run as a chat, not a card: its box replies an
   expect(host.querySelectorAll(".run-card")).toHaveLength(0);
   expect(host.querySelector(".a2a-chat-name")!.textContent).toBe("Grok Bot");
   expect(host.querySelector(".agent-run.waiting")!.textContent).toContain(
-    "Grok Bot is waiting on your answer",
+    "Grok Bot is waiting for your reply",
   );
   const box = host.querySelector<HTMLTextAreaElement>(".a2a-chat textarea")!;
   expect(box.placeholder).toBe("Answer Grok Bot");

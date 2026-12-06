@@ -78,7 +78,7 @@ test("after the agent finished, the run panel keeps its reply box, which continu
   const host = render(<A2ARunActions run={run({ following: false, replies: "conversation", place: { channelId: "c1" } })} onOpenRun={opened} onOpenPlace={() => {}} />);
   const box = host.querySelector("textarea")!;
   expect(box.placeholder).toBe("Continue with Icarus");
-  expect(host.textContent).toContain("It's posted in the chat this run came from, and Icarus answers there with what was said before.");
+  expect(host.textContent).toContain("Posted in the original chat; Icarus replies with full context.");
   expect([...host.querySelectorAll("button")].map((b) => b.textContent)).toEqual(["Send reply", "Open in chat"]);
   const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!;
   act(() => {

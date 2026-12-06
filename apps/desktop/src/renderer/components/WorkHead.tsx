@@ -145,38 +145,38 @@ const SURFACE: Record<
     thing: "the terminal",
     touch: "type",
     input: "keyboard",
-    keeps: "Your keyboard stays on at every level.",
-    suggest: "propose commands",
-    youPick: "you choose which to send",
-    theyPick: "chooses which to send",
+    keeps: "You keep keyboard control at every level.",
+    suggest: "suggest commands",
+    youPick: "you decide which to run",
+    theyPick: "decides which to run",
   },
   space: {
     thing: "the screen",
     touch: "click or type",
     input: "mouse and keyboard",
-    keeps: "Your mouse and keyboard stay on at every level.",
-    suggest: "suggest what to do",
+    keeps: "You keep input control at every level.",
+    suggest: "suggest actions",
     youPick: "you decide",
     theyPick: "decides",
   },
   // A T3 Code thread (ADR 0021, ADR 0023): only its driver sends it messages.
   thread: {
     thing: "the thread",
-    touch: "send it messages",
+    touch: "send messages",
     input: "person",
-    keeps: "Your message box stays on at every level.",
+    keeps: "You keep messaging control at every level.",
     suggest: "suggest messages",
-    youPick: "you choose which to send",
-    theyPick: "chooses which to send",
+    youPick: "you decide which to send",
+    theyPick: "decides which to send",
   },
   browser: {
     thing: "the page",
     touch: "click or type",
     input: "mouse and keyboard",
-    keeps: "Your mouse and keyboard stay on at every level.",
+    keeps: "You keep input control at every level.",
     suggest: "suggest URLs",
-    youPick: "you choose which to open",
-    theyPick: "chooses which to open",
+    youPick: "you decide which to open",
+    theyPick: "decides which to open",
   },
 };
 
@@ -191,16 +191,16 @@ export function accessSentence(
 ): string {
   const s = SURFACE[surface];
   if (driver.me) {
-    if (access === "watch") return `They can see ${s.thing} and can't ${s.touch}.`;
-    if (access === "suggest") return `They can ${s.suggest}, and ${s.youPick}.`;
-    if (access === "drive") return "They can ask you for control.";
-    return `Any of them can take control, one ${s.input} at a time.`;
+    if (access === "watch") return `Teammates can view ${s.thing} only.`;
+    if (access === "suggest") return `Teammates can ${s.suggest}; ${s.youPick}.`;
+    if (access === "drive") return "Teammates can ask for control.";
+    return "Anyone can take control, one at a time.";
   }
-  const driverName = driver.name ?? "whoever is in control";
-  if (access === "watch") return `You can see ${s.thing} and can't ${s.touch}.`;
-  if (access === "suggest") return `You can ${s.suggest}, and ${driverName} ${s.theyPick}.`;
+  const driverName = driver.name ?? "the driver";
+  if (access === "watch") return `View only. You can't ${s.touch}.`;
+  if (access === "suggest") return `You can ${s.suggest}; ${driverName} ${s.theyPick}.`;
   if (access === "drive") return `You can ask ${driverName} for control.`;
-  return `You can take control, one ${s.input} at a time.`;
+  return "You can take control, one at a time.";
 }
 
 /**
@@ -289,9 +289,9 @@ export function AccessControl({
               key={level}
               label={
                 blocked
-                  ? `${machineName ?? "This machine"} allows at most ${ACCESS_META[mostOpen!].label}.`
+                  ? `${machineName ?? "Machine"} limit: ${ACCESS_META[mostOpen!].label}.`
                   : !allowed
-                    ? `Only ${starterLabel} can open it up; whoever the machine belongs to can lower it.`
+                    ? `Only ${starterLabel} can raise access; the machine owner can lower it.`
                     : accessSentence(level, surface, driver)
               }
             >

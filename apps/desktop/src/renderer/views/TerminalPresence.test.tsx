@@ -121,7 +121,7 @@ test("sends one terminal heartbeat when starting, keeps its cadence into live, a
   await ui.transition("ended");
   await ui.wait(30_000);
   expect(ui.mutations).toHaveBeenCalledTimes(2);
-  expect(ui.host.querySelector(".ended-note")?.textContent).toContain("has ended");
+  expect(ui.host.querySelector(".ended-note")?.textContent).toContain("Terminal ended.");
 });
 
 test.each(["ended", "failed"] as const)("%s terminal: replays output and activity without a heartbeat", async (status) => {
