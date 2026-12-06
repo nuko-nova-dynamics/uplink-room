@@ -41,6 +41,12 @@
   font-weight: 400;
   color: var(--muted);
 }
+/* The confirm dialog's lines: one for each thing a restart ends. */
+:root .update-restart-warnings {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-4);
+}
 :root .update-ready .btn:is(:disabled, [data-pending]) {
   opacity: 1;
   background: var(--ground);

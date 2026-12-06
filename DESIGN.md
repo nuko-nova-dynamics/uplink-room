@@ -305,7 +305,7 @@ The dialog keeps one height on every step, so its buttons stay put, and Link sta
 
 ## Updates
 
-- A downloaded update shows as one quiet row at the bottom of the sidebar, where the call dock sits during a call: "Version 0.2.1 is ready" and **Restart to update**. It's neutral, never amber (an update doesn't need you), and never a dialog, toast or system banner.
+- A downloaded update shows as one quiet row at the bottom of the sidebar, below the call dock during a call: "Version 0.2.1 is ready" and **Restart to update**. It's neutral, never amber (an update doesn't need you), and never a toast or system banner. Clicking it opens an Alert Dialog only when the restart would end something, and the dialog says what: "This ends your call in #general", "2 terminals stop".
 - It isn't shown during a call, and the app never restarts on its own. Signed out, the same row sits at the bottom of the sign-in screen. Settings, Updates shows the version and **Check for updates**.
 
 ## Website

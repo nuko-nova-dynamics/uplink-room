@@ -7,6 +7,8 @@ import {
   FEED_BASE,
   canCheckNow,
   canRestart,
+  isReady,
+  restartWarnings,
   channelOf,
   checkDue,
   errorCode,
@@ -87,7 +89,7 @@ test("no check starts while one runs, while an update downloads, or once one is 
   expect(canCheckNow(ready)).toBe(false);
 });
 
-test("a downloaded update offers the restart, but not during a call, and comes back when the call ends", () => {
+test("a downloaded update offers the restart during a call too, but restarts without asking only outside one", () => {
   const ready = run(
     initialState(installed),
     { type: "check", at: 0 },
@@ -96,8 +98,10 @@ test("a downloaded update offers the restart, but not during a call, and comes b
     { type: "prepared" },
   );
   expect(ready).toMatchObject({ phase: "ready", next: "0.2.1" });
+  expect(isReady(ready)).toBe(true);
   expect(canRestart(ready)).toBe(true);
   const inCall = reduce(ready, { type: "call", inCall: true });
+  expect(isReady(inCall)).toBe(true);
   expect(canRestart(inCall)).toBe(false);
   expect(canRestart(reduce(inCall, { type: "call", inCall: false }))).toBe(true);
   // Joining a call while the download runs: the offer waits for the call to end.
@@ -211,4 +215,22 @@ test("a ready update restarts on its own only when nobody is at the computer and
   // A call, or nothing ready.
   expect(autoRestartDue({ ...ready, inCall: true }, { idle: "locked", terminals: 0 })).toBe(false);
   expect(autoRestartDue({ ...ready, phase: "downloading" }, { idle: "locked", terminals: 0 })).toBe(false);
+});
+
+test("a clicked restart asks first only when it would end a call or terminals, and says what ends", () => {
+  expect(restartWarnings({ call: null, terminals: 0 })).toEqual([]);
+  expect(restartWarnings({ call: { name: "#general", direct: false }, terminals: 0 })).toEqual([
+    "This ends your call in #general.",
+  ]);
+  expect(restartWarnings({ call: { name: "Mara Okafor", direct: true }, terminals: 0 })).toEqual([
+    "This ends your call with Mara Okafor.",
+  ]);
+  expect(restartWarnings({ call: { name: "", direct: false }, terminals: 0 })).toEqual(["This ends your call."]);
+  expect(restartWarnings({ call: null, terminals: 1 })).toEqual(["1 terminal stops."]);
+  expect(restartWarnings({ call: { name: "#general", direct: false }, terminals: 3 })).toEqual([
+    "This ends your call in #general.",
+    "3 terminals stop.",
+  ]);
+  // The bridge didn't answer: it can't say how many, but it doesn't pretend none.
+  expect(restartWarnings({ call: null, terminals: null })).toEqual(["Terminals on this computer may stop."]);
 });

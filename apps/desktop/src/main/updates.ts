@@ -21,6 +21,7 @@ import {
   feedUrl,
   initialState,
   isOffline,
+  isReady,
   onChannel,
   reduce,
   type Quiet,
@@ -227,13 +228,18 @@ export class Updates {
     return this.current;
   }
 
-  /** "Restart to update", clicked or (restartIfQuiet) on its own. Refused while they're in a call or nothing is ready. */
-  restart(): boolean {
+  /**
+   * Restarts to install a ready update. On its own (restartIfQuiet) it's refused during a call.
+   * `clicked` is "Restart to update": the person has already agreed to end their call and
+   * terminals (the renderer asks, and leaves the call first), so only a ready update is needed.
+   */
+  restart(clicked = false): boolean {
     const updater = this.updater;
-    if (!updater || !canRestart(this.state)) return false;
+    const allowed = clicked ? isReady : canRestart;
+    if (!updater || !allowed(this.state)) return false;
     setImmediate(() => {
-      // Asked again right before quitting: a call may have started since the click.
-      if (!canRestart(this.state)) return;
+      // Asked again right before quitting: on its own, a call may have started since.
+      if (!allowed(this.state)) return;
       try {
         // Silent on Windows (no installer wizard), and the app opens again afterwards everywhere.
         // On macOS the update is staged by now, so MacUpdater quits at once and adds no listener.
