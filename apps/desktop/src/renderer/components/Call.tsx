@@ -22,7 +22,9 @@ import { Popover, PopoverContent, PopoverTrigger } from "@ui-sdk/react/popover";
 import { Radio, RadioGroup } from "@ui-sdk/react/radio";
 import { Toggle } from "@ui-sdk/react/toggle";
 import { api, type Id, type MemberRow } from "../lib/api";
-import { useCall, useLiveCalls, type LiveCall } from "../lib/call";
+import { useCall, useLiveCalls, type CallTile, type LiveCall } from "../lib/call";
+import { useStageMinimized } from "../lib/stageLayout";
+import { PersonRowWithMenu, TileWithMenu } from "./CallTileMenu";
 import {
   effectiveShare,
   rememberedShare,
@@ -83,10 +85,26 @@ function CallFace({ who, speaking, size }: { who: Person; speaking: boolean; siz
   );
 }
 
-/** One person or agent in a call: face, name, and whether they share a screen, have a camera on or are muted. */
-function CallMemberRow({ who, speaking }: { who: Person; speaking: boolean }) {
-  return (
-    <li className="call-member">
+/**
+ * One person or agent in a call: face, name, and whether they share a screen, have a camera on or are
+ * muted, by themselves or for you. While you're in the call, a remote person's row holds their
+ * volume and "Mute for you" (CallTileMenu.tsx), so they're reachable with no tile on the stage.
+ */
+function CallMemberRow({
+  who,
+  speaking,
+  reach = false,
+}: {
+  who: Person;
+  speaking: boolean;
+  /** How the row's volume menu opens; false outside the call and on your own row. */
+  reach?: "full" | "context" | false;
+}) {
+  const { volumes } = useCall();
+  const me = useSession().me.memberId;
+  const mutedForYou = who.memberId !== me && Boolean(volumes?.get(who.memberId)?.voice.muted);
+  const content = (
+    <>
       {/* 24 px, as elsewhere: a smaller face's initials fall under 11 px (DESIGN.md). */}
       <CallFace who={who} speaking={speaking} size={24} />
       <span className="truncate">{who.name}</span>
@@ -97,19 +115,35 @@ function CallMemberRow({ who, speaking }: { who: Person; speaking: boolean }) {
         {who.muted ? (
           <Icon name="mic-off" size={14} className="is-muted" aria-label="Muted" />
         ) : null}
+        {mutedForYou ? (
+          <Icon name="volume-off" size={14} className="is-muted" aria-label="Muted for you" />
+        ) : null}
       </span>
-    </li>
+    </>
   );
+  if (reach && who.memberId !== me) {
+    return (
+      <PersonRowWithMenu who={who} sharesScreen={who.screen} reach={reach}>
+        {content}
+      </PersonRowWithMenu>
+    );
+  }
+  return <li className="call-member">{content}</li>;
 }
 
 /** The people and agents in a channel's call, listed under the channel in the sidebar. */
 export function ChannelCallMembers({ call }: { call: LiveCall }) {
-  const { speaking, callId } = useCall();
-  const inThisCall = callId === call.callId;
+  const { speaking, callId, status } = useCall();
+  const inThisCall = callId === call.callId && status !== "idle";
   return (
     <ul className="call-members" aria-label="In the call">
       {call.participants.slice(0, SHOWN_IN_SIDEBAR).map((p) => (
-        <CallMemberRow key={p.memberId} who={p} speaking={inThisCall && speaking.has(p.memberId)} />
+        <CallMemberRow
+          key={p.memberId}
+          who={p}
+          speaking={inThisCall && speaking.has(p.memberId)}
+          reach={inThisCall ? "context" : false}
+        />
       ))}
       {call.participants.length > SHOWN_IN_SIDEBAR ? (
         <li className="call-member call-more muted">
@@ -535,9 +569,14 @@ const MAX_TILES = 12;
  * The call stage under the call bar: shared screens largest, then a tile for each camera that's on.
  * People and agents with no camera have no tile; their faces are in the call bar. With no camera
  * and no screen, there is no stage.
+ *
+ * Minimized (the call bar's toggle, remembered per channel), it's one short strip of small tiles
+ * with Show at its end to bring the stage back. A shared screen can also pop out to a small tile that
+ * floats over the conversation, so the chat gets the column with the screen still in view.
  */
 export function CallStage({ call }: { call: LiveCall }) {
   const { tiles, speaking } = useCall();
+  const [minimized, setMinimized] = useStageMinimized(call.channelId);
   const screens = tiles.filter((t) => t.screen);
   const cameras = call.participants.flatMap((p) => {
     const tile = memberTile(tiles, p.memberId);
@@ -545,42 +584,65 @@ export function CallStage({ call }: { call: LiveCall }) {
   });
   // One shared screen at a time can fill the stage, so adaptive stream asks for its full size.
   const [expanded, setExpanded] = useState<string | null>(null);
-  const big = screens.some((t) => t.join === expanded) ? expanded : null;
+  const [popped, setPopped] = useState<string | null>(null);
+  const float = screens.find((t) => t.join === popped);
+  const onStage = screens.filter((t) => t !== float);
+  const big = onStage.some((t) => t.join === expanded) ? expanded : null;
   if (screens.length === 0 && cameras.length === 0) return null;
   const shown = cameras.length > MAX_TILES ? cameras.slice(0, MAX_TILES - 1) : cameras;
-  return (
-    <section
-      className={`call-stage ${screens.length > 0 ? "has-screen" : ""} ${big ? "expanded" : ""} ${cameras.length > 6 ? "compact" : ""}`}
-      aria-label="Call stage"
-    >
-      {screens.map((t) => {
-        const who = call.participants.find((p) => p.memberId === t.identity);
-        return (
-          <figure
-            key={`screen-${t.join}`}
-            className={`tile screen ${big === t.join ? "is-expanded" : ""}`}
-          >
-            <TrackVideo
-              track={t.screen!}
-              fit="contain"
-              label={who ? `${who.name}’s screen` : "Shared screen"}
-            />
-            <ScreenTools
-              join={t.join}
-              isLocal={t.isLocal}
-              expanded={big === t.join}
-              onExpand={() => setExpanded(big === t.join ? null : t.join)}
-            />
-            <figcaption className="tile-name">
-              <Icon name="screen" size={14} />{" "}
-              {t.isLocal ? "Your screen" : who ? `${who.name}'s screen` : "Shared screen"}
-            </figcaption>
-          </figure>
-        );
-      })}
+  const sharing = onStage.length > 0;
+  const sharer = (t: CallTile) => call.participants.find((p) => p.memberId === t.identity);
+  const screenName = (t: CallTile) => {
+    const who = sharer(t);
+    return t.isLocal ? "Your screen" : who ? `${who.name}'s screen` : "Shared screen";
+  };
+  const screenTile = (t: CallTile, where: "stage" | "float" | "strip") => {
+    const who = sharer(t);
+    return (
+      <TileWithMenu
+        key={`screen-${t.join}`}
+        who={t.isLocal ? undefined : who}
+        join={t.join}
+        video="screen"
+        sharesScreen
+        trigger="none"
+        className={`tile screen ${big === t.join && where === "stage" ? "is-expanded" : ""} ${where === "float" ? "stage-float" : ""}`}
+      >
+        <TrackVideo
+          track={t.screen!}
+          fit="contain"
+          label={who ? `${who.name}’s screen` : "Shared screen"}
+        />
+        {where === "strip" ? null : (
+          <ScreenTools
+            join={t.join}
+            isLocal={t.isLocal}
+            who={who}
+            expanded={big === t.join}
+            onExpand={() => setExpanded(big === t.join ? null : t.join)}
+            popped={where === "float"}
+            onPop={() => {
+              setPopped(where === "float" ? null : t.join);
+              setExpanded(null);
+            }}
+          />
+        )}
+        <figcaption className="tile-name">
+          <Icon name="screen" size={14} /> <span className="truncate">{screenName(t)}</span>
+        </figcaption>
+      </TileWithMenu>
+    );
+  };
+  const cameraTiles = (where: "stage" | "strip") => (
+    <>
       {shown.map(({ who, tile, camera }) => (
-        <figure
+        <TileWithMenu
           key={who.memberId}
+          who={tile.isLocal ? undefined : who}
+          join={tile.join}
+          video="camera"
+          sharesScreen={screens.some((t) => t.identity === who.memberId)}
+          trigger={where === "stage" ? "corner" : "none"}
           className={`tile ${who.kind} ${speaking.has(who.memberId) ? "speaking" : ""}`}
         >
           {/* Your own camera is mirrored, as in a mirror; the synthetic one has text, so it isn't. */}
@@ -596,7 +658,7 @@ export function CallStage({ call }: { call: LiveCall }) {
             ) : null}
             <span className="truncate">{who.name}</span>
           </figcaption>
-        </figure>
+        </TileWithMenu>
       ))}
       {cameras.length > MAX_TILES ? (
         <figure
@@ -609,7 +671,73 @@ export function CallStage({ call }: { call: LiveCall }) {
           <span className="more-count">+{cameras.length - (MAX_TILES - 1)}</span>
         </figure>
       ) : null}
-    </section>
+    </>
+  );
+  const floating = float ? screenTile(float, "float") : null;
+  if (minimized) {
+    return (
+      <>
+        <section className="call-stage minimized" aria-label="Call stage, minimized">
+          <div className="stage-strip">
+            {onStage.map((t) => screenTile(t, "strip"))}
+            {cameraTiles("strip")}
+          </div>
+          <Tip label="Show the stage">
+            <button className="btn stage-restore" type="button" onClick={() => setMinimized(false)}>
+              <Icon name="chevron-down" size={14} /> Show
+            </button>
+          </Tip>
+        </section>
+        {floating}
+      </>
+    );
+  }
+  // With a screen up, the screens take the room the stage has and scale down with it, and the
+  // cameras are one strip under them; the stage itself gives way to the conversation (calls.css).
+  return (
+    <>
+      {sharing || cameras.length > 0 ? (
+        <section
+          className={`call-stage ${sharing ? "has-screen" : ""} ${big ? "expanded" : ""} ${!sharing && cameras.length > 6 ? "compact" : ""}`}
+          aria-label="Call stage"
+        >
+          {sharing ? (
+            <>
+              <div className="stage-screens">{onStage.map((t) => screenTile(t, "stage"))}</div>
+              {cameras.length > 0 ? (
+                <div className="stage-strip">{cameraTiles("stage")}</div>
+              ) : null}
+            </>
+          ) : (
+            cameraTiles("stage")
+          )}
+        </section>
+      ) : null}
+      {floating}
+    </>
+  );
+}
+
+/**
+ * The call bar's toggle for the stage: minimized, the stage is a strip and the conversation gets
+ * the column. Shown only while there's a stage (a camera on or a screen shared).
+ */
+function StageToggle({ channelId }: { channelId: Id<"channels"> }) {
+  const { tiles } = useCall();
+  const [minimized, setMinimized] = useStageMinimized(channelId);
+  if (!tiles.some((t) => t.camera || t.screen)) return null;
+  const label = minimized ? "Show the stage" : "Minimize the stage";
+  return (
+    <Tip label={label}>
+      <Toggle
+        className="btn icon stage-toggle"
+        aria-label={label}
+        pressed={minimized}
+        onPressedChange={(on) => setMinimized(on)}
+      >
+        <Icon name="chevron-down" />
+      </Toggle>
+    </Tip>
   );
 }
 
@@ -617,7 +745,16 @@ export function CallStage({ call }: { call: LiveCall }) {
 const FACES_IN_BAR = 3;
 
 /** Who's in a call: up to three faces, the ones talking first, and the whole list on a click. */
-function CallWho({ call, talking }: { call: LiveCall; talking: ReadonlySet<string> }) {
+function CallWho({
+  call,
+  talking,
+  here,
+}: {
+  call: LiveCall;
+  talking: ReadonlySet<string>;
+  /** You're in this call: each remote person's row holds their volume. */
+  here: boolean;
+}) {
   // Sorting is stable, so the rest keep the order they joined in.
   const people = [...call.participants].sort(
     (a, b) => Number(talking.has(b.memberId)) - Number(talking.has(a.memberId)),
@@ -647,7 +784,12 @@ function CallWho({ call, talking }: { call: LiveCall; talking: ReadonlySet<strin
           <div className="pop-title">In the call</div>
           <ul className="call-members">
             {people.map((p) => (
-              <CallMemberRow key={p.memberId} who={p} speaking={talking.has(p.memberId)} />
+              <CallMemberRow
+                key={p.memberId}
+                who={p}
+                speaking={talking.has(p.memberId)}
+                reach={here ? "full" : false}
+              />
             ))}
           </ul>
         </PopoverContent>
@@ -683,7 +825,7 @@ export function CallBar({
   return (
     <div className="stage-bar call-bar">
       <div className="stage-controls call-pill" role="group" aria-label="Call">
-        <CallWho call={call} talking={talking} />
+        <CallWho call={call} talking={talking} here={here} />
         {/* In a narrow column the time and the words "Taking notes" drop out, whole; the status and
           the notes icon never do. */}
         {here && me.status !== "connected" ? (
@@ -753,6 +895,7 @@ function CallBarControls({ call, channelId }: { call: LiveCall; channelId: Id<"c
     <>
       <MuteToggle />
       <ShareToggle onPick={() => setPicking(true)} />
+      <StageToggle channelId={channelId} />
       <div className="call-menu-wrap">
         <Menu
           open={menu}

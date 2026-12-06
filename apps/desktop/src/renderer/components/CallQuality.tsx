@@ -26,7 +26,9 @@ import {
 } from "@ui-sdk/react/select";
 import { Toggle } from "@ui-sdk/react/toggle";
 import { api, type ChannelRow, type Id } from "../lib/api";
-import { useCall, type ScreenView } from "../lib/call";
+import { useCall, type VideoView } from "../lib/call";
+import { videoKey } from "../lib/callVolume";
+import { TileMenuButton } from "./CallTileMenu";
 import {
   CALL_QUALITIES,
   choiceOf,
@@ -288,31 +290,34 @@ function shareLine(quality: ShareQuality): string {
   return `${SHARE[quality].label}, ${size}, ${fpsOf(quality)} fps`;
 }
 
-const VIEW_HINT: Record<ScreenView, string> = {
-  auto: "As much as this tile shows and your connection allows",
-  low: "The lower layer only, for a slow connection",
-};
-
 /**
- * The controls on a shared screen's tile. Someone else's: how you watch it (Auto, as adaptive
- * stream picks for the tile's size, or Low, its low layer for a slow connection). Yours: its
- * quality, which shares it again. Both: Expand, to watch it full size.
+ * The controls on a shared screen's tile. Someone else's: the volume and quality menu, and how you
+ * watch it (Auto, as adaptive stream picks for the tile's size, or a lower layer the sharer sends,
+ * for a slow connection). Yours: its quality, which shares it again. Both: pop it out to a small
+ * tile over the conversation, and Expand, to watch it full size.
  */
 export function ScreenTools({
   join,
   isLocal,
+  who,
   expanded,
   onExpand,
+  popped = false,
+  onPop,
 }: {
   join: string;
   isLocal: boolean;
+  /** The sharer, for the volume menu; none for your own screen. */
+  who?: { memberId: string; name: string } | undefined;
   expanded: boolean;
   onExpand: () => void;
+  popped?: boolean;
+  onPop?: () => void;
 }) {
   const call = useCall();
   const limit = useCallQualityLimit();
-  const views: ScreenView[] = ["auto", "low"];
-  const view = call.screenView.get(join) ?? "auto";
+  const choices = call.videoChoicesFor(join, "screen");
+  const view = call.videoViews.get(videoKey(join, "screen")) ?? "auto";
   return (
     <div className="tile-tools">
       {isLocal && call.shareQuality ? (
@@ -355,7 +360,7 @@ export function ScreenTools({
           </Select>
         </Field>
       ) : null}
-      {!isLocal ? (
+      {!isLocal && choices.length > 1 && !popped ? (
         <>
           <span className="tile-tools-label" id={`view-${join}`}>
             Stream quality
@@ -365,29 +370,46 @@ export function ScreenTools({
             aria-labelledby={`view-${join}`}
             value={view}
             onValueChange={(v) => {
-              if (v) call.setScreenView(join, v as ScreenView);
+              if (v) call.setVideoView(join, "screen", v as VideoView);
             }}
           >
-            {views.map((v) => (
-              <Tip key={v} label={VIEW_HINT[v]}>
-                <SegmentedControlItem value={v}>
-                  {v === "auto" ? "Auto" : "Low"}
+            {choices.map((choice) => (
+              <Tip key={choice.view} label={`${choice.label}: ${choice.hint}`}>
+                <SegmentedControlItem value={choice.view}>
+                  {choice.label.split(",")[0]}
                 </SegmentedControlItem>
               </Tip>
             ))}
           </SegmentedControl>
         </>
       ) : null}
-      <Tip label={expanded ? "Shrink" : "Expand"}>
-        <Toggle
-          className="btn icon"
-          pressed={expanded}
-          aria-label={expanded ? "Shrink the screen" : "Expand the screen"}
-          onPressedChange={onExpand}
-        >
-          <Icon name={expanded ? "shrink" : "expand"} />
-        </Toggle>
-      </Tip>
+      {!isLocal && who ? <TileMenuButton who={who} className="tile-tools-menu" /> : null}
+      {onPop ? (
+        <Tip label={popped ? "Back to the stage" : "Pop out over the chat"}>
+          <Toggle
+            className="btn icon"
+            pressed={popped}
+            aria-label={
+              popped ? "Put the screen back on the stage" : "Pop the screen out over the chat"
+            }
+            onPressedChange={onPop}
+          >
+            <Icon name={popped ? "expand" : "layers"} />
+          </Toggle>
+        </Tip>
+      ) : null}
+      {popped ? null : (
+        <Tip label={expanded ? "Shrink" : "Expand"}>
+          <Toggle
+            className="btn icon"
+            pressed={expanded}
+            aria-label={expanded ? "Shrink the screen" : "Expand the screen"}
+            onPressedChange={onExpand}
+          >
+            <Icon name={expanded ? "shrink" : "expand"} />
+          </Toggle>
+        </Tip>
+      )}
     </div>
   );
 }

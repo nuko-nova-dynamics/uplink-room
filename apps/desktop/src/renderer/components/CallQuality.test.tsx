@@ -75,8 +75,13 @@ beforeEach(() => {
     { channelId: "cdm", kind: "direct", name: "Ben", callQuality: "standard", callQualityChosen: "standard" },
   ];
   state.call = {
-    screenView: new Map(),
-    setScreenView: vi.fn(),
+    videoViews: new Map(),
+    setVideoView: vi.fn(),
+    // A share sent as two layers: Auto, or the half-size one.
+    videoChoicesFor: () => [
+      { view: "auto", label: "Auto", hint: "As much as the tile shows" },
+      { view: "low", label: "Low, 540p", hint: "The least detail", quality: 0 },
+    ],
     shareQuality: null,
     changeShareQuality: vi.fn(),
     cameraQuality: "720p",
@@ -261,12 +266,12 @@ test("Settings, Calls: your camera quality, and the team's limit for admins only
   expect(capped.textContent).toContain("1080p is above your team's limit (Standard).");
 });
 
-test("a viewer can force a shared screen's low layer; the sharer changes its quality from the tile", async () => {
+test("a viewer can ask for a lower layer the sharer sends; the sharer changes its quality from the tile", async () => {
   const expand = vi.fn();
   const viewer = await mount(<ScreenTools join="mben.p1" isLocal={false} expanded={false} onExpand={expand} />);
   expect(pressed(viewer, "view-mben.p1")).toEqual(["Auto"]);
   await click(button(viewer, "Low"));
-  expect(state.call["setScreenView"]).toHaveBeenCalledWith("mben.p1", "low");
+  expect(state.call["setVideoView"]).toHaveBeenCalledWith("mben.p1", "screen", "low");
   await click(button(viewer, "Expand the screen"));
   expect(expand).toHaveBeenCalled();
 

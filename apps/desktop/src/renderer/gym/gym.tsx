@@ -20,6 +20,15 @@ import type { AgentSetup, SkillState } from "../../main/agentSetupSpec";
 import type { PermissionKind, PermissionsState } from "../../main/permissionsSpec";
 import { redirectCopies } from "../lib/clipboard";
 import { FakeConvex } from "./fakeConvex";
+import { gymCameraTrack, gymScreenTrack } from "./fakeTracks";
+import {
+  videoChoices,
+  videoKey,
+  withVolume,
+  type MemberVolume,
+  type VideoKey,
+  type VideoView,
+} from "../lib/callVolume";
 import { World } from "./world";
 import { ChatWorld } from "./chat";
 import { GitHubWorld } from "./github";
@@ -393,14 +402,63 @@ const agentSetup: AgentSetupApi = {
   },
 };
 
+/** The layers the gym's share and cameras send: a share's full and half size, a camera's three. */
+const GYM_LAYERS = {
+  screen: [
+    { quality: 0, width: 960, height: 540 },
+    { quality: 2, width: 1920, height: 1080 },
+  ],
+  camera: [
+    { quality: 0, width: 320, height: 180 },
+    { quality: 1, width: 640, height: 360 },
+    { quality: 2, width: 1280, height: 720 },
+  ],
+};
+
+const initialsOf = (name: string) =>
+  name
+    .split(/\s+/)
+    .map((part) => part[0] ?? "")
+    .join("")
+    .slice(0, 2)
+    .toUpperCase();
+
 /** A call without LiveKit: joining, muting and sharing only change state, so the controls can be driven. */
 function GymCall({ children }: { children: ReactNode }) {
   const session = useSession();
-  const inCall = state.call === "connected" || state.call === "many";
+  const sharing = state.call === "share" || state.call === "share-many";
+  const inCall = state.call === "connected" || state.call === "many" || sharing;
   const [call, setCall] = useState(() =>
-    inCall ? world.liveCall(state.call === "many" ? world.members.slice(2) : []) : null,
+    inCall
+      ? world.liveCall(
+          state.call === "many" || state.call === "share-many"
+            ? world.members.slice(2)
+            : state.call === "share"
+              ? world.members.slice(2, 4)
+              : [],
+        )
+      : null,
   );
+  // Sharing: the first other person shares a screen, and everyone else in the call has a camera on.
+  const [remoteTiles] = useState(() => {
+    if (!sharing) return [];
+    const others = world.members.filter((m) => m.memberId !== session.me.memberId);
+    const inThisCall = state.call === "share" ? others.slice(0, 3) : others;
+    return inThisCall.map((m, i) => {
+      world.setMyMedia(m.memberId as string, { muted: i % 3 === 2, camera: true, screen: i === 0 });
+      return {
+        identity: m.memberId as string,
+        join: `${m.memberId}.gym`,
+        isLocal: false,
+        camera: gymCameraTrack(initialsOf(m.name as string), (i * 47) % 360),
+        screen: i === 0 ? gymScreenTrack() : undefined,
+      };
+    });
+  });
   const [media, setMedia] = useState({ muted: false, camera: false, screen: false });
+  // What a viewer sets for others: only state here, with the layers a share and a camera send.
+  const [volumes, setVolumes] = useState<ReadonlyMap<string, MemberVolume>>(() => new Map());
+  const [videoViews, setVideoViews] = useState<ReadonlyMap<VideoKey, VideoView>>(() => new Map());
   const toast = useToast();
   const report = (media: { muted: boolean; camera: boolean; screen: boolean }) => {
     world.setMyMedia(session.me.memberId as string, media);
@@ -414,7 +472,10 @@ function GymCall({ children }: { children: ReactNode }) {
       ...media,
       speaking: new Set(call && !media.muted ? [session.me.memberId as string] : []),
       tiles: call
-        ? [{ identity: session.me.memberId, join: `${session.me.memberId}.gym`, isLocal: true }]
+        ? [
+            { identity: session.me.memberId, join: `${session.me.memberId}.gym`, isLocal: true },
+            ...remoteTiles,
+          ]
         : [],
       join: async () => {
         if (state.call === "join-fails") {
@@ -432,15 +493,20 @@ function GymCall({ children }: { children: ReactNode }) {
       shareQuality: null,
       changeShareQuality: async () => {},
       voice: "standard",
-      screenView: new Map(),
-      setScreenView: () => {},
+      videoViews,
+      setVideoView: (join, source, view) =>
+        setVideoViews((v) => new Map(v).set(videoKey(join, source), view)),
+      videoChoicesFor: (_join, source) => videoChoices(GYM_LAYERS[source], sharing),
+      volumes,
+      setVolume: (memberId, source, volume) =>
+        setVolumes((v) => withVolume(v, memberId, source, volume)),
       cameraQuality: "720p" as never,
       setCameraQuality: async () => {},
       micTrack: null,
       selfCamera: null,
       krisp: { state: "off", why: "the gym has no microphone" },
     }),
-    [call, media, session.me.memberId, toast],
+    [call, media, session.me.memberId, toast, remoteTiles, volumes, videoViews, sharing],
   );
   return <CallContext.Provider value={value}>{children}</CallContext.Provider>;
 }

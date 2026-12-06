@@ -645,3 +645,232 @@
   align-items: center;
   padding-left: var(--space-4);
 }
+
+/* The stage and the conversation share the channel's column (0.2.29: a big shared screen pushed the
+   composer below the window and left the messages a strip that couldn't scroll). The conversation
+   always keeps room to read and scroll, the composer is never squeezed, and the stage takes what's
+   left: it gives way first, its screen scaling down inside it. */
+:root .channel-col.has-stage {
+  --chat-min: clamp(calc(var(--space-40) * 3), 26vh, calc(var(--space-40) * 5 + var(--space-20)));
+}
+:root .channel-col.has-stage > .messages {
+  flex: 1 1 0;
+  min-height: var(--chat-min);
+}
+:root .channel-col.has-stage > :is(.main-head, .stage-bar, .composer, .jump-bar) {
+  flex: none;
+}
+:root .channel-col.has-stage > .call-stage {
+  flex: 0 1 auto;
+  min-height: 0;
+}
+/* With a screen up: the screens fill the stage's height and scale down with it (the picture keeps
+   its shape inside its tile), and the cameras are one strip under them. */
+:root .call-stage.has-screen {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-10);
+  height: min(46vh, calc(var(--space-40) * 14));
+  max-height: none;
+  overflow: hidden;
+  /* Its height comes from the column, never from its tiles, so the strip can drop out below. */
+  container-type: size;
+}
+/* Expand: as much of the column as a shorter conversation leaves. */
+:root .channel-col.has-stage:has(> .call-stage.expanded) {
+  --chat-min: clamp(calc(var(--space-40) * 3), 16vh, calc(var(--space-40) * 4));
+}
+:root .call-stage.has-screen.expanded {
+  flex: 1 1 auto;
+  height: 100%;
+}
+:root .stage-screens {
+  flex: 1 1 0;
+  min-height: 0;
+  display: flex;
+  gap: var(--space-10);
+}
+:root .stage-screens > .tile.screen,
+:root .stage-screens > .tile.screen.is-expanded {
+  flex: 1 1 0;
+  min-width: 0;
+  height: auto;
+}
+:root .stage-strip {
+  flex: none;
+  display: flex;
+  justify-content: safe center;
+  gap: var(--space-8);
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+:root .stage-strip > .tile {
+  flex: none;
+  /* Under a third of the stage's height, so a short window's stage keeps most of it for the screen. */
+  height: min(calc(var(--space-48) * 2), 30cqh);
+  width: auto;
+  aspect-ratio: 16 / 10;
+}
+
+/* A person's menu on their tile (CallTileMenu.tsx): their volumes for you, then mutes and quality. */
+:root .tile-menu {
+  width: calc(var(--space-40) * 7);
+}
+:root .tile-menu-volumes {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-8);
+  padding: var(--space-4) var(--space-8) var(--space-8);
+}
+:root .tile-menu-check {
+  display: inline-flex;
+  width: var(--icon-14);
+  flex: none;
+}
+:root .tile-menu-check[data-unchecked] {
+  visibility: hidden;
+}
+
+/* A volume from silent to 200%: the label and the level, then the track with 100% marked. The look
+   matches the shared browser's volume (views/browser/browser.css). */
+.volume-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: var(--space-8);
+  font-size: var(--font-13);
+  line-height: var(--line-13);
+}
+.volume-value {
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
+.volume-row [data-slot="slider-control"] {
+  display: flex;
+  align-items: center;
+  height: var(--space-20);
+  cursor: pointer;
+}
+.volume-row [data-slot="slider-track"] {
+  position: relative;
+  width: 100%;
+  height: var(--space-4);
+  border-radius: var(--radius-pill);
+  background: var(--line);
+}
+.volume-row [data-slot="slider-indicator"] {
+  height: 100%;
+  border-radius: inherit;
+  background: var(--text);
+}
+.volume-row [data-slot="slider-thumb"] {
+  top: 50%;
+  width: var(--space-12);
+  height: var(--space-12);
+  border-radius: var(--radius-pill);
+  background: var(--text);
+  border: var(--pixel-pair) solid var(--ground);
+  translate: -50% -50%;
+}
+.volume-row [data-slot="slider-thumb"]:has(:focus-visible) {
+  outline: var(--focus-width) solid var(--focus-color);
+  outline-offset: var(--focus-gap);
+}
+/* 100%: as the person sends it. Past it the app adds gain. */
+.volume-full {
+  position: absolute;
+  left: 50%;
+  top: calc(-1 * var(--space-3));
+  bottom: calc(-1 * var(--space-3));
+  width: var(--pixel-pair);
+  background: var(--faint);
+  translate: -50% 0;
+}
+.volume-row[data-muted] [data-slot="slider-indicator"],
+.volume-row[data-muted] [data-slot="slider-thumb"] {
+  background: var(--faint);
+}
+
+/* The visible way into a tile's menu: in its corner, while the pointer or focus is on the tile. */
+:root .tile .tile-menu-btn {
+  position: absolute;
+  top: var(--space-6);
+  right: var(--space-6);
+  width: var(--ctl-small);
+  height: var(--ctl-small);
+  background: color-mix(in srgb, var(--ground) 82%, transparent);
+  opacity: 0;
+}
+:root .tile:is(:hover, :focus-within) .tile-menu-btn,
+:root .tile .tile-menu-btn[data-open] {
+  opacity: 1;
+}
+:root .tile:focus-visible {
+  outline: var(--focus-width) solid var(--focus-color);
+  outline-offset: var(--focus-gap);
+}
+
+/* Minimized: one short strip of small tiles under the call bar, and Show to bring the stage back. */
+:root .channel-col.has-stage > .call-stage.minimized {
+  display: flex;
+  align-items: center;
+  gap: var(--space-8);
+  height: auto;
+  max-height: none;
+  padding-block: var(--space-4) var(--space-8);
+  overflow: hidden;
+}
+:root .call-stage.minimized .stage-strip {
+  flex: 1 1 auto;
+  min-width: 0;
+  justify-content: flex-start;
+}
+:root .call-stage.minimized .stage-strip > .tile {
+  height: var(--space-48);
+}
+:root .call-stage.minimized .tile-name {
+  display: none;
+}
+:root .stage-restore {
+  flex: none;
+  gap: var(--space-4);
+}
+:root .stage-toggle:not([data-pressed]) svg {
+  rotate: 180deg;
+}
+
+/* A screen popped out: a small tile over the conversation's corner, above the composer. */
+:root .channel-col > .tile.screen.stage-float {
+  /* Above the conversation's "new messages" bar (z-index 4), below popups in the top layer. */
+  --layer-call-float: 5;
+  position: absolute;
+  z-index: var(--layer-call-float);
+  right: var(--space-18);
+  bottom: calc(var(--space-48) * 2 + var(--space-8));
+  width: min(calc(var(--space-40) * 8), 45%);
+  height: auto;
+  aspect-ratio: 16 / 9;
+  box-shadow: var(--float-shadow);
+}
+:root .stage-float .tile-tools {
+  padding: var(--space-2);
+}
+
+/* A remote person's row with their volume menu: the button shows on hover or focus, at the end. */
+:root .call-member.has-menu {
+  position: relative;
+}
+:root .call-member .call-member-menu {
+  width: var(--ctl-small);
+  height: var(--ctl-small);
+  flex: none;
+  opacity: 0;
+}
+:root .call-member:is(:hover, :focus-within) .call-member-menu,
+:root .call-member .call-member-menu[data-open] {
+  opacity: 1;
+}
+:root .call-member.has-menu:focus-visible {
+  outline: var(--focus-width) solid var(--focus-color);
+  outline-offset: calc(-1 * var(--focus-width));
+}

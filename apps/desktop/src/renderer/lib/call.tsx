@@ -21,6 +21,8 @@ import {
   LocalAudioTrack,
   LocalVideoTrack,
   type Participant,
+  type RemoteAudioTrack,
+  type RemoteParticipant,
   type RemoteTrackPublication,
   Room,
   RoomEvent,
@@ -48,6 +50,22 @@ import {
   type ShareQuality,
 } from "./callQuality";
 import { CallMedia, type MediaDevices } from "./callMedia";
+import {
+  MAX_LEVEL,
+  playbackLevel,
+  rememberedVolumes,
+  videoChoices,
+  videoKey,
+  volumeOf,
+  withVolume,
+  type AudioSource,
+  type Layer,
+  type MemberVolume,
+  type VideoChoice,
+  type VideoKey,
+  type VideoView,
+  type Volume,
+} from "./callVolume";
 import { DEFAULT_DEVICE, deviceConstraint, deviceFor, listDevices, onDevicesChange, onSavedDeviceChange, saveDevice, savedDevice, type DeviceOption } from "./devices";
 import { errorFields, log, type Fields } from "./log";
 
@@ -95,9 +113,14 @@ export type CallContextValue = {
   changeShareQuality(quality: ShareQuality): Promise<void>;
   /** The voice quality this call publishes with: its channel's, capped by the team's limit. */
   voice: CallQuality;
-  /** How you watch each shared screen, by LiveKit identity: as adaptive stream picks, or its low layer. */
-  screenView: ReadonlyMap<string, ScreenView>;
-  setScreenView(join: string, view: ScreenView): void;
+  /** The layer you watch each camera and screen at, by join and source (lib/callVolume.ts). Auto when unset. */
+  videoViews: ReadonlyMap<VideoKey, VideoView>;
+  setVideoView(join: string, source: "camera" | "screen", view: VideoView): void;
+  /** What a remote camera or screen offers: Auto, and the layers its publisher sends below the top. */
+  videoChoicesFor(join: string, source: "camera" | "screen"): VideoChoice[];
+  /** How loud each person's voice and screen sound play for you, by member; remembered on this computer. */
+  volumes: ReadonlyMap<string, MemberVolume>;
+  setVolume(memberId: string, source: AudioSource, volume: Volume): void;
   /** Your camera's quality on this computer (Settings, Calls). */
   cameraQuality: CameraQuality;
   setCameraQuality(quality: CameraQuality): Promise<void>;
@@ -108,7 +131,7 @@ export type CallContextValue = {
   krisp: KrispState;
 };
 
-export type ScreenView = "auto" | "low";
+export type { AudioSource, MemberVolume, VideoChoice, VideoView, Volume } from "./callVolume";
 
 /** Exported for the gym (gym/), which gives the shell a call without LiveKit. */
 export const CallContext = createContext<CallContextValue | null>(null);
@@ -261,7 +284,19 @@ class AppCall {
   host: Host | null = null;
   state: SessionState = { status: "idle", callId: null, participationId: null, channelId: null };
   speaking: ReadonlySet<string> = new Set();
-  screenView: ReadonlyMap<string, ScreenView> = new Map();
+  videoViews: ReadonlyMap<VideoKey, VideoView> = new Map();
+  /** Remembered on this computer, by member, so a level holds when they join again. */
+  volumes: ReadonlyMap<string, MemberVolume> = rememberedVolumes();
+  /**
+   * Gain past 100% for remote audio tracks turned up that far, through this call's own AudioContext.
+   * Each names the room its track came from: an old room still disconnecting after a switch or a
+   * rejoin removes only its own, never the new room's.
+   */
+  readonly #boosts = new Map<
+    RemoteAudioTrack,
+    { room: Room; source: MediaStreamAudioSourceNode; gain: GainNode }
+  >();
+  #audioContext: AudioContext | null = null;
   krisp: KrispState = { state: "off", why: "not in a call" };
   /** The voice quality calls.join gave, until channels.list has the channel. */
   joinedVoice: CallQuality = "standard";
@@ -332,7 +367,7 @@ class AppCall {
         // restart to update, also while no view shows it (release keeps it for UNMOUNTED_GRACE_MS).
         reportInCall(state.status !== "idle");
         if (state.status === "idle") {
-          this.screenView = new Map();
+          this.videoViews = new Map();
           this.speaking = new Set();
           this.krisp = { state: "off", why: "not in a call" };
         }
@@ -415,6 +450,9 @@ class AppCall {
     if (this.#releaseTimer) clearTimeout(this.#releaseTimer);
     for (const stop of this.#stops.splice(0)) stop();
     await this.session.dispose(why);
+    this.#unboostAll();
+    void this.#audioContext?.close().catch(() => {});
+    this.#audioContext = null;
     this.#audioHost.remove();
   }
 
@@ -575,6 +613,7 @@ class AppCall {
     if (speaker !== this.#applied.audiooutput && (await this.media.setOutputDevice(speaker))) {
       this.#applied.audiooutput = speaker;
       for (const element of this.#audioHost.querySelectorAll("audio")) void setSink(element, speaker);
+      if (this.#audioContext) void setContextSink(this.#audioContext, speaker);
     }
   }
 
@@ -613,19 +652,29 @@ class AppCall {
         this.speaking = new Set(speakers.map((p) => memberIdOf(p.identity)));
         refresh();
       })
-      .on(RoomEvent.TrackSubscribed, (remote: RemoteTrack) => {
-        if (remote.kind === Track.Kind.Audio) {
-          const element = remote.attach();
-          element.muted = fakeMedia;
-          audio.add(element);
-          this.#audioHost.append(element);
-          const speaker = savedDevice("audiooutput");
-          if (speaker !== DEFAULT_DEVICE) void setSink(element, speaker);
-        }
-        lk("info", "track subscribed", { kind: remote.kind, source: remote.source });
-        refresh();
-      })
+      .on(
+        RoomEvent.TrackSubscribed,
+        (
+          remote: RemoteTrack,
+          _publication: RemoteTrackPublication,
+          participant: RemoteParticipant,
+        ) => {
+          if (remote.kind === Track.Kind.Audio) {
+            const element = remote.attach();
+            element.muted = fakeMedia;
+            audio.add(element);
+            this.#audioHost.append(element);
+            const speaker = savedDevice("audiooutput");
+            if (speaker !== DEFAULT_DEVICE) void setSink(element, speaker);
+            // At the level you set for this person, remembered from any earlier join.
+            if (participant) this.#play(participant, room);
+          }
+          lk("info", "track subscribed", { kind: remote.kind, source: remote.source });
+          refresh();
+        },
+      )
       .on(RoomEvent.TrackUnsubscribed, (remote: RemoteTrack) => {
+        if (remote.kind === Track.Kind.Audio) this.#unboost(remote as RemoteAudioTrack);
         remote.detach().forEach((element) => {
           element.remove();
           audio.delete(element);
@@ -703,11 +752,127 @@ class AppCall {
         this.media.detach(room);
         room.removeAllListeners();
         await room.disconnect();
+        this.#unboostAll(room);
         if (this.room === room) this.room = null;
         for (const element of audio) element.remove();
         audio.clear();
       },
     };
+  }
+
+  // ---------- what you hear and see of each person ----------
+
+  /** Sets how loud a person's voice or screen sound plays for you, on every join of theirs, and remembers it. */
+  setVolume(memberId: string, source: AudioSource, volume: Volume) {
+    this.volumes = withVolume(this.volumes, memberId, source, volume);
+    const room = this.room;
+    for (const participant of room?.remoteParticipants.values() ?? []) {
+      if (room && memberIdOf(participant.identity) === memberId) this.#play(participant, room);
+    }
+    this.bump();
+  }
+
+  /**
+   * Plays a participant's microphone and screen sound at the levels set for their member. Up to
+   * 100% is LiveKit's per-participant volume (the audio element's own); past it, the element is
+   * muted and the track plays through a gain node instead, since an element's volume stops at 1.
+   */
+  #play(participant: RemoteParticipant, room: Room) {
+    const volume = volumeOf(this.volumes, memberIdOf(participant.identity));
+    const sources = [
+      ["voice", Track.Source.Microphone],
+      ["stream", Track.Source.ScreenShareAudio],
+    ] as const;
+    for (const [source, lkSource] of sources) {
+      const level = playbackLevel(volume[source]);
+      participant.setVolume(Math.min(1, level), lkSource);
+      const track = participant.getTrackPublication(lkSource)?.track as
+        | RemoteAudioTrack
+        | undefined;
+      if (track) this.#boost(track, level, room);
+    }
+  }
+
+  #boost(track: RemoteAudioTrack, level: number, room: Room) {
+    const element = track.attachedElements[0];
+    const ctx = level > 1 && !fakeMedia && element ? this.#context() : null;
+    if (!ctx || !element) {
+      this.#unboost(track);
+      return;
+    }
+    let boost = this.#boosts.get(track);
+    if (!boost) {
+      // The element stays attached (muted): Chromium feeds a remote WebRTC track to Web Audio only
+      // while a media element plays it.
+      const source = ctx.createMediaStreamSource(new MediaStream([track.mediaStreamTrack]));
+      const gain = ctx.createGain();
+      source.connect(gain).connect(ctx.destination);
+      boost = { room, source, gain };
+      this.#boosts.set(track, boost);
+    }
+    boost.gain.gain.value = Math.min(MAX_LEVEL, level);
+    element.muted = true;
+    if (ctx.state === "suspended") void ctx.resume().catch(() => {});
+  }
+
+  #unboost(track: RemoteAudioTrack) {
+    const boost = this.#boosts.get(track);
+    if (!boost) return;
+    boost.source.disconnect();
+    boost.gain.disconnect();
+    this.#boosts.delete(track);
+    for (const element of track.attachedElements) element.muted = fakeMedia;
+  }
+
+  /** Removes the boosts of one room's tracks, or of every room when the call ends. */
+  #unboostAll(room?: Room) {
+    for (const [track, boost] of this.#boosts) {
+      if (!room || boost.room === room) this.#unboost(track);
+    }
+  }
+
+  /** The AudioContext for gain past 100%, on the chosen speaker; null where Web Audio isn't there. */
+  #context(): AudioContext | null {
+    if (this.#audioContext) return this.#audioContext;
+    if (typeof AudioContext === "undefined") return null;
+    this.#audioContext = new AudioContext();
+    const speaker = savedDevice("audiooutput");
+    if (speaker !== DEFAULT_DEVICE) void setContextSink(this.#audioContext, speaker);
+    return this.#audioContext;
+  }
+
+  /** The remote camera or screen publication for a join, while it's subscribed. */
+  publication(join: string, source: "camera" | "screen"): RemoteTrackPublication | undefined {
+    const participant = this.room?.remoteParticipants.get(join);
+    const publication = participant?.getTrackPublication(
+      source === "camera" ? Track.Source.Camera : Track.Source.ScreenShare,
+    ) as RemoteTrackPublication | undefined;
+    return publication?.isSubscribed ? publication : undefined;
+  }
+
+  /** A remote video's choices, from the layers its publisher sends. */
+  videoChoicesFor(join: string, source: "camera" | "screen"): VideoChoice[] {
+    const publication = this.publication(join, source);
+    const layers = publication?.trackInfo?.layers as Layer[] | undefined;
+    return videoChoices(layers, Boolean(publication?.simulcasted));
+  }
+
+  /**
+   * Applies each remote video's choice: Medium or Low asks LiveKit for at most that layer, whatever
+   * the tile's size; Auto lets adaptive stream pick again. Run again when a video starts over.
+   */
+  applyVideoViews() {
+    for (const participant of this.room?.remoteParticipants.values() ?? []) {
+      for (const source of ["camera", "screen"] as const) {
+        const publication = this.publication(participant.identity, source);
+        if (!publication) continue;
+        const view = this.videoViews.get(videoKey(participant.identity, source)) ?? "auto";
+        const choice = this.videoChoicesFor(participant.identity, source).find(
+          (c) => c.view === view,
+        );
+        publication.setVideoQuality(choice?.quality ?? VideoQuality.HIGH);
+      }
+    }
   }
 
   tiles(): CallTile[] {
@@ -859,26 +1024,28 @@ export function CallProvider({ children }: { children: ReactNode }) {
     await call?.media.changeShareQuality(quality);
   }, [call]);
 
-  const setScreenView = useCallback(
-    (joinId: string, view: ScreenView) => {
+  const setVideoView = useCallback(
+    (joinId: string, source: "camera" | "screen", view: VideoView) => {
       if (!call) return;
-      call.screenView = new Map(call.screenView).set(joinId, view);
+      call.videoViews = new Map(call.videoViews).set(videoKey(joinId, source), view);
       call.bump();
     },
     [call],
   );
-  const screenView = call?.screenView ?? EMPTY_VIEWS;
-  // Low asks LiveKit for the share's low layer, whatever the tile's size; Auto lets adaptive stream
-  // pick again. Applied again when a share starts over (a new publication).
-  useEffect(() => {
-    const room = call?.room;
-    if (!room) return;
-    for (const participant of room.remoteParticipants.values()) {
-      const publication = participant.getTrackPublication(Track.Source.ScreenShare) as RemoteTrackPublication | undefined;
-      if (!publication?.isSubscribed) continue;
-      publication.setVideoQuality(screenView.get(participant.identity) === "low" ? VideoQuality.LOW : VideoQuality.HIGH);
-    }
-  }, [call, screenView, version]);
+  const videoViews = call?.videoViews ?? EMPTY_VIEWS;
+  // Applied again on every track change, so a video that starts over (a new publication) keeps its choice.
+  useEffect(() => call?.applyVideoViews(), [call, videoViews, version]);
+  const videoChoicesFor = useCallback(
+    (joinId: string, source: "camera" | "screen") =>
+      call?.videoChoicesFor(joinId, source) ?? videoChoices(undefined, false),
+    [call],
+  );
+  const volumes = call?.volumes ?? EMPTY_VOLUMES;
+  const setVolume = useCallback(
+    (memberId: string, source: AudioSource, volume: Volume) =>
+      call?.setVolume(memberId, source, volume),
+    [call],
+  );
 
   // `version` changes whenever a track or participant changes.
   const tiles = useMemo<CallTile[]>(() => (version < 0 || !call ? [] : call.tiles()), [call, version]);
@@ -910,8 +1077,11 @@ export function CallProvider({ children }: { children: ReactNode }) {
       shareQuality,
       changeShareQuality,
       voice,
-      screenView,
-      setScreenView,
+      videoViews,
+      setVideoView,
+      videoChoicesFor,
+      volumes,
+      setVolume,
       cameraQuality,
       setCameraQuality,
       micTrack,
@@ -920,13 +1090,14 @@ export function CallProvider({ children }: { children: ReactNode }) {
     }),
     // `version` stands for the media fields read off the call (muted, camera and the rest).
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [callId, channelId, status, muted, camera, screen, speaking, tiles, join, leave, toggleMute, toggleCamera, shareScreen, stopScreen, shareQuality, changeShareQuality, voice, screenView, setScreenView, cameraQuality, setCameraQuality, micTrack, selfCamera, krisp, version],
+    [callId, channelId, status, muted, camera, screen, speaking, tiles, join, leave, toggleMute, toggleCamera, shareScreen, stopScreen, shareQuality, changeShareQuality, voice, videoViews, setVideoView, videoChoicesFor, volumes, setVolume, cameraQuality, setCameraQuality, micTrack, selfCamera, krisp, version],
   );
 
   return <CallContext.Provider value={value}>{children}</CallContext.Provider>;
 }
 
-const EMPTY_VIEWS: ReadonlyMap<string, ScreenView> = new Map();
+const EMPTY_VIEWS: ReadonlyMap<VideoKey, VideoView> = new Map();
+const EMPTY_VOLUMES: ReadonlyMap<string, MemberVolume> = new Map();
 const EMPTY_SPEAKING: ReadonlySet<string> = new Set();
 const IDLE_KRISP: KrispState = { state: "off", why: "not in a call" };
 
@@ -941,6 +1112,17 @@ function initialsOf(name: string): string {
     .slice(0, 2)
     .map((w) => w[0]!.toUpperCase())
     .join("");
+}
+
+/** The boost AudioContext's speaker (Chromium's AudioContext.setSinkId). */
+async function setContextSink(context: AudioContext, deviceId: string) {
+  try {
+    await (context as AudioContext & { setSinkId?: (id: string) => Promise<void> }).setSinkId?.(
+      deviceId === DEFAULT_DEVICE ? "" : deviceId,
+    );
+  } catch {
+    // The boost stays on the system's speaker.
+  }
 }
 
 async function setSink(element: HTMLMediaElement, deviceId: string) {

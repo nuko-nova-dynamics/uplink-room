@@ -216,3 +216,93 @@ test("while joining, the bar says so in place of the time", async () => {
   expect(host.querySelector('.call-status[role="status"]')?.textContent).toBe("Joining");
   expect(button(host, "Mute")?.disabled).toBe(true);
 });
+
+test("someone muted for you from their tile can be unmuted from their row once their camera is off", async () => {
+  const { withVolume } = await import("../lib/callVolume");
+  const camera = { isMuted: false, attach: () => {}, detach: () => [] };
+  const anaWithCamera = { ...live.participants[1]!, camera: true };
+  let call = {
+    ...live,
+    participants: [live.participants[0]!, anaWithCamera, live.participants[2]!],
+  };
+  const host = document.createElement("div");
+  document.body.append(host);
+  const root = createRoot(host);
+  roots.push(root);
+  const render = () =>
+    act(async () =>
+      root.render(
+        <>
+          <CallBar call={call as never} channelId={"cgeneral" as never} />
+          <CallStage call={call as never} />
+        </>,
+      ),
+    );
+  state.call = {
+    ...state.call,
+    callId: "call1",
+    channelId: "cgeneral",
+    status: "connected",
+    muted: false,
+    camera: false,
+    screen: false,
+    tiles: [
+      { identity: "mrosa", join: "mrosa.j1", isLocal: true },
+      { identity: "mana", join: "mana.j1", isLocal: false, camera },
+    ],
+    videoViews: new Map(),
+    videoChoicesFor: () => [{ view: "auto", label: "Auto", hint: "" }],
+    volumes: new Map(),
+    setVolume: vi.fn((memberId: string, source: "voice" | "stream", volume: unknown) => {
+      state.call = {
+        ...state.call,
+        volumes: withVolume(state.call["volumes"] as never, memberId, source, volume as never),
+      };
+      void render();
+    }),
+  };
+  const mutedForAna = () => (state.call["volumes"] as Map<string, any>).get("mana")?.voice.muted;
+  const checkbox = (label: string) =>
+    [...document.querySelectorAll<HTMLElement>('[role="menuitemcheckbox"]')].find(
+      (i) => i.textContent?.trim() === label,
+    );
+  await render();
+
+  // Muted for you from her camera tile.
+  await click(button(host, "Volume and quality for Ana Ruiz"));
+  await click(checkbox("Mute Ana for you"));
+  expect(mutedForAna()).toBe(true);
+  await key(document.activeElement!, "Escape");
+  await act(() => settle());
+
+  // Her camera goes off: no tile, so no tile menu.
+  call = {
+    ...call,
+    participants: [live.participants[0]!, live.participants[1]!, live.participants[2]!],
+  };
+  state.call = { ...state.call, tiles: [{ identity: "mrosa", join: "mrosa.j1", isLocal: true }] };
+  await render();
+  expect(host.querySelector(".call-stage")).toBeNull();
+  expect(button(host, "Volume and quality for Ana Ruiz")).toBeUndefined();
+
+  // Her row in the people list says she's muted for you, and unmutes her.
+  await click(host.querySelector<HTMLElement>(".call-faces")!);
+  const row = [...document.querySelectorAll<HTMLElement>(".call-people .call-member")].find((r) =>
+    r.textContent?.includes("Ana Ruiz"),
+  )!;
+  expect(row.querySelector('[aria-label="Muted for you"]')).not.toBeNull();
+  // Your own row has no volume menu.
+  const mine = [...document.querySelectorAll<HTMLElement>(".call-people .call-member")].find((r) =>
+    r.textContent?.includes("Rosa Vega"),
+  )!;
+  expect(mine.querySelector("button")).toBeNull();
+  await click(row.querySelector<HTMLElement>('button[aria-label="Volume for Ana Ruiz"]')!);
+  const unmute = checkbox("Mute Ana for you")!;
+  expect(unmute.getAttribute("aria-checked")).toBe("true");
+  await click(unmute);
+  expect(mutedForAna()).toBeUndefined();
+  expect(state.call["setVolume"]).toHaveBeenLastCalledWith("mana", "voice", {
+    level: 1,
+    muted: false,
+  });
+});

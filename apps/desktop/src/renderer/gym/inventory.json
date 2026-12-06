@@ -2091,6 +2091,69 @@
       }
     },
     {
+      "id": "call-tile-menu",
+      "name": "TileWithMenu",
+      "kind": "component",
+      "sources": ["apps/desktop/src/renderer/components/CallTileMenu.tsx"],
+      "selector": ".tile-menu",
+      "zoom": false,
+      "states": [
+        {
+          "id": "default",
+          "gymState": "call-share",
+          "steps": [
+            {
+              "do": "hover",
+              "target": ".stage-strip .tile"
+            },
+            {
+              "do": "click",
+              "target": ".stage-strip .tile .tile-menu-btn"
+            }
+          ]
+        },
+        {
+          "id": "hover",
+          "gymState": "call-share",
+          "steps": [
+            {
+              "do": "hover",
+              "target": ".stage-strip .tile"
+            }
+          ]
+        },
+        {
+          "id": "open",
+          "gymState": "call-share",
+          "steps": [
+            {
+              "do": "hover",
+              "target": ".stage-strip .tile"
+            },
+            {
+              "do": "click",
+              "target": ".stage-strip .tile .tile-menu-btn"
+            },
+            {
+              "do": "key",
+              "key": "ArrowDown"
+            }
+          ]
+        }
+      ],
+      "notApplicable": {
+        "focus-visible": "The menu's slider thumbs and items show the shared focus ring; the tile's own ring is drawn by .tile:focus-visible.",
+        "pressed": "The menu has no pressed presentation; its trigger is the shared icon button.",
+        "selected": "The chosen quality shows its check, captured in the default state.",
+        "disabled": "Nothing in a person's menu is ever disabled: every choice is the viewer's own.",
+        "loading": "Volumes and layers apply locally at once; there is nothing to wait for.",
+        "error": "Setting a volume or a layer can't fail visibly: storage that can't be written still applies for the call.",
+        "empty": "A menu always has the person's voice volume; a video with one layer offers Auto alone, so the quality group drops out.",
+        "overflow": "The menu has a fixed width and long names truncate in its title row.",
+        "many": "One menu per person; the many-tiles case is the call-share-many stage."
+      }
+    },
+    {
       "id": "call-settings-call-settings",
       "name": "CallSettings",
       "kind": "component",
