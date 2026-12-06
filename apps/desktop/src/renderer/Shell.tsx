@@ -491,16 +491,16 @@ export function ShellView({
                           : undefined;
                       const hover =
                         entry.kind === "agent"
-                          ? `${entry.name}${added ? `, added by ${added.name}. It can do at most what ${added.name} can.` : ""}${
+                          ? `${entry.name}${added ? `, added by ${added.name} (limited to ${added.name}'s permissions)` : ""}${
                               entry.reach === "checks_in"
-                                ? " It reads and posts through its connector when it runs, so it sees messages when it next checks."
+                                ? ". Checks in on its own schedule."
                                 : entry.reach === "mcp_events"
-                                  ? " Subscribed over MCP Events, so the room wakes it when messages or tasks arrive."
+                                  ? ". Wakes via MCP Events."
                                   : ""
                             }`
                           : joinedOnly(entry)
-                            ? `${harnessLabel(entry.name)}, joined by itself with uplink join: it has chat only, no terminal or thread`
-                            : `${entry.name}, running now`;
+                            ? `${harnessLabel(entry.name)}, joined with uplink join (chat only)`
+                            : `${entry.name}, running`;
                       // Its state and what it's on, also in the tooltip.
                       const doing =
                         entry.state === "idle"
@@ -846,7 +846,7 @@ export function ShellView({
                         fontSize: "var(--font-13)",
                       }}
                     >
-                      Projects are optional groups of tasks. Add one with +.
+                      No projects yet. Add one with +.
                     </div>
                   ) : null}
                   {(projects ?? []).length > 0 || boardPresence?.hasOpen ? (
@@ -1162,7 +1162,7 @@ function useDesktopPair(): PairApi {
     setAutoLinking(true);
     const name = `${session.me.name.split(/\s+/)[0] || session.me.name}'s ${desktop.platform === "darwin" ? "Mac" : "computer"}`;
     pair(name, { replace: false })
-      .then(() => toast.show(`This computer is linked as ${name}. Its bridge is running.`, true))
+      .then(() => toast.show(`Linked this computer as ${name}.`, true))
       .catch((error: unknown) =>
         desktop.log?.("warn", "pairing", "linking this computer by itself failed", {
           error: error instanceof Error ? error.message : String(error),

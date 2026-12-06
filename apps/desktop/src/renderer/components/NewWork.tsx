@@ -110,8 +110,7 @@ export function NewProjectDialog({
           }}
         />
         <FieldDescription className="hint">
-          The project gets its own channel and a board of tasks. Pick a repo first and it takes the
-          repo's name.
+          Creates a channel and task board. Picking a repo first sets the name.
         </FieldDescription>
       </Field>
       <Field className="field">
@@ -125,7 +124,7 @@ export function NewProjectDialog({
           }}
         />
         <FieldDescription className="hint">
-          New runs offer these repos, and unfiled runs in them are suggested for this project.
+          Offered for new runs and used to suggest a project for unfiled runs.
         </FieldDescription>
       </Field>
     </Dialog>
@@ -223,7 +222,7 @@ export function NewTaskDialog({
           onValueChange={setDescription}
         />
         <FieldDescription className="hint">
-          You own the task. It can have no runs yet: pick an agent when you're ready.
+          You own this task. Start a run whenever you're ready.
         </FieldDescription>
       </Field>
       {project ? <TaskFilePicker key={project} projectId={project as Id<"projects">} files={files} onChange={setFiles} /> : null}

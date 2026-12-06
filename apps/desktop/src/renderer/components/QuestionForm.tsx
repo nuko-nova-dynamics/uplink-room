@@ -154,8 +154,8 @@ export function QuestionForm({
           {!ready ? (
             <span className="hint">
               {questions.length === 1
-                ? "Pick an answer or write your own."
-                : "Answer every question to send."}
+                ? "Select or enter an answer."
+                : "Answer all questions to send."}
             </span>
           ) : null}
         </div>

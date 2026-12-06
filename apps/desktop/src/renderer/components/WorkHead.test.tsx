@@ -74,13 +74,13 @@ test("Access is labeled as what teammates can do, and tells the driver their key
   const group = driving.host.querySelector('[role="group"]')!;
   expect(document.getElementById(group.getAttribute("aria-labelledby")!)?.textContent).toBe("Teammates can");
   expect(driving.host.querySelector(".access-line")?.textContent).toBe(
-    "They can propose commands, and you choose which to send. Your keyboard stays on at every level.",
+    "Teammates can suggest commands; you decide which to run. You keep keyboard control at every level.",
   );
   driving.unmount();
 
   const watching = renderAccess({ me: false, name: "Axel" }, false);
   expect(watching.host.querySelector(".access-read .label")?.textContent).toBe("Teammates can");
-  expect(watching.host.querySelector(".access-line")?.textContent).toBe("You can propose commands, and Axel chooses which to send.");
+  expect(watching.host.querySelector(".access-line")?.textContent).toBe("You can suggest commands; Axel decides which to run.");
   watching.unmount();
 });
 

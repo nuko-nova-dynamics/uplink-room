@@ -58,14 +58,14 @@ export function firstName(name: string): string {
 /** Why a machine can't take a run right now, or null. */
 export function machineBlock(machine: MachineRow, mine: boolean): string | null {
   if (machine.cloud && (machine.cloud.state === "deleting" || machine.cloud.state === "deleted")) {
-    return "This cloud machine is being deleted.";
+    return "Being deleted.";
   }
   if (takesOnlyItsPersonsRuns(machine, mine) && machine.belongsTo.kind === "person") {
-    return `${firstName(machine.belongsTo.member.name)}'s machine is set to ${ACCESS_META[machine.mostOpenAccess].label}: teammates can't start runs there.`;
+    return `${firstName(machine.belongsTo.member.name)}'s machine is set to ${ACCESS_META[machine.mostOpenAccess].label}: teammates can't start runs.`;
   }
-  if (machine.sharingStopped) return "Sharing is stopped on this machine.";
-  if (!machine.online && !wakesOnRun(machine)) return "Its bridge is offline.";
-  if (!mine && slotsFree(machine) <= 0) return "No free slot. Pick another machine or ask whoever it belongs to.";
+  if (machine.sharingStopped) return "Sharing is stopped.";
+  if (!machine.online && !wakesOnRun(machine)) return "Bridge is offline.";
+  if (!mine && slotsFree(machine) <= 0) return "No free slots.";
   return null;
 }
 
@@ -82,7 +82,7 @@ export function defaultMachine(machines: MachineRow[], mineOn: (m: MachineRow) =
 export function rexBlock(machine: MachineRow | undefined): string | null {
   if (!machine) return null;
   if (!machine.rex?.available)
-    return `${machine.name} can't open Rex tabs: Rex isn't installed there, it's a Windows machine, or its Uplink Room app is older than Rex tabs.`;
-  if (machine.rex?.running === false) return `Rex isn't running on ${machine.name}. Open Rex there first.`;
+    return `${machine.name} can't open Rex tabs (Rex not installed, Windows, or older app).`;
+  if (machine.rex?.running === false) return `Rex isn't running on ${machine.name}.`;
   return null;
 }

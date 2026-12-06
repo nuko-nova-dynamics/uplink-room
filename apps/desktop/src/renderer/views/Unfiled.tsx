@@ -35,13 +35,13 @@ export function Unfiled({ nav }: { nav: Nav }) {
       <header className="main-head work-head work-ui">
         <h1>Unfiled</h1>
         <span className="muted head-note">
-          Runs that aren't in a task yet, such as a thread started in T3 Code.
+          Runs not linked to a task yet.
         </span>
       </header>
       <div className="main-body inbox-scroll unfiled-body">
         <div className="inbox unfiled-list work-ui">
           {runs === undefined ? null : runs.length === 0 ? (
-            <Empty>Every run belongs to a task. Threads started outside a task show up here.</Empty>
+            <Empty>All runs belong to a task. Unlinked threads appear here.</Empty>
           ) : (
             runs.map((run) => {
               const title = run.title ?? `${runLabel(run)} run`;
@@ -203,7 +203,7 @@ export function FileDialog({
 
   return (
     <Dialog
-      title="File this run under a task"
+      title="File run under a task"
       onClose={onClose}
       footer={
         <>
@@ -288,8 +288,8 @@ export function FileDialog({
             </Select>
             <FieldDescription className="hint">
               {!selectedProject && projects !== undefined
-                ? "That project is no longer available. Choose another project or No project."
-                : "You will own the new task."}
+                ? "Project no longer available. Choose another or No project."
+                : "You'll own the new task."}
             </FieldDescription>
           </Field>
         </>

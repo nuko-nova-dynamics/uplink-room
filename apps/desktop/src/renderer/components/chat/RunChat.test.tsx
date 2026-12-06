@@ -144,7 +144,7 @@ test("the run's driver reads its inbox, sees how it hears, and chooses who can m
       onMessage={message}
     />,
   );
-  expect(host.textContent).toContain("Messages wait here until Uplink Room on julio-mbp can deliver them.");
+  expect(host.textContent).toContain("Queued until Uplink Room on julio-mbp can deliver.");
   const group = host.querySelector('[role="group"][aria-label="Who can message this run"]')!;
   expect([...group.querySelectorAll("button")].map((b) => [b.textContent, b.getAttribute("aria-pressed")])).toEqual([
     ["Anyone", "true"],
@@ -183,11 +183,11 @@ test("a message that didn't reach the run says why", () => {
   );
   const rows = [...host.querySelectorAll(".run-inbox li .hint")].map((hint) => hint.textContent);
   expect(rows).toEqual([
-    "Didn't reach it: its terminal ended first.",
-    "Didn't reach it: its driver changed to someone who can't see where this was posted.",
-    "May not have reached it: its session took it twice without saying it arrived.",
-    "Didn't reach it: this run is visible to people outside #launch, so it can't hear messages from there.",
-    "Didn't reach it: this run is visible to people outside that direct message, so it can't hear messages from there.",
+    "Not delivered: terminal ended.",
+    "Not delivered: new driver can't view this conversation.",
+    "Delivery unconfirmed after retry.",
+    "Not delivered: this run is visible outside #launch.",
+    "Not delivered: this run is visible outside that direct message.",
   ]);
 });
 
@@ -201,9 +201,9 @@ test("a teammate sees how many messages wait, not what they say, and who may mes
       onMessage={vi.fn()}
     />,
   );
-  expect(host.textContent).toContain("Hears you between turns: a message reaches it when its turn ends.");
+  expect(host.textContent).toContain("Delivers when the current turn ends.");
   expect(host.querySelector('[role="group"][aria-label="Who can message this run"]')).toBeNull();
-  expect(host.textContent).toContain("Only Julio and their agents can message it.");
+  expect(host.textContent).toContain("Only Julio and their agents.");
   expect(host.textContent).toContain("2 messages waiting. Only Julio reads what it's sent.");
   expect(host.querySelector(".run-inbox")).toBeNull();
   // It wouldn't get a message from you, so there's no button to send one.

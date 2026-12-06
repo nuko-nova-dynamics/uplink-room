@@ -71,10 +71,10 @@ function HandoffEntries({ taskId }: { taskId: Id<"tasks"> }) {
           ))}
         </ol>
       ) : (
-        <p className="hint">No handoff events in recent task activity.</p>
+        <p className="hint">No recent handoff events.</p>
       )}
       <p className="hint">
-        Looks at up to {HANDOFF_LIMIT} recent task activity entries. Older handoffs may not appear.
+        Showing up to {HANDOFF_LIMIT} recent activity entries.
       </p>
     </>
   );

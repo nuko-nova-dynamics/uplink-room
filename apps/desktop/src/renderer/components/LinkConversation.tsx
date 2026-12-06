@@ -304,7 +304,7 @@ function SendStatus({
   if (runId) return <A2AStatus runId={runId} name={link.name} />;
   if (link.reach === null) {
     return (
-      <StatusLine icon="alert" text={`The room can't reach ${link.name}, so it didn't get this.`} />
+      <StatusLine icon="alert" text={`${link.name} is unreachable; message wasn't delivered.`} />
     );
   }
   return null;
@@ -337,16 +337,16 @@ function A2AStatus({ runId, name }: { runId: Id<"runs">; name: string }) {
         ? `${name} didn't take this message: ${last.error}`
         : `${name} didn't take this message.`
       : last?.status === "unconfirmed"
-        ? `This may not have reached ${name}. It wasn't sent again.`
+        ? `Delivery to ${name} unconfirmed. Not resent.`
         : run.state === "failed"
           ? reason
             ? `${name} couldn't finish: ${reason}`
-            : `${name} reported that the task failed.`
+            : `${name} reported failure.`
           : run.state === "unknown" && reason
             ? reason
             : (last?.status === "pending" || last?.status === "sending") &&
                 peer?.status === "failed"
-              ? `Couldn't reach ${name}. ${peer.error ?? "The card couldn't be read."}`
+              ? `Couldn't reach ${name}. ${peer.error ?? "Couldn't read agent card."}`
               : undefined;
   return text ? <StatusLine icon="alert" text={text} /> : null;
 }
@@ -512,8 +512,8 @@ export function SendTarget({
                   {link.name}
                   <span className="pick-line">
                     {link.reach === null
-                      ? "Your Link: the room can't reach it now"
-                      : "Your Link: answers, or starts the work"}
+                      ? "Unreachable"
+                      : "Your Link: replies or starts work"}
                   </span>
                 </span>
                 <MenuItemIndicator>
@@ -525,7 +525,7 @@ export function SendTarget({
               <HarnessMark harness="claude-code" size={20} />
               <span className="pick-text">
                 New thread
-                <span className="pick-line">Claude Code in T3 Code, no question asked</span>
+                <span className="pick-line">Claude Code in T3 Code</span>
               </span>
               <MenuItemIndicator>
                 <Icon name="check" size={14} />
@@ -568,12 +568,12 @@ export function SendTarget({
           </MenuRadioGroup>
           {agents.length === 0 ? (
             <p className="muted pop-note">
-              Connect an agent over A2A or a routine webhook to make it your Link.
+              Connect an agent over A2A or a routine webhook to set your Link.
             </p>
           ) : null}
           {link ? (
             <MenuItem onSelect={() => onLink(null)}>
-              <span className="pick-text">No Link: messages start a thread</span>
+              <span className="pick-text">No Link (start a thread)</span>
             </MenuItem>
           ) : null}
         </MenuContent>

@@ -433,9 +433,9 @@ test("with a Link the room can't reach, the box says so and Enter starts a threa
     { messages: [said(1, julio, "and the Bayview feed?")] },
   );
   expect(host.querySelector(".composer-note")!.textContent).toBe(
-    "The room can't reach Grok Bot, your Link, so messages start a thread until it can.",
+    "Grok Bot is unreachable; messages will start a thread.",
   );
-  expect(status(host)).toEqual(["The room can't reach Grok Bot, so it didn't get this."]);
+  expect(status(host)).toEqual(["Grok Bot is unreachable; message wasn't delivered."]);
   expect(host.querySelector<HTMLTextAreaElement>(".inbox-ask")!.placeholder).toBe(
     "Tell an agent what to do",
   );

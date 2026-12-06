@@ -50,8 +50,8 @@ describe("machineBlock", () => {
 test("someone else's personal machine set to View or Suggest won't take your run, and says why; yours always will (ADR 0025)", () => {
   const axels = (mostOpenAccess: string) =>
     machine({ mostOpenAccess, belongsTo: { kind: "person", member: { memberId: "axel", name: "Axel Manosalvas", kind: "person" } } } as never);
-  expect(machineBlock(axels("suggest"), false)).toBe("Axel's machine is set to Suggest: teammates can't start runs there.");
-  expect(machineBlock(axels("watch"), false)).toBe("Axel's machine is set to View: teammates can't start runs there.");
+  expect(machineBlock(axels("suggest"), false)).toBe("Axel's machine is set to Suggest: teammates can't start runs.");
+  expect(machineBlock(axels("watch"), false)).toBe("Axel's machine is set to View: teammates can't start runs.");
   for (const level of ["drive", "open"]) expect(machineBlock(axels(level), false)).toBeNull();
   // Axel's own view of it, and a team machine at Suggest.
   expect(machineBlock(axels("suggest"), true)).toBeNull();

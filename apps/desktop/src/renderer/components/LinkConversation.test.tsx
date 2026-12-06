@@ -48,7 +48,7 @@ async function open(to: SendTo) {
 test("Send to checks where the message goes, and choosing an agent gives it the task", async () => {
   const { menu, item, onTo } = await open({ kind: "link" });
   expect(menu.getAttribute("role")).toBe("menu");
-  expect(item("Your Link: answers").getAttribute("aria-checked")).toBe("true");
+  expect(item("Your Link: replies or starts work").getAttribute("aria-checked")).toBe("true");
   expect(item("New thread").getAttribute("aria-checked")).toBe("false");
   // The Link isn't offered again as a task agent.
   expect([...menu.querySelectorAll("[role=menuitemradio]")].filter((el) => el.textContent?.includes("Gets it as a task"))).toHaveLength(1);
