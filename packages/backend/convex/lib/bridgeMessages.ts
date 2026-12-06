@@ -1,7 +1,8 @@
-import { accessRank, minAccess, type BridgeMessage, type BridgeMessageOf } from "@uplink-room/protocol";
+import { accessRank, minAccess, type BridgeMessage, type BridgeMessageOf, type RoomMessage } from "@uplink-room/protocol";
 import { internal } from "../_generated/api";
 import type { Doc, Id } from "../_generated/dataModel";
 import type { MutationCtx } from "../_generated/server";
+import { insertStampedRun, runStateStamp } from "./runStateRevision";
 import { handWheelsToOwner } from "./machines";
 import { emitRoomRunChangedEvent } from "./mcpEvents";
 import { sendToBridge } from "./outbox";
@@ -34,6 +35,10 @@ export async function handleBridgeMessage(
       return terminalOutput(ctx, machine, message);
     case "terminal_access":
       return terminalAccess(ctx, machine, message);
+    case "thread_approval_result":
+      return threadApprovalResult(ctx, machine, message);
+    case "thread_stop_result":
+      return threadStopResult(ctx, machine, message);
     case "input_rejected":
       return inputRejected(ctx, machine, message);
     case "terminal_ended":
@@ -388,7 +393,98 @@ async function threadRunOf(ctx: MutationCtx, machine: Machine, threadRef: string
   return run && isThreadRun(run) ? run : null;
 }
 
+async function threadApprovalResult(
+  ctx: MutationCtx, machine: Machine, message: BridgeMessageOf<"thread_approval_result">,
+) {
+  const run = await threadRunOf(ctx, machine, message.threadRef);
+  const attempt = run?.approvalAttempt;
+  if (!run || !attempt || attempt.requestId !== message.requestId || attempt.promptId !== message.promptId ||
+    (attempt.status !== "pending" && attempt.status !== "unknown")) return;
+  const negative = message.status === "refused" || message.status === "unavailable";
+  // A reply from a replayed command can say only that the replay didn't dispatch. Once the
+  // outcome is uncertain, don't turn that into permission to submit an opposite decision.
+  const status = negative && (attempt.status === "unknown" || attempt.registration !== machine.bridgeRegistration)
+    ? "unknown" : message.status;
+  if (attempt.status === status) return;
+  await ctx.db.patch(run._id, {
+    approvalAttempt: { ...attempt, status },
+    ...(status === "delivered" ? { lastAnswer: {
+      by: attempt.by, answer: attempt.answer, promptId: attempt.promptId, action: attempt.action, at: Date.now(),
+    } } : {}),
+  });
+}
+
+/** Resolve only a requested stop. Permission-cap stops and unlinking are separate Room decisions. */
+export async function resolveThreadStop(
+  ctx: MutationCtx,
+  run: Doc<"runs">,
+  report?: Pick<BridgeMessageOf<"run_state_changed">, "state" | "prompt">,
+  failure?: NonNullable<Doc<"runs">["threadStopFailure"]>,
+) {
+  const previous = run.threadStop?.previous;
+  const state = report?.state ?? previous?.state ?? run.state;
+  const prompt = state === "waiting" ? (report ? report.prompt : previous ? previous.prompt : run.prompt) : undefined;
+  const confirmed = report?.state === "stopped";
+  const now = Date.now();
+  const was = previous ?? run;
+  const endedAt = isFinal(state) ? (state === was.state ? was.endedAt ?? now : now) : undefined;
+  const stateChanged = state !== run.state || JSON.stringify(prompt ?? null) !== JSON.stringify(run.prompt ?? null);
+  const patch = {
+    threadStop: undefined,
+    threadStopFailure: failure,
+    threadStopConfirmed: confirmed ? (true as const) : undefined,
+    state,
+    prompt,
+    endedAt,
+    stoppedBy: state === "stopped" ? (confirmed ? ("room" as const) : was.stoppedBy) : undefined,
+    ...(stateChanged ? runStateStamp(ctx, run, now) : {}),
+  };
+  await ctx.db.patch(run._id, patch);
+  if (stateChanged) await emitRoomRunChangedEvent(ctx, { ...run, ...patch }, run.state);
+  if (!confirmed) {
+    const updated = await ctx.db.get(run._id);
+    if (updated?.threadOpen) await noticeIfWaiting(ctx, updated);
+  }
+}
+
+export const THREAD_STOP_CONFIRMATION_MS = 60_000;
+
+/** The outbox cursor is receipt of the command, not evidence of a stopped process. */
+export async function scheduleThreadStopExpiry(ctx: MutationCtx, machine: Machine, row: Doc<"bridgeOutbox">) {
+  const message = row.message as RoomMessage;
+  if (message.type !== "stop_thread") return;
+  const run = await threadRunOf(ctx, machine, message.threadRef) ?? await threadRun(ctx, machine, message.threadRef);
+  if (!run?.threadStop || run.threadStop.outboxId !== row._id) return;
+  if (run.threadStop.observedFinal) return await resolveThreadStop(ctx, run, { state: run.threadStop.observedFinal });
+  await ctx.scheduler.runAfter(THREAD_STOP_CONFIRMATION_MS, internal.runs.expireThreadStop, {
+    runId: run._id, requestId: run.threadStop.id,
+  });
+}
+
+async function threadStopResult(ctx: MutationCtx, machine: Machine, message: BridgeMessageOf<"thread_stop_result">) {
+  // stop_thread can carry the run id if thread_bound was still in flight.
+  const run = await threadRunOf(ctx, machine, message.threadRef) ?? await threadRun(ctx, machine, message.threadRef);
+  if (!run?.threadStop || run.threadStop.legacy || run.threadStop.id !== message.requestId || run.runtimeModeOverCap) return;
+  if (message.status === "accepted") {
+    if (run.threadStop.observedFinal) return await resolveThreadStop(ctx, run, { state: run.threadStop.observedFinal });
+    const phase = run.threadStop.previous ? "marked_accepted" : "accepted";
+    if (phase !== run.threadStop.phase) await ctx.db.patch(run._id, {
+      threadStop: { ...run.threadStop, phase, registration: machine.bridgeRegistration },
+    });
+  } else if (message.status === "stopped") {
+    await resolveThreadStop(ctx, run, { state: "stopped" });
+  } else {
+    const observed = run.threadStop.observedFinal;
+    await resolveThreadStop(ctx, run, observed ? { state: observed } : undefined,
+      observed === "stopped" ? undefined : message.status);
+  }
+}
+
 async function inputRejected(ctx: MutationCtx, machine: Machine, m: BridgeMessageOf<"input_rejected">) {
+  if (m.reason === "stop_failed") {
+    const run = await threadRunOf(ctx, machine, m.terminalId);
+    if (run?.threadStop?.legacy && !run.runtimeModeOverCap) await resolveThreadStop(ctx, run, undefined, "unavailable");
+  }
   // A thread's mode the bridge couldn't set (ADR 0043): the room drops it, so the thread shows the
   // mode T3 Code still has and the same change can be asked again. One that leaves the thread above
   // its machine's cap can't just be dropped: a lower mode is tried, or the run stops. That holds
@@ -470,7 +566,7 @@ async function runStateChanged(ctx: MutationCtx, machine: Machine, m: BridgeMess
     if (!terminal) return;
     run = terminal.runId ? await ctx.db.get(terminal.runId) : null;
     if (!run) {
-      const runId = await ctx.db.insert("runs", {
+      const runId = await insertStampedRun(ctx, Date.now(), {
         teamId: machine.teamId,
         harness: m.harness ?? harnessOfTool(terminal.tool),
         ...(terminal.repo ? { repo: terminal.repo } : {}),
@@ -480,7 +576,6 @@ async function runStateChanged(ctx: MutationCtx, machine: Machine, m: BridgeMess
         ...(terminal.driverId ? { driverId: terminal.driverId } : {}),
         startedBy: terminal.startedBy,
         state: "unknown",
-        stateChangedAt: Date.now(),
       });
       await ctx.db.patch(terminal._id, { runId });
       run = await ctx.db.get(runId);
@@ -492,7 +587,7 @@ async function runStateChanged(ctx: MutationCtx, machine: Machine, m: BridgeMess
       .withIndex("by_machine_thread", (q) => q.eq("machineId", machine._id).eq("threadRef", threadRef))
       .unique();
     if (!run) {
-      const runId = await ctx.db.insert("runs", {
+      const runId = await insertStampedRun(ctx, Date.now(), {
         teamId: machine.teamId,
         harness: m.harness ?? "t3code",
         ...(m.repo ? { repo: normalizeRepo(m.repo) } : {}),
@@ -502,7 +597,6 @@ async function runStateChanged(ctx: MutationCtx, machine: Machine, m: BridgeMess
         driverId: machine.linkedBy,
         startedBy: machine.linkedBy,
         state: "unknown",
-        stateChangedAt: Date.now(),
       });
       run = await ctx.db.get(runId);
     }
@@ -520,6 +614,33 @@ async function runStateChanged(ctx: MutationCtx, machine: Machine, m: BridgeMess
   // A thread T3 Code lists again, as a new bridge process reports each: messages that waited for its
   // run are noticed now that it takes them again (ADR 0037).
   if (details.threadOpen) await noticeIfWaiting(ctx, run);
+  if (m.source.kind === "thread" && run.threadStop && !run.runtimeModeOverCap) {
+    const request = run.threadStop;
+    // Unknown can mean idle, rolled back, or disconnected; it proves neither stop nor reconnect.
+    if (m.state === "unknown") return;
+    const fresh = request.registration !== machine.bridgeRegistration || m.fromThreadSnapshot === true;
+    const accepted = request.phase === "accepted" || request.phase === "marked_accepted";
+    const stillQueued = fresh && !accepted && !request.legacy && request.outboxId
+      ? await ctx.db.get(request.outboxId) : null;
+    if ((fresh && !stillQueued) || (accepted && isFinal(m.state))) {
+      await resolveThreadStop(ctx, { ...run, ...details }, m,
+        fresh && !isFinal(m.state) ? "not_confirmed" : undefined);
+    } else if ((fresh || m.state !== "stopped") &&
+      (m.state === "stopped" || m.state === "done" || m.state === "failed")) {
+      // The command is not yet acknowledged. A real final snapshot can be consumed at ACK, but
+      // do not drop the queued request before then. Only a fresh snapshot can establish Stopped.
+      await ctx.db.patch(run._id, { threadStop: { ...request, observedFinal: m.state } });
+    } else if ((fresh && stillQueued || request.observedFinal) && request.previous && !isFinal(m.state)) {
+      // A fresh observation beat the outbox replay. Show what actually runs, but don't discard the
+      // still-pending stop or its eventual correlated reply.
+      await setRunState(ctx, run._id, m.state, m.state === "waiting" ? m.prompt : undefined, "bridge");
+      await ctx.db.patch(run._id, { threadStop: { ...request, phase: "pending", previous: undefined, observedFinal: undefined, registration: machine.bridgeRegistration } });
+    } else if (!request.previous && !isFinal(m.state)) {
+      if (request.observedFinal) await ctx.db.patch(run._id, { threadStop: { ...request, observedFinal: undefined } });
+      await setRunState(ctx, run._id, m.state, m.state === "waiting" ? m.prompt : undefined, "bridge");
+    }
+    return;
+  }
   // A run stopped in the room stays stopped whatever the bridge says later. One the bridge itself
   // reported Stopped (T3 Code interrupted it) comes back when the thread works, asks or finishes
   // again; Unknown, which is a lost connection, doesn't bring it back. Unknown doesn't undo Done
@@ -595,8 +716,9 @@ export async function setRunState(
   const patch = {
     state,
     stoppedBy: state === "stopped" ? stoppedBy : undefined,
+    ...(state === "stopped" && stoppedBy === "bridge" ? { threadStopFailure: undefined } : {}),
     prompt,
-    stateChangedAt: now,
+    ...runStateStamp(ctx, run, now),
     ...(isFinal(state) ? { endedAt: now } : { endedAt: undefined }),
   };
   await ctx.db.patch(run._id, patch);

@@ -4,6 +4,7 @@
  * it tells the channel once the room took it (Codex review of #111).
  */
 import { act } from "react";
+import { settle } from "@ui-sdk/core/testing";
 import { createRoot, type Root } from "react-dom/client";
 import { ConvexProvider, type ConvexReactClient } from "convex/react";
 import { afterEach, expect, test, vi } from "vitest";
@@ -28,10 +29,15 @@ const members = [{ memberId: "m1", name: "Rosa", kind: "person" as const, role: 
 /** A post the test answers by hand: resolve it (the room took it) or reject it (refused). */
 type Pending = { args: Record<string, unknown>; resolve: (id: string) => void; reject: (error: Error) => void };
 
-function mount(props: { replyTo?: string; onSent?: () => void; mentionable?: MentionMember[]; notes?: string[]; waiting?: boolean }) {
+function mount(props: { replyTo?: string; onSent?: () => void; mentionable?: MentionMember[]; notes?: string[]; waiting?: boolean; taskChoices?: boolean }) {
   const posts: Pending[] = [];
   const convex = new FakeConvex(
-    (udfPath) => (udfPath === "teams:members" ? members : undefined),
+    (udfPath) => {
+      if (udfPath === "teams:members") return members;
+      if ((udfPath === "tasks:board" || udfPath === "tasks:mentionChoices") && props.taskChoices)
+        return [{ taskId: "t1", title: "Update the release notes", runs: [] }];
+      return undefined;
+    },
     (udfPath, args) => {
       if (udfPath !== "messages:post") return Promise.resolve(null);
       return new Promise((resolve, reject) => posts.push({ args, resolve, reject }));
@@ -194,4 +200,86 @@ test("a send under a direct message's warning acknowledges it, so the room doesn
   const plain = mount({});
   await plain.send("the export is done");
   expect(plain.posts[0]!.args["acknowledgeWarning"]).toBeUndefined();
+});
+
+async function openComposerTaskPicker(host: HTMLElement) {
+  const plus = host.querySelector<HTMLButtonElement>('button[aria-label^="More: attach files"]')!;
+  act(() => {
+    plus.focus();
+    plus.click();
+  });
+  await act(() => settle());
+  const mention = [...document.querySelectorAll<HTMLElement>('[role="menuitem"]')]
+    .find((item) => item.textContent?.trim() === "Mention a task or run")!;
+  act(() => {
+    mention.focus();
+    mention.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }));
+  });
+  await act(() => settle());
+  const menu = document.querySelector<HTMLElement>('[role="menu"][aria-label="Mention a task or run"]')!;
+  expect(menu.contains(document.activeElement)).toBe(true);
+  expect(document.activeElement?.textContent).toContain("Update the release notes");
+  return { plus, menu };
+}
+
+async function pressMenuKey(key: string) {
+  act(() => document.activeElement!.dispatchEvent(new KeyboardEvent("keydown", { key, bubbles: true, cancelable: true })));
+  await act(() => settle());
+}
+
+test("Escape in the composer's nested task picker returns focus to the plus button", async () => {
+  const { host } = mount({ taskChoices: true });
+  const { plus, menu } = await openComposerTaskPicker(host);
+  await pressMenuKey("Escape");
+  expect(menu.isConnected).toBe(false);
+  expect(document.activeElement).toBe(plus);
+  expect(host.querySelector(".pending-files")).toBeNull();
+});
+
+test("picking a task with Enter attaches it and returns to the composer textbox", async () => {
+  const { host } = mount({ taskChoices: true });
+  const { menu } = await openComposerTaskPicker(host);
+  await pressMenuKey("Enter");
+  expect(menu.isConnected).toBe(false);
+  expect(host.querySelector(".pending-files")?.textContent).toContain("Update the release notes");
+  expect(document.activeElement).toBe(host.querySelector("textarea"));
+});
+
+test("removing a task reference by keyboard keeps focus in the message composer", async () => {
+  const { host } = mount({ taskChoices: true });
+  await openComposerTaskPicker(host);
+  await pressMenuKey("Enter");
+  const remove = host.querySelector<HTMLButtonElement>('button[aria-label="Remove Update the release notes"]')!;
+  act(() => {
+    remove.focus();
+    // Keyboard and assistive-technology activation of a native button produces a zero-detail click.
+    remove.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true, detail: 0 }));
+  });
+  expect(remove.isConnected).toBe(false);
+  expect(document.activeElement).toBe(host.querySelector("textarea"));
+});
+
+test("a shortcut and Send cannot queue the same draft twice, but the next draft can queue", async () => {
+  const { host, posts, send, flush } = mount({});
+  const box = host.querySelector("textarea")!;
+  const button = host.querySelector<HTMLButtonElement>(".composer-send")!;
+  const set = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!;
+  act(() => {
+    set.call(box, "First draft");
+    box.dispatchEvent(new Event("input", { bubbles: true }));
+  });
+  act(() => {
+    box.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }));
+    button.click();
+  });
+  window.dispatchEvent(new KeyboardEvent("keyup", { key: "Enter" }));
+  await flush();
+  expect(posts.map((p) => p.args.body)).toEqual(["First draft"]);
+  await send("Next draft");
+  expect(posts).toHaveLength(1);
+  posts[0]!.resolve("m1");
+  await flush();
+  expect(posts.map((p) => p.args.body)).toEqual(["First draft", "Next draft"]);
+  posts[1]!.resolve("m2");
+  await flush();
 });

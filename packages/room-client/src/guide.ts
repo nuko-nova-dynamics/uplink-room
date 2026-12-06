@@ -30,6 +30,11 @@ export const CLI_GUIDE = `Start here. You are a member of the team. Each Room AP
   uplink channels openDirect memberIds='["MEMBER_ID"]'
                                        open a direct message; post in the channelId it returns
   uplink tasks board                   open tasks, oldest first, with owner, createdBy and state
+  uplink tasks board --mine            tasks you own (for an agent: its accountable person’s tasks)
+                                       add --project-id ID to narrow to one project
+  uplink tasks boardPage --mine --limit 25 --json
+                                       one page; use --cursor with continueCursor until isDone
+                                       scoped keys also pass --project-id ID
   uplink machines list                 the team's linked machines. A task's files are on one of
                                        them, not where you run: work there through a terminal.
                                        Your key's runs.start and terminals.drive scopes are your
@@ -41,6 +46,8 @@ export const CLI_GUIDE = `Start here. You are a member of the team. Each Room AP
   uplink wait-for-terminal TERMINAL_ID wait for it to end, then print its output and exit code
   uplink wait-for-runs [RUN_ID...]     wait until a run you drive or started (or one named) changes
                                        state; pass the cursor it prints as --after next time
+  uplink wait-for-named-runs RUN_ID... follow named runs across same-millisecond changes; resume with
+                                       --after and its opaque cursor for the same team and run set
   uplink terminals read terminalId=ID  what it printed so far, as plain text
   uplink run-in-terminal TERMINAL_ID COMMAND
                                        type a command into an interactive shell and print its output;

@@ -24,7 +24,7 @@ export function drainer(step: () => Promise<Step>, sleep: (ms: number) => Promis
   const loop = async () => {
     let pause = RETRY_MIN_MS;
     try {
-      for (;;) {
+      while (!stopped) {
         again = false;
         const result = await step().catch((): Step => "retry");
         if (stopped) return;

@@ -62,12 +62,13 @@ export function TerminalView({ terminalId, nav }: { terminalId: Id<"terminals">;
   const isDriver = terminal?.driver?.memberId === me;
   const live = terminal?.status === "live" || terminal?.status === "starting";
 
-  // Say we're watching now, and every ~15 seconds while the screen is open.
+  // Presence is shown only on active terminals. Replaying an ended screen needs no heartbeat.
   useEffect(() => {
+    if (!live) return;
     void watch({ terminalId });
     const id = setInterval(() => void watch({ terminalId }), WATCH_EVERY_MS);
     return () => clearInterval(id);
-  }, [terminalId, watch]);
+  }, [live, terminalId, watch]);
 
   const machine = machines?.find((m) => m.machineId === terminal?.machine?.machineId);
   // Keys can't reach a machine whose bridge is offline, so the keyboard stays off there.
@@ -746,11 +747,16 @@ function TerminalSide({
     { teamId: session.teamId, terminalId },
     { initialNumItems: 60 },
   );
-  const suggest = useAct(api.terminals.suggest, { success: "Suggested" });
+  const [suggest, suggesting] = useActOnce(api.terminals.suggest, { success: "Suggested" });
   const send = useAct(api.terminals.sendSuggestion);
   const dismiss = useAct(api.terminals.dismissSuggestion);
   const answerWheel = useAct(api.terminals.answerWheelRequest);
   const [text, setText] = useState("");
+  const draft = useRef({ text: "" });
+  const updateDraft = (next: string) => {
+    draft.current = { text: next };
+    setText(next);
+  };
   const [editing, setEditing] = useState<{ id: Id<"suggestions">; command: string } | null>(null);
 
   const canSuggest = live && !isDriver && accessRank(access) >= accessRank("suggest");
@@ -869,8 +875,11 @@ function TerminalSide({
           className="side-block"
           onSubmit={async (event) => {
             event.preventDefault();
-            if (!text.trim()) return;
-            if ((await suggest({ terminalId, command: text })) !== undefined) setText("");
+            const submitted = draft.current;
+            if (!canSuggest || !submitted.text.trim()) return;
+            const done = await suggest({ terminalId, command: submitted.text });
+            // Even retyping the same text makes a newer draft.
+            if (done !== undefined && draft.current === submitted) updateDraft("");
           }}
         >
           <h2>Suggest a command</h2>
@@ -879,10 +888,15 @@ function TerminalSide({
             placeholder={canSuggest ? "pnpm test" : "This terminal is on View"}
             disabled={!canSuggest}
             value={text}
-            onValueChange={setText}
+            onValueChange={updateDraft}
             aria-label="Suggest a command"
           />
-          <button className="btn" type="submit" disabled={!canSuggest || !text.trim()}>
+          <button
+            className="btn"
+            type="submit"
+            disabled={!canSuggest || suggesting || !text.trim()}
+            aria-busy={suggesting}
+          >
             <Icon name="suggest" />
             <span className="control-label"> Suggest</span>
           </button>

@@ -227,7 +227,26 @@ async function wait(env: Env, key: string, session: JoinedSession, keepTurn: boo
         await forgetJoin(env, key, session, io);
         return { code: 0 };
       }
-      if (taken && taken !== "failed") return { code: 2, stderr: `${formatDeliveries(taken.messages)}\n`, ack: () => settleTaken(session, taken.claimId, "ack", io) };
+      if (taken && taken !== "failed") {
+        // The take can outlast this waiter or the idle turn it was waiting on. Give the claim
+        // back rather than waking Claude during a newer turn or after another waiter took over.
+        const joined = await readJoined(env, key);
+        const latest = await readTurn(env, key);
+        if (
+          latest.waiterId !== waiterId ||
+          latest.turn !== "idle" ||
+          joined?.token !== session.token ||
+          (session.harnessPid !== undefined && !running(session.harnessPid))
+        ) {
+          await settleTaken(session, taken.claimId, "release", io);
+          return { code: 0 };
+        }
+        return {
+          code: 2,
+          stderr: `${formatDeliveries(taken.messages)}\n`,
+          ack: () => settleTaken(session, taken.claimId, "ack", io),
+        };
+      }
     }
     await sleep(WAIT_POLL_MS);
   }

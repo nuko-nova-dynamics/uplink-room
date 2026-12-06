@@ -1,8 +1,7 @@
-import { useCallback, useRef } from "react";
+import { useCallback, useEffect, useReducer, useRef } from "react";
 import { useMutation } from "convex/react";
 import { api, type Id } from "../../lib/api";
 import { useRoomQuery, useSession } from "../../lib/session";
-import { useNow } from "../useNow";
 
 /** How long after someone's last keystroke they show as typing (channels.typing's TYPING_SHOWN_MS). */
 export const TYPING_SHOWN_MS = 6000;
@@ -67,16 +66,26 @@ export function noteTyping(seen: Seen, rows: TypingRow[], now: number): void {
   }
 }
 
-/** Who is typing here now: in this channel (no replyTo) or this thread, noted within TYPING_SHOWN_MS. */
+/** Visible typists in this place, and the first time the list can change without another room update. */
+function typingState(seen: Seen, rows: TypingRow[], replyTo: string | undefined, now: number) {
+  const typists: Typist[] = [];
+  let nextExpiry = Infinity;
+  for (const row of rows) {
+    if ((row.replyTo ?? undefined) !== replyTo) continue;
+    if (!row.working) {
+      const known = seen.get(row.member.memberId);
+      if (!known || known.at !== row.at) continue;
+      const expiry = known.seenAt + TYPING_SHOWN_MS;
+      if (expiry <= now) continue;
+      nextExpiry = Math.min(nextExpiry, expiry);
+    }
+    typists.push(row.member);
+  }
+  return { typists, nextExpiry };
+}
+
 export function typistsNow(seen: Seen, rows: TypingRow[], replyTo: string | undefined, now: number): Typist[] {
-  return rows
-    .filter((r) => (r.replyTo ?? undefined) === replyTo)
-    .filter((r) => {
-      if (r.working) return true;
-      const known = seen.get(r.member.memberId);
-      return known !== undefined && known.at === r.at && known.seenAt > now - TYPING_SHOWN_MS;
-    })
-    .map((r) => r.member);
+  return typingState(seen, rows, replyTo, now).typists;
 }
 
 /**
@@ -87,11 +96,22 @@ export function typistsNow(seen: Seen, rows: TypingRow[], replyTo: string | unde
 export function TypingLine({ channelId, replyTo }: { channelId: Id<"channels">; replyTo?: Id<"messages"> | undefined }) {
   const rows = useRoomQuery(api.channels.whoIsTyping, { channelId });
   const seen = useRef<Seen>(new Map());
-  // Noted as the rows arrive, before this render reads them.
-  if (rows) noteTyping(seen.current, rows, Date.now());
-  const here = (rows ?? []).filter((r) => (r.replyTo ?? undefined) === replyTo);
-  const now = useNow(here.length ? 1000 : 60_000);
-  const text = typingText(typistsNow(seen.current, rows ?? [], replyTo, now));
+  const [, refresh] = useReducer((count: number) => count + 1, 0);
+  const now = Date.now();
+  if (rows) noteTyping(seen.current, rows, now);
+  const { typists, nextExpiry } = typingState(seen.current, rows ?? [], replyTo, now);
+  useEffect(() => {
+    if (!Number.isFinite(nextExpiry)) return;
+    let timer: ReturnType<typeof setTimeout>;
+    function schedule() {
+      const left = nextExpiry - Date.now();
+      if (left <= 0) refresh();
+      else timer = setTimeout(schedule, Math.min(left, TYPING_SHOWN_MS));
+    }
+    schedule();
+    return () => clearTimeout(timer);
+  }, [nextExpiry]);
+  const text = typingText(typists);
   return (
     <div className="typing-line" aria-live="polite">
       {text ? <span className="truncate">{text}…</span> : null}

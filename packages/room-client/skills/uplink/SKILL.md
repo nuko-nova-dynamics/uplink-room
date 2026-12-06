@@ -79,6 +79,19 @@ uplink listen --via-mcp --once --exec '<cmd>'  # wake <cmd> via uplink-mcp SEP-3
 
 `uplink leave` ends the run and takes out the hooks `join` added. The run also ends when the session ends.
 
+## Follow a run you started
+
+If you know the run IDs and the backend supports named checkpoints, prefer:
+
+```sh
+uplink wait-for-named-runs RUN_ID --team-id TEAM_ID
+uplink wait-for-named-runs RUN_ID --team-id TEAM_ID --after "$CHECKPOINT"
+```
+
+Set `CHECKPOINT` to the exact string in the previous result's `cursor`. Keep the same caller, team, and set of run IDs (up to 50). With MCP, use `wait_for_named_runs` with `runIds`, `teamId`, and that string as `after`. A fresh wait starts from now, even if the run finished just before it. A named wait can see state changes recorded in the same millisecond, but returns latest snapshots, not every transition. If completion matters, use `uplink runs get runId=RUN_ID --team-id TEAM_ID` to confirm the current state, even after a timeout or empty result.
+
+Use `uplink wait-for-runs` or MCP `wait_for_runs` to watch the runs you drive or started without listing IDs. Its cursor is a number. Never pass it to a named wait or treat an empty result as proof that a run didn't finish. If a backend doesn't support named waits yet, check the run directly rather than resetting or converting a saved checkpoint.
+
 ## More
 
 - `uplink guide`: the rest of the Room API (channels, tasks, terminals, calls) and how it fits together, including how an agent with its own key reports on a run given to it (`uplink runs report`).

@@ -11,8 +11,8 @@
  * - A file has no lasting link. A Convex storage URL works for anyone who has it until the bytes are
  *   deleted, and someone who leaves a Pair must stop reading it, so each look goes through a
  *   short-lived grant (`pairAttachmentGrants`), served at `/attachments/pair/<token>` only while the
- *   person, agent or run it was made for is still in the Pair: what ADR 0016 does for a direct
- *   message's files.
+ *   person, agent or run it was made for is still in the Pair, and an agent's issuing key still
+ *   has Pair access: what ADR 0016 does for a direct message's files.
  */
 import { v } from "convex/values";
 import type { Doc, Id } from "../_generated/dataModel";
@@ -152,8 +152,11 @@ export function pairAttachmentView(row: Doc<"pairAttachments">) {
   };
 }
 
-/** Who a grant is for: one of a Pair's people, agents or runs. */
-export type PairGrantee = Doc<"pairAttachmentGrants">["by"];
+type StoredPairGrantee = Doc<"pairAttachmentGrants">["by"];
+/** New agent grants always name the issuing key; legacy rows may not have it. */
+export type PairGrantee =
+  | Exclude<StoredPairGrantee, { kind: "agent" }>
+  | { kind: "agent"; pairAgentId: Id<"pairAgents">; agentKeyId: Id<"agentKeys"> };
 
 /** The link a Pair grant serves its file at (http.ts), on this deployment's site URL. */
 export function pairGrantUrl(token: string, name: string): string {
@@ -181,10 +184,10 @@ export async function grantPairAttachment(ctx: MutationCtx, row: Doc<"pairAttach
 /**
  * Whether a grant's person, agent or run is still in its file's Pair. A person reads an ended Pair
  * still (`pairs.end`); an agent or a run is in it only while it hasn't left, and none is once it ends.
- * An agent also acts only while it and its person are still in its team, as its key does
- * (`pairAgentForKey`): removing either stops its links too.
+ * An agent acts only while it and its person are still in its team and its issuing key retains
+ * `pairs.join`, the scope checked by `pairAgentForKey`.
  */
-async function stillIn(ctx: QueryCtx, pairId: Id<"pairs">, by: PairGrantee): Promise<boolean> {
+async function stillIn(ctx: QueryCtx, pairId: Id<"pairs">, by: StoredPairGrantee): Promise<boolean> {
   switch (by.kind) {
     case "person": {
       const row = await ctx.db
@@ -194,30 +197,23 @@ async function stillIn(ctx: QueryCtx, pairId: Id<"pairs">, by: PairGrantee): Pro
       return row !== null && row.removedAt === undefined;
     }
     case "agent": {
+      // An older grant without a recorded issuer cannot borrow authority from another key.
+      if (!by.agentKeyId) return false;
       const row = await ctx.db.get(by.pairAgentId);
-      return (
-        row !== null &&
-        row.pairId === pairId &&
-        row.leftAt === undefined &&
-        (await keyStillJoins(ctx, by.agentKeyId)) &&
-        (await memberStillActs(ctx, row.memberId))
-      );
+      if (!row || row.pairId !== pairId || row.leftAt !== undefined) return false;
+      const key = await ctx.db.get(by.agentKeyId);
+      return key !== null &&
+        key.agentId === row.agentId &&
+        key.teamId === row.teamId &&
+        key.revokedAt === undefined &&
+        key.scopes.includes("pairs.join") &&
+        (await memberStillActs(ctx, row.memberId));
     }
     case "run": {
       const row = await ctx.db.get(by.pairRunId);
       return row !== null && row.pairId === pairId && row.endedAt === undefined;
     }
   }
-}
-
-/**
- * Whether the key an agent's link was made with still acts in Pairs: not revoked, and still holding
- * pairs.join. A link from before links recorded their key lasted minutes, so it serves nothing now.
- */
-async function keyStillJoins(ctx: QueryCtx, agentKeyId: Id<"agentKeys"> | undefined): Promise<boolean> {
-  if (!agentKeyId) return false;
-  const key = await ctx.db.get(agentKeyId);
-  return !!key && key.revokedAt === undefined && key.scopes.includes("pairs.join");
 }
 
 /**

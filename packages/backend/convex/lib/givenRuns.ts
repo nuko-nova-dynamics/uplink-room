@@ -9,6 +9,7 @@
 import type { Doc, Id } from "../_generated/dataModel";
 import type { MutationCtx, QueryCtx } from "../_generated/server";
 import type { Actor } from "./actor";
+import { insertStampedRun, runStateStamp } from "./runStateRevision";
 import { roomError } from "./errors";
 import { emitRoomRunChangedEvent } from "./mcpEvents";
 import { audit, memberView } from "./members";
@@ -21,7 +22,7 @@ import {
   givenTitle,
   sentFromRoom,
 } from "./a2a/runs";
-import { deliverRunToHosted, markRunSeen, reachOf, runDeliveries } from "./deliveries";
+import { deliverRunToHosted, latestRunDelivery, markRunSeen, reachOf } from "./deliveries";
 
 /** The harness a given run has. */
 export const GIVEN = "agent";
@@ -61,7 +62,7 @@ export async function startGivenRun(
   );
   const prompt = cleanText(opts.prompt, "A run for an agent");
   const now = Date.now();
-  const runId = await ctx.db.insert("runs", {
+  const runId = await insertStampedRun(ctx, now, {
     teamId: actor.teamId,
     ...(opts.task ? { taskId: opts.task._id } : {}),
     harness: GIVEN,
@@ -71,7 +72,6 @@ export async function startGivenRun(
     driverId: actor.member._id,
     startedBy: actor.member._id,
     state: "unknown",
-    stateChangedAt: now,
     given: {
       messages: [
         {
@@ -136,7 +136,7 @@ export async function reportGivenRun(
     prompt: question !== undefined ? ({ kind: "question" as const, text: question }) : undefined,
     failReason: report.state === "failed" ? text : undefined,
     // A new question while already Waiting is news too: it is what notifies and un-settles.
-    ...(changed ? { stateChangedAt: now } : {}),
+    ...(changed ? runStateStamp(ctx, run, now) : {}),
     endedAt: isFinal(report.state) ? now : undefined,
     given: { ...run.given!, ...(text ? { lastMessage: { text, at: now } } : {}) },
   };
@@ -220,7 +220,7 @@ export async function stopGivenRun(ctx: MutationCtx, actor: Actor, run: Doc<"run
     state: "stopped" as const,
     stoppedBy: "room" as const,
     prompt: undefined,
-    stateChangedAt: now,
+    ...runStateStamp(ctx, run, now),
     endedAt: now,
     given: { ...run.given!, stoppedBy: actor.member._id },
   };
@@ -241,7 +241,7 @@ export async function givenView(ctx: QueryCtx, run: Doc<"runs">, hidden: boolean
   const agent = await ctx.db.get(agentId);
   const member = await agentMember(ctx, agentId);
   const reach = await reachOf(ctx, agentId);
-  const [latest] = await runDeliveries(ctx, run._id);
+  const latest = await latestRunDelivery(ctx, run._id);
   const given = run.given ?? { messages: [] };
   return {
     agent: {

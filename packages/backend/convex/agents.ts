@@ -10,7 +10,7 @@ import { roomMutation, roomQuery } from "./lib/room";
 import { startTeamMember } from "./lib/reads";
 import { DEFAULT_AGENT_SCOPES, isScope, type Scope } from "./lib/scopes";
 import { revokeBrowserAccess } from "./browsers";
-import { removeFromCalls } from "./calls";
+import { removeFromCalls, scheduleCallKeyRevocation } from "./calls";
 import { terminateAgentSubscriptions } from "./lib/mcpEvents";
 import { vCharacter } from "./schema";
 
@@ -163,13 +163,13 @@ export const { person: setKeyScopes, agent: setKeyScopesAgent } = roomMutation({
   handler: async (ctx, actor, args) => {
     const key = await ownKey(ctx, actor, args.keyId);
     const scopes = checkScopes(args.scopes);
-    await ctx.db.patch(key._id, { scopes });
-    // What the key already holds goes with a scope it loses, as with a narrowing (setKeyChannels):
-    // its shared browser connections with browsers.use, its calls with calls.join. Its file links
-    // check the key's scopes when used.
-    const lost = (scope: Scope) => key.scopes.includes(scope) && !scopes.includes(scope);
-    if (lost("browsers.use")) await revokeBrowserAccess(ctx, actor, { agentKeyId: key._id });
-    if (lost("calls.join")) await removeAgentFromCalls(ctx, key.agentId);
+    const lostCallAccess = key.revokedAt === undefined && key.scopes.includes("calls.join") && !scopes.includes("calls.join");
+    const callAccessGeneration = (key.callAccessGeneration ?? 0) + 1;
+    await ctx.db.patch(key._id, { scopes, ...(lostCallAccess ? { callAccessGeneration } : {}) });
+    if (lostCallAccess) await scheduleCallKeyRevocation(ctx, key._id, callAccessGeneration, Date.now());
+    if (key.scopes.includes("browsers.use") && !scopes.includes("browsers.use")) {
+      await revokeBrowserAccess(ctx, actor, { agentKeyId: key._id });
+    }
     await audit(ctx, actor, "agent_key.scopes_changed", key._id, { scopes });
     return null;
   },
@@ -208,14 +208,15 @@ async function removeAgentFromCalls(ctx: MutationCtx, agentId: Id<"agents">): Pr
   if (agentMember) await removeFromCalls(ctx, [agentMember._id]);
 }
 
-/**
- * Revokes a key, and what it holds in shared browsers and calls, as agents.revokeKey does; the
- * caller checks who may.
- */
+/** Revokes a key, its attributed calls and shared browsers; the caller checks who may. */
 export async function revokeAgentKey(ctx: MutationCtx, actor: Actor, key: Doc<"agentKeys">): Promise<void> {
-  if (key.revokedAt === undefined) await ctx.db.patch(key._id, { revokedAt: Date.now() });
+  if (key.revokedAt === undefined) {
+    const revokedAt = Date.now();
+    const callAccessGeneration = (key.callAccessGeneration ?? 0) + 1;
+    await ctx.db.patch(key._id, { revokedAt, callAccessGeneration });
+    await scheduleCallKeyRevocation(ctx, key._id, callAccessGeneration, revokedAt);
+  }
   await revokeBrowserAccess(ctx, actor, { agentKeyId: key._id });
-  await removeAgentFromCalls(ctx, key.agentId);
   await terminateAgentSubscriptions(ctx, key.agentId, "Access revoked");
   await audit(ctx, actor, "agent_key.revoked", key._id);
 }

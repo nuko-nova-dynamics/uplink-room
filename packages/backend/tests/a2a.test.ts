@@ -1346,6 +1346,8 @@ test("an error that echoes the request's headers never saves the room's token: n
       await ctx.db.query("a2aBindings").collect(),
       await ctx.db.query("runs").collect(),
     ]),
+    // Raw rows include int64 commit timestamps; keep checking every string, not only views.
+    (_key, value: unknown) => typeof value === "bigint" ? value.toString() : value,
   );
   expect(shown).not.toContain(secret);
   expect(stored).not.toContain(secret);

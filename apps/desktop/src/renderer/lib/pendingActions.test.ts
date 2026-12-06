@@ -113,3 +113,47 @@ test("one still inside its Undo window at start waits out the rest of it", async
   await w.advance(1);
   expect(commit).toHaveBeenCalledTimes(1);
 });
+
+test("restart recovers valid actions beside malformed saved entries and keeps the team and Undo window", async () => {
+  const w = world();
+  const key = "uplink-room.pending-inbox-actions";
+  const due = { ...settle("task-due", 0), deadline: 0 };
+  const other = { ...due, id: "task-other", teamId: "other", args: { taskId: "task-other" } };
+  const later: PendingAction = {
+    ...settle("run-later", 0),
+    kind: "snooze",
+    args: { runId: "run-later", until: UNDO_MS * 4 },
+  };
+  w.storage.setItem(key, JSON.stringify([
+    null, due, { ...due, kind: "unknown" }, { ...later, deadline: null },
+    { ...later, args: { runId: later.id } }, { ...due, args: {} }, other, later,
+  ]));
+
+  const commit = vi.fn(async (_action: PendingAction) => null);
+  const queue = createPendingQueue(w.storage, w.timers);
+  expect(queue.replay("team", commit)).toEqual([later]);
+  await w.advance(0);
+  expect(commit.mock.calls.map(([action]) => action)).toEqual([due]);
+  await w.advance(UNDO_MS);
+  expect(commit.mock.calls.map(([action]) => action)).toEqual([due, later]);
+  expect(JSON.parse(w.storage.getItem(key)!)).toEqual([other]);
+});
+
+test("invalid saved actions never dispatch even if their deadline has passed", async () => {
+  const w = world();
+  const invalid = (id: string) => ({ ...settle(id, 0), deadline: 0 });
+  w.storage.setItem("uplink-room.pending-inbox-actions", JSON.stringify([
+    { ...invalid("unknown"), kind: "unknown" },
+    { ...invalid("no-target"), args: {} },
+    { ...invalid("two-targets"), args: { taskId: "two-targets", runId: "another" } },
+    { ...invalid("wrong-id"), args: { taskId: "other-task" } },
+    { ...invalid("snooze-no-time"), kind: "snooze" },
+    { ...invalid("bad-time"), changedAt: "yesterday" },
+    { ...invalid("extra-args"), args: { taskId: "extra-args", extra: "unexpected" } },
+  ]));
+  const commit = vi.fn(async (_action: PendingAction) => null);
+  const queue = createPendingQueue(w.storage, w.timers);
+  expect(queue.replay("team", commit)).toEqual([]);
+  await w.advance(UNDO_MS);
+  expect(commit).not.toHaveBeenCalled();
+});

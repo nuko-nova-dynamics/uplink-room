@@ -7,7 +7,7 @@
  * call ends when its last person leaves. Transcripts, call notes and proposed
  * tasks are written by whoever was in the call, usually the Notetaker.
  */
-import { v } from "convex/values";
+import { compareValues, v } from "convex/values";
 import { internal } from "./_generated/api";
 import type { Doc, Id } from "./_generated/dataModel";
 import { internalAction, internalMutation, type MutationCtx, type QueryCtx } from "./_generated/server";
@@ -66,11 +66,22 @@ async function participationsOf(ctx: QueryCtx, callId: Id<"calls">): Promise<Par
     .collect();
 }
 
-async function participationsOfMember(ctx: QueryCtx, callId: Id<"calls">, memberId: Id<"members">) {
-  return await ctx.db
+/** Current devices in creation order, without reading any ended joins. */
+function liveParticipationsOf(ctx: QueryCtx, callId: Id<"calls">) {
+  return ctx.db
     .query("callParticipations")
-    .withIndex("by_call_member", (q) => q.eq("callId", callId).eq("memberId", memberId))
-    .collect();
+    .withIndex("by_call_left", (q) => q.eq("callId", callId).eq("leftAt", undefined));
+}
+
+function participationsOfMember(ctx: QueryCtx, callId: Id<"calls">, memberId: Id<"members">) {
+  return ctx.db
+    .query("callParticipations")
+    .withIndex("by_call_member", (q) => q.eq("callId", callId).eq("memberId", memberId));
+}
+
+/** Any past or current join is enough; reconnects don't make this check read more rows. */
+async function wasInCall(ctx: QueryCtx, callId: Id<"calls">, memberId: Id<"members">) {
+  return (await participationsOfMember(ctx, callId, memberId).first()) !== null;
 }
 
 const isLive = (p: Participation) => p.leftAt === undefined;
@@ -89,14 +100,24 @@ async function ownParticipation(ctx: QueryCtx, actor: Actor, participationId: Id
   return { participation, call };
 }
 
-/** Whether the actor has a live join in the call right now. */
-async function isInNow(ctx: QueryCtx, actor: Actor, call: Doc<"calls">): Promise<boolean> {
-  return (await participationsOfMember(ctx, call._id, actor.member._id)).some(isLive);
+/** One open device is enough. Ended joins, including reconnect history, are outside this range. */
+async function hasLiveJoin(ctx: QueryCtx, callId: Id<"calls">, memberId: Id<"members">): Promise<boolean> {
+  const live = await ctx.db
+    .query("callParticipations")
+    .withIndex("by_call_member_left", (q) => q.eq("callId", callId).eq("memberId", memberId).eq("leftAt", undefined))
+    .first();
+  return live !== null;
+}
+
+function pendingInvitesFor(ctx: QueryCtx, callId: Id<"calls">, memberId: Id<"members">) {
+  return ctx.db
+    .query("callInvites")
+    .withIndex("by_call_status_member", (q) => q.eq("callId", callId).eq("status", "pending").eq("memberId", memberId));
 }
 
 /** Only someone who has been in the call may write its transcript, notes and proposals. */
 async function requireWasIn(ctx: QueryCtx, actor: Actor, call: Doc<"calls">) {
-  if ((await participationsOfMember(ctx, call._id, actor.member._id)).length === 0) {
+  if (!(await wasInCall(ctx, call._id, actor.member._id))) {
     throw roomError("forbidden", "Only someone who was in the call can do this.");
   }
 }
@@ -115,32 +136,40 @@ async function cancelCheck(ctx: MutationCtx, participation: Participation) {
 /** Ends a call: every live join is dropped and pending invites are cleared. */
 async function endCall(ctx: MutationCtx, call: Doc<"calls">) {
   const now = Date.now();
-  for (const p of await participationsOf(ctx, call._id)) {
-    if (!isLive(p)) continue;
+  // Read the current devices before changing the index range they are in.
+  const live: Participation[] = [];
+  for await (const p of liveParticipationsOf(ctx, call._id)) live.push(p);
+  for (const p of live) {
     await cancelCheck(ctx, p);
     await ctx.db.patch(p._id, { leftAt: now, checkId: undefined });
   }
-  const invites = await ctx.db
+  // Only pending invites change; collect their IDs before moving the rows out of the range.
+  const pending: Id<"callInvites">[] = [];
+  for await (const invite of ctx.db
     .query("callInvites")
-    .withIndex("by_call", (q) => q.eq("callId", call._id))
-    .collect();
-  for (const invite of invites) {
-    if (invite.status === "pending") await ctx.db.patch(invite._id, { status: "cleared" });
+    .withIndex("by_call_status_member", (q) => q.eq("callId", call._id).eq("status", "pending"))) {
+    pending.push(invite._id);
   }
+  for (const id of pending) await ctx.db.patch(id, { status: "cleared" });
   await ctx.db.patch(call._id, { endedAt: now });
 }
 
-/** Ends one join, and the call when no person has a live join left in it. */
-async function drop(ctx: MutationCtx, participation: Participation) {
+/** Ends one join, and normally the call when no person has a live join left in it. */
+async function drop(ctx: MutationCtx, participation: Participation, preserveOtherJoins = false) {
   if (!isLive(participation)) return;
   await cancelCheck(ctx, participation);
   await ctx.db.patch(participation._id, { leftAt: Date.now(), checkId: undefined });
   const call = await ctx.db.get(participation.callId);
   if (!call || call.endedAt !== undefined) return;
-  const people = (await participationsOf(ctx, call._id)).filter(
-    (p) => p._id !== participation._id && isLive(p) && p.kind === "person",
-  );
-  if (people.length === 0) await endCall(ctx, call);
+  if (preserveOtherJoins) {
+    // Key-scoped revocation must not end still-authorized agent joins, even in an agent-only call.
+    if (await liveParticipationsOf(ctx, call._id).first()) return;
+  } else {
+    for await (const p of liveParticipationsOf(ctx, call._id)) {
+      if (p._id !== participation._id && p.kind === "person") return;
+    }
+  }
+  await endCall(ctx, call);
 }
 
 /**
@@ -148,21 +177,31 @@ async function drop(ctx: MutationCtx, participation: Participation) {
  * devices shows once, with their devices' media together: the camera or a
  * screen if any device has it on, muted only if every device is muted.
  */
-async function membersInCall(ctx: QueryCtx, participations: Participation[]) {
-  const byMember = new Map<string, Participation[]>();
-  for (const p of participations.filter(isLive)) byMember.set(p.memberId, [...(byMember.get(p.memberId) ?? []), p]);
-  const firstJoin = (joins: Participation[]) => Math.min(...joins.map((p) => p.joinedAt));
-  const ordered = [...byMember.values()].sort((a, b) => firstJoin(a) - firstJoin(b));
-  return Promise.all(
-    ordered.map(async (joins) => ({
-      ...(await memberView(ctx, joins[0]!.memberId)),
-      takesNotes: joins.some((p) => p.takesNotes),
-      muted: joins.every((p) => p.muted),
-      camera: joins.some((p) => p.camera),
-      screen: joins.some((p) => p.screen),
-      joinedAt: firstJoin(joins),
-    })),
-  );
+async function membersInCall(ctx: QueryCtx, participations: Iterable<Participation> | AsyncIterable<Participation>) {
+  const byMember = new Map<Id<"members">, Pick<Participation, "takesNotes" | "muted" | "camera" | "screen" | "joinedAt">>();
+  const add = (p: Participation) => {
+    if (!isLive(p)) return;
+    const current = byMember.get(p.memberId);
+    if (current) {
+      current.takesNotes ||= p.takesNotes;
+      current.muted &&= p.muted;
+      current.camera ||= p.camera;
+      current.screen ||= p.screen;
+      current.joinedAt = Math.min(current.joinedAt, p.joinedAt);
+    } else {
+      byMember.set(p.memberId, {
+        takesNotes: p.takesNotes, muted: p.muted, camera: p.camera, screen: p.screen, joinedAt: p.joinedAt,
+      });
+    }
+  };
+  if (Symbol.asyncIterator in participations) {
+    for await (const p of participations) add(p);
+  } else {
+    for (const p of participations) add(p);
+  }
+  // Stable sort keeps the order of each member's first live device for tied join times.
+  const ordered = [...byMember].sort(([, a], [, b]) => a.joinedAt - b.joinedAt);
+  return Promise.all(ordered.map(async ([memberId, summary]) => ({ ...(await memberView(ctx, memberId)), ...summary })));
 }
 
 async function proposalView(ctx: QueryCtx, p: Doc<"taskProposals">) {
@@ -178,6 +217,16 @@ async function proposalView(ctx: QueryCtx, p: Doc<"taskProposals">) {
   };
 }
 
+async function personalPendingProposals(ctx: QueryCtx, teamId: Id<"teams">, memberId: Id<"members">) {
+  const ranges = await Promise.all([memberId, undefined].map((ownerId) =>
+    ctx.db.query("taskProposals")
+      .withIndex("by_team_status_owner", (q) => q.eq("teamId", teamId).eq("status", "pending").eq("ownerId", ownerId))
+      .collect(),
+  ));
+  // Restore the team's index order: proposals from calls with equal start times stay interleaved.
+  return ranges.flat().sort((a, b) => a._creationTime - b._creationTime || compareValues(a._id, b._id));
+}
+
 /**
  * The pending proposed tasks that need `forMember` (the Inbox's "Needs you"): theirs as suggested
  * owner, or, with no owner suggested, from a call they were in. With `team`, every pending one. Only
@@ -189,10 +238,11 @@ export async function proposalsNeeding(
   forMember: Id<"members">,
   team: boolean,
 ) {
-  const pending = await ctx.db
-    .query("taskProposals")
-    .withIndex("by_team_status", (q) => q.eq("teamId", actor.teamId).eq("status", "pending"))
-    .collect();
+  const pending = team
+    ? await ctx.db.query("taskProposals")
+      .withIndex("by_team_status", (q) => q.eq("teamId", actor.teamId).eq("status", "pending"))
+      .collect()
+    : await personalPendingProposals(ctx, actor.teamId, forMember);
   // Each proposal is read at the same time as the others: the Inbox runs this, and Convex adds up the
   // time a query waits on reads (inbox.get).
   const rows = await Promise.all(
@@ -201,12 +251,7 @@ export async function proposalsNeeding(
       if (!channel || !(await canSee(ctx, actor, channel))) return null;
       // An agent reading its person's Inbox shows only what that person may see too.
       if (forMember !== actor.member._id && !(await memberCanSee(ctx, channel, forMember))) return null;
-      if (!team) {
-        const theirs = p.ownerId
-          ? p.ownerId === forMember
-          : (await participationsOfMember(ctx, p.callId, forMember)).length > 0;
-        if (!theirs) return null;
-      }
+      if (!team && !p.ownerId && !(await wasInCall(ctx, p.callId, forMember))) return null;
       // Accepting goes to the channel's project, unless it was archived: then accepting asks where.
       const [call, project, view] = await Promise.all([
         ctx.db.get(p.callId),
@@ -228,18 +273,16 @@ export async function proposalsNeeding(
   return rows.filter((row) => row !== null).sort((a, b) => b.callStartedAt - a.callStartedAt);
 }
 
-async function callView(ctx: QueryCtx, call: Doc<"calls">, withProposals: boolean) {
+async function callView(ctx: QueryCtx, call: Doc<"calls">) {
   const participations = await participationsOf(ctx, call._id);
   const everyone: Id<"members">[] = [];
   for (const p of [...participations].sort((a, b) => a.joinedAt - b.joinedAt)) {
     if (!everyone.includes(p.memberId)) everyone.push(p.memberId);
   }
-  const proposals = withProposals
-    ? await ctx.db
-        .query("taskProposals")
-        .withIndex("by_call", (q) => q.eq("callId", call._id))
-        .collect()
-    : [];
+  const proposals = await ctx.db
+    .query("taskProposals")
+    .withIndex("by_call", (q) => q.eq("callId", call._id))
+    .collect();
   return {
     callId: call._id,
     channelId: call.channelId,
@@ -286,10 +329,12 @@ export const { person: join, agent: joinAgent } = roomMutation({
       });
       call = (await ctx.db.get(callId))!;
     }
+    const key = actor.kind === "agent" && actor.agentKeyId ? await ctx.db.get(actor.agentKeyId) : null;
     const participationId = await ctx.db.insert("callParticipations", {
       callId: call._id,
       memberId: actor.member._id,
       kind: actor.member.kind,
+      ...(key ? { agentKeyId: key._id, callAccessGeneration: key.callAccessGeneration } : {}),
       takesNotes: actor.kind === "agent" && hasScope(actor, "calls.notes"),
       joinedAt: now,
       lastSeenAt: now,
@@ -298,13 +343,10 @@ export const { person: join, agent: joinAgent } = roomMutation({
       screen: false,
     });
     await scheduleCheck(ctx, participationId, now + PRESENCE_WINDOW_MS);
-    const invites = await ctx.db
-      .query("callInvites")
-      .withIndex("by_member_status", (q) => q.eq("memberId", actor.member._id).eq("status", "pending"))
-      .collect();
-    for (const invite of invites) {
-      if (invite.callId === call._id) await ctx.db.patch(invite._id, { status: "joined" });
-    }
+    // Drain the exact range before moving those rows out of it.
+    const invites: Id<"callInvites">[] = [];
+    for await (const invite of pendingInvitesFor(ctx, call._id, actor.member._id)) invites.push(invite._id);
+    for (const id of invites) await ctx.db.patch(id, { status: "joined" });
     return {
       callId: call._id,
       participationId,
@@ -472,12 +514,9 @@ export async function removeFromChannelCalls(ctx: MutationCtx, channelId: Id<"ch
   const call = await liveCall(ctx, channelId);
   for (const memberId of memberIds) {
     if (call) {
-      for (const invite of await ctx.db
-        .query("callInvites")
-        .withIndex("by_member_status", (q) => q.eq("memberId", memberId).eq("status", "pending"))
-        .collect()) {
-        if (invite.callId === call._id) await ctx.db.patch(invite._id, { status: "cleared" });
-      }
+      const invites: Id<"callInvites">[] = [];
+      for await (const invite of pendingInvitesFor(ctx, call._id, memberId)) invites.push(invite._id);
+      for (const id of invites) await ctx.db.patch(id, { status: "cleared" });
     }
     await channelRevokeStep(ctx, { channelId, memberId, callId: call?._id ?? null, phase: call ? "live" : "recent", cursor: null, cutoff });
   }
@@ -551,6 +590,53 @@ export const revokeChannelJoins = internalMutation({
   },
   handler: async (ctx, step) => {
     await channelRevokeStep(ctx, step);
+    return null;
+  },
+});
+
+/**
+ * Fence the sweep to joins from before the permission change. New joins after a grant have the
+ * new generation, even at the same clock tick. Older joins without an issuing key aren't selected.
+ */
+export async function scheduleCallKeyRevocation(
+  ctx: MutationCtx,
+  keyId: Id<"agentKeys">,
+  generation: number,
+  requestedAt: number,
+): Promise<void> {
+  await ctx.scheduler.runAfter(0, internal.calls.revokeKeyJoins, { keyId, generation, requestedAt, cursor: null });
+}
+
+export const revokeKeyJoins = internalMutation({
+  args: {
+    keyId: v.id("agentKeys"),
+    generation: v.number(),
+    requestedAt: v.number(),
+    cursor: v.union(v.string(), v.null()),
+  },
+  handler: async (ctx, step) => {
+    const cutoff = step.requestedAt - REVOKE_WINDOW_MS;
+    const page = await ctx.db
+      .query("callParticipations")
+      .withIndex("by_key_generation", (q) => q.eq("agentKeyId", step.keyId).lt("callAccessGeneration", step.generation))
+      .paginate({ numItems: REVOKE_BATCH, cursor: step.cursor, maximumRowsRead: REVOKE_BATCH });
+    const queued: Id<"callRevocations">[] = [];
+    for (const p of page.page) {
+      if (p.leftAt === undefined) {
+        await drop(ctx, p, true);
+      } else {
+        const call = await ctx.db.get(p.callId);
+        // A live call may still hold a media connection from an older join. Include calls ended
+        // at or after the sweep started: an earlier page may itself have ended one.
+        if (!call || (p.leftAt < cutoff && call.endedAt !== undefined && call.endedAt < step.requestedAt)) continue;
+      }
+      const id = await queueRevocation(ctx, p);
+      if (id) queued.push(id);
+    }
+    if (!page.isDone) {
+      await ctx.scheduler.runAfter(0, internal.calls.revokeKeyJoins, { ...step, cursor: page.continueCursor });
+    }
+    await attempt(ctx, queued);
     return null;
   },
 });
@@ -761,8 +847,14 @@ export const { person: live, agent: liveAgent } = roomQuery({
     for (const call of calls) if (await canSeeId(ctx, actor, call.channelId)) visible.push(call);
     return Promise.all(
       visible.map(async (call) => {
-        const view = await callView(ctx, call, false);
-        return { callId: view.callId, channelId: view.channelId, startedAt: view.startedAt, participants: view.participants };
+        // The dock needs live devices, not attendance history, notes, or transcript metadata.
+        // With the index fields fixed, devices still arrive in creation order for tied joins.
+        return {
+          callId: call._id,
+          channelId: call.channelId,
+          startedAt: call.startedAt,
+          participants: await membersInCall(ctx, liveParticipationsOf(ctx, call._id)),
+        };
       }),
     );
   },
@@ -774,7 +866,7 @@ export const { person: get, agent: getAgent } = roomQuery({
     "One call: who is in it, everyone who was, its call notes message, when its transcript is deleted, and its proposed tasks.",
   scope: "room.read",
   args: { callId: v.id("calls") },
-  handler: async (ctx, actor, args) => callView(ctx, await callInTeam(ctx, actor, args.callId), true),
+  handler: async (ctx, actor, args) => callView(ctx, await callInTeam(ctx, actor, args.callId)),
 });
 
 export const { person: list, agent: listAgent } = roomQuery({
@@ -789,7 +881,7 @@ export const { person: list, agent: listAgent } = roomQuery({
       .withIndex("by_channel", (q) => q.eq("channelId", args.channelId))
       .order("desc")
       .take(Math.min(args.limit ?? 50, 200));
-    return Promise.all(calls.map((call) => callView(ctx, call, true)));
+    return Promise.all(calls.map((call) => callView(ctx, call)));
   },
 });
 
@@ -803,20 +895,16 @@ export const { person: invite, agent: inviteAgent } = roomMutation({
   handler: async (ctx, actor, args) => {
     const call = await callInTeam(ctx, actor, args.callId);
     if (call.endedAt !== undefined) throw roomError("invalid", "This call has ended.");
-    if (!(await isInNow(ctx, actor, call))) throw roomError("forbidden", "Only someone in the call can ask others to join.");
+    if (!(await hasLiveJoin(ctx, call._id, actor.member._id))) throw roomError("forbidden", "Only someone in the call can ask others to join.");
     const member = await teamMember(ctx, actor, args.memberId);
     const channel = await ctx.db.get(call.channelId);
     if (!channel || !(await memberCanSee(ctx, channel, member._id))) {
       throw roomError("invalid", `${member.name} isn't in ${channel ? whereLabel(channel) : "this channel"}, so they can't join its call.`);
     }
-    if ((await participationsOfMember(ctx, call._id, member._id)).some(isLive)) {
+    if (await hasLiveJoin(ctx, call._id, member._id)) {
       throw roomError("conflict", `${member.name} is already in the call.`);
     }
-    const pending = await ctx.db
-      .query("callInvites")
-      .withIndex("by_member_status", (q) => q.eq("memberId", member._id).eq("status", "pending"))
-      .collect();
-    const already = pending.find((i) => i.callId === call._id);
+    const already = await pendingInvitesFor(ctx, call._id, member._id).first();
     if (already) return already._id;
     return await ctx.db.insert("callInvites", {
       callId: call._id,
@@ -881,8 +969,9 @@ export const { person: unfinished, agent: unfinishedAgent } = roomQuery({
       if (!call || call.teamId !== actor.teamId) continue;
       if (!(await canSeeId(ctx, actor, call.channelId))) continue;
       if (call.endedAt === undefined) {
-        const mine = await participationsOfMember(ctx, call._id, actor.member._id);
-        if (!mine.some(isLive)) out.push({ callId: call._id, channelId: call.channelId, ended: false });
+        if (!(await hasLiveJoin(ctx, call._id, actor.member._id))) {
+          out.push({ callId: call._id, channelId: call.channelId, ended: false });
+        }
         continue;
       }
       if (call.transcriptDeletedAt !== undefined) continue;
@@ -926,12 +1015,18 @@ export const { person: addTranscript, agent: addTranscriptAgent } = roomMutation
     if (args.lines.length > MAX_LINES_PER_CALL) {
       throw roomError("invalid", `Send at most ${MAX_LINES_PER_CALL} lines per call.`);
     }
-    const speakers = new Set((await participationsOf(ctx, call._id)).map((p) => p.memberId as string));
+    // The author was already checked. Read at most one join for each other speaker in this batch.
+    const checkedSpeakers = new Set([actor.member._id]);
     let added = 0;
     for (const line of args.lines) {
       const text = line.text.trim();
       if (!text) continue;
-      if (!speakers.has(line.speakerId)) throw roomError("invalid", "A transcript line's speaker must have been in the call.");
+      if (!checkedSpeakers.has(line.speakerId)) {
+        if (!(await wasInCall(ctx, call._id, line.speakerId))) {
+          throw roomError("invalid", "A transcript line's speaker must have been in the call.");
+        }
+        checkedSpeakers.add(line.speakerId);
+      }
       if (text.length > MAX_LINE_CHARS) throw roomError("invalid", `A transcript line can be at most ${MAX_LINE_CHARS} characters.`);
       if (line.key !== undefined) {
         if (line.key.length > 200) throw roomError("invalid", "A transcript line's key can be at most 200 characters.");

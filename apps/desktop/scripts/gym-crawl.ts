@@ -2,15 +2,17 @@ import { spawn } from "node:child_process";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { chromium, type Page } from "@playwright/test";
+import { chromium, type Locator, type Page } from "@playwright/test";
 import { prepare } from "./gymPrepare.ts";
 import { appDir, freePort } from "./lib.ts";
+import { markOverlayStep, MENU_ITEMS, menuLabel, visitMenuChoices } from "./upclose/crawl-menu.ts";
 
 /**
  * The gym's crawler: every gym state (src/renderer/gym/states.ts), and everything each one opens.
  * For each state it captures the screen in dark and light at the default and smallest window sizes,
  * then clicks every enabled button on the screen, one at a time from a fresh load. Whatever opens
- * (a dialog, menu, popover or listbox) is captured too, in dark and light. Every capture gets a
+ * (a dialog, menu, popover or listbox) is captured too, in dark and light. For a menu, replay
+ * its opener once per enabled choice to capture one more level without accepting any child dialogs. Every capture gets a
  * contrast audit: each visible piece of text against the background it really sits on, with the
  * opacity of its ancestors applied. Text under WCAG AA (4.5:1, or 3:1 for large text) is reported.
  *
@@ -194,8 +196,20 @@ try {
     await prepare(page!, state);
     await page!.waitForTimeout(500);
   };
-  const capture = async (state: string, opened: string | null, theme: string, size: string, scope: string | null) => {
-    const name = `${state}${opened ? `--${opened.replace(/[^a-z0-9]+/gi, "-").toLowerCase().slice(0, 40)}` : ""}-${size}-${theme}.png`;
+  let clickSerial = 0;
+  const openOverlay = async (control: Locator): Promise<string | null> => {
+    const token = String(++clickSerial);
+    const visible = page!.locator(OVERLAY).filter({ visible: true });
+    await visible.evaluateAll(markOverlayStep, { phase: "before" as const, token });
+    await control.click({ timeout: 2000 });
+    await page!.waitForTimeout(450);
+    return await visible.evaluateAll(markOverlayStep, { phase: "after" as const, token })
+      ? `[data-gym-opened="${token}"]` : null;
+  };
+  const itemsOf = (opened: string) => page!.locator(`${opened}:is([role="menu"], .menu)`)
+    .locator(MENU_ITEMS).filter({ visible: true });
+  const capture = async (state: string, opened: string | null, theme: string, size: string, scope: string | null, suffix = "") => {
+    const name = `${state}${opened ? `--${opened.replace(/[^a-z0-9]+/gi, "-").toLowerCase().slice(0, 40)}` : ""}${suffix}-${size}-${theme}.png`;
     const file = join(out, "shots", name);
     await page!.screenshot({ path: file });
     const failures = await page!.evaluate(audit, scope);
@@ -268,12 +282,23 @@ try {
         try {
           await load(id, theme);
           const button = page.locator('button:not(:disabled), [role="button"]:not([aria-disabled="true"])').nth(labels[i]!.index);
-          const before = await page.locator(OVERLAY).count();
-          await button.click({ timeout: 2000 });
-          await page.waitForTimeout(450);
-          const after = await page.locator(OVERLAY).count();
-          if (after <= before) break; // It didn't open anything: a navigation or an action, not a state to capture.
-          await capture(id, label, theme, "default", OVERLAY);
+          const opened = await openOverlay(button);
+          if (!opened) break;
+          const items = itemsOf(opened);
+          const choices = [];
+          for (let index = 0, count = await items.count(); index < count; index++) {
+            choices.push({ index, label: await items.nth(index).evaluate(menuLabel) });
+          }
+          await capture(id, label, theme, "default", opened);
+          await visitMenuChoices(choices, async () => {
+            await load(id, theme);
+            const replay = await openOverlay(button);
+            return replay ? itemsOf(replay) : null;
+          }, openOverlay, async ({ index, label: choice }, child) => {
+            await capture(id, `${label} → ${choice || `item ${index + 1}`}`, theme, "default", child, `--${labels[i]!.index}-${index}`);
+          }, ({ index, label: choice }, error) => {
+            missed.push(`${id} → ${label} → ${choice || `item ${index + 1}`} (${theme}): ${String(error).split("\n")[0]}`);
+          });
         } catch (e) {
           // The screen loaded before, so this is a reload or a click that failed, not a button that
           // opens nothing: what it would have opened isn't covered.

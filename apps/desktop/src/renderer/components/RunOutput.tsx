@@ -1,3 +1,4 @@
+import { useMemo } from "react";
 import { api, type Id } from "../lib/api";
 import { useSoftRoomQuery } from "../lib/session";
 import { dropTrailingPrompts, outputTail } from "../lib/work";
@@ -19,14 +20,18 @@ export function useTerminalTail(terminalId: Id<"terminals"> | undefined, lines =
     api.terminals.output,
     terminal && terminalId ? { terminalId, afterSeq, limit: TAIL_CHUNKS * 2 } : "skip",
   );
-  // A window that doesn't start at the first chunk can start mid-line: drop that partial line.
-  const text = output ? output.chunks.map((c) => c.data).join("") : undefined;
-  const firstBreak = text?.indexOf("\n") ?? -1;
-  const whole = text !== undefined && afterSeq > 0 ? (firstBreak >= 0 ? text.slice(firstBreak + 1) : "") : text;
-  return {
-    terminal,
-    tail: whole !== undefined ? outputTail([whole], lines) : undefined,
-  };
+  const chunks = output?.chunks;
+  // The Inbox and run cards tick once a second even when the terminal hasn't printed anything.
+  // Convex keeps this snapshot until output changes; only join and parse it when needed.
+  const tail = useMemo(() => {
+    if (!chunks) return undefined;
+    const text = chunks.map((chunk) => chunk.data).join("");
+    // A window that doesn't start at the first chunk can start mid-line: drop that partial line.
+    const firstBreak = text.indexOf("\n");
+    const whole = afterSeq > 0 ? (firstBreak >= 0 ? text.slice(firstBreak + 1) : "") : text;
+    return outputTail([whole], lines);
+  }, [chunks, afterSeq, lines]);
+  return { terminal, tail };
 }
 
 /**

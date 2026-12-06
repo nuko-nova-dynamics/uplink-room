@@ -1,5 +1,5 @@
 import "../components/agentWork.css";
-import { useEffect, useRef, useId, useState, type ReactNode } from "react";
+import { useEffect, useRef, useId, useState, useSyncExternalStore, type ReactNode } from "react";
 import { useQuery } from "convex/react";
 import { Button } from "@ui-sdk/react/button";
 import { Dialog as UiDialog, DialogClose, DialogContent } from "@ui-sdk/react/dialog";
@@ -31,12 +31,16 @@ import {
   takesFirstPrompt,
   threadRefusal,
 } from "../lib/format";
-import { useAct, useActOnce, useRoomQuery, useSession } from "../lib/session";
+import { useAct, useActOnce, useRoomQuery, useSession, useToast } from "../lib/session";
 import { STATE_META } from "../lib/states";
 import {
+  answerDetail,
+  answerLocked,
   answerState,
+  legacyAnswerDeadline,
   dropTrailingPrompts,
   failText,
+  isStopPending,
   offlineMachines,
   previewTerminal,
   showRun,
@@ -48,7 +52,6 @@ import { Icon } from "../components/Icon";
 import { Cmd } from "../components/Cmd";
 import { Dialog } from "../components/Dialog";
 import { Tip } from "../components/Tip";
-import { useNow } from "../components/useNow";
 import { A2AChat } from "../components/A2AChat";
 import { groupRuns } from "../lib/a2aChat";
 import { JoinedNote } from "../components/JoinedNote";
@@ -73,7 +76,11 @@ import {
   wakesOnRun,
 } from "../lib/machinePick";
 import { harnessName, runKind } from "../../main/analyticsSpec";
-import { track } from "../lib/analytics";
+import { NO_CAPTURE, track } from "../lib/analytics";
+import { fileSize } from "../lib/chat";
+import { TaskFilePicker, type TaskFileChoice } from "../components/TaskFilePicker";
+import { createRunCardClock, type RunCardClock } from "../components/useNow";
+import { TaskHandoffHistory } from "./TaskHandoffHistory";
 
 /** The option for "nothing chosen" (No project, No repo, Machine setup): an item needs a value. */
 const NONE = "none";
@@ -185,6 +192,8 @@ export function WorkDrawer({
   );
 }
 
+const skipClock = () => () => {};
+
 export function TaskPanel({
   taskId,
   nav,
@@ -197,17 +206,26 @@ export function TaskPanel({
   const session = useSession();
   const task = useRoomQuery(api.tasks.get, { taskId });
   const projects = useRoomQuery(api.projects.list, {});
-  const machines = useRoomQuery(api.machines.list, {});
+  // Only a live machine-backed run uses presence in its state, approval or stop controls.
+  const needsMachinePresence = task?.runs.some(
+    (run) =>
+      run.machine && (run.state === "working" || run.state === "waiting" || run.state === "unknown"),
+  );
+  const machines = useRoomQuery(api.machines.list, needsMachinePresence ? {} : "skip");
+  // A live run can arrive before the skipped query has its first snapshot. Unknown is not online.
+  const checkingMachines = needsMachinePresence && machines === undefined;
+  const machinePresencePending = (run: RunView) => Boolean(checkingMachines && run.machine);
   const offline = offlineMachines(machines);
   const keepRun = useAct(api.tasks.keepRun, { success: "Kept. The task is closed." });
-  const stopRun = useAct(api.runs.stop, { success: "Run stopped" });
+  const stopRun = useAct(api.runs.stop);
+  const toast = useToast();
   const update = useAct(api.tasks.update, { success: "Task saved" });
   const [settleTask] = useActOnce(api.inbox.settle, { success: "Settled" });
   const answer = useAct(api.inbox.answer);
   // Open with no `from` for a new run, or with the settings of a run to run again.
   const [starting, setStarting] = useState<{ from?: StartFrom } | null>(null);
   const [editing, setEditing] = useState(false);
-  const now = useNow(1000);
+  const [clock] = useState(createRunCardClock);
 
   const me = session.me.memberId;
   const isOwner = task?.owner.memberId === me;
@@ -300,7 +318,7 @@ export function TaskPanel({
                     );
                     const allOffline = going.length > 0 && going.every(machineOff);
                     const reachable = task.runs.some(
-                      (r) => r.state === "waiting" && !machineOff(r),
+                      (r) => r.state === "waiting" && !isStopPending(r) && !machineOff(r) && !machinePresencePending(r),
                     );
                     if (task.runs.length > 1) {
                       return (
@@ -319,14 +337,21 @@ export function TaskPanel({
                       );
                     }
                     const lead = task.runs[0];
-                    const shown = lead ? showRun(lead, now, machineOff(lead)) : undefined;
+                    // This summary uses the state label and glyph, not the elapsed time.
+                    const shown = lead ? showRun(lead, 0, machineOff(lead)) : undefined;
                     const icon = shown?.icon ?? task.state;
+                    const reachableLead =
+                      lead?.state === "waiting" && !isStopPending(lead) && !shown?.offline && !machinePresencePending(lead);
                     return (
                       <>
-                        <StateIcon state={icon} glyph={shown?.glyph} />
+                        <StateIcon
+                          state={icon}
+                          glyph={shown?.glyph}
+                          label={shown?.label ?? STATE_META[task.state].label}
+                        />
                         <span className={`state-${icon}`}>
                           {shown?.label ?? STATE_META[task.state].label}
-                          {lead?.state === "waiting" && !shown?.offline && waitingOn.length > 0
+                          {reachableLead && waitingOn.length > 0
                             ? ` on ${waitingNames(waitingOn)}`
                             : ""}
                         </span>
@@ -381,7 +406,21 @@ export function TaskPanel({
             </label>
           </div>
           {task.description ? <p className="task-description">{task.description}</p> : null}
+          {task.projectId && task.projectFiles?.length ? (
+            <section className={`field ${NO_CAPTURE}`} aria-label="Linked project files">
+              <span className="section-label">Linked project files</span>
+              {task.projectFiles.map((file) => (
+                <button key={file.fileId} className="btn" type="button"
+                  onClick={() => nav.go({ name: "project", projectId: task.projectId!, fileId: file.fileId })}>
+                  <Icon name="file" /> {file.name} ({fileSize(file.size)})
+                </button>
+              ))}
+            </section>
+          ) : null}
           <TaskPlan task={task} />
+          {!task.private ? (
+            <TaskHandoffHistory key={JSON.stringify([session.teamId, taskId])} taskId={taskId} />
+          ) : null}
 
           <section className="field" aria-label="Runs">
             <div className="section-label">
@@ -390,6 +429,9 @@ export function TaskPanel({
                 <span className="hint">Side by side, to compare what each one did.</span>
               ) : null}
             </div>
+            {checkingMachines ? (
+              <p className="hint" role="status">Checking machine status…</p>
+            ) : null}
             {task.runs.length === 0 ? (
               <div className="runs-empty">
                 <p>
@@ -414,7 +456,8 @@ export function TaskPanel({
                       key={group.run.runId}
                       run={group.run}
                       me={me}
-                      now={now}
+                      clock={clock}
+                      machinePresencePending={machinePresencePending(group.run)}
                       machineOffline={Boolean(
                         group.run.machine && offline.has(group.run.machine.machineId),
                       )}
@@ -440,7 +483,14 @@ export function TaskPanel({
                         group.run.driver?.memberId === session.me.memberId
                       }
                       onKeep={() => keepRun({ taskId, runId: group.run.runId })}
-                      onStop={() => stopRun({ runId: group.run.runId })}
+                      onStop={async () => {
+                        const run = group.run;
+                        if ((await stopRun({ runId: run.runId })) !== undefined)
+                          toast.show(
+                            run.threadRef && run.machine ? "Stop requested" : "Run stopped",
+                            true,
+                          );
+                      }}
                       onOpenTerminal={() =>
                         group.run.terminalId && nav.openTerminal(group.run.terminalId)
                       }
@@ -476,11 +526,17 @@ export function TaskPanel({
       ) : null}
       {editing && task ? (
         <EditTaskDialog
+          key={JSON.stringify([taskId, task.projectId, task.private])}
           title={task.title}
           description={task.description ?? ""}
+          projectId={task.private ? undefined : task.projectId}
+          linked={task.projectFiles ?? []}
           onClose={() => setEditing(false)}
-          onSave={async (title, description) => {
-            const saved = await update({ taskId, title, description });
+          onSave={async (title, description, add, remove) => {
+            const saved = await update({ taskId, title, description,
+              ...(add.length ? { addProjectFileIds: add } : {}),
+              ...(remove.length ? { removeProjectFileIds: remove } : {}),
+            });
             if (saved !== undefined) setEditing(false);
           }}
         />
@@ -492,16 +548,22 @@ export function TaskPanel({
 function EditTaskDialog({
   title: initialTitle,
   description: initialDescription,
+  projectId,
+  linked,
   onClose,
   onSave,
 }: {
   title: string;
   description: string;
+  projectId: Id<"projects"> | undefined;
+  linked: TaskFileChoice[];
   onClose: () => void;
-  onSave: (title: string, description: string) => Promise<void>;
+  onSave: (title: string, description: string, add: Id<"files">[], remove: Id<"files">[]) => Promise<void>;
 }) {
   const [title, setTitle] = useState(initialTitle);
   const [description, setDescription] = useState(initialDescription);
+  const [initialFiles] = useState(linked);
+  const [files, setFiles] = useState(initialFiles);
   return (
     <Dialog
       title="Edit task"
@@ -515,7 +577,10 @@ function EditTaskDialog({
             className="btn primary"
             disabled={!title.trim()}
             pendingAnnouncement="Saving"
-            onClick={() => onSave(title.trim(), description)}
+            onClick={() => onSave(title.trim(), description,
+              files.filter((file) => !initialFiles.some((f) => file.fileId === f.fileId)).map((f) => f.fileId),
+              initialFiles.filter((file) => !files.some((f) => file.fileId === f.fileId)).map((f) => f.fileId),
+            )}
           >
             <span className="control-label">Save task</span>
           </Button>
@@ -543,6 +608,7 @@ function EditTaskDialog({
           onValueChange={(value) => setDescription(value)}
         />
       </Field>
+      {projectId ? <TaskFilePicker projectId={projectId} files={files} onChange={setFiles} /> : null}
     </Dialog>
   );
 }
@@ -550,7 +616,8 @@ function EditTaskDialog({
 function RunCard({
   run,
   me,
-  now,
+  clock,
+  machinePresencePending,
   machineOffline,
   kept,
   canKeep,
@@ -566,7 +633,8 @@ function RunCard({
 }: {
   run: RunView;
   me: string;
-  now: number;
+  clock: RunCardClock;
+  machinePresencePending: boolean;
   machineOffline: boolean;
   kept: boolean;
   canKeep: boolean;
@@ -574,7 +642,7 @@ function RunCard({
   onKeep: () => unknown;
   /** Opens Start a run with this run's harness, machine and repo. */
   onRunAgain: (() => void) | undefined;
-  onStop: () => unknown;
+  onStop: () => Promise<void>;
   onOpenTerminal: () => void;
   onOpenSpace: () => void;
   onOpenThread: () => void;
@@ -597,18 +665,32 @@ function RunCard({
     run.state === "failed" && !run.a2a
       ? (failText(run.failReason) ?? dropTrailingPrompts(failedTail ?? []).at(-1))
       : undefined;
-  const shown = showRun(run, now, machineOffline);
+  const show = () => showRun(run, clock.read(), machineOffline);
+  const time = useSyncExternalStore(clock.subscribe, () => show().time);
+  const shown = show();
   // An answer given after this prompt arrived answers it: the machine hasn't moved on yet, so it
   // shows as sent, with no buttons. A prompt that arrived after an answer to the same command is
   // asked again.
   // An answer still on its way hides the buttons; one that didn't land brings them back.
-  const delivery = answerState(run, now);
+  const delivery = useSyncExternalStore(
+    legacyAnswerDeadline(run) === undefined ? skipClock : clock.subscribe,
+    () => answerState(run, clock.read()),
+  );
   const answeredPending = delivery === "sending";
+  const deliveryDetail = answerDetail(delivery);
   const askedAgain =
     run.state === "waiting" &&
     delivery === "none" &&
     run.prompt?.action !== undefined &&
     run.lastAnswer?.action === run.prompt.action;
+  const answerAt = run.lastAnswer?.at;
+  const showAnswerAge =
+    answerAt !== undefined &&
+    (run.state !== "waiting" || (run.prompt && (answeredPending || askedAgain)));
+  const answerAge = useSyncExternalStore(
+    showAnswerAge ? clock.subscribe : skipClock,
+    () => (showAnswerAge ? agoText(answerAt, clock.read()) : ""),
+  );
   return (
     <div className={`run-card work-ui ${kept ? "kept" : ""}`}>
       <div className="run-card-head">
@@ -626,10 +708,11 @@ function RunCard({
       {/* The state has one row of its own on every card, so cards side by side line up. */}
       <div className="run-card-state">
         <StateIcon state={shown.icon} glyph={shown.glyph} withLabel label={shown.label} />
-        {shown.time ? (
-          <span className={shown.ticking ? "mono muted" : "muted"}>{shown.time}</span>
+        {time ? (
+          <span className={shown.ticking ? "mono muted" : "muted"}>{time}</span>
         ) : null}
       </div>
+      {shown.detail ? <div className="hint">{shown.detail}</div> : null}
       <div className="run-card-meta">
         {!run.a2a && run.joined ? (
           <span>Joined by itself</span>
@@ -654,7 +737,7 @@ function RunCard({
           </span>
         )}
       </div>
-      {run.state === "waiting" && run.prompt ? (
+      {!isStopPending(run) && run.state === "waiting" && run.prompt ? (
         <div className={`prompt-box band ${machineOffline ? "quiet" : ""}`}>
           <div>
             {askedAgain && run.lastAnswer ? (
@@ -662,7 +745,7 @@ function RunCard({
                 <span className="tag">Asked again</span>{" "}
                 {run.lastAnswer.by.memberId === me ? "You" : run.lastAnswer.by.name}{" "}
                 {run.lastAnswer.answer === "allow" ? "allowed" : "denied"} this{" "}
-                {agoText(run.lastAnswer.at, now)}.
+                {answerAge}.
               </span>
             ) : null}
             {run.prompt.action ? (
@@ -678,25 +761,27 @@ function RunCard({
             <span className="hint">
               {run.lastAnswer.by.memberId === me ? "You" : run.lastAnswer.by.name}{" "}
               {run.lastAnswer.answer === "allow" ? "allowed" : "denied"} it{" "}
-              {agoText(run.lastAnswer.at, now)}. Waiting for {run.machine?.name ?? "the machine"} to
+              {answerAge}. Waiting for {run.machine?.name ?? "the machine"} to
               go on.
             </span>
-          ) : run.prompt.kind === "approval" && machineOffline ? (
+          ) : deliveryDetail && answerLocked(delivery) ? (
+            <span className="hint" role="status">{deliveryDetail}</span>
+          ) : run.prompt.kind === "approval" && machinePresencePending ? null : run.prompt.kind === "approval" && machineOffline ? (
             <span className="hint">
               {run.machine?.name ?? "Its machine"} is offline, so an answer can't reach it.
             </span>
           ) : run.prompt.kind === "approval" && canAnswer ? (
             <>
-              {delivery === "failed" ? (
-                <span className="hint state-failed">Couldn't deliver your answer, try again.</span>
+              {deliveryDetail ? (
+                <span className="hint state-failed" role="status">{deliveryDetail}</span>
               ) : null}
-              <div className="row-flex">
-                <button className="btn primary" type="button" onClick={() => onAnswer("allow")}>
+              <div className="row-flex" key={run.prompt.promptId}>
+                <Button className="btn primary" onClick={() => onAnswer("allow")}>
                   <span className="control-label">Allow</span>
-                </button>
-                <button className="btn" type="button" onClick={() => onAnswer("deny")}>
+                </Button>
+                <Button className="btn" onClick={() => onAnswer("deny")}>
                   <span className="control-label">Deny</span>
-                </button>
+                </Button>
               </div>
             </>
           ) : !canAnswer || run.prompt.kind !== "approval" ? (
@@ -740,7 +825,7 @@ function RunCard({
             : ""}
           <span className="faint-time" title={formatTime(run.lastAnswer.at)}>
             {" "}
-            {agoText(run.lastAnswer.at, now)}
+            {answerAge}
           </span>
         </div>
       ) : null}
@@ -779,21 +864,25 @@ function RunCard({
           </button>
         ) : null}
         <span className="grow" />
-        {!finished && !run.a2a ? (
+        {!finished && !run.a2a && !machinePresencePending && !isStopPending(run) ? (
           // Terminal runs and T3 Code thread runs both stop from the room (`stop_thread`).
           <Tip
             label={
-              machineOffline
-                ? `${run.machine?.name ?? "Its machine"} is offline: the run is marked stopped here now, and the machine gets the stop when its bridge is back.`
-                : ""
+              run.threadRef && run.machine
+                ? machineOffline
+                  ? "Marks the run closed in Room. Its machine hasn’t confirmed it stopped."
+                  : "Asks the machine to stop this run."
+                : machineOffline
+                  ? `${run.machine?.name ?? "Its machine"} is offline: the run is marked stopped here now, and the machine gets the stop when its bridge is back.`
+                  : ""
             }
           >
-            <button className="btn stop-run" type="button" onClick={onStop}>
+            <Button className="btn stop-run" type="button" onClick={onStop} pendingAnnouncement="Requesting stop">
               <Icon name="stop" />{" "}
               <span className="control-label">
                 {machineOffline ? "Mark stopped" : run.spaceId ? "Stop sharing" : "Stop"}
               </span>
-            </button>
+            </Button>
           </Tip>
         ) : null}
       </div>
@@ -940,6 +1029,7 @@ export function StartRunDialog({
   const [runtimeMode, setRuntimeMode] = useState<RuntimeMode>("approval-required");
   const [prompt, setPrompt] = useState("");
   const [showBlocked, setShowBlocked] = useState(false);
+  const machineStartReasonId = useId();
 
   const projectRepos = projects?.find((p) => p.projectId === projectId)?.repos ?? [];
   const mineOn = (machine: MachineRow) =>
@@ -953,7 +1043,7 @@ export function StartRunDialog({
     const picked = machines.find((m) => m.machineId === machineId);
     if (picked && machineBlock(picked, mineOn(picked)) === null) return;
     const first = defaultMachine(machines, mineOn);
-    if (first) setMachineId(first.machineId);
+    setMachineId(first?.machineId ?? "");
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [machines]);
   useEffect(() => {
@@ -961,7 +1051,23 @@ export function StartRunDialog({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [projectRepos.join(",")]);
 
-  const machine = machines?.find((m) => m.machineId === machineId);
+  // Recheck the selected row even before the effect reconciles a stale machineId.
+  const machine = machines?.find(
+    (m) => m.machineId === machineId && machineBlock(m, mineOn(m)) === null,
+  );
+  const onlyMachine = machines?.length === 1 ? machines[0] : undefined;
+  const machineStartReason =
+    mode !== "machine" || machine
+      ? null
+      : machines === undefined
+        ? "Loading machines…"
+        : machines.length === 0
+          ? "Pair a machine in Settings to start a run."
+          : machines.some((row) => machineBlock(row, mineOn(row)) === null)
+            ? null // The effect is about to pick an available machine.
+            : onlyMachine
+              ? `${onlyMachine.name}: ${machineBlock(onlyMachine, mineOn(onlyMachine))}`
+              : "No machine can take a run right now. Check the Machine list.";
   const fromMachine = from
     ? machines?.find((m) => m.machineId === from.machineId)?.name
     : undefined;
@@ -1066,12 +1172,21 @@ export function StartRunDialog({
       onClose={onClose}
       footer={
         <>
+          {/* Unavailable controls don't receive focus; keep the reason visible and announce changes. */}
+          <span
+            id={machineStartReasonId}
+            className={machineStartReason ? "hint grow" : "sr-only"}
+            role="status"
+          >
+            {machineStartReason}
+          </span>
           <button className="btn" type="button" onClick={onClose}>
             <span className="control-label">Cancel</span>
           </button>
           <Button
             className="btn primary"
             disabled={mode === "agent" ? !agentId : !machine}
+            aria-describedby={machineStartReason ? machineStartReasonId : undefined}
             pendingAnnouncement="Starting"
             onClick={submit}
           >
@@ -1261,9 +1376,7 @@ export function StartRunDialog({
               }}
             >
               {machines === undefined ? null : machines.length === 0 ? (
-                <div className="note">
-                  No machines are linked yet. Pair one in Settings, then come back.
-                </div>
+                <div className="note">No machines are linked yet.</div>
               ) : (
                 (() => {
                   // Machines that can take the run are listed; the rest fold into one line that

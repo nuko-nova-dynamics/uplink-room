@@ -9,11 +9,15 @@ import { createRoot } from "react-dom/client";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 
 const session = vi.hoisted(() => ({
+  queryArgs: vi.fn<(_args: "skip" | Record<string, never>) => void>(),
   channels: undefined as { channelId: string }[] | undefined,
   toast: vi.fn<(text: string) => void>(),
 }));
 vi.mock("./session", () => ({
-  useRoomQuery: () => session.channels,
+  useRoomQuery: (_query: unknown, args: "skip" | Record<string, never>) => {
+    session.queryArgs(args);
+    return args === "skip" ? undefined : session.channels;
+  },
   useToast: () => ({ show: session.toast }),
 }));
 vi.mock("./desktop", () => ({ desktop: {} }));
@@ -32,6 +36,7 @@ beforeEach(() => {
   sessionStorage.clear();
   session.channels = [{ channelId: GENERAL }];
   session.toast.mockReset();
+  session.queryArgs.mockClear();
 });
 
 afterEach(() => {
@@ -90,6 +95,36 @@ test("a channel link waits for the channel list, then opens a channel this perso
   session.channels = [{ channelId: GENERAL }];
   await render();
   expect(go).toHaveBeenCalledWith({ name: "channel", channelId: GENERAL });
+  act(() => root.unmount());
+});
+
+test("only a pending channel route in the current team asks for the channel list", async () => {
+  const links = await load();
+  session.channels = undefined;
+  const { go, root, render } = await mountShell(links);
+  const open = async (team: string, ...path: string[]) =>
+    act(async () => links.receive({ kind: "open", path: ["team", team, ...path] }));
+
+  expect(session.queryArgs).toHaveBeenCalledWith("skip");
+  await open("k57other", "channel", GENERAL);
+  expect(links.pendingLinks().open?.teamId).toBe("k57other");
+  expect(go).not.toHaveBeenCalled();
+  await open(TEAM, "settings", "agents");
+  await open(TEAM);
+  expect(go.mock.calls).toEqual([[{ name: "settings", section: "agents" }], [{ name: "inbox" }]]);
+  await open(TEAM, "channel", GENERAL, "wrong-tail");
+  expect(session.toast).toHaveBeenCalledWith(links.NOTHING_TO_OPEN);
+  expect(session.queryArgs.mock.calls.every(([args]) => args === "skip")).toBe(true);
+
+  await open(TEAM, "channel", GENERAL, "message", "k97abcdef");
+  expect(session.queryArgs).toHaveBeenLastCalledWith({});
+  expect(go).toHaveBeenCalledTimes(2);
+  expect(links.pendingLinks().open).not.toBeNull();
+  session.channels = [{ channelId: GENERAL }];
+  await render();
+  expect(go).toHaveBeenLastCalledWith({ name: "channel", channelId: GENERAL, messageId: "k97abcdef" });
+  expect(links.pendingLinks().open).toBeNull();
+  expect(session.queryArgs).toHaveBeenLastCalledWith("skip");
   act(() => root.unmount());
 });
 

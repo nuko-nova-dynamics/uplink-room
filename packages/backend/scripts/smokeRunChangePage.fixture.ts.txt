@@ -1,0 +1,110 @@
+// TEMPORARY: install only in the dedicated disposable dev deployment, never normal convex/.
+// Keep the server and runner allowlists aligned. This module exports no public functions.
+import { v } from "convex/values";
+import { internalMutation, type MutationCtx } from "./_generated/server";
+import { initialRunStateStamp, runStateStamp } from "./lib/runStateRevision";
+
+const TARGET = "energized-grouse-609";
+const COUNT = 602;
+const WALL = 1_790_000_000_000;
+const ids = { teamId: v.id("teams"), personId: v.id("people"), memberId: v.id("members"), nonce: v.string() };
+const fixture = v.object(ids);
+type Fixture = import("convex/values").Infer<typeof fixture>;
+
+async function name(ctx: MutationCtx, nonce: string) {
+  if ((await ctx.meta.getDeploymentMetadata()).name !== TARGET ||
+      !/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(nonce)) {
+    throw new Error("Not the approved disposable feed fixture.");
+  }
+  return "uplink-feed-smoke-" + nonce;
+}
+
+async function verify(ctx: MutationCtx, f: Fixture) {
+  const marker = await name(ctx, f.nonce);
+  const [team, person, member] = await Promise.all([ctx.db.get(f.teamId), ctx.db.get(f.personId), ctx.db.get(f.memberId)]);
+  if (team?.name !== marker || person?.subject !== marker || member?.name !== marker ||
+      member.kind !== "person" || member.personId !== f.personId || member.teamId !== f.teamId) {
+    throw new Error("Fixture ownership changed; refusing to write.");
+  }
+  return marker;
+}
+
+async function verifyEmpty(ctx: MutationCtx, f: Fixture) {
+  const marker = await verify(ctx, f);
+  if (await ctx.db.query("runs").withIndex("by_team", q => q.eq("teamId", f.teamId)).first()) {
+    throw new Error("Seed requires an empty synthetic team.");
+  }
+  return marker;
+}
+
+export const setup = internalMutation({
+  args: { nonce: v.string() }, returns: fixture,
+  handler: async (ctx, { nonce }) => {
+    const marker = await name(ctx, nonce);
+    if (await ctx.db.query("people").withIndex("by_subject", q => q.eq("subject", marker)).first()) {
+      throw new Error("Nonce already used.");
+    }
+    const personId = await ctx.db.insert("people", { name: marker, subject: marker });
+    const teamId = await ctx.db.insert("teams", { name: marker, createdAt: Date.now() });
+    const memberId = await ctx.db.insert("members", { teamId, personId, name: marker, kind: "person", role: "member" });
+    return { teamId, personId, memberId, nonce };
+  },
+});
+
+export const seed = internalMutation({
+  args: ids, returns: v.array(v.id("runs")),
+  handler: async (ctx, f) => {
+    const marker = await verifyEmpty(ctx, f);
+    const inserted = [];
+    for (let i = 0; i < COUNT; ++i) {
+      inserted.push(await ctx.db.insert("runs", {
+        teamId: f.teamId, title: marker, harness: "shell", driverId: f.memberId, state: "working",
+        ...initialRunStateStamp(ctx, WALL),
+      }));
+    }
+    return inserted;
+  },
+});
+
+export const seedLegacy = internalMutation({
+  args: ids, returns: v.array(v.id("runs")),
+  handler: async (ctx, f) => {
+    const marker = await verifyEmpty(ctx, f);
+    // Rows written before the commit-ordered feed had only a wall-time stamp.
+    const row = {
+      teamId: f.teamId, title: marker, harness: "shell", driverId: f.memberId,
+      state: "working", stateChangedAt: WALL,
+    } as const;
+    return [await ctx.db.insert("runs", row), await ctx.db.insert("runs", row)];
+  },
+});
+
+export const revise = internalMutation({
+  args: { ...ids, runId: v.id("runs") }, returns: v.null(),
+  handler: async (ctx, f) => {
+    const marker = await verify(ctx, f);
+    const run = await ctx.db.get(f.runId);
+    if (!run || run.teamId !== f.teamId || run.title !== marker || run.driverId !== f.memberId) {
+      throw new Error("Not a run owned by this fixture.");
+    }
+    await ctx.db.patch(f.runId, { state: "done", ...runStateStamp(ctx, run, WALL) });
+    return null;
+  },
+});
+
+export const cleanup = internalMutation({
+  args: ids, returns: v.number(),
+  handler: async (ctx, f) => {
+    const marker = await verify(ctx, f);
+    const rows = await ctx.db.query("runs").withIndex("by_team", q => q.eq("teamId", f.teamId)).take(COUNT + 1);
+    if (rows.length > COUNT || rows.some(r => r.title !== marker || r.driverId !== f.memberId) ||
+        (await ctx.db.query("members").withIndex("by_team", q => q.eq("teamId", f.teamId)).take(2)).length !== 1) {
+      throw new Error("Synthetic team changed; leave it to the disposable deployment expiry.");
+    }
+    for (const r of rows) await ctx.db.delete(r._id);
+    await ctx.db.delete(f.memberId);
+    await ctx.db.delete(f.personId);
+    await ctx.db.delete(f.teamId);
+    return rows.length;
+  },
+});

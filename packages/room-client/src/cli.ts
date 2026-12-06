@@ -29,6 +29,7 @@ import {
   RoomClient,
   runInTerminal,
   waitForRuns,
+  waitForNamedRuns,
   waitForTerminal,
   type JsonSchema,
   type RoomFunction,
@@ -187,6 +188,7 @@ const BUILTIN_COMMANDS = new Set([
   "events",
   "bridge-board",
   "webhook-receiver",
+  "wait-for-named-runs",
   "guide",
   "help",
   // A session that joins the room by itself (ADR 0032; joinCommands.ts).
@@ -744,7 +746,7 @@ export async function main(argv: string[], io: CliIo = {}): Promise<number> {
   program
     .command("wait-for-runs [runIds...]")
     .description(
-      "Wait until a run you follow changes state: the runs you drive or started, or the runIds you name. Prints the runs that changed and the cursor to wait from next time (--after).",
+      "Wait until a run you follow changes state: the runs you drive or started, or the runIds you name. Prints changed run snapshots and the timestamp cursor to resume with --after. Changes at that timestamp may be missed; use runs get to confirm the current state.",
     )
     .option("--after <cursor>", "the cursor an earlier wait printed (default: wait from now)")
     .option("--wait-ms <ms>", "the longest to wait (default 50000, at most 600000)")
@@ -2803,6 +2805,18 @@ export async function main(argv: string[], io: CliIo = {}): Promise<number> {
         }
       },
     );
+  program
+    .command("wait-for-named-runs <runIds...>")
+    .description("Wait for changes to the latest visible snapshots of up to 50 named runs, including changes recorded in the same millisecond. Not a history of intermediate states.")
+    .option("--after <checkpoint>", "the opaque cursor from a previous named wait for this team and run set (default: from now)")
+    .option("--wait-ms <ms>", "the longest to wait (default 50000, at most 600000)")
+    .option("--team-id <teamId>", "the team, when you're in several")
+    .action(async (runIds: string[], options: { after?: string; waitMs?: string; teamId?: string }) => {
+      const waitMs = options.waitMs === undefined ? undefined : Number(options.waitMs);
+      if (waitMs !== undefined && !Number.isFinite(waitMs)) throw new CliError("usage", "--wait-ms takes a number.");
+      const result = await waitForNamedRuns(await makeClient(), { runIds, after: options.after, waitMs, ...teamOption(options.teamId) });
+      out(`${JSON.stringify(result, null, json() ? undefined : 2)}\n`);
+    });
 
   // Setting up agent harnesses on this computer (ADR 0042). Neither needs a sign-in.
   const skills = program.command("skills").description("The uplink skill, which teaches an agent to join, pair and answer with this tool");

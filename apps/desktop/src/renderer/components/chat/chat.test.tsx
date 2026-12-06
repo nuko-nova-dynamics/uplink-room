@@ -192,6 +192,65 @@ test("editing: the box opens with the text, ⌘↵ saves the change and closes, 
   expect((third.querySelector("button.primary") as HTMLButtonElement).disabled).toBe(true);
 });
 
+test("editing: only one save is sent while pending, and a refused edit can retry", async () => {
+  const finish: Array<(saved: boolean) => void> = [];
+  const onSave = vi.fn((_body: string) => new Promise<boolean>((resolve) => finish.push(resolve)));
+  const onCancel = vi.fn();
+  const host = render(
+    <InlineEditor body="Deploy at 5" members={members} everyone onSave={onSave} onCancel={onCancel} />,
+  );
+  const box = host.querySelector("textarea")!;
+  const button = host.querySelector<HTMLButtonElement>("button.primary")!;
+  type(box, "Deploy at 6");
+  key(box, "Enter");
+  window.dispatchEvent(new KeyboardEvent("keyup", { key: "Enter" }));
+  expect(button.disabled).toBe(true);
+  key(box, "Enter", { ctrlKey: true });
+  window.dispatchEvent(new KeyboardEvent("keyup", { key: "Enter" }));
+  expect(onSave).toHaveBeenCalledExactlyOnceWith("Deploy at 6");
+  expect(onCancel).not.toHaveBeenCalled();
+
+  await act(async () => finish[0]!(false));
+  expect(box.value).toBe("Deploy at 6");
+  expect(button.disabled).toBe(false);
+  key(box, "Enter", { metaKey: true });
+  expect(onSave).toHaveBeenCalledTimes(2);
+  await act(async () => finish[1]!(true));
+  expect(onCancel).toHaveBeenCalledTimes(1);
+});
+
+test.each(["Escape", "Cancel"])("editing: a pending save cannot close a draft reopened after %s", async (exit) => {
+  const finish: Array<(saved: boolean) => void> = [];
+  const onSave = vi.fn((_body: string) => new Promise<boolean>((resolve) => finish.push(resolve)));
+  function Message() {
+    const [editing, setEditing] = useState(true);
+    return editing ? (
+      <InlineEditor body="Original" members={members} everyone onSave={onSave} onCancel={() => setEditing(false)} />
+    ) : (
+      <button type="button" onClick={() => setEditing(true)}>Edit</button>
+    );
+  }
+  const host = render(<Message />);
+  const first = host.querySelector("textarea")!;
+  type(first, "First edit");
+  act(() => host.querySelector<HTMLButtonElement>("button.primary")!.click());
+  if (exit === "Escape") key(first, "Escape");
+  else act(() => host.querySelector<HTMLButtonElement>("button.ghost")!.click());
+  expect(host.querySelector("textarea")).toBeNull();
+  act(() => host.querySelector("button")!.click());
+  const reopened = host.querySelector("textarea")!;
+  type(reopened, "Second edit");
+
+  await act(async () => finish[0]!(true));
+  expect(host.querySelector("textarea")).toBe(reopened);
+  expect(document.activeElement).toBe(reopened);
+  expect(reopened.value).toBe("Second edit");
+  act(() => host.querySelector<HTMLButtonElement>("button.primary")!.click());
+  expect(onSave.mock.calls.map(([body]) => body)).toEqual(["First edit", "Second edit"]);
+  await act(async () => finish[1]!(true));
+  expect(host.querySelector("textarea")).toBeNull();
+});
+
 test("reaction chips show each emoji's count, whether you reacted, and who did; a click toggles yours", () => {
   const onToggle = vi.fn();
   const onAdd = vi.fn();
@@ -475,6 +534,46 @@ test("in the composer Enter sends; Shift+Enter, Enter inside a ``` block and Ent
   expect(sent).toHaveBeenCalledWith("ship it");
 });
 
+test.each(["isComposing", "keyCode 229"])(
+  "%s: an active IME owns the keys even with mention suggestions open",
+  (signal) => {
+    const sent = vi.fn();
+    const picked = vi.fn();
+    const host = render(<Composer enterSends onSubmit={sent} onPicks={picked} />);
+    const box = host.querySelector("textarea")!;
+    type(box, "@an");
+    picked.mockClear();
+    const initialOption = box.getAttribute("aria-activedescendant");
+    expect(initialOption).toBeTruthy();
+
+    for (const key of ["ArrowDown", "ArrowUp", "Tab", "Escape", "Enter"]) {
+      const event = new KeyboardEvent("keydown", {
+        key,
+        bubbles: true,
+        cancelable: true,
+        isComposing: signal === "isComposing",
+      });
+      if (signal === "keyCode 229") Object.defineProperty(event, "keyCode", { value: 229 });
+      act(() => {
+        box.dispatchEvent(event);
+      });
+      expect(event.defaultPrevented).toBe(false);
+      expect(box.getAttribute("aria-activedescendant")).toBe(initialOption);
+      expect(box.value).toBe("@an");
+      expect(picked).not.toHaveBeenCalled();
+      expect(sent).not.toHaveBeenCalled();
+    }
+
+    // Once composition is over, the normal mention keyboard behavior resumes.
+    window.dispatchEvent(new KeyboardEvent("keyup", { key: "Enter" }));
+    key(box, "ArrowDown");
+    key(box, "Enter");
+    expect(box.value).toBe("@Ana Lopez ");
+    expect(picked).toHaveBeenCalledTimes(1);
+    expect(sent).not.toHaveBeenCalled();
+  },
+);
+
 test("↑ in the empty composer asks to edit your last message; with text in the box it moves the caret as usual", () => {
   const editLast = vi.fn();
   const host = render(<Composer enterSends onArrowUpEmpty={editLast} />);
@@ -508,6 +607,30 @@ test("the emoji picker finds emoji by name, picks the first match with Enter, an
   typeIn("zzzz-nothing");
   expect(document.querySelector(".emoji-none")).not.toBeNull();
 });
+
+test.each(["isComposing", "keyCode 229"])(
+  "emoji search keeps Enter for a composing keyboard (%s)",
+  (signal) => {
+    const pick = vi.fn();
+    render(<EmojiPicker onPick={pick} onClose={() => {}} />);
+    const search = document.querySelector<HTMLInputElement>('input[aria-label="Search emoji"]')!;
+    const set = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!;
+    act(() => {
+      set.call(search, "tada");
+      search.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    const composition = new KeyboardEvent("keydown", {
+      key: "Enter", bubbles: true, cancelable: true, isComposing: signal === "isComposing",
+    });
+    if (signal === "keyCode 229") Object.defineProperty(composition, "keyCode", { value: 229 });
+    act(() => void search.dispatchEvent(composition));
+    expect(pick).not.toHaveBeenCalled();
+    expect(composition.defaultPrevented).toBe(false);
+    expect(search.value).toBe("tada");
+    key(search, "Enter");
+    expect(pick).toHaveBeenCalledExactlyOnceWith("🎉", true);
+  },
+);
 
 test("a #name of a channel you can open becomes a button, but not inside a link, a URL or code; code blocks get Copy; an edit ends the text", () => {
   const channels = new Map([["design", "chdesign0001"]]);

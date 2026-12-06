@@ -4,12 +4,16 @@
  */
 import { afterEach, expect, test, vi } from "vitest";
 import { api, internal } from "../convex/_generated/api";
+import { ATTACHMENT_TOKEN_KEY } from "../convex/lib/attachmentTokens";
 import type { Id } from "../convex/_generated/dataModel";
 import { addAgent, addTeammate, callAsAgent, newRoom, newTeam, type Person, type Room, present } from "./setup";
 
 const MB = 1024 * 1024;
 
-afterEach(() => vi.useRealTimers());
+afterEach(() => {
+  vi.useRealTimers();
+  vi.unstubAllEnvs();
+});
 
 async function team() {
   const t = newRoom();
@@ -68,6 +72,55 @@ test("an image and a PDF come back with URLs to show them; any other file is onl
   );
 });
 
+test("protected attachment writes keep the existing download URL contract", async () => {
+  vi.stubEnv(ATTACHMENT_TOKEN_KEY, "01".repeat(32));
+  const { t, teamId, julio, ana, general } = await team();
+  const messageId = await julio.as.mutation(api.messages.post, {
+    teamId, channelId: general, body: "logs",
+    attachments: [await attach(t, julio, teamId, "hello", "text/plain", "hello.txt")],
+  });
+  const rows = await t.run((ctx) => ctx.db.query("attachments").withIndex("by_message", (q) => q.eq("messageId", messageId)).collect());
+  expect(rows).toHaveLength(1);
+  expect(rows[0]?.token).toBeUndefined();
+  expect(rows[0]?.tokenHash).toMatch(/^[0-9a-f]{64}$/);
+  expect(rows[0]?.sealedToken).toBeDefined();
+  const message = present(await ana.as.query(api.messages.get, { teamId, messageId }));
+  const path = new URL(message.attachments[0]!.downloadUrl!, "http://x").pathname;
+  expect(await (await t.fetch(path)).text()).toBe("hello");
+});
+
+test("the gated migration keeps previously shared URLs and can be repeated safely", async () => {
+  vi.stubEnv(ATTACHMENT_TOKEN_KEY, undefined);
+  const { t, teamId, julio, ana, general } = await team();
+  const messageId = await julio.as.mutation(api.messages.post, {
+    teamId, channelId: general, body: "logs",
+    attachments: [await attach(t, julio, teamId, "old bytes", "text/plain", "old.txt")],
+  });
+  const url = async () => present(await ana.as.query(api.messages.get, { teamId, messageId })).attachments[0]!.downloadUrl;
+  const before = await url();
+  const another = await julio.as.mutation(api.messages.post, { teamId, channelId: general, body: "fixture" });
+  await t.run(async (ctx) => {
+    const original = (await ctx.db.query("attachments").withIndex("by_message", (q) => q.eq("messageId", messageId)).unique())!;
+    const { _id, _creationTime, ...fields } = original;
+    for (let position = 0; position < 51; position++) {
+      await ctx.db.insert("attachments", {
+        ...fields, messageId: another, position,
+        token: `${crypto.randomUUID()}${crypto.randomUUID()}`.replaceAll("-", ""),
+      });
+    }
+  });
+  await expect(t.mutation(internal.messages.protectLegacyAttachmentTokens, {})).rejects.toThrow(ATTACHMENT_TOKEN_KEY);
+  vi.stubEnv(ATTACHMENT_TOKEN_KEY, "02".repeat(32));
+  expect(await t.mutation(internal.messages.protectLegacyAttachmentTokens, {})).toEqual({ protectedCount: 50 });
+  expect(await (await t.fetch(new URL(before!, "http://x").pathname)).text()).toBe("old bytes");
+  expect(await t.mutation(internal.messages.protectLegacyAttachmentTokens, {})).toEqual({ protectedCount: 2 });
+  expect(await t.mutation(internal.messages.protectLegacyAttachmentTokens, {})).toEqual({ protectedCount: 0 });
+  const row = await t.run((ctx) => ctx.db.query("attachments").withIndex("by_message", (q) => q.eq("messageId", messageId)).unique());
+  expect(row?.token).toBeUndefined();
+  expect(await url()).toBe(before);
+  expect(await (await t.fetch(new URL(before!, "http://x").pathname)).text()).toBe("old bytes");
+});
+
 test("a file over the limit, an SVG, and a .png that is a PDF are refused, and unkept uploads are deleted within the hour", async () => {
   vi.useFakeTimers({ now: new Date("2026-11-03T12:00:00Z") });
   const { t, teamId, julio, general } = await team();
@@ -115,6 +168,7 @@ test("deleting a message deletes its attachments' bytes; a copy saved into a pro
 });
 
 test("editing adds and removes attachments, and an agent attaches through the Room API", async () => {
+  vi.stubEnv(ATTACHMENT_TOKEN_KEY, "03".repeat(32));
   const { t, teamId, ana, general } = await team();
   const messageId = await ana.as.mutation(api.messages.post, {
     teamId,
@@ -122,6 +176,7 @@ test("editing adds and removes attachments, and an agent attaches through the Ro
     body: "two shots",
     attachments: [await attach(t, ana, teamId, "a", "image/png", "a.png"), await attach(t, ana, teamId, "b", "image/png", "b.png")],
   });
+  const old = present(await ana.as.query(api.messages.get, { teamId, messageId })).attachments[1]!.downloadUrl;
   await ana.as.mutation(api.messages.edit, {
     teamId,
     messageId,
@@ -130,6 +185,7 @@ test("editing adds and removes attachments, and an agent attaches through the Ro
     addAttachments: [await attach(t, ana, teamId, "c", "image/gif", "c.gif")],
   });
   const message = present(await ana.as.query(api.messages.get, { teamId, messageId }));
+  expect(message.attachments[0]?.downloadUrl).toBe(old);
   expect(message.attachments.map((a) => [a.index, a.name])).toEqual([
     [0, "b.png"],
     [1, "c.gif"],

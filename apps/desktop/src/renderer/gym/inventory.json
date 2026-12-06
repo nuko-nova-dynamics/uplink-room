@@ -3277,6 +3277,214 @@
       "role": "dialog"
     },
     {
+      "id": "task-project-file-picker",
+      "name": "TaskFilePicker",
+      "kind": "component",
+      "sources": [
+        "apps/desktop/src/renderer/components/TaskFilePicker.tsx"
+      ],
+      "selector": "section[aria-label=\"Linked project files\"]",
+      "zoom": false,
+      "states": [
+        {
+          "id": "default",
+          "gymState": "task-file-picker",
+          "steps": [
+            {
+              "do": "click",
+              "target": ".main-head button:has-text(\"New task\")"
+            }
+          ]
+        },
+        {
+          "id": "hover",
+          "gymState": "task-file-picker",
+          "steps": [
+            {
+              "do": "click",
+              "target": ".main-head button:has-text(\"New task\")"
+            },
+            {
+              "do": "hover",
+              "target": "section[aria-label=\"Linked project files\"] button[aria-expanded]"
+            }
+          ]
+        },
+        {
+          "id": "focus-visible",
+          "gymState": "task-file-picker",
+          "steps": [
+            {
+              "do": "click",
+              "target": ".main-head button:has-text(\"New task\")"
+            },
+            {
+              "do": "tab",
+              "to": "section[aria-label=\"Linked project files\"] button[aria-expanded]"
+            }
+          ]
+        },
+        {
+          "id": "pressed",
+          "gymState": "task-file-picker",
+          "steps": [
+            {
+              "do": "click",
+              "target": ".main-head button:has-text(\"New task\")"
+            },
+            {
+              "do": "press",
+              "target": "section[aria-label=\"Linked project files\"] button[aria-expanded]"
+            }
+          ]
+        },
+        {
+          "id": "open",
+          "gymState": "task-file-picker",
+          "steps": [
+            {
+              "do": "click",
+              "target": ".main-head button:has-text(\"New task\")"
+            },
+            {
+              "do": "tab",
+              "to": "section[aria-label=\"Linked project files\"] button[aria-expanded]"
+            },
+            {
+              "do": "key",
+              "key": "Enter"
+            },
+            {
+              "do": "wait",
+              "for": "section[aria-label=\"Linked project files\"] input"
+            }
+          ]
+        },
+        {
+          "id": "selected",
+          "gymState": "task-file-picker",
+          "steps": [
+            {
+              "do": "click",
+              "target": ".main-head button:has-text(\"New task\")"
+            },
+            {
+              "do": "click",
+              "target": "section[aria-label=\"Linked project files\"] button[aria-expanded]"
+            },
+            {
+              "do": "click",
+              "target": "section[aria-label=\"Linked project files\"] button:has-text(\"Link: Design brief.md\")"
+            }
+          ]
+        },
+        {
+          "id": "disabled",
+          "gymState": "task-file-picker",
+          "steps": [
+            {
+              "do": "click",
+              "target": ".main-head button:has-text(\"New task\")"
+            },
+            {
+              "do": "click",
+              "target": "section[aria-label=\"Linked project files\"] button[aria-expanded]"
+            },
+            {
+              "do": "click",
+              "target": "section[aria-label=\"Linked project files\"] button:has-text(\"Link: Design brief.md\")"
+            }
+          ],
+          "target": "section[aria-label=\"Linked project files\"] button:disabled"
+        },
+        {
+          "id": "loading",
+          "gymState": "task-file-picker-loading",
+          "steps": [
+            {
+              "do": "click",
+              "target": ".main-head button:has-text(\"New task\")"
+            },
+            {
+              "do": "click",
+              "target": "section[aria-label=\"Linked project files\"] button[aria-expanded]"
+            },
+            {
+              "do": "wait",
+              "for": "section[aria-label=\"Linked project files\"] [role=\"status\"]:has-text(\"Loading\")"
+            }
+          ]
+        },
+        {
+          "id": "empty",
+          "gymState": "task-file-picker",
+          "steps": [
+            {
+              "do": "click",
+              "target": ".main-head button:has-text(\"New task\")"
+            },
+            {
+              "do": "click",
+              "target": "section[aria-label=\"Linked project files\"] button[aria-expanded]"
+            },
+            {
+              "do": "type",
+              "target": "section[aria-label=\"Linked project files\"] input",
+              "text": "No matching fixture"
+            },
+            {
+              "do": "wait",
+              "for": "section[aria-label=\"Linked project files\"] [role=\"status\"]:has-text(\"No matching\")"
+            }
+          ]
+        },
+        {
+          "id": "overflow",
+          "gymState": "task-file-picker",
+          "steps": [
+            {
+              "do": "click",
+              "target": ".main-head button:has-text(\"New task\")"
+            },
+            {
+              "do": "click",
+              "target": "section[aria-label=\"Linked project files\"] button[aria-expanded]"
+            },
+            {
+              "do": "type",
+              "target": "section[aria-label=\"Linked project files\"] input",
+              "text": "Storyboard"
+            },
+            {
+              "do": "wait",
+              "for": "section[aria-label=\"Linked project files\"] button:has-text(\"Storyboard\")"
+            }
+          ]
+        },
+        {
+          "id": "many",
+          "gymState": "task-file-picker",
+          "steps": [
+            {
+              "do": "click",
+              "target": ".main-head button:has-text(\"New task\")"
+            },
+            {
+              "do": "click",
+              "target": "section[aria-label=\"Linked project files\"] button[aria-expanded]"
+            },
+            {
+              "do": "wait",
+              "for": "section[aria-label=\"Linked project files\"] [role=\"status\"]:has-text(\"first 10\")"
+            }
+          ]
+        }
+      ],
+      "notApplicable": {
+        "error": "The shared query refusal boundary owns errors; the picker has no inline error state."
+      }
+    },
+    {
       "id": "repo-picker-repo-picker",
       "name": "RepoPicker",
       "kind": "component",
@@ -7420,6 +7628,90 @@
         "empty": "This box has no empty presentation; its child controls are inventoried separately.",
         "overflow": "This box has no overflow presentation; its child controls are inventoried separately.",
         "many": "This box has no many presentation; its child controls are inventoried separately."
+      }
+    },
+    {
+      "id": "task-panel-handoff-history",
+      "name": "TaskHandoffHistory",
+      "kind": "component",
+      "sources": [
+        "apps/desktop/src/renderer/views/TaskHandoffHistory.tsx"
+      ],
+      "selector": ".task-handoff-history",
+      "zoom": false,
+      "states": [
+        {
+          "id": "default",
+          "gymState": "task-handoff"
+        },
+        {
+          "id": "hover",
+          "gymState": "task-handoff",
+          "steps": [
+            {
+              "do": "hover",
+              "target": ".task-handoff-history button"
+            }
+          ]
+        },
+        {
+          "id": "focus-visible",
+          "gymState": "task-handoff",
+          "steps": [
+            {
+              "do": "tab",
+              "to": ".task-handoff-history button",
+              "max": 35
+            }
+          ]
+        },
+        {
+          "id": "pressed",
+          "gymState": "task-handoff",
+          "steps": [
+            {
+              "do": "press",
+              "target": ".task-handoff-history button"
+            }
+          ]
+        },
+        {
+          "id": "open",
+          "gymState": "task-handoff",
+          "steps": [
+            {
+              "do": "click",
+              "target": ".task-handoff-history button"
+            }
+          ]
+        },
+        {
+          "id": "loading",
+          "gymState": "task",
+          "steps": [
+            {
+              "do": "click",
+              "target": ".task-handoff-history button"
+            }
+          ]
+        },
+        {
+          "id": "empty",
+          "gymState": "task-handoff-empty",
+          "steps": [
+            {
+              "do": "click",
+              "target": ".task-handoff-history button"
+            }
+          ]
+        }
+      ],
+      "notApplicable": {
+        "selected": "This is a disclosure, not a selection.",
+        "disabled": "The disclosure is available for visible tasks.",
+        "error": "The live query failure is covered by TaskPanel tests; the gym does not simulate this query failing.",
+        "overflow": "Rows wrap and the task drawer owns scrolling.",
+        "many": "The task drawer owns scrolling; the history query is bounded."
       }
     },
     {

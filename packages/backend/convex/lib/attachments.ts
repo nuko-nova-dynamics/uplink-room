@@ -9,6 +9,7 @@ import type { Doc, Id } from "../_generated/dataModel";
 import type { MutationCtx, QueryCtx } from "../_generated/server";
 import type { Actor } from "./actor";
 import { roomError } from "./errors";
+import { newDownloadToken, viewDownloadToken } from "./attachmentTokens";
 import { attachmentKind, cleanAttachmentName, MAX_ATTACHMENT_BYTES, sizeText, type AttachmentKind } from "./messages";
 
 export const vNewAttachment = v.object({
@@ -134,11 +135,6 @@ export async function checkUploadedBytes(
   };
 }
 
-/** A random token for an attachment's download link. */
-function newToken(): string {
-  return `${crypto.randomUUID()}${crypto.randomUUID()}`.replaceAll("-", "");
-}
-
 /** Keeps checked uploads on a message, after `from` attachments it already has. */
 export async function keepAttachments(
   ctx: MutationCtx,
@@ -147,17 +143,16 @@ export async function keepAttachments(
   from: number,
 ) {
   for (const [i, item] of items.entries()) {
+    const binding = { messageId: message._id, storageId: item.storageId, position: from + i };
     await ctx.db.insert("attachments", {
       teamId: message.teamId,
       channelId: message.channelId,
-      messageId: message._id,
-      position: from + i,
-      storageId: item.storageId,
+      ...binding,
       name: item.name,
       kind: item.kind,
       contentType: item.contentType,
       size: item.size,
-      token: newToken(),
+      ...await newDownloadToken(binding),
     });
     await ctx.db.delete(item.uploadId);
   }
@@ -232,17 +227,16 @@ export async function keepRoomFiles(
       await ctx.storage.delete(file.storageId);
       continue;
     }
+    const binding = { messageId: message._id, storageId: file.storageId, position };
     await ctx.db.insert("attachments", {
       teamId: message.teamId,
       channelId: message.channelId,
-      messageId: message._id,
-      position,
-      storageId: file.storageId,
+      ...binding,
       name,
       kind: kind.kind,
       contentType: kind.kind === "file" ? "application/octet-stream" : kind.type,
       size: file.size,
-      token: newToken(),
+      ...await newDownloadToken(binding),
     });
     position++;
   }
@@ -267,9 +261,9 @@ export async function dropAttachments(ctx: MutationCtx, rows: Doc<"attachments">
 }
 
 /** The link that serves an attachment as a download (http.ts), on this deployment's site URL. */
-export function downloadUrl(row: Pick<Doc<"attachments">, "token" | "name">): string {
+function downloadUrl(token: string, name: string): string {
   const site = (process.env.CONVEX_SITE_URL ?? "").replace(/\/+$/, "");
-  return `${site}/attachments/${row.token}/${encodeURIComponent(row.name)}`;
+  return `${site}/attachments/${token}/${encodeURIComponent(name)}`;
 }
 
 /** How long a link from messages.attachmentLink works. */
@@ -284,6 +278,10 @@ export const LINK_TTL_MS = 10 * 60 * 1000;
  * messages.attachmentLink for a short-lived one instead.
  */
 export async function attachmentView(ctx: QueryCtx, row: Doc<"attachments">, restricted: boolean) {
+  const [url, token] = await Promise.all([
+    restricted || row.kind === "file" ? null : ctx.storage.getUrl(row.storageId),
+    restricted ? null : viewDownloadToken(row),
+  ]);
   return {
     index: row.position,
     name: row.name,
@@ -291,8 +289,8 @@ export async function attachmentView(ctx: QueryCtx, row: Doc<"attachments">, res
     contentType: row.contentType,
     size: row.size,
     restricted,
-    url: restricted || row.kind === "file" ? null : await ctx.storage.getUrl(row.storageId),
-    downloadUrl: restricted ? null : downloadUrl(row),
+    url,
+    downloadUrl: token ? downloadUrl(token, row.name) : null,
   };
 }
 

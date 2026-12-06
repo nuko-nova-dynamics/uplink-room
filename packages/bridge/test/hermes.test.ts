@@ -256,13 +256,15 @@ test.skipIf(windows)("the bridge follows the session the terminal's breadcrumb n
   gateway.sessions.set("sess-2", { running: false, generation: 0 });
   await writeFile(crumb, JSON.stringify({ session_id: "sess-2" }));
   await expect.poll(() => gateway.of("session.resume").map((c) => c.params.session_id)).toContain("sess-2");
+  // The new session is idle, so the old one's "working" no longer holds: the run is unknown again.
+  await expect.poll(() => states(room)).toEqual(["unknown", "working", "unknown"]);
   room.post(message("d1"));
   await expect.poll(() => room.of("run_message_result")).toMatchObject([{ deliveryIds: ["d1"], status: "delivered", how: "next_turn" }]);
   expect(gateway.of("prompt.submit").map((c) => c.params.session_id)).toEqual(["sess-2"]);
   // The old session's turn ends, then the new one's starts: only the new one's counts.
   gateway.endTurn("sess-1");
   gateway.startTurn("sess-2");
-  await expect.poll(() => states(room)).toEqual(["unknown", "working", "working"]);
+  await expect.poll(() => states(room)).toEqual(["unknown", "working", "unknown", "working"]);
 });
 
 test.skipIf(windows)("a message posted before the session exists waits, and goes in once the bridge follows the session", async () => {

@@ -348,10 +348,12 @@ export function CloudMachineDialogView({
  */
 export function StuckDeletes() {
   const session = useSession();
-  const settings = useRoomQuery(api.cloudMachines.settings, {});
+  const settings = useRoomQuery(api.cloudMachines.settings, session.isAdmin ? {} : "skip");
   const retry = useAct(api.cloudMachines.remove, { success: "Retrying the delete" });
   const stopNow = useAct(api.cloudMachines.stop, { success: "Stopping the cloud machine" });
-  const now = useNow(30_000);
+  // Even a delete with no attempts can cross the five-minute warning threshold.
+  const hasTimedRows = !!settings && (settings.deleting.length > 0 || settings.notStopped.length > 0);
+  const now = useNow(30_000, session.isAdmin && hasTimedRows);
   if (!session.isAdmin || !settings) return null;
   return (
     <StuckDeletesView

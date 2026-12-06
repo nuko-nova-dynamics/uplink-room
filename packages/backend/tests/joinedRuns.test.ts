@@ -342,6 +342,49 @@ test("a message to a joined run waits in its inbox until the session takes it, l
   expect(await driverView()).toEqual([expect.objectContaining({ messageId, status: "delivered", how: "next_turn" })]);
 });
 
+test("a retried thread handoff produces one reply and one joined-run delivery across overlapping takes", async () => {
+  const { t, teamId, julio, pepe, signIn, general } = await room();
+  const { token, runId } = (await join(t, signIn, { teamId })).result;
+  const parent = await julio.as.mutation(api.messages.post, {
+    teamId, channelId: general, body: "Ready for review",
+  });
+  await pepe.as.mutation(api.channels.markRead, { teamId, channelId: general, upTo: parent });
+
+  const postReply = () => julio.as.mutation(api.messages.post, {
+    teamId, channelId: general, replyTo: parent,
+    body: `<@run:${runId}> check the latest notes`,
+    idempotencyKey: "review-handoff-reply",
+  });
+  const [messageId, retried] = await Promise.all([postReply(), postReply()]);
+  expect(retried).toBe(messageId);
+  expect(await julio.as.query(api.messages.get, { teamId, messageId: parent })).toMatchObject({
+    replyCount: 1,
+  });
+  expect(await pepe.as.query(api.messages.unreadThreads, { teamId, channelId: general })).toMatchObject({
+    page: [{ message: { messageId: parent, replyCount: 1 }, newReplies: 1 }],
+  });
+  const waiting = () => t.query(api.live.query, { key: token, fn: "joined.waiting", args: {} });
+  expect(await waiting()).toEqual({ waiting: 1 });
+
+  const take = () => callAsAgent(t, token, "joined.take", { how: "next_turn" });
+  const takes = await Promise.all([take(), take()]);
+  expect(takes.map(({ status }) => status)).toEqual([200, 200]);
+  expect(takes.map(({ result }) => result.messages.length).sort()).toEqual([0, 1]);
+  const claim = takes.find(({ result }) => result.messages.length > 0)!.result;
+  expect(claim.messages).toMatchObject([{ messageId, channelId: general }]);
+  const ack = () => callAsAgent(t, token, "joined.ack", { claimId: claim.claimId });
+  expect(await ack()).toMatchObject({ status: 200, result: { delivered: 1 } });
+  expect(await ack()).toMatchObject({ status: 200, result: { delivered: 0 } });
+
+  // A client can lose its first receipt even when the worker already got the instruction.
+  expect(await postReply()).toBe(messageId);
+  expect(await pepe.as.query(api.messages.replies, { teamId, messageId: parent })).toMatchObject([{ messageId }]);
+  expect(await waiting()).toEqual({ waiting: 0 });
+  expect((await pepe.as.query(api.runs.inbox, { teamId, runId })).messages).toMatchObject([
+    { messageId, status: "delivered", how: "next_turn" },
+  ]);
+});
+
 test("a joined run is the team's, so a message from a private channel never reaches it, even one that waited from before the rule (ADR 0039)", async () => {
   const { t, teamId, julio, pepe, signIn } = await room();
   const { token, runId } = (await join(t, signIn, { teamId })).result;

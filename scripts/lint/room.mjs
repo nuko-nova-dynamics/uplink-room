@@ -21,6 +21,8 @@
  *   such a row (`seesRun`, `runVisible`, `taskOutsideChannels`, ...). A2a.runs and a channel-limited key's
  *   run lists didn't, so a key limited to some channels read runs outside them (ADR 0049, the
  *   first review of the Board lessons).
+ * - room/room-inserts-stamped-runs: production run creation uses insertStampedRun so a newly
+ *   added harness cannot silently omit the initial commit-ordered feed stamp.
  * - room/child-process-reports-start-failure: code that reads a `spawnSync` result's `status` also
  *   reads its `error`. A program that can't start (not found, or ENOEXEC: a file with no `#!` line,
  *   as a half-installed pnpm was on the release Mac) has status null, and a check on status alone
@@ -226,6 +228,18 @@ export function checkRoom(program, file, source) {
           read,
           `Filter the ${table} this handler lists through who may see them (${[...ACCESS_CHECKS[table]].join(", ")}): a closed run, one from a private conversation, or one outside a channel-limited key's channels (ADR 0049) would show otherwise.`,
         );
+      }
+    });
+  }
+
+  if (/(^|\/)packages\/backend\/convex\/.+\.[jt]s$/.test(file) && !/\/_generated\//.test(file) &&
+      !isTest(file) && !file.endsWith("/convex/lib/runStateRevision.ts")) {
+    walk(program, (node) => {
+      if (node.type !== "CallExpression" || node.callee.type !== "MemberExpression") return;
+      const method = node.callee.property;
+      const insert = node.callee.computed ? method.type === "Literal" && method.value === "insert" : method.name === "insert";
+      if (insert && node.arguments[0]?.type === "Literal" && node.arguments[0].value === "runs") {
+        hit("room-inserts-stamped-runs", node, "Create runs with insertStampedRun (lib/runStateRevision.ts) so new runs receive their feed checkpoint in the same insert.");
       }
     });
   }

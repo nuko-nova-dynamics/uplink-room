@@ -155,8 +155,37 @@ export function failedNote(runs: RunLike[]): string | undefined {
   return `${failed} of ${runs.length} runs failed`;
 }
 
-type RunTiming = {
+type StopStatus = {
   state: string;
+  stopConfirmation?: "unverified" | "pending" | undefined;
+  stopFailure?: "refused" | "unavailable" | "not_confirmed" | undefined;
+};
+
+export const ROOM_CLOSED_LABEL = "Closed in Room";
+
+const STOPPING_LABEL = "Stopping…";
+const OFFLINE_STOP_LABEL = "Stop pending, machine offline";
+
+export function isStopPending(run: StopStatus): boolean {
+  return run.stopConfirmation === "pending";
+}
+
+export function isClosedInRoom(run: StopStatus): boolean {
+  return run.state === "stopped" && run.stopConfirmation === "unverified";
+}
+
+/** A request outcome is not the run state. Never display a raw adapter error or assume a stop. */
+export function stopStatusDetail(run: StopStatus): string | undefined {
+  if (isClosedInRoom(run)) return "The machine hasn’t confirmed this run ended.";
+  if (isStopPending(run)) return "Waiting for the machine to confirm the stop.";
+  switch (run.stopFailure) {
+    case "refused": return "The harness refused to stop this run.";
+    case "unavailable": return "The bridge couldn’t send the stop to the harness.";
+    case "not_confirmed": return "The machine did not confirm the stop.";
+  }
+}
+
+type RunTiming = StopStatus & {
   harness: string;
   terminalId?: string | undefined;
   spaceId?: string | undefined;
@@ -166,24 +195,64 @@ type RunTiming = {
   endedAt?: number | undefined;
 };
 
-/**
- * How long an answer counts as on its way. A delivered answer moves the run on at once (the bridge
- * reports Working); one still waiting on the same prompt after this didn't land.
- */
+/** The timer used only by legacy bridges and thread questions that don't confirm delivery. */
 export const DELIVERY_MS = 15_000;
 
-/**
- * Where a waiting run's last answer stands. "none": nothing has answered this prompt. "sending":
- * answered, and the machine hasn't moved on yet, so nobody answers it twice. "failed": answered,
- * but the run still waits on the same prompt well after; the bridge refused or lost the answer
- * (T3 refusing `runtime-request.respond` keeps the approval pending), so it can be answered again.
- */
-export function answerState(
-  run: { state: string; stateChangedAt: number; lastAnswer?: { at: number } | undefined },
-  now: number,
-): "none" | "sending" | "failed" {
-  if (run.state !== "waiting" || !run.lastAnswer || run.lastAnswer.at < run.stateChangedAt) return "none";
-  return now - run.lastAnswer.at < DELIVERY_MS ? "sending" : "failed";
+type ApprovalStatus = "pending" | "delivered" | "refused" | "unavailable" | "unknown" | "obsolete";
+type ApprovalRun = {
+  state: string;
+  stateChangedAt: number;
+  prompt?: { kind: string; promptId?: string | undefined } | undefined;
+  lastAnswer?: { at: number } | undefined;
+  approvalAttempt?: { promptId: string; status: ApprovalStatus } | undefined;
+};
+type AnswerState = "none" | "sending" | "failed" | ApprovalStatus;
+
+/** Subscribe to the retry clock only for an applicable legacy answer. */
+export function legacyAnswerDeadline(run: ApprovalRun): number | undefined {
+  if (run.state !== "waiting" || run.approvalAttempt || (run.prompt && run.prompt.kind !== "approval")) {
+    return undefined;
+  }
+  const at = run.lastAnswer?.at;
+  return at !== undefined && at >= run.stateChangedAt ? at + DELIVERY_MS : undefined;
+}
+
+/** The outcome of this exact modern approval, independent of the legacy clock. */
+export function confirmedAnswerState(
+  run: Pick<ApprovalRun, "state" | "prompt" | "approvalAttempt">,
+): ApprovalStatus | undefined {
+  const attempt = run.approvalAttempt;
+  if (run.state === "waiting" && run.prompt?.kind === "approval" && attempt?.promptId === run.prompt.promptId) {
+    return attempt?.status;
+  }
+  return undefined;
+}
+
+/** Modern outcomes are authoritative for this prompt; only legacy delivery is inferred by time. */
+export function answerState(run: ApprovalRun, now: number): AnswerState {
+  if (run.state !== "waiting" || (run.prompt && run.prompt.kind !== "approval")) return "none";
+  if (run.approvalAttempt) return confirmedAnswerState(run) ?? "none";
+  const deadline = legacyAnswerDeadline(run);
+  return deadline === undefined ? "none" : now < deadline ? "sending" : "failed";
+}
+
+export function answerLocked(delivery: AnswerState): boolean {
+  return delivery === "sending" || delivery === "pending" || delivery === "delivered" ||
+    delivery === "unknown" || delivery === "obsolete";
+}
+
+/** Legacy in-flight wording may include the actor; modern outcomes have the same wording everywhere. */
+export function answerDetail(delivery: AnswerState): string | undefined {
+  switch (delivery) {
+    case "pending": return "Answer requested. Waiting for T3 Code to confirm.";
+    case "delivered": return "T3 Code accepted the answer. Room hasn't verified that the coding agent received it.";
+    case "unknown": return "Couldn't confirm delivery. Check it in T3 Code. Room can't take a second answer for this prompt.";
+    case "obsolete": return "This approval changed in T3 Code. Check the current prompt there.";
+    case "refused": return "T3 Code refused the answer.";
+    case "unavailable": return "Couldn't reach T3 Code with your answer.";
+    case "failed": return "Couldn't deliver your answer, try again.";
+    default: return undefined;
+  }
 }
 
 /**
@@ -217,18 +286,35 @@ export function showRun(
   machineOffline = false,
   /** When the offline machine was last heard from. */
   seenAt?: number,
-): {
+): RunPresentation {
+  const detail = stopStatusDetail(run);
+  if (isStopPending(run)) {
+    // stateChangedAt may predate the request. Don't present the old run age as a stop timer.
+    return {
+      icon: "unknown", label: machineOffline ? OFFLINE_STOP_LABEL : STOPPING_LABEL, time: "",
+      ...(machineOffline ? { glyph: "offline" as const } : {}), ...(detail ? { detail } : {}),
+    };
+  }
+  const shown = showReportedRun(run, now, machineOffline, seenAt);
+  return detail ? { ...shown, detail } : shown;
+}
+
+type RunPresentation = {
   icon: "working" | "waiting" | "done" | "failed" | "stopped" | "unknown";
   /** An icon of its own where the state's icon would mislead: Live and Machine offline. */
   glyph?: "live" | "offline";
   label: string;
   time: string;
+  /** What is known about a closed run's stop at its machine. */
+  detail?: string;
   /** A waiting run's machine is offline: it still waits, but no answer can reach it yet. */
   offline?: boolean;
   /** The time is a ticking timer (set in mono), not an age. */
   ticking?: boolean;
-} {
-  const state = run.state as "working" | "waiting" | "done" | "failed" | "stopped" | "unknown";
+};
+
+function showReportedRun(run: RunTiming, now: number, machineOffline: boolean, seenAt?: number): RunPresentation {
+  const state = run.state as RunPresentation["icon"];
   // Waiting keeps its amber state, the strongest one (DESIGN.md); the offline machine is a note.
   // Nobody can answer a run whose machine is offline, so it isn't amber "needs you": it waits,
   // quietly, until the bridge is back.
@@ -295,15 +381,21 @@ export function offlineMachines(
  * every run is doing, so no one screen's choice of lead can contradict another's.
  */
 export function stateSummary(runs: RunTiming[], offline: Set<string> = new Set()): string {
-  const order = ["Waiting", "Failed", "Working", "Live", "Machine offline", "Status unknown", "Done", "Stopped"];
+  const order = ["Waiting", "Failed", STOPPING_LABEL, OFFLINE_STOP_LABEL, "Working", "Live", "Machine offline", "Status unknown", ROOM_CLOSED_LABEL, "Done", "Stopped"];
   const counts = new Map<string, number>();
   for (const run of runs) {
     const machineId = (run as { machine?: { machineId: string } | undefined }).machine?.machineId;
     const shown = showRun(run, 0, machineId !== undefined && offline.has(machineId));
-    const label = shown.glyph === "offline" ? "Machine offline" : shown.label;
+    const label = shown.glyph === "offline" && shown.label !== OFFLINE_STOP_LABEL ? "Machine offline" : shown.label;
     counts.set(label, (counts.get(label) ?? 0) + 1);
   }
-  const words = (label: string) => (label === "Machine offline" ? "on an offline machine" : label.toLowerCase());
+  const words = (label: string) =>
+    label === "Machine offline"
+      ? "on an offline machine"
+      : label === STOPPING_LABEL ? "stopping"
+      : label === OFFLINE_STOP_LABEL ? "awaiting stop confirmation offline"
+      : label === ROOM_CLOSED_LABEL ? "closed in Room"
+      : label.toLowerCase();
   if (counts.size === 1) {
     const label = [...counts.keys()][0]!;
     return `${runs.length} runs ${words(label)}`;
@@ -325,14 +417,15 @@ export function boardColumn<C extends string>(task: { column: C; closedAt?: numb
  * "Live" instead of "Status unknown", which reads like a fault. An A2A run's Unknown stays as is:
  * there it means the room lost track of the agent (GLOSSARY.md, "Run state").
  */
-export function stateLabel(run: {
-  state: string;
+export function stateLabel(run: StopStatus & {
   harness: string;
   terminalId?: string | undefined;
   spaceId?: string | undefined;
   /** A session that joined by itself (uplink join): it reports no state, so it is Live while it lasts (ADR 0032). */
   joined?: boolean | undefined;
 }): string {
+  if (isClosedInRoom(run)) return ROOM_CLOSED_LABEL;
+  if (isStopPending(run)) return STOPPING_LABEL;
   if (run.state === "unknown" && (run.terminalId || run.spaceId || run.joined) && run.harness !== "a2a")
     return "Live";
   return STATE_META[run.state as keyof typeof STATE_META]?.label ?? run.state;

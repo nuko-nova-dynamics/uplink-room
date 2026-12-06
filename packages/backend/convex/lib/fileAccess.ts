@@ -2,9 +2,9 @@
 import type { Doc, Id } from "../_generated/dataModel";
 import type { MutationCtx, QueryCtx } from "../_generated/server";
 import type { Actor } from "./actor";
+import { canSeeId } from "./channels";
 import { roomError } from "./errors";
 import { byteLength, cleanElement, isNewer, MAX_CANVAS_BYTES, MAX_ELEMENTS_PER_SAVE, sizeLabel } from "./files";
-import { canSeeId } from "./channels";
 
 /**
  * A file the actor can see, or "No such file.": one in the actor's team whose project the actor can
@@ -21,7 +21,18 @@ export async function fileInTeam(ctx: QueryCtx, actor: Actor, fileId: Id<"files"
 /** Whether the actor can see the channel of the file's project. */
 export async function fileVisible(ctx: QueryCtx, actor: Actor, file: Pick<Doc<"files">, "projectId">): Promise<boolean> {
   const project = await ctx.db.get(file.projectId);
-  return project !== null && (await canSeeId(ctx, actor, project.channelId));
+  return project !== null && project.teamId === actor.teamId && (await canSeeId(ctx, actor, project.channelId));
+}
+
+/** A comment on a file the actor can see (fileInTeam), or "No such comment." */
+export async function commentInTeam(ctx: QueryCtx, actor: Actor, commentId: Id<"comments">): Promise<Doc<"comments">> {
+  const comment = await ctx.db.get(commentId);
+  if (!comment || comment.teamId !== actor.teamId) throw roomError("not_found", "No such comment.");
+  const file = await ctx.db.get(comment.fileId);
+  if (!file || file.teamId !== actor.teamId || !(await fileVisible(ctx, actor, file))) {
+    throw roomError("not_found", "No such comment.");
+  }
+  return comment;
 }
 
 /**

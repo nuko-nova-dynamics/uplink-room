@@ -1,6 +1,6 @@
 // @vitest-environment happy-dom
 /** The new direct message popover (spec #63), with the session it reads stood in for. */
-import { act } from "react";
+import { act, useState } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, expect, test, vi } from "vitest";
 
@@ -15,7 +15,7 @@ vi.mock("../../lib/session", () => ({
   }),
   useAct: () => async (args: unknown) => {
     opened.push(args);
-    return { channelId: "cnew", warnings: [] };
+    return queuedOpens.length ? queuedOpens.shift() : { channelId: "cnew", warnings: [] };
   },
   useRoomQuery: () => live,
 }));
@@ -27,6 +27,13 @@ const allLive = [
 ];
 let live = allLive;
 const opened: unknown[] = [];
+type OpenResult = { channelId: string; warnings: string[] } | undefined;
+const queuedOpens: Promise<OpenResult>[] = [];
+function delayOpen() {
+  let resolve!: (result: OpenResult) => void;
+  queuedOpens.push(new Promise<OpenResult>((done) => { resolve = done; }));
+  return resolve;
+}
 
 const { NewDirectMessage } = await import("./NewDirectMessage");
 
@@ -38,6 +45,7 @@ afterEach(() => {
   document.body.innerHTML = "";
   live = allLive;
   opened.length = 0;
+  queuedOpens.length = 0;
 });
 
 const plus = { top: 100, bottom: 120, right: 140, left: 120, width: 20, height: 20, x: 120, y: 100, toJSON: () => ({}) } as DOMRect;
@@ -111,4 +119,65 @@ test("picking a team run says, before the direct message opens, that the whole t
   act(() => document.querySelector<HTMLButtonElement>('[aria-label="Live runs"] button')!.click());
   expect(document.querySelector(".new-dm-warn")!.textContent).toBe("Claude Code (Ana)'s output is visible to the whole team, so what you send it won't stay private.");
   expect(foot()).not.toContain("Only the people in it can see it.");
+});
+
+// Mirrors the Shell: dismissing unmounts the picker; a successful open closes it and navigates.
+function PickerHost({ navigate }: { navigate: (id: string) => void }) {
+  const [show, setShow] = useState(true);
+  return <>
+    <button className="new-picker" onClick={() => setShow(true)}>New direct message</button>
+    {show && <NewDirectMessage anchor={plus} onClose={() => setShow(false)} onOpened={(id) => {
+      setShow(false);
+      navigate(id);
+    }} />}
+  </>;
+}
+function mountPicker() {
+  const host = document.createElement("div");
+  document.body.append(host);
+  const root = createRoot(host);
+  roots.push(root);
+  const navigate = vi.fn();
+  act(() => root.render(<PickerHost navigate={navigate} />));
+  return navigate;
+}
+const pickMember = (name: string) => act(() =>
+  [...document.querySelectorAll<HTMLButtonElement>('[aria-label="Members"] button')]
+    .find((button) => button.textContent?.includes(name))!.click(),
+);
+const openButton = () => document.querySelector<HTMLButtonElement>(".new-dm-foot .btn")!;
+
+test("two presses on Open in one turn start one request, and a refusal leaves the same picks ready to retry", async () => {
+  const navigate = mountPicker();
+  pickMember("Ben");
+  const resolve = delayOpen();
+  act(() => { openButton().click(); openButton().click(); });
+  expect(opened).toEqual([{ memberIds: ["mben"] }]);
+  expect(openButton().getAttribute("aria-busy")).toBe("true");
+  await act(async () => resolve(undefined));
+  expect(navigate).not.toHaveBeenCalled();
+  await act(async () => openButton().click());
+  expect(opened).toEqual([{ memberIds: ["mben"] }, { memberIds: ["mben"] }]);
+  expect(navigate).toHaveBeenCalledExactlyOnceWith("cnew");
+});
+
+test("a dismissed picker cannot close or navigate a replacement even when its open finishes first", async () => {
+  const navigate = mountPicker();
+  pickMember("Ana");
+  const first = delayOpen();
+  act(() => openButton().click());
+  act(() => {
+    document.activeElement!.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));
+  });
+  expect(openButton()).toBeNull();
+  act(() => document.querySelector<HTMLButtonElement>(".new-picker")!.click());
+  pickMember("Ben");
+  const second = delayOpen();
+  act(() => openButton().click());
+  await act(async () => first({ channelId: "old", warnings: [] }));
+  expect(navigate).not.toHaveBeenCalled();
+  expect(openButton()).not.toBeNull();
+  await act(async () => second({ channelId: "current", warnings: [] }));
+  expect(navigate).toHaveBeenCalledExactlyOnceWith("current");
+  expect(opened).toEqual([{ memberIds: ["mana"] }, { memberIds: ["mben"] }]);
 });

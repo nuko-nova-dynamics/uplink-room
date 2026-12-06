@@ -30,6 +30,15 @@ export type ChannelIo = RunIo & {
   watch?: (client: RoomClient, onUpdate: (waiting: number) => void, onError: (error: RoomApiError) => void) => () => void;
 };
 
+function sameChannelJoin(session: JoinedSession, current: JoinedSession | undefined): boolean {
+  return (
+    current?.via === "channel" &&
+    current.token === session.token &&
+    current.url === session.url &&
+    current.harnessPid === session.harnessPid
+  );
+}
+
 /**
  * Starts pushing the session's messages through `server`. Returns a function that stops it. Without
  * CLAUDE_CODE_SESSION_ID (not a Claude Code session) it does nothing.
@@ -39,6 +48,7 @@ export function startChannel(server: Server, env: Env, io: ChannelIo = {}): () =
   if (!sessionRef) return () => {};
   const key = sessionKey("claude-code", sessionRef);
   let stopped = false;
+  let looking = false;
   let joined: JoinedSession | undefined;
   let unwatch: (() => void) | undefined;
   // The client the watch runs on: its live connection stays open until it is closed.
@@ -55,11 +65,19 @@ export function startChannel(server: Server, env: Env, io: ChannelIo = {}): () =
     if (!session || stopped) return "done";
     const taken = await take(session, "next_turn", io);
     if (taken === "ended") {
-      stopWatching();
+      if (joined === session) stopWatching();
       return "done";
     }
-    if (taken === "failed") return "retry";
+    if (taken === "failed") return joined === session ? "retry" : "done";
     if (!taken) return "done";
+    // Leaving or joining again can replace the file before the next poll notices. Never send an
+    // old claim to the transport if the watch was retired or the join cannot still be verified.
+    const current = joined === session ? await readJoined(env, key).catch(() => undefined) : undefined;
+    if (stopped || joined !== session || !sameChannelJoin(session, current)) {
+      if (joined === session) stopWatching();
+      await settleTaken(session, taken.claimId, "release", io);
+      return "done";
+    }
     try {
       await server.notification({
         method: "notifications/claude/channel",
@@ -68,28 +86,36 @@ export function startChannel(server: Server, env: Env, io: ChannelIo = {}): () =
     } catch {
       // Claude Code's end of the connection is gone: they wait again.
       await settleTaken(session, taken.claimId, "release", io);
-      return "retry";
+      return joined === session ? "retry" : "done";
     }
     await settleTaken(session, taken.claimId, "ack", io);
-    return taken.waiting > 0 ? "more" : "done";
+    return joined === session && taken.waiting > 0 ? "more" : "done";
   };
   const pushes = drainer(pushStep, io.sleep ?? ((ms) => new Promise<void>((resolve) => setTimeout(resolve, ms).unref?.())));
 
   const stopWatching = () => {
-    unwatch?.();
+    const cancel = unwatch;
+    const client = watching;
     unwatch = undefined;
-    void watching?.close().catch(() => {});
     watching = undefined;
     joined = undefined;
+    cancel?.();
+    void client?.close().catch(() => {});
   };
 
   const look = async () => {
-    if (stopped) return;
-    const found = await readJoined(env, key);
-    // Only a server the session's own Claude Code started pushes its messages: anything else can
-    // set CLAUDE_CODE_SESSION_ID too (joined.ts, startedFromHarness).
-    if (found?.via === "channel" && found.token !== joined?.token && (await startedFromHarness(found, io.parents ?? (() => ancestors())))) {
+    if (stopped || looking) return;
+    looking = true;
+    try {
+      const found = await readJoined(env, key);
+      if (stopped || (joined && sameChannelJoin(joined, found))) return;
       stopWatching();
+      if (found?.via !== "channel") return;
+      // Only a server the session's own Claude Code started pushes its messages: anything else can
+      // set CLAUDE_CODE_SESSION_ID too (joined.ts, startedFromHarness).
+      if (!(await startedFromHarness(found, io.parents ?? (() => ancestors()))) || stopped) return;
+      const current = await readJoined(env, key);
+      if (stopped || !sameChannelJoin(found, current)) return;
       joined = found;
       const client = runClient(found, io);
       watching = client;
@@ -97,17 +123,20 @@ export function startChannel(server: Server, env: Env, io: ChannelIo = {}): () =
         io.watch ??
         ((c: RoomClient, onUpdate: (n: number) => void, onError: (e: RoomApiError) => void) =>
           c.watch("joined.waiting", {}, (result) => onUpdate((result as { waiting: number }).waiting), onError));
-      unwatch = watch(
+      const cancel = watch(
         client,
         (waiting) => {
-          if (waiting > 0) pushes.kick();
+          if (joined === found && waiting > 0) pushes.kick();
         },
         (error) => {
-          if (runEnded(error)) stopWatching();
+          if (joined === found && runEnded(error)) stopWatching();
         },
       );
-    } else if (!found && joined) {
-      stopWatching();
+      // A watch may report that it ended synchronously, before handing back its cleanup function.
+      if (joined === found) unwatch = cancel;
+      else cancel();
+    } finally {
+      looking = false;
     }
   };
 
@@ -115,6 +144,7 @@ export function startChannel(server: Server, env: Env, io: ChannelIo = {}): () =
   const timer = setInterval(() => void look(), LOOK_MS);
   timer.unref?.();
   return () => {
+    if (stopped) return;
     stopped = true;
     pushes.stop();
     clearInterval(timer);

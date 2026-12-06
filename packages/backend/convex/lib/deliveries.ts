@@ -207,13 +207,21 @@ export async function deliverRunToHosted(
   }
 }
 
-/** A given run's newest delivery rows, newest first. Bounded: a wait is never doubled, so the newest hold it. */
-export async function runDeliveries(ctx: QueryCtx, runId: Id<"runs">): Promise<Doc<"agentDeliveries">[]> {
+/** Views and check-in use the same newest-first index ordering, but only check-in needs a batch. */
+function deliveriesForRun(ctx: QueryCtx, runId: Id<"runs">) {
   return ctx.db
     .query("agentDeliveries")
     .withIndex("by_run", (q) => q.eq("runId", runId))
-    .order("desc")
-    .take(SEEN_BATCH);
+    .order("desc");
+}
+
+export function latestRunDelivery(ctx: QueryCtx, runId: Id<"runs">) {
+  return deliveriesForRun(ctx, runId).first();
+}
+
+/** A given run's newest delivery rows. Bounded: a wait is never doubled, so the newest hold it. */
+export function runDeliveries(ctx: QueryCtx, runId: Id<"runs">) {
+  return deliveriesForRun(ctx, runId).take(SEEN_BATCH);
 }
 
 /** Marks as seen what waited for this agent to read a run given to it (ADR 0044). */

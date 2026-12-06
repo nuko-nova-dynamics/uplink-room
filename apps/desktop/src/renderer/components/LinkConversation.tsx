@@ -3,7 +3,7 @@ import { api, type Id, type MessageRow } from "../lib/api";
 import { runLabel } from "../lib/format";
 import { failText } from "../lib/work";
 import { deliveryLine } from "./chat/Deliveries";
-import { useAct, useRoomQuery, useSoftRoomQuery } from "../lib/session";
+import { useAct, useRoomQuery, useSession, useSoftRoomQuery } from "../lib/session";
 import { Attachments } from "./chat/Attachments";
 import { STATE_META } from "../lib/states";
 import type { Nav } from "../Shell";
@@ -43,33 +43,49 @@ const SHOWN_ALL = 40;
  * each as a centered line saying what started and a card that follows the run. "Make it a task" on
  * the agent's reply starts the work from your message before it, when the agent only answered.
  */
-export function LinkConversation({
-  link,
-  me,
-  nav,
-  onMakeTask,
-}: {
+type LinkConversationProps = {
   link: LinkInfo;
   me: Id<"members">;
   nav: Nav;
   onMakeTask: (message: string) => void;
-}) {
+};
+
+export function LinkConversation(props: LinkConversationProps) {
+  const { teamId } = useSession();
+  return <LinkTimeline key={JSON.stringify([teamId, props.link.channelId])} {...props} />;
+}
+
+function LinkTimeline({ link, me, nav, onMakeTask }: LinkConversationProps) {
+  const { teamId } = useSession();
   const [earlier, setEarlier] = useState(false);
-  const list = useRoomQuery(api.messages.list, {
-    channelId: link.channelId,
-    limit: earlier ? SHOWN_ALL : SHOWN,
-  });
+  const history = useRoomQuery(
+    api.messages.list,
+    earlier ? { channelId: link.channelId, limit: SHOWN_ALL } : "skip",
+  );
+  // Keep the recent live query only while the longer list loads. Both queries still throw access
+  // and other errors; do not show a locally saved copy of this private conversation.
+  const recent = useRoomQuery(
+    api.messages.list,
+    Array.isArray(history) ? "skip" : { channelId: link.channelId, limit: SHOWN },
+  );
   // Without a cursor the room returns the latest messages as a list, oldest first.
-  const messages = Array.isArray(list) ? list : [];
+  const messages = Array.isArray(history) ? history : Array.isArray(recent) ? recent : [];
+  const earlierStatus = !earlier
+    ? ""
+    : history === undefined
+      ? "Loading earlier messages…"
+      : messages.length > SHOWN
+        ? "Earlier messages loaded."
+        : "No earlier messages.";
   const latest = unanswered(messages, me);
   const last = messages.at(-1)?.messageId;
   const box = useRef<HTMLOListElement>(null);
   const markRead = useAct(api.channels.markRead);
+  const pendingReads = useRef(new Set<string>());
   const channels = useRoomQuery(api.channels.list, {});
   const here = channels?.find((c) => c.channelId === link.channelId);
   // A room line (a pin notice, say) has no place in the read order: the newest is a real message.
-  const counted = messages.filter((m) => m.seq !== undefined && !m.system);
-  const newest = counted.at(-1)?.messageId;
+  const newest = messages.findLast((m) => m.seq !== undefined && !m.system);
   // Every unread message is listed here. The room counts every message past your read point,
   // older ones not loaded and replies in threads (which this list leaves out) too, so a count
   // above what's listed means something unread isn't on screen.
@@ -78,7 +94,6 @@ export function LinkConversation({
         (m) => m.seq !== undefined && m.seq > here.readSeq && m.deletedAt === undefined,
       ).length
     : 0;
-  const allUnreadShown = here !== undefined && here.unread <= unreadListed;
   // The conversation is marked read on what you do in it, never on a guess that you saw it: a
   // click or a key in it here (not in a file's viewer), and your own reply, which the room counts
   // as read up to it when it posts it (messages.post). Only when every unread message
@@ -86,10 +101,21 @@ export function LinkConversation({
   const readNow = (event: { target: EventTarget }) => {
     // A file's viewer opens over the Inbox from inside this list, as a dialog on a backdrop
     // (.overlay): what's done in it, closing it too, isn't reading the conversation behind it.
-    if (event.target instanceof Element && event.target.closest('[role="dialog"], .overlay'))
+    // Tabbing past the spent history button isn't reading the newly arrived rows either.
+    if (
+      event.target instanceof Element &&
+      event.target.closest('[role="dialog"], .overlay, .link-earlier button[aria-disabled="true"]')
+    ) return;
+    if (!here || newest?.seq === undefined || newest.seq <= here.readSeq || here.unread > unreadListed)
       return;
-    if (newest && allUnreadShown)
-      void markRead({ channelId: link.channelId, upTo: newest as Id<"messages"> });
+
+    // Collapse repeated input while this exact read advance is in flight. Later observations
+    // can retry (including after another client intentionally moves the read point back).
+    const key = JSON.stringify([teamId, link.channelId, here.readSeq, newest.messageId]);
+    if (pendingReads.current.has(key)) return;
+    pendingReads.current.add(key);
+    void markRead({ channelId: link.channelId, upTo: newest.messageId as Id<"messages"> })
+      .finally(() => pendingReads.current.delete(key));
   };
   // Your own new message comes into view, as a chat shows what you just sent. A reply doesn't pull
   // the Inbox away from what you're reading.
@@ -105,11 +131,19 @@ export function LinkConversation({
       onPointerDown={readNow}
       onKeyDown={readNow}
     >
-      {!earlier && messages.length >= SHOWN ? (
+      {earlier || messages.length >= SHOWN ? (
         <li className="link-earlier">
-          <button type="button" className="link-make-task" onClick={() => setEarlier(true)}>
-            Show earlier messages
+          <button
+            type="button"
+            className="link-make-task"
+            aria-disabled={earlier}
+            onClick={() => {
+              if (!earlier) setEarlier(true);
+            }}
+          >
+            {earlierStatus || "Show earlier messages"}
           </button>
+          <span className="sr-only" role="status">{earlierStatus}</span>
         </li>
       ) : null}
       {messages.map((m, at) => {

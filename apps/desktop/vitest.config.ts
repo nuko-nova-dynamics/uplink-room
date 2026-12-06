@@ -13,7 +13,12 @@ import { defineConfig } from "vitest/config";
  */
 export default defineConfig({
   test: {
-    include: ["src/**/*.test.ts", "src/**/*.test.tsx", "scripts/upclose/**/*.test.ts"],
+    include: [
+      "src/**/*.test.ts",
+      "src/**/*.test.tsx",
+      "scripts/upclose/**/*.test.ts",
+      "scripts/releaseReadback.test.ts",
+    ],
     passWithNoTests: true,
   },
 });

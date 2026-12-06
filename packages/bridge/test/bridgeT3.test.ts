@@ -268,6 +268,160 @@ test("a T3 Code approval is answered with accept, only from the driver and only 
   await expect.poll(() => threadReports(room, "thread-a").at(-1)?.state).toBe("working");
 });
 
+test.each(["waiting", "done"] as const)("a delayed approval answer preserves the newer thread state: %s", async (state) => {
+  const reply = Promise.withResolvers<void>();
+  const { room, fake } = await t3Setup((provider) => { provider.runtimeResponseAckGate = reply.promise; });
+  approvalPending(fake, "req-1");
+  await expect.poll(() => threadReports(room, "thread-a").at(-1)?.prompt?.promptId).toBeTruthy();
+  const first = threadReports(room, "thread-a").at(-1)!.prompt!.promptId!;
+  const submitted = answer(room, first);
+  let newer: ReturnType<typeof threadReports>[number] | undefined;
+  try {
+    // T3 has accepted the answer, but has not sent the successful reply back yet.
+    await expect.poll(() => fake.commands).toMatchObject([{ type: "runtime-request.respond", requestId: "req-1", decision: "accept" }]);
+    if (state === "waiting") {
+      approvalPending(fake, "req-2");
+      await expect.poll(() => threadReports(room, "thread-a").at(-1)?.prompt?.action).toBe("pnpm test --run req-2");
+    } else {
+      fake.update({ ...fake.threads.get("thread-a")!, status: "completed", pendingRuntimeRequest: null });
+      await expect.poll(() => threadReports(room, "thread-a").at(-1)?.state).toBe("done");
+    }
+    newer = threadReports(room, "thread-a").at(-1);
+  } finally {
+    reply.resolve();
+  }
+  await submitted;
+  expect(threadReports(room, "thread-a").at(-1)).toEqual(newer);
+});
+
+const correlatedAnswer = (room: FakeRoom, promptId: string, requestId: string, answer: "allow" | "deny" = "allow", from = driver) =>
+  room.deliver({ v: 1, type: "answer_prompt", source: { kind: "thread", threadRef: "thread-a" }, from, promptId, requestId, answer });
+const approvalResults = (room: FakeRoom) => room.messages.filter((m) => m.type === "thread_approval_result");
+
+test("a negotiated approval keeps the same opaque ID across a bridge restart, but new approvals get new IDs", async () => {
+  const featureLink = () => new FeatureRoom();
+  const { room, fake, bridge, adapter } = await t3Setup(() => {}, { bridge: { link: featureLink() } });
+  approvalPending(fake, "req-survives");
+  await expect.poll(() => threadReports(room, "thread-a").at(-1)?.prompt?.promptId).toBeTruthy();
+  const before = threadReports(room, "thread-a").at(-1)!.prompt!.promptId!;
+  expect(before).toMatch(/^approval-v1:[0-9a-f]{64}$/);
+  fake.failCommands.add("runtime-request.respond");
+  await correlatedAnswer(room, before, "attempt-before-restart");
+  expect(approvalResults(room)).toMatchObject([{ promptId: before, requestId: "attempt-before-restart", status: "unknown" }]);
+
+  await bridge.close();
+  const { room: restarted } = await setup({ linkedBy: driver.memberId, adapters: [adapter()], link: featureLink() });
+  await expect.poll(() => threadReports(restarted, "thread-a").at(-1)?.prompt?.promptId).toBe(before);
+  approvalPending(fake, "req-new");
+  await expect.poll(() => threadReports(restarted, "thread-a").at(-1)?.prompt?.action).toBe("pnpm test --run req-new");
+  expect(threadReports(restarted, "thread-a").at(-1)?.prompt?.promptId).not.toBe(before);
+});
+
+test("a confirmed approval result names the attempt, without pretending the thread already resumed", async () => {
+  const { room, fake } = await t3Setup((provider) => { provider.deferRuntimeResponseState = true; }, { bridge: { link: new FeatureRoom() } });
+  approvalPending(fake, "req-1");
+  await expect.poll(() => threadReports(room, "thread-a").at(-1)?.prompt?.promptId).toBeTruthy();
+  const promptId = threadReports(room, "thread-a").at(-1)!.prompt!.promptId!;
+  await correlatedAnswer(room, promptId, "attempt-1");
+  expect(approvalResults(room)).toEqual([{ v: 1, type: "thread_approval_result", threadRef: "thread-a", promptId, requestId: "attempt-1", status: "delivered" }]);
+  expect(fake.commands).toMatchObject([{ type: "runtime-request.respond", commandId: "uplink-room:answer:attempt-1", requestId: "req-1", decision: "accept" }]);
+  expect(threadReports(room, "thread-a").at(-1)).toMatchObject({ state: "waiting", prompt: { promptId } });
+  fake.update({ ...fake.threads.get("thread-a")!, pendingRuntimeRequest: null });
+  await expect.poll(() => threadReports(room, "thread-a").at(-1)?.state).toBe("working");
+});
+
+test("a definitive local refusal leaves the prompt answerable under a new explicit attempt", async () => {
+  const { room, fake } = await t3Setup(() => {}, { bridge: { link: new FeatureRoom() } });
+  approvalPending(fake, "req-1");
+  await expect.poll(() => threadReports(room, "thread-a").at(-1)?.prompt?.promptId).toBeTruthy();
+  const promptId = threadReports(room, "thread-a").at(-1)!.prompt!.promptId!;
+  await correlatedAnswer(room, promptId, "attempt-first", "allow", { memberId: "previous-driver", name: "Previous driver" });
+  expect(approvalResults(room)).toMatchObject([{ promptId, requestId: "attempt-first", status: "refused" }]);
+  expect(threadReports(room, "thread-a").at(-1)).toMatchObject({ state: "waiting", prompt: { promptId } });
+  expect(fake.commands).toEqual([]);
+
+  await correlatedAnswer(room, promptId, "attempt-retry", "deny");
+  expect(fake.commands).toMatchObject([{ type: "runtime-request.respond", commandId: "uplink-room:answer:attempt-retry", requestId: "req-1", decision: "decline" }]);
+  expect(approvalResults(room)).toMatchObject([
+    { promptId, requestId: "attempt-first", status: "refused" },
+    { promptId, requestId: "attempt-retry", status: "delivered" },
+  ]);
+});
+
+test("a generic provider dispatch error cannot prove that a pending approval can safely be answered again", async () => {
+  const { room, fake } = await t3Setup(() => {}, { bridge: { link: new FeatureRoom() } });
+  approvalPending(fake, "req-1");
+  await expect.poll(() => threadReports(room, "thread-a").at(-1)?.prompt?.promptId).toBeTruthy();
+  const promptId = threadReports(room, "thread-a").at(-1)!.prompt!.promptId!;
+  fake.failCommands.add("runtime-request.respond");
+  await correlatedAnswer(room, promptId, "attempt-unconfirmed");
+  expect(approvalResults(room)).toMatchObject([{ promptId, requestId: "attempt-unconfirmed", status: "unknown" }]);
+});
+
+test("a lost T3 reply leaves approval delivery unknown even when the provider took the answer", async () => {
+  const ack = Promise.withResolvers<void>();
+  const { room, fake } = await t3Setup((provider) => { provider.runtimeResponseAckGate = ack.promise; }, { bridge: { link: new FeatureRoom() } });
+  approvalPending(fake, "req-1");
+  await expect.poll(() => threadReports(room, "thread-a").at(-1)?.prompt?.promptId).toBeTruthy();
+  const promptId = threadReports(room, "thread-a").at(-1)!.prompt!.promptId!;
+  const submitted = correlatedAnswer(room, promptId, "attempt-unconfirmed");
+  try {
+    await expect.poll(() => fake.commands).toMatchObject([{ type: "runtime-request.respond", decision: "accept" }]);
+    fake.dropConnections();
+    await submitted;
+    expect(approvalResults(room)).toMatchObject([{ promptId, requestId: "attempt-unconfirmed", status: "unknown" }]);
+  } finally {
+    ack.resolve();
+  }
+});
+
+test("a different driver or an obsolete prompt is not dispatched to T3", async () => {
+  const { room, fake } = await t3Setup(() => {}, { bridge: { link: new FeatureRoom() } });
+  approvalPending(fake, "req-1");
+  await expect.poll(() => threadReports(room, "thread-a").at(-1)?.prompt?.promptId).toBeTruthy();
+  const first = threadReports(room, "thread-a").at(-1)!.prompt!.promptId!;
+  approvalPending(fake, "req-2");
+  await expect.poll(() => threadReports(room, "thread-a").at(-1)?.prompt?.action).toBe("pnpm test --run req-2");
+  const current = threadReports(room, "thread-a").at(-1)!.prompt!.promptId!;
+  await correlatedAnswer(room, current, "attempt-refused", "allow", { memberId: "other", name: "Other" });
+  await correlatedAnswer(room, first, "attempt-obsolete");
+  expect(approvalResults(room)).toMatchObject([
+    { promptId: current, requestId: "attempt-refused", status: "refused" },
+    { promptId: first, requestId: "attempt-obsolete", status: "obsolete" },
+  ]);
+  expect(fake.commands).toEqual([]);
+});
+
+test.each([false, true])("approval confirmation is unavailable without thread control (sharing stopped: %s)", async (paused) => {
+  const { room, bridge } = await setup({ adapters: [], link: new FeatureRoom() });
+  if (paused) await bridge.stopSharing();
+  await correlatedAnswer(room, "prompt-1", "attempt-offline");
+  expect(approvalResults(room)).toMatchObject([{ promptId: "prompt-1", requestId: "attempt-offline", status: "unavailable" }]);
+  expect(room.messages.filter((m) => m.type === "input_rejected")).toEqual([]);
+});
+
+test("a room that learns approval capability late keeps legacy prompts until the bridge restarts", async () => {
+  class UpgradingRoom extends FakeRoom {
+    upgraded = false;
+    override send(message: BridgeMessage) {
+      super.send(message);
+      return { features: ROOM_FEATURES.filter((feature) => this.upgraded || feature !== "thread_approval_confirmation") };
+    }
+  }
+  const link = new UpgradingRoom();
+  const { room, fake } = await t3Setup(() => {}, { bridge: { link } });
+  expect(room.messages.find((m) => m.type === "bridge_features")?.features).not.toContain("thread_approval_confirmation");
+  link.upgraded = true;
+  approvalPending(fake, "req-1");
+  await expect.poll(() => threadReports(room, "thread-a").at(-1)?.prompt?.promptId).toBeTruthy();
+  const promptId = threadReports(room, "thread-a").at(-1)!.prompt!.promptId!;
+  expect(promptId).not.toMatch(/^approval-v1:/);
+  await correlatedAnswer(room, promptId, "ignored-by-legacy-room");
+  expect(fake.commands).toMatchObject([{ type: "runtime-request.respond", commandId: `uplink-room:answer:${promptId}`, decision: "accept" }]);
+  expect(approvalResults(room)).toEqual([]);
+  expect(room.messages.filter((m) => m.type === "bridge_features").flatMap((m) => m.features)).not.toContain("thread_approval_confirmation");
+});
+
 test("a stale or unknown approval id is rejected and never reaches T3 Code", async () => {
   const { room, fake } = await t3Setup();
   approvalPending(fake, "req-1");
@@ -452,6 +606,34 @@ test("a lost T3 Code connection reports unfinished threads Unknown, but not Done
   fake.update({ id: "thread-done", projectId: "project-1", title: "Finished", status: "running", activeRunId: "run-d" });
   await expect.poll(() => threadReports(room, "thread-done").at(-1)?.state).toBe("working");
 });
+
+test("negotiated T3 reconnect snapshots repeat known states, not Unknown or live updates, as fresh evidence", async () => {
+  const stopped = { id: "thread-stopped", projectId: "project-1", title: "Stopped", status: "interrupted" };
+  const busy = { id: "thread-busy", projectId: "project-1", title: "Busy", status: "running", activeRunId: "run-b" };
+  const idle = { id: "thread-idle", projectId: "project-1", title: "Idle", status: "idle" };
+  const { room, fake } = await t3Setup((provider) => {
+    for (const thread of [stopped, busy, idle]) provider.threads.set(thread.id, thread);
+  }, { bridge: { link: new FeatureRoom() } });
+  await expect.poll(() => threadReports(room, stopped.id).at(-1)).toMatchObject({ state: "stopped", fromThreadSnapshot: true });
+  await expect.poll(() => threadReports(room, idle.id).at(-1)?.state).toBe("unknown");
+  expect(threadReports(room, idle.id).at(-1)?.fromThreadSnapshot).toBeUndefined();
+
+  fake.holdSnapshot = true;
+  fake.dropConnections();
+  await expect.poll(() => threadReports(room, busy.id).at(-1)?.state).toBe("unknown");
+  expect(threadReports(room, busy.id).at(-1)?.fromThreadSnapshot).toBeUndefined();
+  expect(threadReports(room, stopped.id)).toHaveLength(1);
+  fake.releaseSnapshot();
+  await expect.poll(() => threadReports(room, stopped.id).map(({ state, fromThreadSnapshot }) => [state, fromThreadSnapshot])).toEqual([
+    ["stopped", true], ["stopped", true],
+  ]);
+  await expect.poll(() => threadReports(room, busy.id).at(-1)).toMatchObject({ state: "working", fromThreadSnapshot: true });
+
+  fake.update({ ...stopped, status: "running", activeRunId: "run-new" });
+  await expect.poll(() => threadReports(room, stopped.id).at(-1)?.state).toBe("working");
+  expect(threadReports(room, stopped.id).at(-1)?.fromThreadSnapshot).toBeUndefined();
+});
+
 test("a removed T3 Code thread whose state can't be read is reported Unknown, with no prompt", async () => {
   const { room, fake } = await t3Setup();
   approvalPending(fake, "req-1");
@@ -503,6 +685,87 @@ test("a stop_thread T3 Code refuses is reported as stop_failed, and the bridge k
   await expect.poll(() => threadReports(room, "thread-a").at(-1)?.state).toBe("waiting");
   expect(errors).toEqual([]);
 });
+
+test("a correlated thread stop waits for lifecycle evidence instead of confirming a successful dispatch", async () => {
+  const active = { id: "thread-s", projectId: "project-1", title: "Long job", status: "running", activeRunId: "run-s" };
+  const { room, fake } = await t3Setup((provider) => {
+    provider.threads.set(active.id, active);
+    provider.deferThreadStopState = true;
+  }, { bridge: { link: new FeatureRoom() } });
+  await expect.poll(() => threadReports(room, active.id).at(-1)?.state).toBe("working");
+  room.deliver({ v: 1, type: "stop_thread", threadRef: active.id, requestId: "stop-1" });
+  const result = { v: 1, type: "thread_stop_result", threadRef: active.id, requestId: "stop-1", status: "accepted" };
+  await expect.poll(() => room.messages.filter((m) => m.type === "thread_stop_result")).toEqual([result]);
+  expect(fake.commands).toContainEqual(expect.objectContaining({ type: "thread.stop", commandId: "uplink-room:stop:stop-1" }));
+  expect(threadReports(room, active.id).at(-1)?.state).toBe("working");
+
+  fake.update({ ...active, status: "interrupted" });
+  await expect.poll(() => threadReports(room, active.id).at(-1)?.state).toBe("stopped");
+  expect(room.messages.findIndex((m) => m.type === "thread_stop_result")).toBeLessThan(
+    room.messages.findIndex((m) => m.type === "run_state_changed" && m.source.kind === "thread" && m.source.threadRef === active.id && m.state === "stopped"),
+  );
+  expect(room.messages.filter((m) => m.type === "thread_stop_result")).toEqual([result]);
+});
+
+test.each(["interrupted", "running"] as const)("a stop result uses the latest T3 state before RPC acknowledgment: %s", async (latest) => {
+  const active = { id: "thread-s", projectId: "project-1", title: "Long job", status: "running", activeRunId: "run-s" };
+  const ack = Promise.withResolvers<void>();
+  const { fake, room } = await t3Setup((provider) => {
+    provider.threads.set(active.id, active);
+    provider.threadStopAckGate = ack.promise;
+  }, { bridge: { link: new FeatureRoom() } });
+  await expect.poll(() => threadReports(room, active.id).at(-1)?.state).toBe("working");
+  room.deliver({ v: 1, type: "stop_thread", threadRef: active.id, requestId: "stop-2" });
+  try {
+    await expect.poll(() => threadReports(room, active.id).at(-1)?.state).toBe("stopped");
+    if (latest === "running") {
+      fake.update(active);
+      await expect.poll(() => threadReports(room, active.id).at(-1)?.state).toBe("working");
+    }
+    expect(room.messages.filter((m) => m.type === "thread_stop_result")).toEqual([]);
+  } finally {
+    ack.resolve();
+  }
+  await expect.poll(() => room.messages.filter((m) => m.type === "thread_stop_result")).toEqual([
+    { v: 1, type: "thread_stop_result", threadRef: active.id, requestId: "stop-2", status: latest === "interrupted" ? "stopped" : "accepted" },
+  ]);
+});
+
+test("a queued stop can confirm an already interrupted thread from T3's fresh reconnect snapshot", async () => {
+  const { fake, room } = await t3Setup((provider) => {
+    provider.threads.set("thread-s", { id: "thread-s", projectId: "project-1", title: "Long job", status: "interrupted" });
+    provider.holdSnapshot = true;
+  }, { bridge: { link: new FeatureRoom() } });
+  room.deliver({ v: 1, type: "stop_thread", threadRef: "thread-s", requestId: "stop-3" });
+  fake.releaseSnapshot();
+  await expect.poll(() => room.messages.filter((m) => m.type === "thread_stop_result")).toEqual([
+    { v: 1, type: "thread_stop_result", threadRef: "thread-s", requestId: "stop-3", status: "stopped" },
+  ]);
+  expect(fake.commands.filter((command) => command.type === "thread.stop" || command.type === "run.interrupt")).toEqual([]);
+});
+
+test("T3 refusals correlate to the requesting stop in a room that understands its results", async () => {
+  const { room } = await t3Setup((provider) => {
+    provider.threads.set("thread-s", { id: "thread-s", projectId: "project-1", title: "Long job", status: "running", activeRunId: "run-s" });
+    provider.failCommands.add("thread.stop");
+  }, { bridge: { link: new FeatureRoom() } });
+  room.deliver({ v: 1, type: "stop_thread", threadRef: "thread-s", requestId: "stop-4" });
+  await expect.poll(() => room.messages.filter((m) => m.type === "thread_stop_result")).toEqual([
+    { v: 1, type: "thread_stop_result", threadRef: "thread-s", requestId: "stop-4", status: "refused" },
+  ]);
+  expect(room.messages.filter((m) => m.type === "input_rejected")).toEqual([]);
+});
+
+test.each(["adapter unavailable", "sharing stopped"] as const)("a requested stop reports unavailable, not refused, while %s", async (cause) => {
+  const { room, bridge } = await setup({ adapters: [], link: new FeatureRoom() });
+  if (cause === "sharing stopped") await bridge.stopSharing();
+  room.deliver({ v: 1, type: "stop_thread", threadRef: "thread-s", requestId: "stop-5" });
+  await expect.poll(() => room.messages.filter((m) => m.type === "thread_stop_result")).toEqual([
+    { v: 1, type: "thread_stop_result", threadRef: "thread-s", requestId: "stop-5", status: "unavailable" },
+  ]);
+  expect(room.messages.filter((m) => m.type === "input_rejected")).toEqual([]);
+});
+
 test("a start_thread that arrives while the bridge is still connecting waits for T3 Code's first snapshot", async () => {
   const { room, fake } = await t3Setup((fake) => (fake.holdSnapshot = true), { wait: false });
   // Queued while the bridge was offline, so it arrives as soon as the bridge starts.

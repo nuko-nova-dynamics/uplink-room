@@ -39,7 +39,7 @@ import {
   type PairViewer,
 } from "./lib/pairs";
 import { pairMutation, pairQuery } from "./lib/room";
-import { grantPairAttachment, pairAttachmentsOf, pairGrantFor, prunePairGrants, vNewPairAttachment } from "./lib/pairAttachments";
+import { grantPairAttachment, pairAttachmentsOf, pairGrantFor, prunePairGrants, vNewPairAttachment, type PairGrantee } from "./lib/pairAttachments";
 import { MAX_ATTACHMENTS } from "./lib/messages";
 import { accountActorForIdentity, type PairActor } from "./lib/actor";
 import { internal } from "./_generated/api";
@@ -124,7 +124,7 @@ export const { person: attachUrl, signIn: attachUrlBySignIn, agent: attachUrlAge
 export const { person: attachmentLink, signIn: attachmentLinkBySignIn, agent: attachmentLinkAgent } = pairMutation({
   name: "pairs.attachmentLink",
   description:
-    "A link to one of a Pair message's files (attachmentIndex counts from 0), for you alone, that works for 10 minutes and only while you are still in the Pair (ADR 0048). A Pair's files have no other link: in pairs.messages their url and downloadUrl are null. download: true serves it as a download; otherwise images and PDFs are served to show in place and any other file as a download. Returns { url, expiresAt, pairId }.",
+    "A link to one of a Pair message's files (attachmentIndex counts from 0), for you alone, that works for 10 minutes and only while you are still in the Pair (ADR 0048). An agent's link also requires the issuing key to retain the pairs.join scope. A Pair's files have no other link: in pairs.messages their url and downloadUrl are null. download: true serves it as a download; otherwise images and PDFs are served to show in place and any other file as a download. Returns { url, expiresAt, pairId }.",
   args: { messageId: v.string(), attachmentIndex: v.number(), download: v.optional(v.boolean()) },
   argDocs: {
     messageId: "A Pair message's messageId, from pairs.messages",
@@ -139,10 +139,14 @@ export const { person: attachmentLink, signIn: attachmentLinkBySignIn, agent: at
     const { pair, agentRow } = await pairForActor(ctx, actor, message.pairId);
     const row = (await pairAttachmentsOf(ctx, message)).find((a) => a.position === args.attachmentIndex);
     if (!row) throw roomError("not_found", `That message has no file ${args.attachmentIndex}.`);
-    const agentKeyId = actor.kind === "agent" ? actor.actor.agentKeyId : undefined;
-    const by = agentRow
-      ? ({ kind: "agent", pairAgentId: agentRow._id, ...(agentKeyId ? { agentKeyId } : {}) } as const)
-      : ({ kind: "person", personId: actor.person._id } as const);
+    let by: PairGrantee;
+    if (actor.kind === "agent") {
+      const agentKeyId = actor.actor.agentKeyId;
+      if (!agentRow || !agentKeyId) throw roomError("forbidden", "There is no issuing agent key for this Pair link.");
+      by = { kind: "agent", pairAgentId: agentRow._id, agentKeyId };
+    } else {
+      by = { kind: "person", personId: actor.person._id };
+    }
     return { ...(await grantPairAttachment(ctx, row, by, args.download === true)), pairId: pair._id };
   },
 });

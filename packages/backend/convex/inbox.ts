@@ -7,6 +7,7 @@
  */
 import { runIsHidden } from "./lib/a2a/runs";
 import { v } from "convex/values";
+import { isConfirmableApprovalPromptId } from "@uplink-room/protocol";
 import type { Doc, Id } from "./_generated/dataModel";
 import { internal } from "./_generated/api";
 import { internalMutation, type QueryCtx } from "./_generated/server";
@@ -137,8 +138,11 @@ export const { person: get, agent: getAgent } = roomQuery({
     const unfiled: Doc<"runs">[] = [];
     allRuns.forEach((run, i) => {
       if (!runSeen[i]) return;
-      if (run.taskId) runsByTask.set(run.taskId, [...(runsByTask.get(run.taskId) ?? []), run]);
-      else unfiled.push(run);
+      if (run.taskId) {
+        const runs = runsByTask.get(run.taskId);
+        if (runs) runs.push(run);
+        else runsByTask.set(run.taskId, [run]);
+      } else unfiled.push(run);
     });
 
     type Section = "needsYou" | "working" | "done";
@@ -204,10 +208,27 @@ export async function canAnswer(ctx: QueryCtx, actor: Actor, run: Doc<"runs">): 
   return actor.role === "admin";
 }
 
+/** Delivery can remain ambiguous; expiry never permits an opposite answer on the same prompt. */
+export const APPROVAL_CONFIRMATION_MS = 60_000;
+
+export const expireApprovalAttempt = internalMutation({
+  args: { runId: v.id("runs"), requestId: v.string() },
+  returns: v.null(),
+  handler: async (ctx, { runId, requestId }) => {
+    const run = await ctx.db.get(runId);
+    const attempt = run?.approvalAttempt;
+    if (run?.state === "waiting" && run.prompt?.kind === "approval" && run.prompt.promptId === attempt?.promptId &&
+      attempt?.requestId === requestId && attempt.status === "pending") {
+      await ctx.db.patch(runId, { approvalAttempt: { ...attempt, status: "unknown" } });
+    }
+    return null;
+  },
+});
+
 export const { person: answer, agent: answerAgent } = roomMutation({
   name: "inbox.answer",
   description:
-    "Allow or deny a waiting run's approval. Pass promptId from the run's prompt.promptId (\"\" if the prompt has none); an answer naming any other approval is refused with conflict, so it can't land on a newer approval. Its driver, the task's owner or an admin can answer; an agent needs the approvals.answer scope and can answer only what its person could.",
+    "Allow or deny a waiting run's approval. Pass promptId from the run's prompt.promptId (\"\" if the prompt has none); an answer naming any other approval is refused with conflict, so it can't land on a newer approval. Its driver, the task's owner or an admin can answer; an agent needs the approvals.answer scope and can answer only what its person could. A successful call queues the answer; on a confirmation-capable T3 Code bridge, runs.get reports its delivery separately as approvalAttempt while this prompt remains current. Delivered includes receiptScope: t3_code. It means accepted by T3 Code, not confirmation that the underlying harness received it or that work resumed.",
   scope: "approvals.answer",
   args: {
     runId: v.id("runs"),
@@ -217,6 +238,7 @@ export const { person: answer, agent: answerAgent } = roomMutation({
   },
   handler: async (ctx, actor, args) => {
     const run = await inTeam(ctx, actor, args.runId);
+    if (run.threadStop) throw roomError("conflict", "This thread is waiting for its stop result.");
     if (run.state !== "waiting" || run.prompt?.kind !== "approval") {
       throw roomError("conflict", "This run isn't waiting for an approval any more.");
     }
@@ -250,6 +272,26 @@ export const { person: answer, agent: answerAgent } = roomMutation({
       );
     if (!run.machineId)
       throw roomError("invalid", "This run isn't on a machine, so there is no approval to answer.");
+    const existingAttempt = run.approvalAttempt?.promptId === args.promptId ? run.approvalAttempt : undefined;
+    if (existingAttempt && existingAttempt.status !== "refused" && existingAttempt.status !== "unavailable") {
+      throw roomError("conflict", "An answer was already requested for this approval. Check its outcome in T3 Code.");
+    }
+    const machine = source.kind === "thread" ? await ctx.db.get(run.machineId) : null;
+    const track = isConfirmableApprovalPromptId(run.prompt.promptId) && bridgeHandles(machine, "thread_approval_confirmation");
+    if (track) {
+      const requestId = crypto.randomUUID();
+      await ctx.db.patch(run._id, {
+        approvalAttempt: { promptId: args.promptId, requestId, by: actor.member._id,
+          action: run.prompt.action, registration: machine?.bridgeRegistration, answer: args.answer, status: "pending" },
+        lastAnswer: undefined,
+      });
+      await sendToBridge(ctx, run.machineId, {
+        v: 1, type: "answer_prompt", source, from: actorRef(driver), promptId: args.promptId, answer: args.answer, requestId,
+      });
+      await ctx.scheduler.runAfter(APPROVAL_CONFIRMATION_MS, internal.inbox.expireApprovalAttempt, { runId: run._id, requestId });
+      await audit(ctx, actor, "approval.answer_requested", run._id, { answer: args.answer, promptId: args.promptId });
+      return null;
+    }
     await sendToBridge(ctx, run.machineId, {
       v: 1,
       type: "answer_prompt",
@@ -260,10 +302,12 @@ export const { person: answer, agent: answerAgent } = roomMutation({
       answer: args.answer,
     });
     await ctx.db.patch(run._id, {
+      approvalAttempt: undefined,
       lastAnswer: {
         by: actor.member._id,
         answer: args.answer,
         ...(run.prompt.action ? { action: run.prompt.action } : {}),
+        promptId: run.prompt.promptId,
         at: Date.now(),
       },
     });
@@ -288,6 +332,7 @@ export const { person: answerQuestion, agent: answerQuestionAgent } = roomMutati
   },
   handler: async (ctx, actor, args) => {
     const run = await inTeam(ctx, actor, args.runId);
+    if (run.threadStop) throw roomError("conflict", "This thread is waiting for its stop result.");
     const questions = run.state === "waiting" && run.prompt?.kind === "question" ? run.prompt.questions : undefined;
     if (!questions?.length || !run.prompt?.promptId) {
       throw roomError("conflict", "This run isn't waiting for a question the room can answer.");

@@ -28,12 +28,18 @@ async function room() {
 const starts = async (t: ReturnType<typeof newRoom>, token: string) =>
   (await bridgeInbox(t, token)).filter((m: { type: string }) => m.type === "start_terminal");
 
-test("a queued task waits for the tasks it needs, and starts by itself once they are closed", async () => {
+test("a queued task waits for its dependencies and records dispatch and closure in its history", async () => {
   const { t, teamId, julio, machineId, token } = await room();
   const fix = await julio.as.mutation(api.tasks.create, { teamId, title: "Fix the rate limiter" });
   const review = await julio.as.mutation(api.tasks.create, { teamId, title: "Review the fix", needs: [fix] });
+  const history = () => julio.as.query(api.activity.list, { teamId, target: review, limit: 10 });
   await julio.as.mutation(api.tasks.queue, { teamId, taskId: review, machineId, harness: "claude-code" });
   await drain(t);
+  const queued = {
+    action: "task.queued", target: review, actor: { name: "Julio" },
+    details: { machineId, harness: "claude-code", via: "terminal" },
+  };
+  expect(await history()).toMatchObject([queued]);
   expect(await starts(t, token)).toEqual([]);
   expect(await julio.as.query(api.tasks.get, { teamId, taskId: review })).toMatchObject({
     needs: [{ taskId: fix, title: "Fix the rate limiter", closed: false }],
@@ -48,11 +54,48 @@ test("a queued task waits for the tasks it needs, and starts by itself once they
   await drain(t);
   // Its terminal ended, so the machine has a slot, but the review still waits for the fix to close.
   expect((await julio.as.query(api.tasks.get, { teamId, taskId: review })).runs).toEqual([]);
+  expect(await history()).toMatchObject([queued]);
   await julio.as.mutation(api.tasks.keepRun, { teamId, taskId: fix, runId });
   await drain(t);
   const card = await julio.as.query(api.tasks.get, { teamId, taskId: review });
   expect(card.queued).toBeUndefined();
-  expect(card.runs).toEqual([expect.objectContaining({ harness: "claude-code", driver: expect.objectContaining({ name: "Julio" }) })]);
+  expect(card.runs).toMatchObject([{ harness: "claude-code", driver: { name: "Julio" }, state: "unknown" }]);
+  const [reviewRun] = card.runs;
+  const reviewTerminalId = reviewRun!.terminalId!;
+  const dispatched = {
+    action: "task.queue_started", target: review, actor: { name: "Julio" },
+    details: { runId: reviewRun!.runId, machineId },
+  };
+  expect(await history()).toMatchObject([dispatched, queued]);
+
+  // A queue dispatch is not a bridge confirming the terminal or agent is already working.
+  expect(await julio.as.query(api.terminals.get, { teamId, terminalId: reviewTerminalId }))
+    .toMatchObject({ status: "starting" });
+  await bridgeSays(t, token, {
+    type: "terminal_started", terminalId: reviewTerminalId, localRef: reviewTerminalId,
+    title: "review", tool: "claude-code", access: "watch",
+  });
+  await bridgeSays(t, token, {
+    type: "run_state_changed", source: { kind: "terminal", terminalId: reviewTerminalId }, state: "working",
+  });
+  expect(await julio.as.query(api.tasks.get, { teamId, taskId: review }))
+    .toMatchObject({ runs: [{ runId: reviewRun!.runId, state: "working" }] });
+  expect(await history()).toMatchObject([dispatched, queued]);
+
+  await bridgeSays(t, token, { type: "terminal_ended", terminalId: reviewTerminalId, exitCode: 0 });
+  const finished = await julio.as.query(api.tasks.get, { teamId, taskId: review });
+  expect(finished.runs).toMatchObject([{ runId: reviewRun!.runId, state: "done" }]);
+  expect(finished.closedAt).toBeUndefined();
+  expect(await history()).toMatchObject([dispatched, queued]);
+  await julio.as.mutation(api.tasks.keepRun, { teamId, taskId: review, runId: reviewRun!.runId });
+  expect(await julio.as.query(api.tasks.get, { teamId, taskId: review })).toMatchObject({
+    keptRunId: reviewRun!.runId, closedAt: expect.any(Number),
+  });
+  expect(await history()).toMatchObject([
+    { action: "task.run_kept", target: review, actor: { name: "Julio" }, details: { runId: reviewRun!.runId } },
+    dispatched,
+    queued,
+  ]);
 });
 
 test("queued terminals wait for a free slot, oldest first", async () => {

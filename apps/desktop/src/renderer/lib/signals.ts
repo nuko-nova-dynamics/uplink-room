@@ -7,6 +7,7 @@
  */
 import type { Cue } from "./sound";
 import { runLabel } from "./format";
+import { answerLocked, confirmedAnswerState } from "./work";
 import type { NotifyChoice, NotifyRequest } from "../../main/notifySpec";
 
 /** The parts of an Inbox row and a terminal this needs (`api.inbox.get` and `api.terminals.list`). */
@@ -17,6 +18,8 @@ type Run = {
   harness: string;
   state: string;
   stateChangedAt: number;
+  stopConfirmation?: "pending" | "unverified" | undefined;
+  approvalAttempt?: Parameters<typeof confirmedAnswerState>[0]["approvalAttempt"];
   driver?: { memberId: string; kind: string; name: string } | undefined;
   prompt?:
     | {
@@ -80,7 +83,7 @@ export function snapshot(
   const waiting = new Map<string, Waiting>();
   for (const row of inbox.needsYou) {
     for (const run of row.runs) {
-      if (run.state !== "waiting" || run.driver?.memberId !== me) continue;
+      if (run.state !== "waiting" || run.stopConfirmation === "pending" || run.driver?.memberId !== me) continue;
       // A new approval on the same run is a new thing that needs you.
       const key = `${run.runId}:${run.prompt?.promptId ?? run.stateChangedAt}`;
       const who = runLabel(run);
@@ -89,7 +92,8 @@ export function snapshot(
         who,
         task: row.title,
         text: reasonFor(run, who),
-        canAllow: run.prompt?.kind === "approval" && !run.prompt.hardToUndo,
+        canAllow: run.prompt?.kind === "approval" && !run.prompt.hardToUndo &&
+          !answerLocked(confirmedAnswerState(run) ?? "none"),
         runId: run.runId,
         promptId: run.prompt?.promptId,
         taskId: row.taskId ?? run.taskId,
@@ -209,7 +213,11 @@ export function changes(before: Snapshot | null, after: Snapshot, me: string): C
   const fresh = [...after.waiting.values()].filter((w) => !before.waiting.has(w.key));
   if (fresh.length > 0) result.cues.push("needs");
   for (const w of fresh) result.banners.push({ kind: "needs", id: w.key, ...w });
-  for (const key of before.waiting.keys()) if (!after.waiting.has(key)) result.dismiss.push(key);
+  for (const [key, was] of before.waiting) {
+    const now = after.waiting.get(key);
+    // A native banner can still show Allow after an answer came from another surface.
+    if (!now || (was.canAllow && !now.canAllow)) result.dismiss.push(key);
+  }
 
   // The wheel is yours: a terminal that someone else drove is now yours. A terminal you just
   // started is yours from its first snapshot, so it doesn't count. When its run is already waiting

@@ -12,6 +12,17 @@ const windows = process.platform === "win32";
 const claudeTool = () =>
   quoteCommand([process.execPath, join(import.meta.dirname, "tools/claude.mjs")]);
 
+test.each(["adapter unavailable", "sharing stopped"] as const)("a stop_thread received without thread control reports stop_failed: %s", async (cause) => {
+  const errors: unknown[] = [];
+  const { room, bridge } = await setup({ adapters: [], linkedBy: driver.memberId, onError: (error: unknown) => errors.push(error) });
+  if (cause === "sharing stopped") await bridge.stopSharing();
+  room.deliver({ v: 1, type: "stop_thread", threadRef: "unavailable-thread" });
+  await expect.poll(() => room.messages.filter((m) => m.type === "input_rejected")).toEqual([
+    { v: 1, type: "input_rejected", terminalId: "unavailable-thread", memberId: driver.memberId, reason: "stop_failed" },
+  ]);
+  expect(errors).toEqual([]);
+});
+
 test("registers local limits, streams real terminal output in order, and reports its exit", async () => {
   const { room } = await setup();
   expect(room.messages[0]).toMatchObject({

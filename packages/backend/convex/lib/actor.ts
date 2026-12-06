@@ -50,11 +50,10 @@ export async function memberForPerson(
   teamId: Id<"teams">,
   personId: Id<"people">,
 ): Promise<Doc<"members"> | null> {
-  const members = await ctx.db
-    .query("members")
-    .withIndex("by_person", (q) => q.eq("personId", personId))
-    .collect();
-  return members.find((m) => m.teamId === teamId && m.removedAt === undefined) ?? null;
+  // First preserves the original creation order if duplicate active records exist.
+  return ctx.db.query("members")
+    .withIndex("by_person_team_removed", (q) => q.eq("personId", personId).eq("teamId", teamId).eq("removedAt", undefined))
+    .first();
 }
 
 export async function personActor(ctx: QueryCtx, teamId: Id<"teams">): Promise<Actor> {

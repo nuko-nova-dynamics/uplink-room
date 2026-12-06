@@ -22,6 +22,24 @@ export type PendingAction = {
   changedAt: number;
 };
 
+const record = (value: unknown): value is Record<string, unknown> =>
+  typeof value === "object" && value !== null && !Array.isArray(value);
+
+/** A persisted action is replayable only if its arguments match the operation and Inbox row. */
+function isPendingAction(value: unknown): value is PendingAction {
+  if (!record(value) || !record(value.args)) return false;
+  const { id, teamId, kind, args, deadline, changedAt } = value;
+  if (typeof id !== "string" || !id || typeof teamId !== "string" || !teamId) return false;
+  if (!Number.isFinite(deadline) || !Number.isFinite(changedAt)) return false;
+  if (!Object.keys(args).every((key) => key === "taskId" || key === "runId" || key === "until")) {
+    return false;
+  }
+  if (!((args.taskId === id && args.runId === undefined) || (args.runId === id && args.taskId === undefined))) {
+    return false;
+  }
+  return (kind === "settle" && args.until === undefined) || (kind === "snooze" && Number.isFinite(args.until));
+}
+
 type Commit = (action: PendingAction) => Promise<unknown>;
 type Storage = { getItem(key: string): string | null; setItem(key: string, value: string): void };
 type Timers = {
@@ -45,7 +63,7 @@ export function createPendingQueue(
   const saved = (): PendingAction[] => {
     try {
       const parsed = JSON.parse(storage?.getItem(KEY) ?? "[]") as unknown;
-      return Array.isArray(parsed) ? (parsed as PendingAction[]) : [];
+      return Array.isArray(parsed) ? parsed.filter(isPendingAction) : [];
     } catch {
       return [];
     }

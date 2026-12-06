@@ -71,3 +71,22 @@
   text-box: trim-both cap alphabetic;
   margin-top: var(--space-1);
 }
+
+.project-board-tools {
+  display: flex;
+  justify-content: flex-end;
+  padding-block-end: var(--space-8);
+}
+.project-task-history {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-8);
+}
+.project-task-pages {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-wrap: wrap;
+  gap: var(--space-8);
+  padding-block-start: var(--space-16);
+}

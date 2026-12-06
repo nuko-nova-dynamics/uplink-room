@@ -152,6 +152,7 @@ jobs:
           fi
 
       - name: Package
+        id: package_installers
         shell: bash
         working-directory: apps/desktop
         env:
@@ -159,6 +160,7 @@ jobs:
         run: pnpm exec electron-builder "$TARGET" --publish never ${SIGN_ARGS:+"$SIGN_ARGS"}
 
       - name: Publish to the update channel
+        id: publish_update
         if: github.ref_type == 'tag' && runner.os != 'macOS'
         shell: bash
         env:
@@ -176,10 +178,10 @@ jobs:
       # Installers are kept only from version tags and manual runs, as a convenience copy. A pull
       # request's are about 0.5 GB per run and nobody downloads them; keeping them filled the repo's
       # artifact storage quota (2026-11-04). Releases come from the update store (docs/releases.md),
-      # so this step runs after publishing and can't fail the job: with the quota full, v0.2.1's
-      # Windows and Linux jobs failed here, before they published.
+      # so this step runs after publishing and can't fail the job. A failed publish still needs
+      # the exact completed build for a retry; don't keep partial packages or cancelled builds.
       - uses: actions/upload-artifact@v7.0.2
-        if: github.event_name != 'pull_request'
+        if: ${{ !cancelled() && github.event_name != 'pull_request' && steps.package_installers.outcome == 'success' && (success() || steps.publish_update.outcome == 'failure') }}
         continue-on-error: true
         with:
           name: uplink-room-${{ runner.os }}

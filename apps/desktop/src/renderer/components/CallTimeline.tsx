@@ -176,13 +176,15 @@ export function ProposalRow({
   onOpenTask: (taskId: Id<"tasks">) => void;
 }) {
   const session = useSession();
-  const projects = useRoomQuery(api.projects.list, {});
+  const projects = useRoomQuery(
+    api.projects.list,
+    proposal.status === "pending" && !channelProjectId ? {} : "skip",
+  );
   const accept = useAct(api.calls.acceptProposal, { success: "Task created" });
   const dismiss = useAct(api.calls.dismissProposal);
   const [editing, setEditing] = useState(false);
   const [title, setTitle] = useState(proposal.title);
   const [ownerId, setOwnerId] = useState<string>(proposal.owner?.memberId ?? session.me.memberId);
-  const people = session.members.filter((m) => m.kind === "person");
 
   const doAccept = (projectId?: Id<"projects"> | null) =>
     void accept({
@@ -209,6 +211,7 @@ export function ProposalRow({
     );
   }
 
+  const people = editing ? session.members.filter((m) => m.kind === "person") : [];
   return (
     <div className="proposal">
       <div className="proposal-main">
@@ -257,7 +260,18 @@ export function ProposalRow({
           </span>
         ) : null}
         <div className="proposal-actions">
-          <button className="btn ghost" type="button" onClick={() => setEditing((on) => !on)}>
+          <button
+            className="btn ghost"
+            type="button"
+            onClick={() => {
+              if (!editing) {
+                // A new edit starts from the latest proposal, not a previously cancelled draft.
+                setTitle(proposal.title);
+                setOwnerId(proposal.owner?.memberId ?? session.me.memberId);
+              }
+              setEditing(!editing);
+            }}
+          >
             {editing ? "Cancel" : "Edit"}
           </button>
           <button

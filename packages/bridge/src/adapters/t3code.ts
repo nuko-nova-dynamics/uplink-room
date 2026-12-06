@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { isRuntimeMode, type Prompt, type ReportedRunState, type RoomFile, type RunMessageHow, type RunSource, type RuntimeMode } from "@uplink-room/protocol";
 import { downloadRoomFile, RoomFileError } from "../roomFiles.ts";
 import { isCommand, jsonCommand } from "./process.ts";
@@ -20,6 +20,7 @@ import {
   type Adapter,
   type AdapterHandle,
   type BridgeEvents,
+  type BridgeRunInfo,
   type BridgeSaved,
   type RunUpdate,
   type T3Catalog,
@@ -35,7 +36,7 @@ import {
 type Report = (
   source: RunSource,
   update: RunUpdate,
-  info: { title?: string; harness?: string; repo?: string },
+  info: BridgeRunInfo,
 ) => void;
 
 export interface T3CodeOptions {
@@ -370,9 +371,9 @@ export class T3CodeAdapter implements Adapter {
       threads: {
         shares: (threadRef) => (paired ? inner.threads?.shares?.(threadRef) === true : false),
         start: async (request, bind) => (await control("start"))(request, bind),
-        stop: async (threadRef) => (await control("stop"))(threadRef),
-        answer: async (threadRef, promptId, answer) =>
-          paired ? (await control("answer"))(threadRef, promptId, answer) : "no_pending_approval",
+        stop: async (threadRef, requestId) => (await control("stop"))(threadRef, requestId),
+        answer: async (threadRef, promptId, answer, requestId) =>
+          paired ? (await control("answer"))(threadRef, promptId, answer, requestId) : requestId === undefined ? "no_pending_approval" : "unavailable",
         watch: (threadRef, send) => {
           watched.set(threadRef, send);
           if (paired) inner.threads?.watch?.(threadRef, send);
@@ -475,7 +476,7 @@ export class T3CodeAdapter implements Adapter {
         stop: async () => {
           throw notPaired();
         },
-        answer: async () => "no_pending_approval",
+        answer: async (_threadRef, _promptId, _answer, requestId) => requestId === undefined ? "no_pending_approval" : "unavailable",
       },
     };
   }
@@ -643,10 +644,11 @@ export class T3CodeAdapter implements Adapter {
       // Subagents and side chats live inside their parent, so they're never shared on their own.
       return listed(thread) && admitted.has(thread.id);
     };
-    const send = (thread: ThreadShell, update: RunUpdate) => {
+    const send = (thread: ThreadShell, update: RunUpdate, fromThreadSnapshot = false) => {
       if (!allowed(thread.id)) return;
       const key = JSON.stringify([update, thread.title]);
-      if (reported.get(thread.id) === key) return;
+      const fresh = fromThreadSnapshot && update.state !== "unknown";
+      if (!fresh && reported.get(thread.id) === key) return;
       reported.set(thread.id, key);
       reportedState.set(thread.id, update.state);
       lostRuns.delete(thread.id);
@@ -658,6 +660,7 @@ export class T3CodeAdapter implements Adapter {
         title: thread.title,
         harness: (driver && DRIVER_HARNESS.get(driver)) || "t3code",
         repo: project?.repositoryIdentity?.canonicalKey ?? project?.workspaceRoot,
+        ...(fresh ? { fromThreadSnapshot: true as const } : {}),
       });
       // After the report, so the room has the run its mode belongs to.
       tellMode(thread);
@@ -726,7 +729,12 @@ export class T3CodeAdapter implements Adapter {
       // rejects `not_resumable`); any other is shown as a question to answer in T3 Code.
       if (request.responseCapability.type !== "live")
         return { requestId, answerable: false, prompt: { kind: "question" as const, text: `${text} Answer it in T3 Code.` } };
-      let promptId = promptIds.get(requestId);
+      // The provider's normalized RuntimeRequestId is durable, unlike its native request ref.
+      // Keep the Room's unanswered/unknown attempt tied to this exact live approval if this
+      // bridge process restarts, without exposing the provider ID or changing question IDs.
+      let promptId = events?.threadApprovalReports?.()
+        ? `approval-v1:${createHash("sha256").update(JSON.stringify([environmentId ?? null, thread.id, requestId])).digest("hex")}`
+        : promptIds.get(requestId);
       if (!promptId) promptIds.set(requestId, (promptId = randomUUID()));
       return {
         requestId,
@@ -793,7 +801,7 @@ export class T3CodeAdapter implements Adapter {
         },
       );
     };
-    const refresh = (thread: ThreadShell) => {
+    const refresh = (thread: ThreadShell, fromThreadSnapshot = false) => {
       if (thread.deletedAt) return finish(thread, "stopped");
       if (thread.archivedAt) return finish(thread, "done");
       const gen = (generation.get(thread.id) ?? 0) + 1;
@@ -805,27 +813,29 @@ export class T3CodeAdapter implements Adapter {
       // `running` while it waits (issue #13). Tool calls and auth refreshes aren't a person's to answer.
       if (request && (request.kind === "user_input" || APPROVAL_KINDS.has(request.kind))) {
         const current = pending.get(thread.id);
-        if (current?.requestId === request.id) return send(thread, { state: "waiting", prompt: current.prompt });
+        if (current?.requestId === request.id) return send(thread, { state: "waiting", prompt: current.prompt }, fromThreadSnapshot);
         pending.delete(thread.id);
+        const connection = rpc;
+        const isCurrent = () => !closed && generation.get(thread.id) === gen && (!fromThreadSnapshot || rpc === connection);
         void promptFor(thread, request.id).then(
           (found) => {
-            if (closed || generation.get(thread.id) !== gen) return;
-            if (!found) return send(thread, { state: stateOf(thread) });
+            if (!isCurrent()) return;
+            if (!found) return send(thread, { state: stateOf(thread) }, fromThreadSnapshot);
             pending.set(thread.id, found);
-            send(thread, { state: "waiting", prompt: found.prompt });
+            send(thread, { state: "waiting", prompt: found.prompt }, fromThreadSnapshot);
           },
           () => {
-            if (closed || generation.get(thread.id) !== gen) return;
+            if (!isCurrent()) return;
             send(thread, {
               state: "waiting",
               prompt: { kind: "question", text: "T3 Code is waiting for an answer. Open the thread in T3 Code." },
-            });
+            }, fromThreadSnapshot);
           },
         );
         return;
       }
       pending.delete(thread.id);
-      send(thread, { state: stateOf(thread) });
+      send(thread, { state: stateOf(thread) }, fromThreadSnapshot);
     };
     /**
      * A thread no longer picked here, or picked in another environment: the room hears nothing more
@@ -902,7 +912,9 @@ export class T3CodeAdapter implements Adapter {
         for (const project of item.snapshot.projects) projects.set(project.id, project);
         threads.clear();
         for (const thread of item.snapshot.threads) threads.set(thread.id, thread);
-        for (const thread of threads.values()) refresh(thread);
+        // Only the first complete snapshot on each connection proves that these are fresh reports.
+        const fromThreadSnapshot = !synced && events?.threadSnapshotReports?.() === true;
+        for (const thread of threads.values()) refresh(thread, fromThreadSnapshot);
         synced = true;
         settle();
       } else if (item.kind === "project.updated" && item.project) {
@@ -1345,34 +1357,56 @@ export class T3CodeAdapter implements Adapter {
         }
       },
       shares: (threadRef) => allowed(threadId(threadRef)),
-      stop: async (threadRef) => {
+      stop: async (threadRef, requestId) => {
         await ready();
+        const connection = rpc;
+        if (requestId !== undefined && (!connection || !synced || closed)) throw new T3Error("t3_unavailable", lastError);
         const id = sharedId(threadRef);
-        const commandId = randomUUID();
+        const observedStopped = () => {
+          const fresh = threads.get(id);
+          return rpc === connection && synced && !closed && fresh !== undefined &&
+            !fresh.pendingRuntimeRequest && stateOf(fresh) === "stopped";
+        };
+        if (requestId !== undefined && observedStopped()) return "stopped";
+        // The same queued stop can come back after a bridge restart. Keep its provider command id.
+        const commandId = requestId === undefined ? randomUUID() : `uplink-room:stop:${requestId}`;
         if (threadStop) {
           await dispatch({ type: "thread.stop", commandId, threadId: id, reason: "Stopped from Uplink Room" });
-          return;
+        } else {
+          // Older servers: interrupt the active run (client-runtime operations/commands.ts).
+          const runId = threads.get(id)?.activeRunId;
+          if (runId) await dispatch({ type: "run.interrupt", commandId, threadId: id, runId, reason: "Stopped from Uplink Room" });
+          else if (requestId !== undefined) throw new T3Error("t3_unavailable", "T3 Code did not report an active run.");
         }
-        // Older servers: interrupt the active run (client-runtime operations/commands.ts).
-        const runId = threads.get(id)?.activeRunId;
-        if (runId) await dispatch({ type: "run.interrupt", commandId, threadId: id, runId, reason: "Stopped from Uplink Room" });
+        // T3 Code may send its shell update before acknowledging dispatch. Inspect the latest
+        // state, not a cached stop event: it could have started working again in the meantime.
+        if (requestId !== undefined && observedStopped()) return "stopped";
       },
-      answer: async (threadRef, promptId, answer) => {
+      answer: async (threadRef, promptId, answer, requestId) => {
+        const correlated = requestId !== undefined;
+        const connection = rpc;
+        if (correlated && (!connection || !synced || closed)) return "unavailable";
         const id = threadId(threadRef);
-        if (!allowed(id)) return "no_pending_approval";
+        if (!allowed(id)) return correlated ? "refused" : "no_pending_approval";
         const current = pending.get(id);
-        if (!current?.answerable || current.prompt.kind !== "approval") return "no_pending_approval";
-        if (current.prompt.promptId !== promptId) return "stale_prompt";
+        if (!current?.answerable || current.prompt.kind !== "approval") {
+          if (!correlated) return "no_pending_approval";
+          // A projection read can still be in flight after the first shell snapshot. In that
+          // case absence in `pending` doesn't show the provider has retired the approval.
+          const latest = threads.get(id)?.pendingRuntimeRequest;
+          return latest === null || (latest && !APPROVAL_KINDS.has(latest.kind)) ? "obsolete" : "unavailable";
+        }
+        if (current.prompt.promptId !== promptId) return correlated ? "obsolete" : "stale_prompt";
         // Allow once and deny only: never acceptForSession or acceptAlways.
         const decision = answer === "allow" ? "accept" : "decline";
-        if (current.decisions && !current.decisions.includes(decision)) return "no_pending_approval";
+        if (current.decisions && !current.decisions.includes(decision)) return correlated ? "refused" : "no_pending_approval";
         // Taken out while the answer is in flight, so a second answer can't be sent alongside it.
         pending.delete(id);
         const gen = generation.get(id);
         try {
           await dispatch({
             type: "runtime-request.respond",
-            commandId: `uplink-room:answer:${promptId}`,
+            commandId: `uplink-room:answer:${requestId ?? promptId}`,
             threadId: id,
             requestId: current.requestId,
             decision,
@@ -1382,14 +1416,21 @@ export class T3CodeAdapter implements Adapter {
           // fails the same way while the approval still waits. Ask T3: only a request it no longer
           // lists as pending is gone. If it can't say, the approval stays answerable.
           const thread = threads.get(id);
+          if (correlated && (!thread || !connection || rpc !== connection || closed)) return "unknown";
           const found = thread && rpc ? await promptFor(thread, current.requestId).catch(() => current) : current;
-          if (!found) return "stale_prompt";
+          if (correlated && (rpc !== connection || closed)) return "unknown";
+          if (!found) return correlated ? "obsolete" : "stale_prompt";
           // A newer shell update for this thread already says what it waits on.
           if (!closed && generation.get(id) === gen && !pending.has(id)) pending.set(id, found);
-          return "answer_failed";
+          // T3 wraps dispatch errors without proving whether it committed the response. A remote
+          // response after we attempted dispatch can't unlock another Room answer to this prompt.
+          return correlated ? "unknown" : "answer_failed";
         }
+        if (correlated) return "delivered";
         const thread = threads.get(id);
-        if (thread) send(thread, { state: "working" });
+        // The reply can arrive after the shell already reported a new approval or ended work.
+        if (thread && !closed && rpc === connection && generation.get(id) === gen)
+          send(thread, { state: "working" });
         return undefined;
       },
       send: async (threadRef, message) => {

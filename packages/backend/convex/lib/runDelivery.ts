@@ -118,6 +118,7 @@ export async function hearingOf(ctx: QueryCtx, run: Doc<"runs">): Promise<{ hear
 
 /** Tells the run's bridge that messages wait for it, if the bridge takes run messages for it. */
 export async function noticeRun(ctx: MutationCtx, run: Doc<"runs">): Promise<void> {
+  if (run.threadStop) return;
   const machine = await deliversTo(ctx, run);
   if (!machine) return;
   const source = run.terminalId ? { kind: "terminal" as const, terminalId: run.terminalId } : { kind: "thread" as const, threadRef: run.threadRef! };
@@ -228,6 +229,7 @@ export async function claimRunMessages(ctx: MutationCtx, machine: Doc<"machines"
   const found = await machineRun(ctx, machine, args);
   if (!found) return none;
   const { run } = found;
+  if (run.threadStop) return none;
   if (!bridgeHandles(machine, "terminalRef" in args ? "run_messages" : "thread_run_messages") || !(await isLiveRun(ctx, run))) return none;
   // One past the bound, to tell whether more wait than this claim reads.
   const rows = await ctx.db

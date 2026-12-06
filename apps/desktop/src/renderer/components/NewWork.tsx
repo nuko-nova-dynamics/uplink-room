@@ -1,4 +1,4 @@
-import { useRef, useState } from "react";
+import { useLayoutEffect, useRef, useState } from "react";
 import { Button } from "@ui-sdk/react/button";
 import { Field, FieldDescription, FieldLabel } from "@ui-sdk/react/field";
 import { Input } from "@ui-sdk/react/input";
@@ -15,6 +15,7 @@ import { api, type Id } from "../lib/api";
 import { useAct, useRoomQuery } from "../lib/session";
 import { Dialog } from "./Dialog";
 import { Icon } from "./Icon";
+import { TaskFilePicker, type TaskFileChoice } from "./TaskFilePicker";
 import { RepoPicker } from "./RepoPicker";
 
 /** The Project select's "No project": a Select item needs a value, and a task without one has none. */
@@ -36,6 +37,18 @@ export function ChoiceList({ choices }: { choices: { value: string; label: strin
   );
 }
 
+/** Creation may finish after Cancel. Only the dialog that started it can open the result. */
+function useDialogLifetime() {
+  const active = useRef(false);
+  useLayoutEffect(() => {
+    active.current = true;
+    return () => {
+      active.current = false;
+    };
+  }, []);
+  return active;
+}
+
 /**
  * New project (spec story 9): a name, and the repos its work touches. It gets its own channel.
  * Picking a synced repo before naming the project names it after the repo (ADR 0020).
@@ -48,6 +61,7 @@ export function NewProjectDialog({
   onCreated: (projectId: Id<"projects">) => void;
 }) {
   const create = useAct(api.projects.create);
+  const active = useDialogLifetime();
   const [name, setName] = useState("");
   const [named, setNamed] = useState(false);
   const [repos, setRepos] = useState<string[]>([]);
@@ -55,7 +69,7 @@ export function NewProjectDialog({
   const submit = async () => {
     if (!name.trim()) return;
     const projectId = await create({ name, repos });
-    if (projectId) onCreated(projectId as Id<"projects">);
+    if (projectId && active.current) onCreated(projectId as Id<"projects">);
   };
   return (
     <Dialog
@@ -89,8 +103,11 @@ export function NewProjectDialog({
             setName(value);
             setNamed(value.trim() !== "");
           }}
-          // Enter presses Create project, so it's pending the same way.
-          onKeyDown={(event) => event.key === "Enter" && createButton.current?.click()}
+          onKeyDown={(event) => {
+            // An IME uses Enter to confirm the name, not to create the project.
+            if (event.nativeEvent.isComposing || event.keyCode === 229) return;
+            if (event.key === "Enter") createButton.current?.click();
+          }}
         />
         <FieldDescription className="hint">
           The project gets its own channel and a board of tasks. Pick a repo first and it takes the
@@ -135,10 +152,12 @@ export function NewTaskDialog({
   onCreated: (taskId: Id<"tasks">) => void;
 }) {
   const create = useAct(api.tasks.create);
-  const projects = useRoomQuery(api.projects.list, {});
+  const active = useDialogLifetime();
+  const projects = useRoomQuery(api.projects.list, chooseProject ? {} : "skip");
   const [title, setTitle] = useState(initialTitle);
   const [description, setDescription] = useState("");
   const [project, setProject] = useState<string>(projectId ?? "");
+  const [files, setFiles] = useState<TaskFileChoice[]>([]);
   const choices = [
     { value: NO_PROJECT, label: "No project" },
     ...(projects ?? []).map((p) => ({ value: p.projectId as string, label: p.name })),
@@ -148,8 +167,9 @@ export function NewTaskDialog({
       title,
       ...(project ? { projectId: project as Id<"projects"> } : {}),
       ...(description.trim() ? { description } : {}),
+      ...(files.length ? { projectFileIds: files.map((file) => file.fileId) } : {}),
     });
-    if (taskId) onCreated(taskId as Id<"tasks">);
+    if (taskId && active.current) onCreated(taskId as Id<"tasks">);
   };
   return (
     <Dialog
@@ -182,7 +202,10 @@ export function NewTaskDialog({
           <Select
             items={choices}
             value={project || NO_PROJECT}
-            onValueChange={(value) => setProject(value === NO_PROJECT ? "" : String(value))}
+            onValueChange={(value) => {
+              const next = value === NO_PROJECT ? "" : String(value);
+              if (project !== next) { setProject(next); setFiles([]); }
+            }}
           >
             <SelectTrigger id="task-project" className="select">
               <SelectValue />
@@ -203,6 +226,7 @@ export function NewTaskDialog({
           You own the task. It can have no runs yet: pick an agent when you're ready.
         </FieldDescription>
       </Field>
+      {project ? <TaskFilePicker key={project} projectId={project as Id<"projects">} files={files} onChange={setFiles} /> : null}
     </Dialog>
   );
 }

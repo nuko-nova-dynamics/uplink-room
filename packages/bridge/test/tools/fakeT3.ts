@@ -109,6 +109,13 @@ export class FakeT3 {
   projectionReads = 0;
   /** While true, a new shell subscription gets no snapshot until `releaseSnapshot`. */
   holdSnapshot = false;
+  /** Stop dispatch can be acknowledged separately from the shell state change. */
+  deferThreadStopState = false;
+  threadStopAckGate: Promise<unknown> | undefined;
+  /** A response's transport reply can lag behind a newer state sent on the shell stream. */
+  runtimeResponseAckGate: Promise<unknown> | undefined;
+  /** A response's shell transition can also lag behind its successful transport reply. */
+  deferRuntimeResponseState = false;
   private held: { socket: WebSocket; id: string; queue: unknown[]; waiting: boolean }[] = [];
   private shells: { socket: WebSocket; id: string; queue: unknown[]; waiting: boolean }[] = [];
   private server = createServer((req, res) => void this.http(req, res));
@@ -295,9 +302,16 @@ export class FakeT3 {
           if (!request || request.status !== "pending")
             return fail({ _tag: "OrchestrationV2DispatchCommandError", message: "Request is not pending." });
           request.status = "resolved";
-          this.update({ ...this.threads.get(payload.threadId)!, pendingRuntimeRequest: null });
+          if (!this.deferRuntimeResponseState) this.update({ ...this.threads.get(payload.threadId)!, pendingRuntimeRequest: null });
+          if (this.runtimeResponseAckGate) {
+            const sequence = this.commands.length;
+            return void this.runtimeResponseAckGate.then(() => succeed({ sequence }));
+          }
         }
-        if (payload.type === "thread.stop") this.update({ ...this.threads.get(payload.threadId)!, status: "interrupted" });
+        if (payload.type === "thread.stop") {
+          if (!this.deferThreadStopState) this.update({ ...this.threads.get(payload.threadId)!, status: "interrupted" });
+          if (this.threadStopAckGate) return void this.threadStopAckGate.then(() => succeed({ threadId: payload.threadId, projection: {}, resumed: false }));
+        }
         if (payload.type === "thread.runtime-mode.set") this.update({ ...this.threads.get(payload.threadId)!, runtimeMode: payload.runtimeMode });
         return succeed({ sequence: this.commands.length });
       }

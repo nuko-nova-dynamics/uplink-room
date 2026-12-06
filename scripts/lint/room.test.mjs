@@ -77,3 +77,16 @@ test("a Room API handler that reads runs or tasks itself checks who may see them
   expect(rules(`export const sweep = internalMutation({ handler: async (ctx) => ctx.db.query("runs").collect() });`, file)).toEqual([]);
   expect(rules(before, "packages/backend/convex/lib/runs.ts")).toEqual([]);
 });
+
+test("shipped Convex run inserts go through the initial state stamp, not the raw table", () => {
+  const run = 'await ctx.db.insert("runs", row);';
+  for (const path of ["runs.ts", "lib/bridgeMessages.ts"]) {
+    const file = `packages/backend/convex/${path}`;
+    expect(rules(run, file)).toEqual(["room-inserts-stamped-runs"]);
+    expect(rules('await db["insert"]("runs", row);', file)).toEqual(["room-inserts-stamped-runs"]);
+    expect(rules('await ctx.db.insert("tasks", row);', file)).toEqual([]);
+    expect(rules('await insertStampedRun(ctx, Date.now(), row);', file)).toEqual([]);
+  }
+  expect(rules(run, "packages/backend/convex/lib/runStateRevision.ts")).toEqual([]);
+  expect(rules(run, "packages/backend/tests/runFollowing.test.ts")).toEqual([]);
+});

@@ -64,7 +64,7 @@ import { PairConversation, PairsLanding, PairsNav, PairStart, usePairs } from ".
 export type Route =
   | { name: "inbox" }
   | { name: "unfiled" }
-  | { name: "project"; projectId: Id<"projects"> }
+  | { name: "project"; projectId: Id<"projects">; fileId?: Id<"files"> }
   /** The board of tasks that belong to no project. */
   | { name: "noProject" }
   /**
@@ -107,6 +107,7 @@ export type Nav = {
 
 function sameRoute(a: Route, b: Route): boolean {
   if (a.name !== b.name) return false;
+  if (a.name === "project" && b.name === "project") return a.projectId === b.projectId;
   // A channel is the same place whichever of its messages it was opened at.
   if (a.name === "channel" && b.name === "channel") return a.channelId === b.channelId;
   if (a.name === "pair" && b.name === "pair") return a.pairId === b.pairId;
@@ -168,6 +169,7 @@ export function ShellView({
 }: ShellProps) {
   const session = useSession();
   const liveCalls = useLiveCalls();
+  const [fileOpenRevision, setFileOpenRevision] = useState(0);
   const [route, setRoute] = useState<Route>(initialRoute ?? { name: "inbox" });
   const [taskId, setTaskId] = useState<Id<"tasks"> | null>(initialTaskId ?? null);
   const [runId, setRunId] = useState<Id<"runs"> | null>(initialRunId ?? null);
@@ -194,6 +196,7 @@ export function ShellView({
   const nav = useMemo<Nav>(
     () => ({
       go: (next) => {
+        if (next.name === "project" && next.fileId) setFileOpenRevision((v) => v + 1);
         setRoute(next);
         setTaskId(null);
         setRunId(null);
@@ -248,8 +251,6 @@ export function ShellView({
   const roster = useSoftRoomQuery(api.teams.roster, {});
   const projects = useSoftRoomQuery(api.projects.list, {});
   const channels = useSoftRoomQuery(api.channels.list, {});
-  // "No project" is a place once there's something to put there: a project to be outside of, or a task.
-  const allTasks = useSoftRoomQuery(api.tasks.board, {});
 
   // Analytics: which of the app's main places people open.
   useEffect(() => {
@@ -310,6 +311,12 @@ export function ShellView({
     ).length;
   // Until the sidebar's lists have loaded, it says so once instead of showing empty sections.
   const loadingSidebar = roster === undefined || projects === undefined || channels === undefined;
+  // With any project, "No project" already has a reason to be shown. Only the open, known-empty
+  // Projects section needs to ask whether an open task makes the same entry useful.
+  const boardPresence = useSoftRoomQuery(
+    api.tasks.boardPresence,
+    !loadingSidebar && projectsOpen && projects?.length === 0 ? {} : "skip",
+  );
   // The gym's refused code: the popover opens on its own, under the sidebar's Pairs +, once it's there.
   const pairJoinShown = useRef(false);
   useEffect(() => {
@@ -832,7 +839,7 @@ export function ShellView({
                       Projects are optional groups of tasks. Add one with +.
                     </div>
                   ) : null}
-                  {(projects ?? []).length > 0 || (allTasks ?? []).length > 0 ? (
+                  {(projects ?? []).length > 0 || boardPresence?.hasOpen ? (
                     <button
                       className="nav-item"
                       type="button"
@@ -881,12 +888,12 @@ export function ShellView({
                 setGroupByProject={setGroupByProject}
                 projectFilter={projectFilter}
                 setProjectFilter={setProjectFilter}
-                frozen={taskId !== null}
+                frozen={taskId !== null || runId !== null}
               />
             ) : view.name === "unfiled" ? (
               <Unfiled nav={nav} />
             ) : view.name === "project" ? (
-              <ProjectView key={view.projectId} projectId={view.projectId} nav={nav} />
+              <ProjectView key={JSON.stringify([view.projectId, fileOpenRevision])} projectId={view.projectId} initialFileId={view.fileId} nav={nav} />
             ) : view.name === "noProject" ? (
               <ProjectView key="no-project" projectId={undefined} nav={nav} />
             ) : view.name === "channel" ? (

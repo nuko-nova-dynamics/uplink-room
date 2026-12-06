@@ -467,14 +467,14 @@ function teamArg(teamId: string | undefined): { teamId?: string } {
  * person in one team, needs none. A person signed in with `uplink login` in several teams needs
  * one for every team function (ADR 0030), so it's the team whose terminals.get finds the terminal.
  */
-export async function teamOfTerminal(client: RoomClient, terminalId: string, teamId?: string): Promise<string | undefined> {
+export async function teamOfTerminal(client: RoomClient, terminalId: string, teamId?: string, signal?: AbortSignal): Promise<string | undefined> {
   if (teamId !== undefined || !isCliSignInToken(client.key)) return teamId;
-  const me = (await client.call("people.me")) as { teams?: { teamId: string }[] } | null;
+  const me = (await client.call("people.me", {}, { signal })) as { teams?: { teamId: string }[] } | null;
   const teams = me?.teams ?? [];
   if (teams.length <= 1) return undefined;
   const found = await Promise.all(
     teams.map((team) =>
-      client.call("terminals.get", { teamId: team.teamId, terminalId }).then(
+      client.call("terminals.get", { teamId: team.teamId, terminalId }, { signal }).then(
         () => team.teamId,
         (error: unknown) => {
           // Not in this team; any other refusal is the answer.
@@ -513,11 +513,27 @@ export const MAX_COLLECTED_CHARS = 50_000;
 /** Pages of raw output read in one pass, so a frozen clock can't make a pass endless. */
 const PAGES_PER_PASS = 20;
 
-type Clock = { now: () => number; sleep: (ms: number) => Promise<void> };
+type Clock = { now: () => number; sleep: (ms: number, signal?: AbortSignal) => Promise<void> };
 
 const realClock: Clock = {
   now: () => Date.now(),
-  sleep: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
+  sleep: (ms, signal) => new Promise((resolve) => {
+    if (!signal) {
+      setTimeout(resolve, ms);
+      return;
+    }
+    if (signal.aborted) {
+      resolve();
+      return;
+    }
+    const wake = () => {
+      clearTimeout(timer);
+      signal.removeEventListener("abort", wake);
+      resolve();
+    };
+    const timer = setTimeout(wake, ms);
+    signal.addEventListener("abort", wake, { once: true });
+  }),
 };
 
 export type RunInTerminalOptions = {
@@ -548,12 +564,13 @@ export type RunInTerminalResult = {
    * Why it stopped waiting: the terminal `ended` (exitCode says how), the shell showed its `prompt`
    * again (the command finished), its output went `quiet` for idleMs (the command may still be
    * running), `timeout` after waitMs with output still coming, or `limit`: it read
-   * MAX_COLLECTED_CHARS of output, so `text` holds the start of what's there.
+   * MAX_COLLECTED_CHARS of output, so `text` holds the start of what's there. `cancelled` stops
+   * observing the terminal without stopping the terminal itself.
    */
-  stopped: "ended" | "prompt" | "quiet" | "timeout" | "limit";
+  stopped: "ended" | "prompt" | "quiet" | "timeout" | "limit" | "cancelled";
   /** True when the command is known to have finished: the terminal ended or the prompt came back. */
   finished: boolean;
-  /** Output was left unread (`limit`, or `timeout` with more waiting): read it from the cursor. */
+  /** Output was left unread (`limit`, or `timeout`/`cancelled` with more waiting): resume from the cursor. */
   truncated: boolean;
   /** Output was dropped before it could be read: the room keeps a terminal's newest output only. */
   gap: boolean;
@@ -603,15 +620,16 @@ class TerminalReader {
   }
 
   /** Reads what's new, page by page, until none is left, `deadline` passes or the budget. True if any came. */
-  async readNew(deadline: number, clock: Clock): Promise<boolean> {
+  async readNew(deadline: number, clock: Clock, signal?: AbortSignal): Promise<boolean> {
     let got = false;
-    for (let page = 0; page < PAGES_PER_PASS; page++) {
+    for (let page = 0; page < PAGES_PER_PASS && !signal?.aborted; page++) {
       const out = (await this.#client.call("terminals.output", {
         ...teamArg(this.#teamId),
         terminalId: this.#terminalId,
         afterSeq: this.#seq,
         limit: 16,
-      })) as OutputPage;
+      }, { signal })) as OutputPage;
+      if (signal?.aborted) break;
       this.status = { status: out.status, exitCode: out.exitCode, runState: out.runState, failReason: out.failReason };
       this.more = out.more;
       for (const chunk of out.chunks) {
@@ -673,7 +691,7 @@ class TerminalReader {
       ...this.resume,
       stopped,
       finished,
-      truncated: this.truncated || (stopped === "timeout" && this.more),
+      truncated: this.truncated || ((stopped === "timeout" || stopped === "cancelled") && this.more),
       gap: this.gap,
       ...(finished || !hint ? {} : { hint }),
       status: this.status.status,
@@ -758,13 +776,15 @@ export type WaitForTerminalOptions = {
   afterSeq?: number;
   /** With afterSeq, how far into the next chunk an earlier read got (its cursorOffset). */
   afterOffset?: number;
+  /** Cancels the read only; no stop or input is sent to the terminal. */
+  signal?: AbortSignal;
 };
 
 /**
  * Waits for a terminal to end, such as a runs.start `command`, and returns everything it printed,
  * as plain text, with its exit code: until it ends, `waitMs` passes, or it has read
  * MAX_COLLECTED_CHARS of output. Needs only room.read. Returns the same shape as runInTerminal,
- * with `stopped` "ended", "timeout" or "limit".
+ * with `stopped` "ended", "timeout", "limit" or "cancelled".
  */
 export async function waitForTerminal(
   client: RoomClient,
@@ -772,23 +792,40 @@ export async function waitForTerminal(
   clock: Clock = realClock,
 ): Promise<RunInTerminalResult> {
   const waitMs = Math.max(1000, Math.min(options.waitMs ?? 60_000, 600_000));
-  const teamId = await teamOfTerminal(client, options.terminalId, options.teamId);
+  const signal = options.signal;
+  const discovering = clock.now();
+  let teamId = options.teamId;
+  try {
+    if (!signal?.aborted) teamId = await teamOfTerminal(client, options.terminalId, teamId, signal);
+  } catch (error) {
+    if (!signal?.aborted) throw error;
+  }
   const started = clock.now();
   const deadline = started + waitMs;
   const reader = new TerminalReader(client, options.terminalId, teamId, options.afterSeq ?? 0, options.afterOffset ?? 0);
-  for (let first = true; ; first = false) {
-    if (!first) await clock.sleep(500);
-    await reader.readNew(deadline, clock);
-    const waited = clock.now() - started;
-    if (reader.truncated) return reader.result("limit", waited, limitHint(reader));
-    if (!reader.more && reader.ended) return reader.result("ended", waited, undefined);
-    if (clock.now() >= deadline) {
-      return reader.result(
-        "timeout",
-        waited,
-        `The terminal is still ${reader.status.status} after ${waitMs} ms. Wait again with ${reader.resumeArgs}, or read it with terminals.read; an interactive shell ends only when you type exit.`,
-      );
+  const cancelled = (since = started) =>
+    reader.result("cancelled", clock.now() - since, `Stopped waiting, not the terminal. Resume with wait_for_terminal {terminalId, ${reader.resumeArgs}}.`);
+  if (signal?.aborted) return cancelled(discovering);
+  try {
+    for (let first = true; ; first = false) {
+      if (!first) await clock.sleep(500, signal);
+      if (signal?.aborted) return cancelled();
+      await reader.readNew(deadline, clock, signal);
+      if (signal?.aborted) return cancelled();
+      const waited = clock.now() - started;
+      if (reader.truncated) return reader.result("limit", waited, limitHint(reader));
+      if (!reader.more && reader.ended) return reader.result("ended", waited, undefined);
+      if (clock.now() >= deadline) {
+        return reader.result(
+          "timeout",
+          waited,
+          `The terminal is still ${reader.status.status} after ${waitMs} ms. Wait again with ${reader.resumeArgs}, or read it with terminals.read; an interactive shell ends only when you type exit.`,
+        );
+      }
     }
+  } catch (error) {
+    if (signal?.aborted) return cancelled();
+    throw error;
   }
 }
 
@@ -808,7 +845,7 @@ export type WaitForRunsOptions = {
 export type WaitForRunsResult = {
   /** The runs that changed, oldest change first, as runs.get shows them. */
   changes: unknown[];
-  /** Pass as after next time, so nothing is missed between waits. */
+  /** Resume later from this server-provided checkpoint. */
   cursor: number;
   /** More changed than one call returns: wait again from cursor, which returns at once. */
   more: boolean;
@@ -819,34 +856,94 @@ export type WaitForRunsResult = {
 /**
  * Waits until a run you follow changes state (runs.changes): the runs you drive or started, or
  * those you name. It asks every 2 s, so an agent that started several runs waits on all of them in
- * one call instead of asking about each in turn.
+ * one call instead of asking about each in turn. After a checkpoint, it retries an interrupted
+ * connection from the same cursor within the original wait; an unresolved interruption is an error.
  */
 export async function waitForRuns(client: RoomClient, options: WaitForRunsOptions = {}, clock: Clock = realClock): Promise<WaitForRunsResult> {
+  const base = { ...teamArg(options.teamId), ...(options.runIds ? { runIds: [...options.runIds] } : {}) };
+  const result = await pollRunChanges(options, clock, async (after) => {
+    const page = await client.call("runs.changes", { ...base, after }, { signal: options.signal }) as
+      { changes?: unknown; cursor?: unknown; more?: unknown } | null;
+    if (!Array.isArray(page?.changes) || typeof page.cursor !== "number" || !Number.isFinite(page.cursor) || typeof page.more !== "boolean") {
+      throw new RoomApiError("bad_response", "The run checkpoint response had an unexpected shape.", 200);
+    }
+    // The timestamp feed reads strictly after the requested cursor. A quiet page can stay put,
+    // but asking again immediately from a repeated backlog cursor would reread the same page.
+    if (after !== undefined && (page.cursor < after || (page.more && page.cursor === after))) {
+      throw new RoomApiError("bad_response", "The run checkpoint moved backward or reported more pages without advancing.", 200);
+    }
+    return { changes: page.changes, cursor: page.cursor, more: page.more };
+  });
+  // Older callers expect the numeric sentinel when a first read was cancelled.
+  return { ...result, cursor: result.cursor ?? 0 };
+}
+
+type RunPage<C> = { cursor: C; changes: unknown[]; more: boolean };
+type RunWait<C> = Omit<WaitForRunsResult, "cursor"> & { cursor: C | null };
+export type WaitForNamedRunsOptions = Omit<WaitForRunsOptions, "after" | "runIds"> & { after?: string; runIds: string[] };
+
+/** Watch the latest visible snapshots of an explicit set of runs, not a history of intermediate states.
+ * Resume with the opaque cursor and the same team and run set. A cancellation before any cursor
+ * was observed has a null cursor. Never fall back to the legacy timestamp feed.
+ */
+export async function waitForNamedRuns(client: RoomClient, options: WaitForNamedRunsOptions, clock: Clock = realClock): Promise<RunWait<string>> {
+  if (!Array.isArray(options.runIds) || options.runIds.length < 1 || options.runIds.length > 50 || options.runIds.some(id => typeof id !== "string" || !id)) {
+    throw new RoomApiError("invalid", "Pass 1 to 50 named run IDs.", 400);
+  }
+  // Snapshot the caller's array so a later retry cannot silently watch a different set.
+  const base = { ...teamArg(options.teamId), runIds: [...options.runIds] };
+  return pollRunChanges(options, clock, async (after) => {
+    const page = await client.call("runs.changesNamed", { ...base, after }, { signal: options.signal }) as
+      { changes?: unknown; cursor?: unknown } | null;
+    if (!page || !Array.isArray(page.changes) || typeof page.cursor !== "string" || !page.cursor) {
+      throw new RoomApiError("bad_response", "The named run checkpoint response had an unexpected shape.", 200);
+    }
+    return { changes: page.changes, cursor: page.cursor, more: false };
+  });
+}
+
+async function pollRunChanges<C extends number | string>(
+  options: { after?: C; waitMs?: number; signal?: AbortSignal },
+  clock: Clock,
+  ask: (after?: C) => Promise<RunPage<C>>,
+): Promise<RunWait<C>> {
   const waitMs = Math.max(1000, Math.min(options.waitMs ?? 50_000, 600_000));
-  const base = { ...teamArg(options.teamId), ...(options.runIds ? { runIds: options.runIds } : {}) };
-  type Page = { changes: unknown[]; cursor: number; more: boolean };
   const started = clock.now();
   const signal = options.signal;
-  const cancelled = (cursor: number): WaitForRunsResult => ({ changes: [], cursor, more: false, stopped: "cancelled", waitedMs: clock.now() - started });
-  // A call the caller cancelled mid-request ends at once (the signal aborts its fetch).
-  const ask = async (args: Record<string, unknown>) => (await client.call("runs.changes", { ...base, ...args }, signal ? { signal } : {})) as Page;
+  const cancelled = (cursor: C | null): RunWait<C> => ({ changes: [], cursor, more: false, stopped: "cancelled", waitedMs: clock.now() - started });
+  const askAfter = async (after: C): Promise<RunPage<C>> => {
+    for (let delay = 500; ; delay = 2000) {
+      try {
+        return await ask(after);
+      } catch (error) {
+        // Only a fetch interruption is safe to retry. An HTTP refusal or invalid request is not.
+        if (signal?.aborted || !(error instanceof RoomApiError) || error.code !== "network_error" || error.status !== 0) throw error;
+        const remaining = waitMs - (clock.now() - started);
+        if (!(remaining > 0)) throw error;
+        // Give a short disconnect one quick retry, then use the usual poll pace during an outage.
+        await clock.sleep(Math.min(delay, remaining), signal);
+        if (signal?.aborted || clock.now() - started >= waitMs) throw error;
+      }
+    }
+  };
   let cursor = options.after;
   try {
-    if (cursor === undefined) cursor = (await ask({})).cursor;
+    if (signal?.aborted) return cancelled(cursor ?? null);
+    if (cursor === undefined) cursor = (await ask()).cursor;
     let backlog = false;
     for (let first = true; ; first = false) {
       if (signal?.aborted) return cancelled(cursor);
-      if (clock.now() - started >= waitMs && !first) return { changes: [], cursor, more: false, stopped: "timeout", waitedMs: clock.now() - started };
+      if (clock.now() - started >= waitMs && !first) return { changes: [], cursor, more: backlog, stopped: "timeout", waitedMs: clock.now() - started };
       // More changed than one page shows, all runs this caller can't see: go on from there at once.
-      if (!first && !backlog) await clock.sleep(Math.min(2000, Math.max(0, waitMs - (clock.now() - started))));
+      if (!first && !backlog) await clock.sleep(Math.min(2000, Math.max(0, waitMs - (clock.now() - started))), signal);
       if (signal?.aborted) return cancelled(cursor);
-      const page = await ask({ after: cursor });
+      const page = await askAfter(cursor);
       if (page.changes.length) return { ...page, stopped: "changed", waitedMs: clock.now() - started };
       cursor = page.cursor;
       backlog = page.more;
     }
   } catch (error) {
-    if (signal?.aborted) return cancelled(cursor ?? 0);
+    if (signal?.aborted) return cancelled(cursor ?? null);
     throw error;
   }
 }

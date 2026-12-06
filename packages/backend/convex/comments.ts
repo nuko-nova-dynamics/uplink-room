@@ -3,7 +3,7 @@ import type { Doc, Id } from "./_generated/dataModel";
 import type { QueryCtx } from "./_generated/server";
 import { accountableId, actsFor, type Actor } from "./lib/actor";
 import { roomError } from "./lib/errors";
-import { fileInTeam, fileVisible } from "./lib/fileAccess";
+import { commentInTeam, fileInTeam } from "./lib/fileAccess";
 import { byteLength, checkPin, MAX_COMMENT_BYTES, sizeLabel, vPin } from "./lib/files";
 import { maybeView, memberView } from "./lib/members";
 import { roomMutation, roomQuery } from "./lib/room";
@@ -15,15 +15,6 @@ function cleanBody(body: string): string {
     throw roomError("invalid", `A comment can be at most ${sizeLabel(MAX_COMMENT_BYTES)}.`);
   }
   return text;
-}
-
-/** A comment on a file the actor can see (fileInTeam), or "No such comment." */
-async function commentInTeam(ctx: QueryCtx, actor: Actor, commentId: Id<"comments">): Promise<Doc<"comments">> {
-  const comment = await ctx.db.get(commentId);
-  if (!comment || comment.teamId !== actor.teamId) throw roomError("not_found", "No such comment.");
-  const file = await ctx.db.get(comment.fileId);
-  if (!file || !(await fileVisible(ctx, actor, file))) throw roomError("not_found", "No such comment.");
-  return comment;
 }
 
 /** A pinned comment, not a reply. */

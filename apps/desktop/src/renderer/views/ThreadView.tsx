@@ -4,7 +4,7 @@
  * Code on its machine; the bridge there sends its items while someone has this view open.
  */
 import { QuestionForm } from "../components/QuestionForm";
-import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { usePaginatedQuery } from "convex/react";
 import { Button } from "@ui-sdk/react/button";
 import { Popover, PopoverContent, PopoverTrigger } from "@ui-sdk/react/popover";
@@ -13,8 +13,8 @@ import type { FunctionReturnType } from "convex/server";
 import { api, type Id } from "../lib/api";
 import { ACCESS_META, accessRank, formatTime, harnessLabel } from "../lib/format";
 import { mayDriveBelowDrive, personDriving } from "../lib/machinePick";
-import { useAct, useRoomQuery, useSession } from "../lib/session";
-import { answerState, DELIVERY_MS, failText, offlineMachines, showRun } from "../lib/work";
+import { useAct, useActOnce, useRoomQuery, useSession } from "../lib/session";
+import { answerDetail, answerLocked, answerState, DELIVERY_MS, failText, offlineMachines, showRun, isClosedInRoom, isStopPending } from "../lib/work";
 import {
   checkpointLine,
   diffLines,
@@ -84,6 +84,7 @@ export function ThreadView({ runId, nav }: { runId: Id<"runs">; nav: Nav }) {
   const isDriver = thread?.driver?.memberId === me;
   const isStarter = thread?.startedBy?.memberId === me;
   const open = thread?.open ?? true;
+  const stopping = Boolean(run && isStopPending(run));
   const ownsMachine =
     machine?.belongsTo.kind === "person"
       ? machine.belongsTo.member.memberId === me
@@ -94,7 +95,7 @@ export function ThreadView({ runId, nav }: { runId: Id<"runs">; nav: Nav }) {
   // A room from before ADR 0043 names no mode: the thread asks for approvals, as every room thread did.
   const mode = thread?.runtimeMode ?? "approval-required";
   const asked = (wheelRequests ?? []).some((r) => r.from.memberId === me);
-  const canDrive = Boolean(thread && open && !machineOffline && thread.machine?.passesWheel);
+  const canDrive = Boolean(thread && open && !stopping && !machineOffline && thread.machine?.passesWheel);
   const suggestions = useRoomQuery(api.threads.suggestions, { runId });
   const asksMe = isDriver ? (wheelRequests?.length ?? 0) : 0;
   // The side panel opens by itself only while something waits in it; its button says how many.
@@ -183,7 +184,7 @@ export function ThreadView({ runId, nav }: { runId: Id<"runs">; nav: Nav }) {
                   driver={thread.driver}
                   me={me}
                   members={session.members}
-                  ended={open ? undefined : "stopped"}
+                  ended={open ? undefined : run && isClosedInRoom(run) ? "closed_in_room" : "stopped"}
                 />
               }
             >
@@ -205,7 +206,7 @@ export function ThreadView({ runId, nav }: { runId: Id<"runs">; nav: Nav }) {
                   ))}
                 </div>
               ) : null}
-              {open ? (
+              {open && !stopping ? (
                 <div className="access-menu-section">
                   <AccessControl
                     access={thread.access}
@@ -222,7 +223,7 @@ export function ThreadView({ runId, nav }: { runId: Id<"runs">; nav: Nav }) {
                   />
                 </div>
               ) : null}
-              {open ? (
+              {open && !stopping ? (
                 <div className="access-menu-section">
                   {isDriver && canDrive && thread.changesMode ? (
                     <>
@@ -289,7 +290,7 @@ export function ThreadView({ runId, nav }: { runId: Id<"runs">; nav: Nav }) {
 
         <div className="thread-notes">
           {thread &&
-          open &&
+          open && !stopping &&
           machinePerson &&
           isStarter &&
           !isDriver &&
@@ -314,7 +315,7 @@ export function ThreadView({ runId, nav }: { runId: Id<"runs">; nav: Nav }) {
           {machineOffline && run?.machine ? (
             <div className="note">
               <span className="mono">{run.machine.name}</span> is offline, so this is the thread as
-              it last was. It goes on when its bridge is back.
+              it last was. Updates resume when its bridge is back.
             </div>
           ) : null}
           {thread && !thread.showsConversation && !machineOffline ? (
@@ -336,7 +337,7 @@ export function ThreadView({ runId, nav }: { runId: Id<"runs">; nav: Nav }) {
               ? undefined
               : thread?.history
           }
-          waiting={run?.state === "waiting"}
+          waiting={run?.state === "waiting" && !stopping}
         />
 
         {run && thread ? (
@@ -360,7 +361,7 @@ export function ThreadView({ runId, nav }: { runId: Id<"runs">; nav: Nav }) {
             <h2>Suggestions and activity</h2>
             <RailClose onClose={rail.toggle} />
           </div>
-          {isDriver && wheelRequests?.length ? (
+          {isDriver && !stopping && wheelRequests?.length ? (
             <div className="side-block">
               <h2>Asking for control</h2>
               {wheelRequests.map((r) => (
@@ -392,7 +393,7 @@ export function ThreadView({ runId, nav }: { runId: Id<"runs">; nav: Nav }) {
           <ThreadSuggestions
             runId={runId}
             isDriver={isDriver}
-            canSend={Boolean(thread?.takesMessages && !machineOffline)}
+            canSend={Boolean(thread?.takesMessages && !stopping && !machineOffline)}
           />
           <SentLog runId={runId} />
         </aside>
@@ -429,6 +430,12 @@ export function ThreadFoot({
   const suggest = useAct(api.threads.suggest, { success: "Suggested" });
   const interrupt = useAct(api.threads.interrupt, { success: "Stopping this turn" });
   const [text, setText] = useState("");
+  const draft = useRef({ text: "" });
+  const updateDraft = (next: string) => {
+    draft.current = { text: next };
+    setText(next);
+  };
+  const inFlight = useRef(false);
   const [sending, setSending] = useState(false);
   // Files go with the driver's messages, through the bridge to T3 Code (ADR 0043); a suggestion is text.
   const files = useFileUploads();
@@ -436,16 +443,25 @@ export function ThreadFoot({
   const takesFiles = isDriver && thread.takesFiles;
   // While a question waits, its card is the one box: the message box folds to a link until asked for.
   const [writeAnyway, setWriteAnyway] = useState(false);
+  const messageBox = useRef<HTMLTextAreaElement>(null);
+  // The reveal button disappears on activation. Give its focus to the new box, once.
+  useLayoutEffect(() => {
+    if (writeAnyway) messageBox.current?.focus();
+  }, [writeAnyway]);
   const asking = run.state === "waiting" && Boolean(run.prompt);
   const shown = showRun(run, now, machineOffline);
   const busy = run.state === "working";
   const canSuggest = !isDriver && thread.open && accessRank(thread.access) >= accessRank("suggest");
-  const reach = thread.open && thread.takesMessages && !machineOffline;
+  const stopping = isStopPending(run);
+  const reach = thread.open && thread.takesMessages && !machineOffline && !stopping;
   const attached = takesFiles ? files.ready : [];
   const ready = (text.trim().length > 0 || attached.length > 0) && !(takesFiles && files.uploading);
   const submit = async () => {
-    const body = text.trim();
-    if (!ready || sending) return;
+    const submitted = draft.current;
+    const body = submitted.text.trim();
+    if (!reach || (!body && !attached.length) || (takesFiles && files.uploading) || inFlight.current) return;
+    // Enter and the form's submit can both arrive before the disabled button repaints.
+    inFlight.current = true;
     setSending(true);
     try {
       const done = isDriver
@@ -457,20 +473,22 @@ export function ThreadFoot({
         : await suggest({ runId: run.runId, text: body });
       // Only what went: anything typed or attached while it was sending stays.
       if (done !== undefined) {
-        setText((current) => (current.trim() === body ? "" : current));
-        files.dropThumbs(attached);
-        files.setPending((all) =>
-          all.filter((p) => !attached.includes(p) && p.status !== "failed"),
-        );
+        if (draft.current === submitted) updateDraft("");
+        // Clear old errors with this send, not failures added to the next draft.
+        const leaving = new Set([...attached, ...files.pending.filter((p) => p.status === "failed")]);
+        files.dropThumbs([...leaving]);
+        files.setPending((all) => all.filter((p) => !leaving.has(p)));
       }
     } finally {
+      inFlight.current = false;
       setSending(false);
     }
   };
   return (
     <div className="thread-foot">
-      {run.state === "waiting" && run.prompt ? (
+      {!stopping && run.state === "waiting" && run.prompt ? (
         <WaitingCard
+          key={run.prompt.promptId}
           run={run}
           thread={thread}
           harness={harness}
@@ -536,6 +554,7 @@ export function ThreadFoot({
               </span>
             ) : null}
             <Textarea
+              ref={messageBox}
               className="textarea grow-box"
               rows={1}
               value={text}
@@ -553,7 +572,7 @@ export function ThreadFoot({
                       : `Message ${harness}`
                   : `Suggest a message. ${thread.driver?.name ?? "Whoever is in control"} sends it or not.`
               }
-              onChange={(event) => setText(event.target.value)}
+              onChange={(event) => updateDraft(event.target.value)}
               onPaste={(event) => {
                 const pasted = [...event.clipboardData.files];
                 if (!takesFiles || pasted.length === 0) return;
@@ -561,7 +580,9 @@ export function ThreadFoot({
                 files.addFiles(pasted);
               }}
               onKeyDown={(event) => {
-                if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing) {
+                // Some IMEs mark their final keydown with 229 after isComposing has cleared.
+                if (event.nativeEvent.isComposing || event.keyCode === 229) return;
+                if (event.key === "Enter" && !event.shiftKey) {
                   event.preventDefault();
                   void submit();
                 }
@@ -591,19 +612,19 @@ export function ThreadFoot({
             </Tip>
           </div>
         </form>
-      ) : thread.open && !machineOffline && !thread.takesMessages && (isDriver || canSuggest) ? (
+      ) : !stopping && thread.open && !machineOffline && !thread.takesMessages && (isDriver || canSuggest) ? (
         <div className="hint thread-foot-note">
           The bridge on <span className="mono">{thread.machine?.name ?? "its machine"}</span> is too
           old to send messages from here. Update Uplink Room there, or write in T3 Code.
         </div>
-      ) : thread.open && !isDriver && !canSuggest ? (
+      ) : !stopping && thread.open && !isDriver && !canSuggest ? (
         <div className="hint thread-foot-note">
           {thread.driver?.name ?? "Someone"} is in control of this thread. Teammates can suggest
           messages once its access is Suggest or more open.
         </div>
       ) : null}
       <div className="thread-state">
-        <StateIcon state={shown.icon} glyph={shown.glyph} />
+        <StateIcon state={shown.icon} glyph={shown.glyph} label={shown.label} />
         <span className={`state-${shown.icon}`}>{shown.label}</span>
         {shown.time ? <span className="mono muted">{shown.time}</span> : null}
         {isDriver && busy && reach ? (
@@ -616,6 +637,7 @@ export function ThreadFoot({
           </button>
         ) : null}
       </div>
+      {shown.detail ? <div className="hint thread-foot-note">{shown.detail}</div> : null}
     </div>
   );
 }
@@ -753,8 +775,12 @@ function SentLog({ runId }: { runId: Id<"runs"> }) {
   );
 }
 
-/** The conversation, oldest at the top and following the newest while you're at the bottom. */
-function Conversation({
+/**
+ * The conversation, oldest at the top and following the newest while you're at the bottom.
+ * The clock in ThreadView must not rerender every loaded block each second. Convex pages and
+ * history/approval changes still update the conversation.
+ */
+const Conversation = memo(function Conversation({
   runId,
   harness,
   older,
@@ -842,7 +868,7 @@ function Conversation({
       </div>
     </div>
   );
-}
+});
 
 function Block({
   block,
@@ -1204,20 +1230,13 @@ function WaitingCard({
   machineOffline: boolean;
   now: number;
 }) {
-  const answer = useAct(api.inbox.answer);
-  const [answering, setAnswering] = useState(false);
+  const [answer, answering] = useActOnce(api.inbox.answer);
   const prompt = run.prompt!;
   const delivery = answerState(run, now);
-  const act = async (value: "allow" | "deny") => {
-    if (answering) return;
-    setAnswering(true);
-    try {
-      await answer({ runId: run.runId, answer: value, promptId: prompt.promptId ?? "" });
-    } finally {
-      setAnswering(false);
-    }
-  };
-  // As for approvals: an answer still waiting after DELIVERY_MS didn't land, and can be sent again.
+  const deliveryDetail = answerDetail(delivery);
+  const act = (value: "allow" | "deny") =>
+    answer({ runId: run.runId, answer: value, promptId: prompt.promptId ?? "" });
+  // Questions do not confirm delivery yet, and still use the legacy retry timer.
   const answered =
     prompt.kind === "question" &&
     prompt.promptId !== undefined &&
@@ -1284,6 +1303,15 @@ function WaitingCard({
             </a>
           ) : null}
         </div>
+      ) : deliveryDetail && answerLocked(delivery) ? (
+        <div className="row-flex">
+          <span className="hint grow" role="status">{deliveryDetail}</span>
+          {(delivery === "unknown" || delivery === "obsolete") && thread.t3Link ? (
+            <a className="btn" href={thread.t3Link} target="_blank" rel="noreferrer">
+              <Icon name="link" /> Open in T3 Code
+            </a>
+          ) : null}
+        </div>
       ) : !canAnswer ? (
         <span className="hint">
           Only the person in control, the task's owner or an admin can answer it.
@@ -1298,8 +1326,8 @@ function WaitingCard({
         </span>
       ) : (
         <div className="row-flex">
-          {delivery === "failed" ? (
-            <span className="hint state-failed">Couldn't deliver your answer, try again.</span>
+          {deliveryDetail ? (
+            <span className="hint state-failed" role="status">{deliveryDetail}</span>
           ) : null}
           <Button className="btn primary" disabled={answering} onClick={() => act("allow")}>
             Allow

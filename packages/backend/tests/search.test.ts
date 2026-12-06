@@ -2,10 +2,12 @@
  * Message search (spec #63): every channel and direct message you can see, with filters, and
  * never a direct message you aren't in, even when it is the best match.
  */
+import { convexTest } from "convex-test";
 import { expect, test } from "vitest";
 import { api } from "../convex/_generated/api";
 import type { Id } from "../convex/_generated/dataModel";
-import { addAgent, addTeammate, callAsAgent, newRoom, newTeam, type Person, present } from "./setup";
+import schema from "../convex/schema";
+import { addAgent, addTeammate, callAsAgent, modules, newRoom, newTeam, type Person, present } from "./setup";
 
 async function team() {
   const t = newRoom();
@@ -75,4 +77,45 @@ test("search pages on past the direct messages it has to leave out", async () =>
   }
   expect(new Set(seen)).toEqual(new Set(open));
   expect(seen).toHaveLength(7);
+});
+
+test("a filtered search makes one pass through ranked candidates under the document budget", async () => {
+  const t = convexTest({ schema, modules, transactionLimits: { documentsRead: 200 } });
+  const { teamId, admin } = await newTeam(t);
+  const [general] = await admin.as.query(api.channels.list, { teamId });
+  const [member] = await admin.as.query(api.teams.members, { teamId });
+  const row = {
+    teamId, channelId: general!.channelId, authorId: member!.memberId,
+    format: "markdown" as const, mentionedTasks: [], mentionedRuns: [], replyCount: 0,
+  };
+  const visible = await t.run(async (ctx) => {
+    for (let i = 0; i < 149; i++) await ctx.db.insert("messages", { ...row, body: `rankedprobe note ${i}` });
+    return ctx.db.insert("messages", { ...row, body: "rankedprobe link https://example.test" });
+  });
+  expect(await admin.as.query(api.messages.search, { teamId, query: "rankedprobe", has: "link" })).toMatchObject({
+    results: [{ messageId: visible }], cursor: null, isDone: true,
+  });
+});
+
+test("a relevance cursor stops at rank 1000 without opening a page outside the search cap", async () => {
+  const t = newRoom();
+  const { teamId, admin } = await newTeam(t);
+  const [general] = await admin.as.query(api.channels.list, { teamId });
+  const [member] = await admin.as.query(api.teams.members, { teamId });
+  await t.run(async (ctx) => {
+    for (let i = 0; i < 1001; i++) {
+      await ctx.db.insert("messages", {
+        teamId, channelId: general!.channelId, authorId: member!.memberId, format: "markdown",
+        body: `rankcapprobe note ${i}`, mentionedTasks: [], mentionedRuns: [], replyCount: 0,
+      });
+    }
+  });
+  const args = { teamId, query: "rankcapprobe" };
+  const before = await admin.as.query(api.messages.search, { ...args, cursor: "998", limit: 1 });
+  expect(before).toMatchObject({ cursor: "999", isDone: false });
+  expect(before.results).toHaveLength(1);
+  const last = await admin.as.query(api.messages.search, { ...args, cursor: before.cursor, limit: 2 });
+  expect(last).toMatchObject({ cursor: null, isDone: true });
+  expect(last.results).toHaveLength(1);
+  expect(last.results[0]!.messageId).not.toBe(before.results[0]!.messageId);
 });
