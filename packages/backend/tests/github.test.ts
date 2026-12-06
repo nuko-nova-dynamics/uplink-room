@@ -190,7 +190,7 @@ test("an admin connects an organization: the browser says to return to the app, 
     ["github.com/nuko-nova/uplink-room", true],
   ]);
   // Confirming twice links nothing twice, Done clears it from the app, and the user token GitHub gave was never stored.
-  await expect(admin.as.mutation(api.github.confirmConnect, { teamId, connectId, installationId: ORG })).rejects.toThrow("This connect expired or already finished.");
+  await expect(admin.as.mutation(api.github.confirmConnect, { teamId, connectId, installationId: ORG })).rejects.toThrow("This connection expired or already finished.");
   await admin.as.mutation(api.github.endConnect, { teamId, connectId });
   expect(await pending(admin, teamId)).toEqual([]);
   const stored = await t.run(async (ctx) => JSON.stringify(await ctx.db.query("githubConnects").collect()));
@@ -346,7 +346,7 @@ test("a suspended installation stays listed and marked, and syncs again once uns
 
   await deliver(t, "installation", { action: "suspend", installation: { id: ORG } });
   expect((await admin.as.query(api.github.accounts, { teamId })).accounts[0]).toMatchObject({ suspended: true, repoCount: 1 });
-  await expect(admin.as.mutation(api.github.sync, { teamId, accountId })).rejects.toThrow(/suspended the App/);
+  await expect(admin.as.mutation(api.github.sync, { teamId, accountId })).rejects.toThrow(/suspended the GitHub App/);
 
   gh.installations.get(ORG)!.repos.push({ id: 3, full_name: "nuko/api", private: true, archived: false, default_branch: "trunk" });
   await deliver(t, "installation", { action: "unsuspend", installation: { id: ORG } });
@@ -484,7 +484,7 @@ test("an agent can't connect or confirm anything, an admin agent with team.admin
   await finishOnGitHub(t, julios.cookie, ORG, "julio");
   expect((await callAsAgent(t, key, "github.connects")).result).toEqual([]);
   const confirmed = await callAsAgent(t, key, "github.confirmConnect", { connectId: julios.connectId, installationId: ORG });
-  expect(confirmed.error).toMatchObject({ code: "forbidden", message: expect.stringContaining("Agents can't confirm GitHub connects") });
+  expect(confirmed.error).toMatchObject({ code: "forbidden", message: expect.stringContaining("Agents can't confirm GitHub connections") });
   expect((await callAsAgent(t, key, "github.endConnect", { connectId: julios.connectId })).error?.code).toBe("forbidden");
 
   // Flows the agent started before agents were refused, as if made today: still signed and live.
@@ -520,7 +520,7 @@ test("an agent can't connect or confirm anything, an admin agent with team.admin
   // The agent can't confirm its own flow: it's refused as an agent, before anything is checked.
   const waiting = await agentFlow(true);
   const own = await callAsAgent(t, key, "github.confirmConnect", { connectId: waiting.connectId, installationId: PERSONAL });
-  expect(own.error).toMatchObject({ code: "forbidden", message: expect.stringContaining("Agents can't confirm GitHub connects") });
+  expect(own.error).toMatchObject({ code: "forbidden", message: expect.stringContaining("Agents can't confirm GitHub connections") });
   // And the last step refuses it, whatever called it.
   expect(await t.mutation(internal.github.confirm, { connectId: waiting.connectId, installationId: PERSONAL, at: 1, recheck: { ok: true } })).toEqual({ ok: false, why: "agent" });
   await settleScheduled(t);
@@ -1076,7 +1076,7 @@ test("only the person who started a connect confirms it: Ana finishing Bo's link
 
   // In her app, Ana neither sees Bo's connect nor can confirm or cancel it.
   expect(await pending(ana, teamId)).toEqual([]);
-  await expect(ana.as.mutation(api.github.confirmConnect, { teamId, connectId, installationId: ANA })).rejects.toThrow("Only Bo can confirm this connect: Bo started it.");
+  await expect(ana.as.mutation(api.github.confirmConnect, { teamId, connectId, installationId: ANA })).rejects.toThrow("Only Bo can confirm this connection.");
   await expect(ana.as.mutation(api.github.endConnect, { teamId, connectId })).rejects.toThrow("Only Bo can cancel this connect");
 
   // Bo sees who signed in to GitHub, so he can tell it isn't him, and cancels it.
@@ -1084,7 +1084,7 @@ test("only the person who started a connect confirms it: Ana finishing Bo's link
   expect(flow).toMatchObject({ connectId, githubLogin: "ana", status: "waiting" });
   await bo.as.mutation(api.github.endConnect, { teamId, connectId });
   expect(await pending(bo, teamId)).toEqual([]);
-  await expect(bo.as.mutation(api.github.confirmConnect, { teamId, connectId, installationId: ANA })).rejects.toThrow("This connect expired or already finished.");
+  await expect(bo.as.mutation(api.github.confirmConnect, { teamId, connectId, installationId: ANA })).rejects.toThrow("This connection expired or already finished.");
 
   // From her own link, Ana's account is hers.
   await connectAccount(t, ana, teamId, ANA, "ana");
@@ -1111,7 +1111,7 @@ test("an admin's link forwarded to an organization owner who isn't a team admin 
   await settleScheduled(t);
   expect((await admin.as.query(api.github.accounts, { teamId })).accounts).toEqual([]);
   expect(await t.run((ctx) => ctx.db.query("githubRepos").collect())).toEqual([]);
-  await expect(carol.as.mutation(api.github.confirmConnect, { teamId, connectId, installationId: ORG })).rejects.toThrow("Only Julio can confirm this connect");
+  await expect(carol.as.mutation(api.github.confirmConnect, { teamId, connectId, installationId: ORG })).rejects.toThrow("Only Julio can confirm this connection");
 
   // Julio sees that carol signed in to GitHub, and confirms. GitHub is asked again whether carol owns nuko.
   expect((await pending(admin, teamId))[0]).toMatchObject({ githubLogin: "carol", accounts: [expect.objectContaining({ login: "nuko", canConnect: true })] });
@@ -1135,7 +1135,7 @@ test("a connect nobody confirms expires: the app stops offering it, Confirm is r
   later();
   expect(await pending(admin, teamId)).toEqual([]);
   await expect(admin.as.mutation(api.github.confirmConnect, { teamId, connectId: idle.connectId, installationId: PERSONAL })).rejects.toThrow(
-    "This connect expired or already finished.",
+    "This connection expired or already finished.",
   );
   vi.useRealTimers();
 

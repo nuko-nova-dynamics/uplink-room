@@ -81,7 +81,7 @@ export async function checkSender(ctx: QueryCtx, actor: Actor, agent: Doc<"agent
   if (agent.teamId !== actor.teamId) throw roomError("not_found", "No such agent in this team.");
   const member = await agentMember(ctx, agent._id);
   if (!member || member.removedAt !== undefined)
-    throw roomError("not_found", `${agent.name} isn't in the team any more.`);
+    throw roomError("not_found", `${agent.name} is no longer in the team.`);
   if (actor.member.agentId === agent._id && !opts.asRun)
     throw roomError("invalid", "An agent can't send work to itself.");
   const peer = await peerForAgent(ctx, agent._id);
@@ -95,8 +95,8 @@ export async function checkSender(ctx: QueryCtx, actor: Actor, agent: Doc<"agent
     throw roomError(
       "invalid",
       peer.status === "checking"
-        ? `${agent.name}'s Agent Card is still being read. Try again in a moment.`
-        : `${agent.name}'s Agent Card couldn't be read: ${peer.error ?? "unknown error"}`,
+        ? `${agent.name}'s Agent Card is still loading. Try again shortly.`
+        : `Couldn't read ${agent.name}'s Agent Card: ${peer.error ?? "unknown error"}`,
     );
   }
   if (peer.sendWork === "accountable" && !actsFor(actor, agent.addedBy)) {
@@ -250,7 +250,7 @@ export async function checkRecipient(ctx: QueryCtx, actor: Actor, agentId: Id<"a
     throw roomError("not_found", "No such agent in this team.");
   const member = await agentMember(ctx, agent._id);
   if (!member || member.removedAt !== undefined)
-    throw roomError("not_found", `${agent.name} isn't in the team any more.`);
+    throw roomError("not_found", `${agent.name} is no longer in the team.`);
   if (actor.member.agentId === agent._id)
     throw roomError("invalid", "An agent can't send work to itself.");
   // A task from a direct message or private channel is listed for the team, but only that
@@ -335,7 +335,7 @@ export async function replyToRun(
   }
   const recipient = run.agentId ? await agentMember(ctx, run.agentId) : null;
   if (!recipient || !(await agentMaySee(ctx, run, recipient._id))) {
-    throw roomError("conflict", "The agent isn't in the conversation this run came from any more, so it can't be sent more of it.");
+    throw roomError("conflict", "The agent is no longer in that conversation.");
   }
   const body = cleanText(text, "A reply");
   const runId = await replyInConversation(ctx, actor, run, binding, recipient, body);

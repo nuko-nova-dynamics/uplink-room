@@ -493,7 +493,7 @@ test("a thread's question is answered from the room as its driver's, with every 
   await bridgeSays(t, token, { type: "bridge_features", features: ALL });
   await expect(answer({ rounding: "Half up" })).rejects.toThrow(/Answer every question: Note/);
   await expect(answer({ rounding: "Round down", note: "no" })).rejects.toThrow(/takes one of its options/);
-  await expect(answer({ rounding: "Half up", note: "no" }, "q0")).rejects.toThrow(/isn't the question/);
+  await expect(answer({ rounding: "Half up", note: "no" }, "q0")).rejects.toThrow(/question is outdated/);
   await answer({ rounding: "Half up", note: "Keep two decimals" });
   expect((await sent(t, token, "answer_question")).at(-1)).toMatchObject({
     threadRef,

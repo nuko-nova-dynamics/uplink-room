@@ -225,7 +225,7 @@ export const { person: link, agent: linkAgent } = roomMutation({
     if (!token) {
       throw roomError(
         "invalid",
-        "This invite's link can't be shown again on this deployment. Regenerate the token to get a new one.",
+        "This invite link can't be viewed again. Regenerate the token for a new link.",
       );
     }
     return { inviteId: invite._id, token, url: inviteUrl(token), expiresAt: invite.expiresAt ?? null };
@@ -444,13 +444,13 @@ export const accept = publicMutation({
     if (account === "unverified") {
       throw roomError(
         "forbidden",
-        `This invite is for ${maskEmail(found.email)}, and your sign-in doesn't show a verified email address. Verify your email, or sign in with the invited address.`,
+        `This invite is for ${maskEmail(found.email)}. Verify your email or sign in with that address.`,
       );
     }
     if (account === "other") {
       throw roomError(
         "forbidden",
-        `This invite is for ${maskEmail(found.email)}. You're signed in as ${maskEmail(identity.email!)}. Sign in with the invited address to join.`,
+        `This invite is for ${maskEmail(found.email)}, but you're signed in as ${maskEmail(identity.email!)}. Switch accounts to join.`,
       );
     }
     let member = await memberForPerson(ctx, found.teamId, person._id);

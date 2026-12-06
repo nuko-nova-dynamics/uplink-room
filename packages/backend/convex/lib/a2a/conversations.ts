@@ -428,7 +428,7 @@ export async function replyInConversation(
   body: string,
 ): Promise<Id<"runs">> {
   const agent = await ctx.db.get(binding.agentId);
-  if (!agent) throw roomError("conflict", "This agent isn't in the team any more.");
+  if (!agent) throw roomError("conflict", "This agent is no longer in the team.");
   let conv = binding.conversationId ? await ctx.db.get(binding.conversationId) : null;
   const channel = conv?.channelId ? await ctx.db.get(conv.channelId) : null;
   if (conv && channel) {
@@ -971,12 +971,12 @@ export async function checkDecider(ctx: QueryCtx, actor: Actor, message: Doc<"me
   const proposal = message.a2a?.proposal;
   const conv = proposal ? await ctx.db.get(proposal.conversationId) : null;
   const agent = conv ? await ctx.db.get(conv.agentId) : null;
-  if (!agent) throw roomError("conflict", "This agent isn't in the team any more.");
+  if (!agent) throw roomError("conflict", "This agent is no longer in the team.");
   await checkSender(ctx, actor, agent);
   const run = await ctx.db.get(message.a2a!.runId);
   const member = await agentMember(ctx, agent._id);
   if (!run || !member || !(await agentMaySee(ctx, run, member._id))) {
-    throw roomError("conflict", "The agent isn't in the conversation this proposal came from any more.");
+    throw roomError("conflict", "The agent is no longer in that conversation.");
   }
 }
 

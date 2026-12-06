@@ -332,7 +332,7 @@ test("a sign-in denied in the browser saves nothing", async () => {
   const home = await tempDir("uplink-cli-");
   const denied = await signInRun(t, clerk, ["login", "--url", SITE_URL], { UPLINK_HOME: home }, { openBrowser: browserFor(clerk, PEPE, "deny").open });
   expect(denied.code).toBe(1);
-  expect(denied.stderr).toMatch(/^access_denied: Sign-in was canceled in the browser\./m);
+  expect(denied.stderr).toMatch(/^access_denied: Sign-in canceled\./m);
   await expect(stat(join(home, "cli.json"))).rejects.toThrow(/ENOENT/);
 });
 

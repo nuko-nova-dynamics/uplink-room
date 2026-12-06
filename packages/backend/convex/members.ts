@@ -270,7 +270,7 @@ export const { person: setLink, agent: setLinkAgent } = roomMutation({
         "invalid",
         a2a
           ? `${agent.name} can't take messages from you over A2A: its Agent Card has no endpoint yet, or it takes work only from the person who added it.`
-          : `The room can't reach ${agent.name} yet, so it wouldn't get your messages. Connect it over A2A, give it a routine webhook, or connect it through the connector first.`,
+          : `${agent.name} isn't reachable yet. Connect it via A2A, routine webhook, or connector first.`,
       );
     }
     const { channelId } = await openDirectChannel(ctx, actor, [agent._id], []);
