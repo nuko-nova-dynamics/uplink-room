@@ -23,7 +23,7 @@ The room says no with `roomError(code, message)`, a thrown `ConvexError`. Convex
 
 ## Consequences
 
-- **Deploy the backend before publishing the app, bridge or command line that send `acceptsRefusals`.** A backend from before this change refuses the unknown argument on every call, so such a client against it fails everything. Nothing enforces the order yet; `docs/releases.md` doesn't name a backend step.
+- **Deploy the backend before publishing the app, bridge or command line that send `acceptsRefusals`.** A backend from before this change refuses the unknown argument on every call, so such a client against it fails everything. Since 0.2.29, whose backend wasn't deployed (UPLINK-ROOM-DESKTOP-7), the Package workflow deploys the backend on a version tag before it publishes the app (`docs/releases.md`, "Cut a release"). The Bridge release workflow still runs beside it, not after it.
 - A new public function must use `publicQuery` or `publicMutation`; the test in `tests/refusals.test.ts` fails otherwise, since the app sends the argument to every function.
 - Refusals still reach Sentry from callers built before this change (0.2.17 and older) until they update, and from a mutation that refuses after writing.
 - The query arguments the app subscribes with carry the flag, so `RoomConvexClient` maps an optimistic update's local store to them (`acceptingStore`).
