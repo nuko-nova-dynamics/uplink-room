@@ -175,7 +175,7 @@ test("the volume control sends this viewer's level to the frame and remembers it
     expect.objectContaining({ type: "connect", volume: 0.5 }),
     "uplink-frame://browser",
   );
-  const mute = host.querySelector<HTMLButtonElement>('[aria-label="Mute the browser for you"]');
+  const mute = host.querySelector<HTMLButtonElement>('[aria-label="Mute browser"]');
   act(() => mute!.click());
   expect(sent).toHaveBeenLastCalledWith(
     { source: "uplink-room", type: "volume", volume: 0 },

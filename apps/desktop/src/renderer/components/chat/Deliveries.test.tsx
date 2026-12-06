@@ -38,7 +38,7 @@ test("a failed send gives the reason, in amber because someone has to fix it", (
     { to: grok, via: "webhook", status: "failed", reason: "The webhook answered HTTP 401.", at: 0 },
   ]);
   const line = host.querySelector(".delivery")!;
-  expect(line.textContent).toBe("Sending to Grok Bot failed. The webhook answered HTTP 401.");
+  expect(line.textContent).toBe("Failed to send to Grok Bot: The webhook answered HTTP 401.");
   expect(line.classList.contains("amber-text")).toBe(true);
 });
 

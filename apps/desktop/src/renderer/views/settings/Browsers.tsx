@@ -96,9 +96,8 @@ export function BrowserSettingsView({
 
       {!settings.configured ? (
         <div className="note warn">
-          Shared browsers run on Hyperbeam and need its API key in this team's Convex environment:{" "}
-          <code className="mono">npx convex env set {settings.envVar} &lt;key&gt;</code>. Until then
-          the Browser button in each channel says they aren't set up.
+          Set <code className="mono">{settings.envVar}</code> in Convex to enable shared browsers:{" "}
+          <code className="mono">npx convex env set {settings.envVar} &lt;key&gt;</code>
         </div>
       ) : null}
 
@@ -115,9 +114,8 @@ export function BrowserSettingsView({
             </span>
           </div>
           <span className="hint">
-            Hyperbeam bills per participant-minute after {FREE_MINUTES.toLocaleString()} free a
-            month, so three people in a browser for an hour use 180. Its dashboard has the exact
-            count.
+            Hyperbeam bills per participant-minute after {FREE_MINUTES.toLocaleString()} free
+            minutes per month. Check Hyperbeam for exact billing.
           </span>
         </div>
 
@@ -146,37 +144,22 @@ export function BrowserSettingsView({
                 </SegmentedControlItem>
               ))}
             </SegmentedControl>
-            <span className="hint">Lowering it lowers live browsers above it right away.</span>
+            <span className="hint">Lowering this applies to live browsers immediately.</span>
           </div>
           <div className="browser-settings-grid">
-            {number(
-              "maxLive",
-              "Live at once",
-              "browsers",
-              "Starting one more fails until one ends.",
-            )}
-            {number(
-              "idleMinutes",
-              "Idle timeout",
-              "minutes",
-              "Without any input for this long, a browser ends.",
-            )}
-            {number(
-              "longestMinutes",
-              "Longest session",
-              "minutes",
-              "A browser ends this long after it starts.",
-            )}
+            {number("maxLive", "Live at once", "browsers", "Blocks new starts once reached.")}
+            {number("idleMinutes", "Idle timeout", "minutes", "Ends after this long without input.")}
+            {number("longestMinutes", "Longest session", "minutes", "Maximum session duration.")}
           </div>
           {isAdmin ? (
             <div className="row-flex" style={{ gap: 8 }}>
               <button className="btn primary" type="submit" disabled={!changed}>
                 <Icon name="check" /> Save
               </button>
-              <span className="hint">New limits apply to browsers started after you save.</span>
+              <span className="hint">Applies to new browsers.</span>
             </div>
           ) : (
-            <span className="hint">Only admins change these.</span>
+            <span className="hint">Only admins can change this.</span>
           )}
         </form>
       </div>

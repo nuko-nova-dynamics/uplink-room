@@ -59,7 +59,7 @@ test("another account sees whom the invite is for and Switch account, never Join
     root.render(<JoinInvite token="uri_0123456789abcdef" onJoined={() => {}} onClose={() => {}} />),
   );
   const text = document.body.textContent ?? "";
-  expect(text).toContain("This invite is for another account");
+  expect(text).toContain("Invite is for another account");
   expect(text).toContain(
     "This invite to Nuko Nova is for a…@company.com. You're signed in as b…@x.com.",
   );
@@ -124,7 +124,7 @@ test("a failed join stays in the dialog and can be retried", async () => {
   const alert = document.querySelector('[role="dialog"] [role="alert"]');
   expect(alert?.textContent).toContain("Couldn't reach the team.");
   expect(alert?.textContent).toContain(
-    "Try again. If joining still fails, ask Julio Diaz for a new invite.",
+    "Try again, or ask Julio Diaz for a new invite.",
   );
   expect(join.textContent).toBe("Try again");
   expect(join.disabled).toBe(false);

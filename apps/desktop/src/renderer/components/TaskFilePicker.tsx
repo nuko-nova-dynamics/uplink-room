@@ -46,7 +46,7 @@ export function TaskFilePicker({
       {open ? (
         <>
           <p className="hint">
-            Choose an existing project file. Linking it does not change who can open it.
+            Linking doesn't change file permissions.
           </p>
           <Field className="field">
             <FieldLabel className="label">File name starts with</FieldLabel>
@@ -68,13 +68,13 @@ export function TaskFilePicker({
           })}
           <span className="hint" role="status">
             {files.length >= MAX_MESSAGE_FILES
-              ? `At most ${MAX_MESSAGE_FILES} files per task.`
+              ? `Up to ${MAX_MESSAGE_FILES} files per task.`
               : !choices
                 ? "Loading project files…"
                 : !choices.files.length
                   ? "No matching project files."
                   : choices.more
-                    ? "Showing the first 10 matches. Type more of the file name to narrow the list."
+                    ? "Showing the first 10 matches. Type more of the name to narrow them down."
                     : ""}
           </span>
         </>

@@ -105,10 +105,9 @@ export function NoTeamHome({
               onStart={setStart}
             >
               <section className="no-team" aria-labelledby="no-team-title">
-                <h2 id="no-team-title">You're not in a team yet</h2>
+                <h2 id="no-team-title">No team yet</h2>
                 <p className="muted">
-                  A team adds channels, calls, projects and one view of everyone's agents and runs.
-                  Pairs work without one.
+                  Teams add channels, calls, projects and shared agents. Pairs work without a team.
                 </p>
                 <TeamForms onJoined={onJoined} />
               </section>

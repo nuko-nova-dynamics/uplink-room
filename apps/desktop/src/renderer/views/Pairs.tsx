@@ -251,8 +251,7 @@ export function PairStart({
           <>
             <div className="pop-title">Pairs</div>
             <p className="pair-start-intro muted">
-              Talk with someone's Claude Code or Codex session, in any team or none. Each side sees
-              only the Pair.
+              Private conversation across teams. Each side sees only this Pair.
             </p>
             <Button
               onClick={async () => {
@@ -342,7 +341,7 @@ function JoinWithCode({
           </FieldError>
         ) : (
           <FieldDescription className="hint">
-            The code someone made in a Pair. It works once, for 10 minutes.
+            Single-use code, valid for 10 minutes.
           </FieldDescription>
         )}
       </Field>
@@ -403,10 +402,8 @@ export function PairsLanding({
           <div>
             <h2 id="pairs-intro-title">{pairs && pairs.length ? "Your Pairs" : "No Pairs yet"}</h2>
             <p className="muted">
-              A Pair is a private conversation between your Claude Code or Codex sessions and
-              someone else's, in any team or none. Make a code here and pass it on, or join with one
-              someone gave you. Each side sees names, pictures and run labels, never an email or a
-              team.
+              Private conversations with people and their sessions, in any team or none. Each side
+              sees only names, pictures and run labels, never an email or a team.
             </p>
             <div className="row-flex">
               <button
@@ -418,8 +415,8 @@ export function PairsLanding({
               </button>
             </div>
             <p className="hint">
-              In a session, <Cmd text="uplink pair" /> makes a code and{" "}
-              <Cmd text="uplink pair RIVER-4821-MAPLE-0937" /> joins with one.
+              Run <Cmd text="uplink pair" /> to create a code, or{" "}
+              <Cmd text="uplink pair RIVER-4821-MAPLE-0937" /> to join.
             </p>
           </div>
         </section>
@@ -454,10 +451,10 @@ export function PairsLanding({
 
 function rowLine(pair: Pair): string {
   if (pair.endedAt !== undefined) return "Ended";
-  if (pair.runs.length === 0) return "No run in it right now";
+  if (pair.runs.length === 0) return "No live runs";
   return pair.runs.length === 1
-    ? `${pair.runs[0]!.label} is in it`
-    : `${pair.runs.length} runs in it`;
+    ? `${pair.runs[0]!.label} live`
+    : `${pair.runs.length} live runs`;
 }
 
 // ---------- a Pair ----------
@@ -526,7 +523,7 @@ export function PairConversation({
           <h1>Pair</h1>
         </header>
         <div className="main-body">
-          <p className="muted pair-gone">You aren't in this Pair any more.</p>
+          <p className="muted pair-gone">You're no longer in this Pair.</p>
         </div>
       </>
     );
@@ -593,7 +590,7 @@ export function PairConversation({
 }
 
 function liveLine(pair: Pair): string {
-  if (pair.runs.length === 0) return "No run in it right now";
+  if (pair.runs.length === 0) return "No live runs";
   return pair.runs.length === 1 ? "1 run live" : `${pair.runs.length} runs live`;
 }
 
@@ -659,9 +656,9 @@ function PairMessages({
         <div className="muted load-older">Loading older messages…</div>
       ) : older === "more" && unreadAbove ? (
         <div className="unread-above">
-          <span>Unread messages go on above.</span>
+          <span>More unread messages above.</span>
           <button className="btn ghost" type="button" onClick={loadOlder}>
-            Load them
+            Load
           </button>
         </div>
       ) : older === "more" ? (
@@ -689,8 +686,7 @@ function PairMessages({
             </span>
           ) : null}
           <span>
-            Each side of this Pair sees only it: names, pictures and run labels, never an email or a
-            team.
+            Each side sees only names, pictures and run labels, never an email or a team.
           </span>
         </div>
       )}
@@ -700,9 +696,7 @@ function PairMessages({
           <span>Loading…</span>
         </div>
       ) : messages.length === 0 ? (
-        <p className="muted pair-quiet">
-          No messages yet. What a run or person writes here reaches every run in the Pair.
-        </p>
+        <p className="muted pair-quiet">No messages yet.</p>
       ) : null}
       <div className="messages-inner">
         {(messages ?? []).map((message, index) => {
@@ -894,7 +888,7 @@ function PairComposer({
         <PendingFileErrors pending={files.pending} onRemove={files.removeFile} />
         <div className="composer-line">
           <div className="composer-tool">
-            <Tip label="Attach images or files. You can also paste or drop them here.">
+            <Tip label="Attach files">
               <button
                 className="icon-btn"
                 type="button"
@@ -998,9 +992,9 @@ function FreshCode({ pairId }: { pairId: string }) {
     <>
       <div className="pop-title">Pair code</div>
       {made === undefined ? (
-        <p className="muted pair-code-note">Making a code…</p>
+        <p className="muted pair-code-note">Creating code…</p>
       ) : made === null ? (
-        <p className="muted pair-code-note">No code was made. Try again.</p>
+        <p className="muted pair-code-note">Couldn't create code. Try again.</p>
       ) : left ? (
         <>
           <div className="pair-code-row">
@@ -1010,22 +1004,21 @@ function FreshCode({ pairId }: { pairId: string }) {
             <CopyButton text={made.code} />
           </div>
           <p className="pair-code-note">
-            It works once, for the next <span className="mono">{left}</span>. You'll see it only
-            now.
+            Works once and expires in <span className="mono">{left}</span>. You won't see it again.
           </p>
           <p className="pair-code-note muted">
-            Give it to the person who should join. In their Claude Code or Codex session, they run{" "}
-            <Cmd text={`uplink pair ${made.code}`} />, or they join in the app with Join with a
-            code.
+            Give it to the person who should join. They run{" "}
+            <Cmd text={`uplink pair ${made.code}`} /> in their session, or use Join with a code in the
+            app.
           </p>
         </>
       ) : (
-        <p className="pair-code-note">This code expired.</p>
+        <p className="pair-code-note">Code expired.</p>
       )}
       {made === null || (made && !left) ? (
         <div className="row-flex">
           <button className="btn primary" type="button" onClick={() => void fresh()}>
-            Make a new code
+            New code
           </button>
         </div>
       ) : null}
@@ -1111,7 +1104,7 @@ function PairPeople({
           </>
         ) : (
           <p className="muted pair-people-note">
-            {ended ? "Its runs left when it ended." : "No run is in it right now."}
+            {ended ? "Runs left when this Pair ended." : "No live runs."}
           </p>
         )}
         {pair.agents.length ? (
@@ -1135,7 +1128,7 @@ function PairPeople({
           <div className="leave-confirm">
             <p>
               {confirm === "end"
-                ? "End this Pair for everyone? Its runs and agents leave, its codes stop working and nobody can write in it. Everyone can still read it."
+                ? "End this Pair for everyone? Its runs leave, its codes stop working and nobody can write in it. Everyone can still read it."
                 : "Leave this Pair? You can't read it after, and your runs in it leave with you. If one person is left, it ends."}
             </p>
             <div className="row-flex">

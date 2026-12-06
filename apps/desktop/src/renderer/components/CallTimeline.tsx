@@ -133,8 +133,7 @@ export function ProposedTasks({
         <div className="proposals-head">
           <b>Proposed tasks</b>
           <span className="muted">
-            {pending > 0 ? `${pending} to accept or dismiss` : "All answered"}
-            {channelProjectId ? "" : ". This channel has no project, so accepting asks where."}
+            {pending > 0 ? `${pending} pending` : "All reviewed"}
           </span>
         </div>
       ) : null}
@@ -298,7 +297,7 @@ export function ProposalRow({
               </MenuTrigger>
               <MenuContent className="pop" align="end" sideOffset={4} collisionPadding={8}>
                 <MenuGroup>
-                  <MenuGroupLabel className="pop-title">Which project?</MenuGroupLabel>
+                  <MenuGroupLabel className="pop-title">Choose a project</MenuGroupLabel>
                   {(projects ?? []).map((p) => (
                     <MenuItem
                       key={p.projectId}
@@ -344,7 +343,7 @@ export function TranscriptPanel({ callId, onClose }: { callId: Id<"calls">; onCl
       </header>
       <div className="messages transcript">
         {transcript?.deleted ? (
-          <div className="empty">This transcript was deleted 30 days after the call.</div>
+          <div className="empty">Deleted 30 days after the call.</div>
         ) : null}
         {transcript && !transcript.deleted && transcript.lines.length === 0 ? (
           <div className="empty">Nothing was transcribed in this call.</div>

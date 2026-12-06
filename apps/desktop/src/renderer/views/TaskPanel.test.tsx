@@ -177,7 +177,7 @@ test("handoff history watches only when opened and labels only recent events abo
   expect([...history!.querySelectorAll("li")].map((row) => row.lastChild?.textContent)).toEqual([
     "Task closed, run kept", "Run launch requested", "Removed from the queue", "Queued for a machine",
   ]);
-  expect(host.textContent).toContain("Older handoffs may not appear");
+  expect(host.textContent).toContain("Showing up to 30 recent activity entries.");
   expect(host.textContent).not.toContain("not heading text");
   expect(host.textContent).not.toContain("task.title_changed");
   act(() => trigger!.click());
@@ -202,8 +202,8 @@ test("a partial or unavailable handoff history does not replace the task", () =>
     }));
   });
   act(() => historyTrigger(host)!.click());
-  expect(host.textContent).toContain("No handoff events in recent task activity.");
-  expect(host.textContent).toContain("Older handoffs may not appear.");
+  expect(host.textContent).toContain("No recent handoff events.");
+  expect(host.textContent).toContain("Showing up to 30 recent activity entries.");
 
   unavailable = true;
   refresh();
@@ -297,7 +297,7 @@ test("task card clocks redraw only changed age labels and approval delivery", ()
     const button = () =>
       [...host.querySelectorAll("button")].find((b) => b.textContent?.trim() === "Allow");
     expect(recentTime()).toContain("just now");
-    expect(prompt()).toContain("Waiting for the machine to go on");
+    expect(prompt()).toContain("Waiting on the machine.");
     expect(button()).toBeUndefined();
 
     renderRunState.mockClear();
@@ -673,10 +673,10 @@ test("Start a run gives the task to any agent in the roster, said by how the roo
     "Duet",
   ]);
   expect(options.map((o) => o.querySelector(".sub")?.textContent)).toEqual([
-    "It runs on its own gateway. The room follows its task and shows what it reports. Its gateway can't be asked to stop.",
-    "Its routine gets the task. It reports back here.",
-    "The room wakes it over MCP Events with the task. It reports back here.",
-    "It sees the task when it checks the room.",
+    "Runs on its gateway. Can't be canceled from here.",
+    "Sent to its routine webhook.",
+    "Wakes via MCP Events.",
+    "Sees the task on next check-in.",
   ]);
   expect(button("Give to an agent")?.disabled).toBe(true);
 
@@ -720,7 +720,7 @@ test("Start exposes the machine status while loading and when none are linked", 
   updateMachines([]);
   expect(start.disabled).toBe(true);
   expect(document.querySelector(".dialog-foot [role=status]")).toBe(reason);
-  expect(reason.textContent).toBe("Pair a machine in Settings to start a run.");
+  expect(reason.textContent).toBe("Link a machine in Settings to start a run.");
 
   updateMachines([readyMachine]);
   expect(start.disabled).toBe(false);
@@ -729,8 +729,8 @@ test("Start exposes the machine status while loading and when none are linked", 
 });
 
 test.each([
-  ["goes offline", { online: false }, "Its bridge is offline."],
-  ["fills its last slot", { slotsInUse: 1 }, "No free slot. Pick another machine or ask whoever it belongs to."],
+  ["goes offline", { online: false }, "Bridge is offline."],
+  ["fills its last slot", { slotsInUse: 1 }, "No free slots."],
 ] as const)("Start follows eligibility when the selected machine %s", async (_reason, change, message) => {
   const { starts, button, updateMachines } = mountStart({}, [readyMachine]);
   expect(button("Start run")?.disabled).toBe(false);

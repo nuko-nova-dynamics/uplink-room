@@ -373,8 +373,8 @@ test("a failed send to the Link's webhook says why under each message it failed 
   });
   // A later reply doesn't mean the earlier message arrived.
   expect(status(host)).toEqual([
-    "Sending to Grok Bot failed. The webhook answered HTTP 502.",
-    "Sending to Grok Bot failed. The webhook answered HTTP 502.",
+    "Failed to send to Grok Bot: The webhook answered HTTP 502.",
+    "Failed to send to Grok Bot: The webhook answered HTTP 502.",
   ]);
   const under = [...host.querySelectorAll(".link-status")].map(
     (line) => line.closest(".link-msg")!.textContent,
@@ -433,9 +433,9 @@ test("with a Link the room can't reach, the box says so and Enter starts a threa
     { messages: [said(1, julio, "and the Bayview feed?")] },
   );
   expect(host.querySelector(".composer-note")!.textContent).toBe(
-    "The room can't reach Grok Bot, your Link, so messages start a thread until it can.",
+    "Can't reach Grok Bot, your Link, so messages start a thread until it can.",
   );
-  expect(status(host)).toEqual(["The room can't reach Grok Bot, so it didn't get this."]);
+  expect(status(host)).toEqual(["Couldn't reach Grok Bot, so it didn't get this."]);
   expect(host.querySelector<HTMLTextAreaElement>(".inbox-ask")!.placeholder).toBe(
     "Tell an agent what to do",
   );

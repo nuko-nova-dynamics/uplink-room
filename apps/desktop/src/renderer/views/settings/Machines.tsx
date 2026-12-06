@@ -125,9 +125,9 @@ export function Machines({ nav }: { nav: Nav }) {
           <Empty>
             {scope === "team"
               ? session.isAdmin
-                ? "No team machines yet. Link one, or add a cloud machine, and the whole team can run work on it."
-                : "No team machines yet. An admin can link one or add a cloud machine."
-              : "No personal machines yet. Link this computer to share its terminals with your team."}
+                ? "No team machines yet. Link a machine or add a cloud machine."
+                : "No team machines yet. Ask an admin to add one."
+              : "No personal machines yet. Link this computer to share its terminals."}
           </Empty>
         </div>
       ) : (
@@ -198,8 +198,8 @@ function MachinePanel({ machine, mine, nav }: { machine: MachineRow; mine: boole
   const why = canChange
     ? null
     : machine.belongsTo.kind === "team"
-      ? "Only admins can change a team machine."
-      : `This machine belongs to ${machine.belongsTo.kind === "person" ? machine.belongsTo.member.name : "someone else"}; only they can change it.`;
+      ? "Only admins can change team machines."
+      : `This machine belongs to ${machine.belongsTo.kind === "person" ? machine.belongsTo.member.name : "someone else"}, so only they can change it.`;
 
   // A personal machine at Watch or Suggest takes runs only from its person (ADR 0025).
   const person = machine.belongsTo.kind === "person" ? machine.belongsTo.member : undefined;
@@ -330,8 +330,8 @@ function MachinePanel({ machine, mine, nav }: { machine: MachineRow; mine: boole
         </PickOne>
         <span className="hint">
           {person
-            ? `Lowering it takes effect at once: terminals, Spaces and T3 Code threads here above the new level drop to it, marked in amber. At View or Suggest, ${mine ? "you take" : `${first} takes`} control of every terminal and T3 Code thread a teammate controls here, and that work keeps running. The bridge enforces this on the machine too.`
-            : "Anyone on the team can start runs on a team machine, in a free slot. Lowering this drops running terminals, Spaces and T3 Code threads above the new level right away, marked in amber. The bridge enforces it on the machine too."}
+            ? `Lowering it takes effect at once for terminals, Spaces and T3 Code threads here. At View or Suggest, ${mine ? "you take" : `${first} takes`} control of every terminal and thread a teammate controls here, and that work keeps running. The bridge enforces this on the machine too.`
+            : "Anyone on the team can start runs here in a free slot. Lowering this takes effect at once for running terminals, Spaces and T3 Code threads. The bridge enforces it on the machine too."}
         </span>
       </div>
 
@@ -345,7 +345,8 @@ function MachinePanel({ machine, mine, nav }: { machine: MachineRow; mine: boole
           }
         />
         <span className="hint">
-          {`The most permissive mode a run on ${mine ? "your" : "this"} machine may start in or switch to, for T3 Code threads and Claude Code and Codex terminals. Every machine starts at Ask before acting. Lowering it lowers T3 Code threads here above it at once, marked in amber; terminals keep the mode they started with until they end.`}
+          The most a run here may do. Every machine starts at Ask before acting. Lowering it lowers T3
+          Code threads here at once. Terminals keep the mode they started with.
         </span>
       </div>
 
@@ -398,10 +399,10 @@ function MachinePanel({ machine, mine, nav }: { machine: MachineRow; mine: boole
         </div>
         <span className="hint">
           {!person
-            ? "Terminals anyone on the team may run here at once, agents included."
+            ? "Concurrent terminals the team and agents can run here."
             : ownerOnly
-              ? `Set to ${ACCESS_META[machine.mostOpenAccess].label}, so teammates can't start new runs here and only ${mine ? "your" : `${first}'s`} agents take these slots. At Ask for control or Take control, teammates can start terminals in them. ${mine ? "Your" : `${first}'s`} own terminals never use a slot.`
-              : `Terminals teammates may start on this machine. They need Ask for control or Take control. ${mine ? "Your own terminals never use a slot; your agents' terminals do." : `${first}'s own terminals never use a slot; agents' terminals do.`}`}
+              ? `At ${ACCESS_META[machine.mostOpenAccess].label}, only ${mine ? "your" : `${first}'s`} agents use slots. ${mine ? "Your" : `${first}'s`} own terminals don't use slots.`
+              : `Concurrent terminals teammates and agents can start. ${mine ? "Your" : `${first}'s`} own terminals don't use slots.`}
         </span>
       </div>
 
@@ -522,8 +523,8 @@ function MachinePanel({ machine, mine, nav }: { machine: MachineRow; mine: boole
         </div>
         <span className="hint">
           {machine.cloud
-            ? "Stopping sharing ends every shared terminal at once; the machine keeps running until it goes idle. To remove a cloud machine, delete it above."
-            : "Stopping ends every shared terminal at once. Unlinking cuts the room's access to the machine at once."}
+            ? "Stopping sharing ends active terminals immediately. Delete the machine above to remove it."
+            : "Stopping sharing ends active terminals immediately. Unlinking revokes room access immediately."}
         </span>
       </div>
 
@@ -564,8 +565,8 @@ function MachinePanel({ machine, mine, nav }: { machine: MachineRow; mine: boole
             ))}
           </ul>
           <p>
-            Teammates can't start runs here until it's set to Ask for control or Take control. Any
-            T3 Code thread a teammate started here keeps running, and its approvals come to you.
+            Teammates can't start new runs here, and approvals for their T3 Code threads come to
+            you.
           </p>
         </Dialog>
       ) : null}
@@ -597,8 +598,8 @@ function MachinePanel({ machine, mine, nav }: { machine: MachineRow; mine: boole
         >
           <p>
             {confirm === "stop"
-              ? `Every shared terminal on ${machine.name} ends now. You can resume sharing later.`
-              : `The room loses all access to ${machine.name} now. To use it again, pair its bridge again with a new code.`}
+              ? `Active shared terminals on ${machine.name} end immediately. You can resume sharing later.`
+              : `Revokes room access to ${machine.name} immediately. Re-pair with a new code to reconnect.`}
           </p>
         </Dialog>
       ) : null}
@@ -624,8 +625,7 @@ function levelLines(shares: string | undefined): Record<Access, string> {
   return {
     watch: `Teammates can watch the terminals and threads ${shares}. They can't start runs here.`,
     suggest: `Teammates can suggest what to send in the terminals and threads ${shares}. They can't start runs here.`,
-    drive:
-      "Teammates can start runs here in a free slot, and ask whoever is in control for control.",
+    drive: "Teammates can start runs here in a free slot, and ask for control.",
     open: "Teammates can start runs here in a free slot, and take control without asking.",
   };
 }
@@ -742,23 +742,21 @@ function PairingDialog({ onClose }: { onClose: () => void }) {
   const thisPanel = (
     <>
       {pairing === undefined ? (
-        <p className="hint">Checking whether this computer is linked…</p>
+        <p className="hint">Checking link status…</p>
       ) : linkedAs !== null ? (
         <p className="note" role="status">
-          This computer is already linked as <span className="mono">{linkedAs}</span>. Its bridge
-          runs while the app is open, and pairs with T3 Code on its own.
+          Already linked as <span className="mono">{linkedAs}</span>. The bridge runs while Uplink
+          Room is open.
         </p>
       ) : pairing.status === "unknown" ? (
         <p className="note">
-          Couldn't check whether this computer is already linked ({pairing.error}), so it can't be
-          linked from here. Check again from Settings, Setup.
+          Couldn't check whether this computer is already linked ({pairing.error}). Check again
+          from Settings, Setup.
         </p>
       ) : (
         <>
           {nameField}
-          <span className="hint">
-            The app links this computer and runs its bridge while it is open. Pairing is automatic.
-          </span>
+          <span className="hint">Runs the bridge automatically while Uplink Room is open.</span>
         </>
       )}
       <BridgeCliRow cli={cli} />
@@ -770,12 +768,12 @@ function PairingDialog({ onClose }: { onClose: () => void }) {
       {session.isAdmin ? (
         <label className="row-flex" style={{ cursor: "pointer" }}>
           <Checkbox checked={team} onCheckedChange={(checked) => setTeam(checked === true)} />
-          <span>This is a team machine, such as a cloud box. Only admins can change it.</span>
+          <span>Team machine (managed by admins)</span>
         </label>
       ) : (
-        <span className="hint">The machine will belong to you. Only admins can link team machines.</span>
+        <span className="hint">Linked as a personal machine. Only admins can link team machines.</span>
       )}
-      <span className="hint">You'll get a code and the commands to run on that machine.</span>
+      <span className="hint">You&apos;ll get a code and the commands to run on that machine.</span>
     </>
   );
   const footer =
@@ -896,9 +894,8 @@ function AnotherMachine({ code }: { code: string }) {
       ) : release === null ? (
         <>
           <p className="note">
-            This room has no bridge release to install from yet. Install the Uplink Room app on that
-            machine and choose Link this computer there. A machine that already has the bridge pairs
-            with:
+            No bridge release published yet. Install the Uplink Room app on that machine to link it,
+            or pair an existing bridge:
           </p>
           <Command text={pair} label="Pairing command" />
         </>
@@ -909,8 +906,8 @@ function AnotherMachine({ code }: { code: string }) {
               <b>Install Node.js 24 or newer</b>
               <span className="muted">
                 {os === "linux"
-                  ? "From nodejs.org or your package manager, with the tools npm builds node-pty with (Debian and Ubuntu):"
-                  : "From nodejs.org, or with a version manager such as fnm."}
+                  ? "With build tools for node-pty (Debian/Ubuntu):"
+                  : "From nodejs.org or a version manager."}
               </span>
               {os === "linux" ? <Command text={LINUX_BUILD_TOOLS} label="Build tools" /> : null}
             </li>
@@ -918,44 +915,38 @@ function AnotherMachine({ code }: { code: string }) {
               <b>Install the bridge</b>
               <span className="muted">
                 {os === "windows"
-                  ? `In PowerShell. It downloads bridge ${release.version ?? "release"}, checks it against the sha256 this room recorded, and only then installs it with npm, into %APPDATA%\\npm, which Node's installer puts on your PATH.`
-                  : `It downloads bridge ${release.version ?? "release"}, checks it against the sha256 this room recorded, and only then installs it with npm into ~/.uplink-room/npm, a folder of yours, so it needs no sudo.`}
+                  ? `In PowerShell. Verifies sha256 for bridge ${release.version ?? "release"} before installing via npm.`
+                  : `Verifies sha256 for bridge ${release.version ?? "release"} and installs to ~/.uplink-room/npm (no sudo).`}
               </span>
               <Command text={installCommand(os, release)!} label="Install command" />
             </li>
             {path ? (
               <li>
-                <b>Put it on PATH</b>
+                <b>Add to PATH</b>
                 <span className="muted">
-                  {os === "macos" ? "For zsh, macOS's shell." : "For bash."} Then open a new
-                  terminal.
+                  {os === "macos" ? "For zsh." : "For bash."} Then open a new terminal.
                 </span>
                 <Command text={path} label="PATH command" />
               </li>
             ) : null}
             <li>
-              <b>Pair it</b>
+              <b>Pair and run</b>
               <span className="muted">
                 {os === "linux" ? (
                   <>
-                    Then run <span className="mono">{program} service install</span>, which keeps
-                    the bridge running with systemd after you log out, also on a server with no
-                    display. Or start it with <span className="mono">{program} run</span> and keep
-                    that running.
+                    Then run <span className="mono">{program} service install</span> (systemd) or{" "}
+                    <span className="mono">{program} run</span>.
                   </>
                 ) : (
                   <>
-                    Then start it with <span className="mono">{program} run</span> and keep it
-                    running.
+                    Then start it with <span className="mono">{program} run</span>.
                   </>
                 )}
               </span>
               <Command text={pair} label="Pairing command" />
             </li>
           </ol>
-          <p className="hint">
-            Or install the Uplink Room app there and choose Link this computer.
-          </p>
+          <p className="hint">Or install the Uplink Room app on that machine to link directly.</p>
         </>
       )}
     </div>

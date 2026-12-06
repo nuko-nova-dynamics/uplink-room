@@ -259,7 +259,7 @@ test("a T3 Code pairing that ended or was refused needs pairing again, one endin
     pairAgain: true,
     needsYou: true,
   });
-  expect(t3PairingText({ state: "needs_pairing", reason: "refused" }, now)?.why).toMatch(/revoked in T3 Code/);
+  expect(t3PairingText({ state: "needs_pairing", reason: "refused" }, now)?.why).toMatch(/revoked or reset/);
   expect(t3PairingText({ state: "connected", expiresAt: now + 3 * day }, now)).toMatchObject({
     chip: "T3 Code pairing ends in 3 days",
     needsYou: false,

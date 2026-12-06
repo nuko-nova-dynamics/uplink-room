@@ -267,7 +267,7 @@ const FINAL_DISCONNECTS = new Set<DisconnectReason>([
 ]);
 
 /** Said when the call ends here because the person can't be in it any more. */
-const REMOVED = "You're no longer in this channel's call.";
+const REMOVED = "You're no longer in this call.";
 
 /** What a mounted CallProvider lends the app's call: its toasts and the member's name. */
 type Host = { toast(text: string, ok?: boolean): void; name: string };
@@ -374,7 +374,7 @@ class AppCall {
         this.bump();
       },
       onError: (error) => this.toast(callErrorText(errorMessage(error))),
-      onRejoined: () => this.toast("Your connection dropped for a moment, so you joined the call again.", true),
+      onRejoined: () => this.toast("Reconnected to the call.", true),
       onRemoved: () => this.toast(REMOVED),
       cue,
       log: (level, message, fields) => log[level]("call", message, fields),
@@ -479,7 +479,7 @@ class AppCall {
         const mic = (await room.localParticipant.createTracks({ audio: { ...micOptions(quality).capture, ...constraint } })).find(
           (t) => t instanceof LocalAudioTrack,
         );
-        if (!mic) throw new Error("No microphone was opened.");
+        if (!mic) throw new Error("Couldn't open microphone.");
         this.#opened("audioinput", id, choice);
         return mic;
       },
@@ -489,7 +489,7 @@ class AppCall {
         const camera = (await room.localParticipant.createTracks({ video: { ...cameraOptions(quality).capture, ...constraint } })).find(
           (t) => t instanceof LocalVideoTrack,
         );
-        if (!camera) throw new Error("No camera was opened.");
+        if (!camera) throw new Error("Couldn't open camera.");
         this.#opened("videoinput", id, choice);
         return camera;
       },
@@ -505,7 +505,7 @@ class AppCall {
         const video = stream.getVideoTracks()[0];
         if (!video) {
           for (const t of stream.getTracks()) t.stop();
-          throw new Error("No picture came from the screen.");
+          throw new Error("Couldn't capture screen.");
         }
         video.contentHint = SHARE[quality].contentHint;
         return { video, audio: stream.getAudioTracks()[0] };
@@ -552,7 +552,7 @@ class AppCall {
       this.#toldMissing.add(choice);
       const what = kind === "audioinput" ? "microphone" : "camera";
       log.info("devices", "the chosen device isn't connected; opening the default", { kind });
-      this.toast(`The ${what} you chose isn't connected, so the call uses the system default.`);
+      this.toast(`Selected ${what} isn't connected. Using system default.`);
     }
     return { id, choice, constraint: deviceConstraint(kind, id) };
   }
@@ -596,8 +596,8 @@ class AppCall {
       const headed = this.#moving[kind] || before;
       if (id === headed && !defaultMoved) continue;
       if (why !== "plugged" && this.#failed[kind] === id) continue;
-      if (missing && before !== id) this.toast(`Your ${kind === "audioinput" ? "microphone" : "camera"} was unplugged, so the call uses the system default.`);
-      else if (!missing && before === DEFAULT_DEVICE && choice !== DEFAULT_DEVICE && why === "plugged") this.toast(`Your ${kind === "audioinput" ? "microphone" : "camera"} is back.`, true);
+      if (missing && before !== id) this.toast(`${kind === "audioinput" ? "Microphone" : "Camera"} unplugged. Using system default.`);
+      else if (!missing && before === DEFAULT_DEVICE && choice !== DEFAULT_DEVICE && why === "plugged") this.toast(`${kind === "audioinput" ? "Microphone" : "Camera"} reconnected.`, true);
       log.info("devices", "moving the call to a device", { kind, why, default: id === DEFAULT_DEVICE, missing });
       const target = id === DEFAULT_DEVICE && kind === "videoinput" ? (this.#inputs.videoinput[1]?.id ?? DEFAULT_DEVICE) : id;
       const request = ++this.#switches[kind];
@@ -1324,7 +1324,7 @@ export async function enableKrisp(
 /** A call error in words people use: the backend's "deployment" means this team's server. */
 export function callErrorText(message: string): string {
   if (/aren't set up on this deployment/i.test(message)) {
-    return "Calls aren't turned on for this team yet. A team admin can set them up.";
+    return "Calls aren't set up for this team. Ask a team admin to enable them.";
   }
   return /[.!?]$/.test(message) ? message : `${message}.`;
 }

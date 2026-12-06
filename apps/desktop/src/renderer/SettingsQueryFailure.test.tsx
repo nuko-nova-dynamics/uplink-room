@@ -110,7 +110,7 @@ test("a query that fails in Settings, Agents shows an error there, keeps the sid
   await click("Add an agent");
 
   const pane = () => document.querySelector(".settings-pane");
-  expect(pane()?.textContent).toContain("hit an error");
+  expect(pane()?.textContent).toContain("couldn't load");
   // The rest of the window is still there: the sidebar, and Settings' own sections.
   expect(host.querySelector(".team-btn")?.textContent).toContain(team.name);
   expect(document.querySelector(".settings-nav")).not.toBeNull();

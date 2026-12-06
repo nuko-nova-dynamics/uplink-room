@@ -685,7 +685,7 @@ export const { person: setCallQuality, agent: setCallQualityAgent } = roomMutati
     if (!voiceAllowed(args.quality, limit)) {
       throw roomError(
         "forbidden",
-        `${VOICE[args.quality].label} is above your team's limit (${LIMIT_LABEL[limit]}). An admin can change the limit in Settings, Calls.`,
+        `${VOICE[args.quality].label} exceeds the team limit (${LIMIT_LABEL[limit]}). An admin can change it in Settings, Calls.`,
       );
     }
     if ((channel.callQuality ?? "standard") === args.quality) return null;

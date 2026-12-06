@@ -281,10 +281,7 @@ export function SearchView({ initial, nav }: { initial: string; nav: Nav }) {
             />
           </div>
         ) : (
-          <Empty>
-            Type in the search box at the top of the sidebar to search every channel and direct
-            message you're in.
-          </Empty>
+          <Empty>Search messages across channels and direct messages.</Empty>
         )}
       </div>
     </>

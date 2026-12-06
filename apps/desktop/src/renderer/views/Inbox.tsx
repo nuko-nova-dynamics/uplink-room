@@ -237,7 +237,7 @@ export function Inbox({
       if (!pendingActions.cancel(action.id)) continue;
       const title = rows.find((r) => rowId(r) === action.id)?.title ?? "A row";
       toast.show(
-        `“${title}” changed, so it wasn't ${action.kind === "settle" ? "settled" : "snoozed"}`,
+        `“${title}” changed, so it wasn't ${action.kind === "settle" ? "settled" : "snoozed"}.`,
       );
     }
   }, [data, toast]);
@@ -335,7 +335,7 @@ export function Inbox({
       m.belongsTo.kind === "person" && m.belongsTo.member.memberId === me;
     const machine = threadMachine(machines ?? [], mineOn);
     if (!machine) {
-      toast.show("Saved as a task. No machine has T3 Code connected to start a thread on it.");
+      toast.show("Saved as a task. No machine has T3 Code connected to start a thread.");
       if (canOpen()) nav.openTask(made.taskId);
       return true;
     }
@@ -857,7 +857,7 @@ export function Inbox({
           <p className="output-warn composer-note">
             <Icon name="alert" size={14} />
             <span>
-              The room can't reach {link.name}, your Link, so messages start a thread until it can.
+              Can't reach {link.name}, your Link, so messages start a thread until it can.
             </span>
           </p>
         ) : null}
@@ -1007,9 +1007,9 @@ function LinkSays({
         ? "You're all caught up."
         : "Everyone's caught up."
       : needs === 0
-        ? `Nothing needs ${who}. ${done === 1 ? "One task is" : `${done} tasks are`} done and ready to settle.`
+        ? `Nothing needs ${who}. ${done === 1 ? "1 task" : `${done} tasks`} ready to settle.`
         : needs === 1
-          ? `One thing needs ${who}.`
+          ? `1 thing needs ${who}.`
           : `${needs} things need ${who}.`;
   return (
     <div className="link-says">
@@ -1021,7 +1021,7 @@ function LinkSays({
       <div className="bubble link-bubble">
         {said}
         {zero && working === 0 && !fresh ? (
-          <span className="muted"> Nothing is working.</span>
+          <span className="muted"> Nothing running.</span>
         ) : null}
       </div>
     </div>
@@ -1051,25 +1051,25 @@ function GetStarted({
     {
       done: hasMachine,
       title: "Link a machine",
-      line: "Runs, terminals and threads start on a linked computer.",
+      line: "Run terminals and threads on a linked computer.",
       open: () => onSettings("machines"),
     },
     {
       done: hasAgent,
       title: "Add an agent",
-      line: "It joins the roster and can be asked in chat.",
+      line: "Appears on the roster and answers in chat.",
       open: () => onSettings("agents"),
     },
     {
       done: hasTeammate,
       title: "Invite a teammate",
-      line: "They see the same Inbox and machines.",
+      line: "They see the team's channels, projects and machines.",
       open: () => onSettings("members"),
     },
     {
       done: presence?.hasAny ?? false,
-      title: "Make a task",
-      line: "Start a run on it, and it shows here while it works.",
+      title: "Create a task",
+      line: "Track runs and approvals from the Inbox.",
       open: onNewTask,
     },
   ];
@@ -1263,7 +1263,7 @@ function Row({
           {approval.lastAnswer.answer === "allow" ? "allowed" : "denied"}{" "}
           {approval.lastAnswer.action ? <Cmd text={approval.lastAnswer.action} /> : "it"}
           <span className="muted">
-            ; waiting for {approval.machine?.name ?? "the machine"} to go on
+            ; waiting on {approval.machine?.name ?? "the machine"}
           </span>
         </>
       );
@@ -1447,7 +1447,7 @@ function Row({
         />
       </div>
       {focused ? (
-        <div className="row-keys" aria-label="Keyboard keys for this row">
+        <div className="row-keys" aria-label="Row shortcuts">
           {answerable && !approvalOffline ? (
             <span>
               <span className="kbd">A</span> Allow

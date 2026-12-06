@@ -489,11 +489,11 @@ const IMAGE_EXT = /\.(png|jpe?g|gif|webp)$/i;
 export function attachmentProblem(file: { name: string; size: number; type: string }): string | null {
   const name = file.name.toLowerCase();
   if (/\.svgz?$/.test(name) || file.type === "image/svg+xml") {
-    return `${file.name}: SVG files can't be attached. Attach a PNG instead.`;
+    return `${file.name}: SVG files aren't supported. Use PNG instead.`;
   }
   const limit = IMAGE_EXT.test(name) ? 20 * MB : 50 * MB;
   if (file.size > limit) {
-    return `${file.name} is ${Math.round(file.size / MB)} MB. ${IMAGE_EXT.test(name) ? "Images" : name.endsWith(".pdf") ? "PDFs" : "Files"} can be at most ${limit / MB} MB; share a link to it instead.`;
+    return `${file.name} is ${Math.round(file.size / MB)} MB (max ${limit / MB} MB). Share a link instead.`;
   }
   return null;
 }
@@ -766,7 +766,7 @@ export type LiveRun = {
  * room's own warning for it (channels.list) takes over.
  */
 export function teamRunWarning(label: string): string {
-  return `${label}'s output is visible to the whole team, so what you send it won't stay private.`;
+  return `${label}'s output is visible to the whole team, so messages to it aren't private.`;
 }
 
 /** What a live run is doing, in a few words: its task's title, or the run's own. */

@@ -79,13 +79,12 @@ export function DevicePicker({
       </div>
       {missing ? (
         <span className="hint device-hint">
-          The {KIND_LABEL[kind].toLowerCase()} you chose isn't connected, so calls use the system
-          default until it's back.
+          Selected {KIND_LABEL[kind].toLowerCase()} isn't connected. Using system default.
         </span>
       ) : null}
       {ready && !labelled && kind !== "audiooutput" ? (
         <span className="hint device-hint">
-          Device names show once Uplink Room has used the {KIND_LABEL[kind].toLowerCase()}.
+          Device names appear after first use.
         </span>
       ) : null}
     </>

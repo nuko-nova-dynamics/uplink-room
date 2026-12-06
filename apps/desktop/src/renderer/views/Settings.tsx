@@ -195,9 +195,6 @@ function Appearance({ prefs }: { prefs: Preferences }) {
               </SegmentedControlItem>
             ))}
           </SegmentedControl>
-          <span className="hint">
-            How much room each row in the Inbox and the lists gets. Compact is the default.
-          </span>
         </div>
       </div>
     </>
@@ -236,9 +233,7 @@ function Activity() {
           </tbody>
         </table>
         {entries && entries.length === 0 ? (
-          <Empty>
-            Nothing recorded yet. Changes to the team, its machines and its runs show up here.
-          </Empty>
+          <Empty>No activity yet.</Empty>
         ) : null}
       </div>
     </>

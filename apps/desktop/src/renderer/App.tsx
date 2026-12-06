@@ -44,7 +44,7 @@ function Auth({ prefs }: { prefs: Prefs }) {
   const convex = useConvexAuth();
   useSignedOutEvent(isLoaded, isSignedIn);
   useSessionLog(isLoaded, isSignedIn, convex.isLoading, convex.isAuthenticated);
-  if (!isLoaded || (isSignedIn && convex.isLoading)) return <Splash text="Loading" />;
+  if (!isLoaded || (isSignedIn && convex.isLoading)) return <Splash text="Loading…" />;
   if (!isSignedIn) {
     return (
       <div className="gate">
@@ -57,7 +57,7 @@ function Auth({ prefs }: { prefs: Prefs }) {
       </div>
     );
   }
-  if (!convex.isAuthenticated) return <Splash text="Connecting to your team" />;
+  if (!convex.isAuthenticated) return <Splash text="Connecting…" />;
   return <Teams prefs={prefs} />;
 }
 
@@ -173,7 +173,7 @@ function Teams({ prefs }: { prefs: Prefs }) {
   const [choosing, setChoosing] = useState(false);
 
   if (failed) return <Splash text={failed} />;
-  if (!ready || teams === undefined) return <Splash text="Loading your teams" />;
+  if (!ready || teams === undefined) return <Splash text="Loading teams…" />;
 
   return (
     <TeamsReady
@@ -264,7 +264,7 @@ function TeamsReady({
       </SessionProvider>
     );
   }
-  if (only) return <Splash text="Opening your team" />;
+  if (only) return <Splash text="Opening team…" />;
   // In no team: their Pairs, and making or joining a team, instead of a gate (ADR 0027).
   if (teams.length === 0) {
     return (
@@ -331,7 +331,7 @@ function TeamGate({
 
         {onCancel ? (
           <button className="btn ghost" type="button" onClick={onCancel}>
-            Back to the team
+            Back
           </button>
         ) : null}
       </div>

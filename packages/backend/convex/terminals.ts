@@ -17,6 +17,7 @@ import {
   personDrivesText,
   requireMachineControl,
   requireMayDriveThere,
+  accessLabel,
 } from "./lib/machines";
 import { audit, hiddenByRun, inTeam, maybeView, memberView, nextDriverInChannel, runsInChannel, teamMember } from "./lib/members";
 import { sendToBridge } from "./lib/outbox";
@@ -125,7 +126,7 @@ export const { person: setAccess, agent: setAccessAgent } = roomMutation({
     if (!isLive(terminal)) throw roomError("invalid", "This terminal has ended.");
     const machine = await machineFor(ctx, terminal);
     if (accessRank(args.access) > accessRank(machine.mostOpenAccess)) {
-      throw roomError("invalid", `This machine allows at most ${machine.mostOpenAccess}.`);
+      throw roomError("invalid", `This machine allows at most ${accessLabel(machine.mostOpenAccess)}.`);
     }
     const lowering = accessRank(args.access) <= accessRank(terminal.access);
     const isStarter = actsFor(actor, terminal.startedBy);
@@ -160,7 +161,7 @@ function isDriver(actor: Actor, terminal: Doc<"terminals">): boolean {
 
 function requireDriver(actor: Actor, terminal: Doc<"terminals">): void {
   if (!isDriver(actor, terminal)) {
-    throw roomError("forbidden", "Only the terminal's driver can do this. Ask for the wheel first.");
+    throw roomError("forbidden", "Only whoever is in control of this terminal can do this. Ask for control first.");
   }
 }
 
@@ -594,7 +595,7 @@ export const { person: inputLog, agent: inputLogAgent } = roomQuery({
 
 function requireAtLeast(terminal: Doc<"terminals">, access: "suggest" | "drive", what: string) {
   if (accessRank(terminal.access) < accessRank(access)) {
-    throw roomError("forbidden", `This terminal is set to ${terminal.access}, so teammates can't ${what}.`);
+    throw roomError("forbidden", `This terminal is set to ${accessLabel(terminal.access)}, so teammates can't ${what}.`);
   }
 }
 
@@ -696,8 +697,8 @@ export const { person: requestWheel, agent: requestWheelAgent } = roomMutation({
   args: { terminalId: v.id("terminals") },
   handler: async (ctx, actor, args) => {
     const terminal = await liveTerminal(ctx, actor, args.terminalId);
-    if (isDriver(actor, terminal)) throw roomError("conflict", "You already drive this terminal.");
-    requireAtLeast(terminal, "drive", "ask for the wheel");
+    if (isDriver(actor, terminal)) throw roomError("conflict", "You're already in control of this terminal.");
+    requireAtLeast(terminal, "drive", "ask for control");
     return await ctx.db.insert("wheelRequests", { terminalId: terminal._id, fromId: actor.member._id, status: "pending" });
   },
 });
@@ -734,8 +735,8 @@ export const { person: answerWheelRequest, agent: answerWheelRequestAgent } = ro
     if (request.status !== "pending") throw roomError("conflict", "This request was already answered.");
     if (args.grant) {
       // Access may have dropped since the request was made.
-      requireAtLeast(terminal, "drive", "be handed the wheel");
-      await requireMayBeHandedWheel(ctx, terminal, request.fromId, "be handed the wheel");
+      requireAtLeast(terminal, "drive", "be handed control");
+      await requireMayBeHandedWheel(ctx, terminal, request.fromId, "be handed control");
       await setDriver(ctx, actor, terminal, request.fromId);
     } else {
       await ctx.db.patch(request._id, { status: "denied", answeredBy: actor.member._id });
@@ -755,16 +756,16 @@ export const { person: takeWheel, agent: takeWheelAgent } = roomMutation({
     if (isDriver(actor, terminal)) return null;
     // On a machine that takes runs only from its person, only whoever may be handed the wheel there
     // takes it, whatever the terminal's own level (ADR 0025).
-    if (!(await requireMayBeHandedWheel(ctx, terminal, actor.member._id, "take the wheel"))) {
+    if (!(await requireMayBeHandedWheel(ctx, terminal, actor.member._id, "take control"))) {
       if (terminal.access === "drive") {
-        throw roomError("forbidden", "This terminal is set to drive: ask the driver for the wheel.");
+        throw roomError("forbidden", "This terminal is set to Ask for control: ask whoever is in control.");
       }
       // Below Drive the bridge accepts a new driver only if it is exactly whoever started the
       // terminal, so their agent can't take it here either: the room and the bridge would disagree.
       if (terminal.access !== "open" && actor.member._id !== terminal.startedBy) {
         throw roomError(
           "forbidden",
-          `This terminal is set to ${terminal.access}, so only whoever started it can take the wheel.`,
+          `This terminal is set to ${accessLabel(terminal.access)}, so only whoever started it can take control.`,
         );
       }
     }
@@ -783,10 +784,10 @@ export const { person: passWheel, agent: passWheelAgent } = roomMutation({
     const terminal = await liveTerminal(ctx, actor, args.terminalId);
     const isStarter = actsFor(actor, terminal.startedBy);
     if (!isDriver(actor, terminal) && !isStarter) {
-      throw roomError("forbidden", "Only the driver, or whoever started the terminal, can pass the wheel.");
+      throw roomError("forbidden", "Only whoever is in control, or whoever started the terminal, can hand it off.");
     }
-    const restricted = await requireMayBeHandedWheel(ctx, terminal, args.to, "be handed the wheel");
-    if (!restricted && args.to !== terminal.startedBy) requireAtLeast(terminal, "drive", "be handed the wheel");
+    const restricted = await requireMayBeHandedWheel(ctx, terminal, args.to, "be handed control");
+    if (!restricted && args.to !== terminal.startedBy) requireAtLeast(terminal, "drive", "be handed control");
     await setDriver(ctx, actor, terminal, args.to);
     return null;
   },

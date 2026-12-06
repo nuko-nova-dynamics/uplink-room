@@ -1,6 +1,6 @@
 import { useState } from "react";
 import { Button } from "@ui-sdk/react/button";
-import { Field, FieldDescription, FieldLabel } from "@ui-sdk/react/field";
+import { Field, FieldLabel } from "@ui-sdk/react/field";
 import { Input } from "@ui-sdk/react/input";
 import { Listbox, ListboxGroup, ListboxGroupLabel, ListboxItem } from "@ui-sdk/react/listbox";
 import {
@@ -403,9 +403,6 @@ function StatusForm({ status, onDone }: { status: string | undefined; onDone: ()
           placeholder="What are you working on?"
           onValueChange={setText}
         />
-        <FieldDescription className="muted status-hint">
-          Your team sees it beside your name.
-        </FieldDescription>
       </Field>
       <div className="person-card-actions">
         {status ? (

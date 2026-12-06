@@ -68,7 +68,7 @@ export function NewChannel({
         className="input"
         ref={nameInput}
         value={name}
-        placeholder="Name, such as release-plans"
+        placeholder="release-plans"
         aria-label="Channel name"
         maxLength={80}
         onValueChange={setName}
@@ -84,8 +84,8 @@ export function NewChannel({
       </SegmentedControl>
       <p className="hint">
         {isPrivate
-          ? "Only the people you add can see it, admins included. It can't be made public later."
-          : `Everyone in ${session.team.name} can see it and join its calls.`}
+          ? "Only the people you add can see it, even admins. It can't be made public later."
+          : `Visible to everyone in ${session.team.name}.`}
       </p>
       {isPrivate ? (
         <MemberPicker
@@ -101,8 +101,8 @@ export function NewChannel({
         <span className="muted grow">
           {isPrivate
             ? picked.length === 0
-              ? "Just you so far."
-              : `${picked.length} added, and you.`
+              ? "Only you so far."
+              : `${picked.length} selected.`
             : null}
         </span>
         <Button

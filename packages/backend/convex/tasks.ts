@@ -922,7 +922,7 @@ export const { person: linkPullRequest, agent: linkPullRequestAgent } = roomMuta
       .first();
     const account = repo ? await ctx.db.get(repo.githubAccountId) : null;
     if (!repo || !account || account.removedAt !== undefined) {
-      throw roomError("invalid", `${ref.repo} isn't one of the team's connected GitHub repos (github.repos). Connect its account in Settings, GitHub.`);
+      throw roomError("invalid", `${ref.repo} isn't a connected GitHub repo (github.repos). Connect its account in Settings, GitHub.`);
     }
     const linked = await ctx.db
       .query("taskPullRequests")

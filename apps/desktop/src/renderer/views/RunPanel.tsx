@@ -167,9 +167,9 @@ export function RunPanel({
                 {run.a2a
                   ? run.a2a.agent.name
                   : run.threadRef
-                    ? `${harnessLabel(run.harness)} in a T3 Code thread`
+                    ? `${harnessLabel(run.harness)} (T3 Code thread)`
                     : run.joined
-                      ? `${harnessLabel(run.harness)}, joined by itself`
+                      ? `${harnessLabel(run.harness)} (joined)`
                       : harnessLabel(run.harness)}
               </span>
             </div>
@@ -223,7 +223,7 @@ export function RunPanel({
               {run.prompt.kind !== "approval" || run.a2a ? null : deliveryDetail && answerLocked(delivery) ? (
                 <span className="hint" role="status">{deliveryDetail}</span>
               ) : !canAnswer ? null : machinePresencePending ? (
-                <span className="hint">Checking whether {run.machine?.name ?? "its machine"} is online…</span>
+                <span className="hint">Checking {run.machine?.name ?? "machine"}…</span>
               ) : machineOffline ? (
                 <span className="hint">
                   {run.machine?.name ?? "Its machine"} is offline, so an answer can't reach it.
@@ -231,8 +231,8 @@ export function RunPanel({
               ) : delivery === "sending" && run.lastAnswer ? (
                 <span className="hint">
                   {run.lastAnswer.by.memberId === me ? "You" : run.lastAnswer.by.name}{" "}
-                  {run.lastAnswer.answer === "allow" ? "allowed" : "denied"} it. Waiting for{" "}
-                  {run.machine?.name ?? "the machine"} to go on.
+                  {run.lastAnswer.answer === "allow" ? "allowed" : "denied"} it. Waiting on{" "}
+                  {run.machine?.name ?? "the machine"}.
                 </span>
               ) : (
                 <>
@@ -349,10 +349,10 @@ export function RunPanel({
                   label={
                     run.threadRef && run.machine
                       ? machineOffline
-                        ? "Marks the run closed in Room. Its machine hasn’t confirmed it stopped."
+                        ? "Marks the run closed in Room. Its machine hasn't confirmed it stopped."
                         : "Asks the machine to stop this run."
                       : run.machine && offline.has(run.machine.machineId)
-                        ? `${run.machine.name} is offline: the run is marked stopped here now, and the machine gets the stop when its bridge is back.`
+                        ? `${run.machine.name} is offline. The run is marked stopped here, and the machine gets the stop when its bridge is back.`
                         : ""
                   }
                 >
@@ -374,7 +374,7 @@ export function RunPanel({
           )}
           {suggestion ? (
             <span className="hint">
-              {suggestion.name} lists {run.repo}, so this run probably belongs there.
+              Suggested because {suggestion.name} includes {run.repo}.
             </span>
           ) : null}
         </div>

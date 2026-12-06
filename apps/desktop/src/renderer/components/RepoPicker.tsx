@@ -132,8 +132,8 @@ export function RepoPicker({
         <ComboboxContent className="repo-results" side="bottom" align="start" sideOffset={4}>
           <ComboboxEmpty className="repo-empty">
             {typed
-              ? `No synced repo matches "${typed}". Type it as owner/name to add it anyway.`
-              : "Every synced repo is already listed."}
+              ? `No synced repo matches "${typed}". Type owner/name to add it.`
+              : "All synced repos already added."}
           </ComboboxEmpty>
           <ComboboxList aria-label="Repos">
             {options.map((option) => (
@@ -172,7 +172,7 @@ export function RepoPicker({
       </Combobox>
       {accounts && !connected ? (
         <span className="hint">
-          Connect GitHub in Settings, then GitHub, to pick from your repos.
+          Connect GitHub in Settings, GitHub, to pick from your repos.
         </span>
       ) : null}
       {repos.length > 0 ? (

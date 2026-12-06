@@ -107,14 +107,17 @@ function Picker({ view, refresh, replace }: { view: T3ThreadsView; refresh: () =
         ) : null}
       </div>
       <span className="hint" id={hintId}>
-        Private until you share them here. The room gets a shared thread's title, status, messages and tool calls, and its
-        driver can message it. Threads started from the room are always shared.
+        Private until you share them here. Uplink Room gets a shared thread's title, status, messages
+        and tool calls, and whoever is in control can message it. Threads started from Uplink Room
+        are always shared.
       </span>
       <StateNote view={view} onRetry={refresh} />
       {listed?.otherEnvironment ? (
         <p className="t3-threads-state">
-          {listed.otherEnvironment === 1 ? "1 thread was" : `${listed.otherEnvironment} threads were`} shared while T3 Code
-          here was another environment, so none of them is shared now. Share threads again below.
+          {listed.otherEnvironment === 1
+            ? "1 previously shared thread belonged"
+            : `${listed.otherEnvironment} previously shared threads belonged`}{" "}
+          to another T3 Code environment. Select threads below to share again.
         </p>
       ) : null}
       {ready && (rows.length > 0 || missing.length > 0) ? (
@@ -155,7 +158,7 @@ function Picker({ view, refresh, replace }: { view: T3ThreadsView; refresh: () =
           ) : null}
           <div className="t3-threads-foot">
             <span className="hint" aria-live="polite">
-              {changes.size ? changeText(sharing, stopping) : "Pick threads to share, then save."}
+              {changes.size ? changeText(sharing, stopping) : "Select threads to share, then save."}
             </span>
             <span className="row-flex">
               {changes.size ? (
@@ -203,7 +206,7 @@ function ThreadRow({ row, share, changed, disabled, onChange }: { row: T3ThreadR
               row.project,
               STATE_LABEL[row.state],
               Number.isFinite(updated) ? `changed ${agoText(updated)}` : "",
-              row.fromRoom ? "started from the room, so it stays shared until it ends" : "",
+              row.fromRoom ? "started from Uplink Room, so it stays shared until it ends" : "",
             ]
               .filter(Boolean)
               .join(", ")}
@@ -233,7 +236,7 @@ function MissingRow({ row, share, disabled, onChange }: { row: { id: string; tit
         <span className="t3-thread-text">
           <span className="t3-thread-title">{row.title ?? "A thread shared from here"}</span>
           <span className="sub" id={subId}>
-            {[row.project, "not in T3 Code's list now, shared again if it comes back"].filter(Boolean).join(", ")}
+            {[row.project, "not in T3 Code now, shared again if it comes back"].filter(Boolean).join(", ")}
           </span>
         </span>
       </label>
@@ -247,7 +250,7 @@ function StateNote({ view, onRetry }: { view: T3ThreadsView; onRetry: () => void
   const line = (text: string) => <p className="t3-threads-state">{text}</p>;
   switch (view.state) {
     case "bridge_off":
-      return line("The bridge isn't running on this computer, so its T3 Code threads can't be listed. Nothing is shared from it meanwhile.");
+      return line("Bridge isn't running on this computer. Nothing is shared.");
     case "unavailable":
       return (
         <div className="t3-threads-retry" role="alert">
@@ -258,17 +261,17 @@ function StateNote({ view, onRetry }: { view: T3ThreadsView; onRetry: () => void
         </div>
       );
     case "sharing_stopped":
-      return line("Sharing is stopped on this computer, so T3 Code isn't read and no thread is shared. Restart the bridge to share again.");
+      return line("Sharing is stopped on this computer. Restart the bridge to share again.");
     case "no_t3":
-      return line("The bridge on this computer doesn't run T3 Code threads.");
+      return line("T3 Code threads aren't supported by this bridge.");
     case "not_paired":
     case "needs_pairing":
-      return line("The bridge isn't paired with T3 Code on this computer. Open T3 Code here; the bridge pairs with it by itself.");
+      return line("Bridge isn't paired with T3 Code. Open T3 Code to pair automatically.");
     case "connecting":
-      return line("Connecting to T3 Code on this computer…");
+      return line("Connecting to T3 Code…");
     case "ready":
       return view.threads.length === 0 && view.missing.length === 0
-        ? line("T3 Code has no threads on this computer yet. New threads show up here, private until you share them.")
+        ? line("No T3 Code threads on this computer yet.")
         : null;
   }
 }
@@ -276,8 +279,8 @@ function StateNote({ view, onRetry }: { view: T3ThreadsView; onRetry: () => void
 const count = (n: number) => (n === 1 ? "1 thread" : `${n} threads`);
 function changeText(sharing: number, stopping: number) {
   const parts = [sharing ? `share ${count(sharing)}` : "", stopping ? `stop sharing ${count(stopping)}` : ""].filter(Boolean).join(" and ");
-  const line = `${parts[0]!.toUpperCase()}${parts.slice(1)} when you save.`;
-  return stopping ? `${line} A thread you stop sharing keeps running in T3 Code, and what the room already has of it stays there.` : line;
+  const line = `${parts[0]!.toUpperCase()}${parts.slice(1)} on save.`;
+  return stopping ? `${line} A thread you stop sharing keeps running in T3 Code. What the room already has of it stays.` : line;
 }
 function savedText(sharing: number, stopping: number) {
   if (sharing && stopping) return `Shared ${count(sharing)} and stopped sharing ${count(stopping)}`;

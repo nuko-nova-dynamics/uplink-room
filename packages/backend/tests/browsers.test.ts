@@ -189,9 +189,9 @@ test("access works as for terminals: Watch, Suggest, Drive and Open each allow w
   // Watch: teammates can't suggest or ask for the wheel.
   {
     const { teamId, ana, browserId } = await liveBrowser("watch");
-    await expect(ana.as.mutation(api.browsers.suggestUrl, { teamId, browserId, url: "https://a.example" })).rejects.toThrow(/watch/);
-    await expect(ana.as.mutation(api.browsers.requestWheel, { teamId, browserId })).rejects.toThrow(/watch/);
-    await expect(ana.as.mutation(api.browsers.takeWheel, { teamId, browserId })).rejects.toThrow(/watch/);
+    await expect(ana.as.mutation(api.browsers.suggestUrl, { teamId, browserId, url: "https://a.example" })).rejects.toThrow(/View/);
+    await expect(ana.as.mutation(api.browsers.requestWheel, { teamId, browserId })).rejects.toThrow(/View/);
+    await expect(ana.as.mutation(api.browsers.takeWheel, { teamId, browserId })).rejects.toThrow(/View/);
   }
   // Suggest: a teammate suggests a URL; only the driver opens it.
   {
@@ -200,17 +200,17 @@ test("access works as for terminals: Watch, Suggest, Drive and Open each allow w
     expect(await julio.as.query(api.browsers.suggestions, { teamId, browserId })).toMatchObject([
       { suggestionId, url: "https://docs.example.com", from: { name: "Ana" } },
     ]);
-    await expect(ana.as.mutation(api.browsers.openSuggestion, { teamId, suggestionId })).rejects.toThrow(/driver/);
+    await expect(ana.as.mutation(api.browsers.openSuggestion, { teamId, suggestionId })).rejects.toThrow(/in control/);
     await julio.as.mutation(api.browsers.openSuggestion, { teamId, suggestionId });
     await settle(t);
     expect(fake.opened.map((o) => o.url)).toEqual(["https://docs.example.com"]);
     expect(await julio.as.query(api.browsers.suggestions, { teamId, browserId })).toEqual([]);
-    await expect(ana.as.mutation(api.browsers.requestWheel, { teamId, browserId })).rejects.toThrow(/suggest/);
+    await expect(ana.as.mutation(api.browsers.requestWheel, { teamId, browserId })).rejects.toThrow(/Suggest/);
   }
   // Drive: a teammate asks for the wheel and the driver hands it over.
   {
     const { teamId, julio, ana, browserId } = await liveBrowser("drive");
-    await expect(ana.as.mutation(api.browsers.takeWheel, { teamId, browserId })).rejects.toThrow(/ask the driver/);
+    await expect(ana.as.mutation(api.browsers.takeWheel, { teamId, browserId })).rejects.toThrow(/ask whoever is in control/);
     const requestId = await ana.as.mutation(api.browsers.requestWheel, { teamId, browserId });
     expect(await julio.as.query(api.browsers.wheelRequests, { teamId, browserId })).toMatchObject([{ requestId, from: { name: "Ana" } }]);
     await julio.as.mutation(api.browsers.answerWheelRequest, { teamId, requestId, grant: true });
@@ -226,12 +226,12 @@ test("access works as for terminals: Watch, Suggest, Drive and Open each allow w
 
 test("on a Watch browser the wheel can only go back to whoever started it", async () => {
   const { teamId, julio, ana, browserId } = await liveBrowser("watch");
-  await expect(julio.as.mutation(api.browsers.passWheel, { teamId, browserId, to: ana.memberId })).rejects.toThrow(/watch/);
+  await expect(julio.as.mutation(api.browsers.passWheel, { teamId, browserId, to: ana.memberId })).rejects.toThrow(/View/);
 });
 
 test("only the driver opens URLs, and only http and https ones", async () => {
   const { t, teamId, julio, ana, browserId } = await liveBrowser("drive");
-  await expect(ana.as.mutation(api.browsers.openUrl, { teamId, browserId, url: "https://a.example" })).rejects.toThrow(/driver/);
+  await expect(ana.as.mutation(api.browsers.openUrl, { teamId, browserId, url: "https://a.example" })).rejects.toThrow(/in control/);
   for (const url of ["javascript:alert(1)", "file:///etc/passwd", "not a url"]) {
     await expect(julio.as.mutation(api.browsers.openUrl, { teamId, browserId, url })).rejects.toThrow(/http/);
   }
@@ -250,7 +250,7 @@ test("access can't exceed the team's limit, and lowering the limit lowers live b
   expect(await julio.as.query(api.browsers.get, { teamId, browserId })).toMatchObject({ access: "suggest", loweredFrom: "open" });
   expect(await julio.as.query(api.browsers.wheelRequests, { teamId, browserId })).toEqual([]);
   await expect(julio.as.mutation(api.browsers.answerWheelRequest, { teamId, requestId, grant: true })).rejects.toThrow();
-  await expect(julio.as.mutation(api.browsers.setAccess, { teamId, browserId, access: "drive" })).rejects.toThrow(/at most suggest/);
+  await expect(julio.as.mutation(api.browsers.setAccess, { teamId, browserId, access: "drive" })).rejects.toThrow(/at most Suggest/);
   // Only whoever started it can raise it; anyone else can't change it.
   await expect(ana.as.mutation(api.browsers.setAccess, { teamId, browserId, access: "watch" })).rejects.toThrow(/started/);
 });

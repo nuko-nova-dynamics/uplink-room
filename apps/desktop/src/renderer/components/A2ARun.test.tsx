@@ -55,7 +55,7 @@ test("a refused run shows its reason once, without the short delivery note", () 
 
 test("without a reason to show, the delivery note still says the agent didn't take it", () => {
   const notes = [...rendered(run("working")).querySelectorAll(".note")].map((n) => n.textContent);
-  expect(notes).toEqual(["The agent didn't take it."]);
+  expect(notes).toEqual(["Agent rejected the request."]);
 });
 
 function replyHarness() {

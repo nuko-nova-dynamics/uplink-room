@@ -9,9 +9,9 @@ export const SCOPES: { id: string; label: string; detail: string }[] = [
   {
     id: "messages.post",
     label: "Post messages",
-    detail: "In the channels it can see, and as replies",
+    detail: "Post and reply in visible channels",
   },
-  { id: "room.read", label: "Read projects", detail: "Tasks, runs, files, channels and machines" },
+  { id: "room.read", label: "Read projects", detail: "Read tasks, runs, files, channels and machines" },
   {
     id: "work.manage",
     label: "Manage work",
@@ -20,17 +20,17 @@ export const SCOPES: { id: string; label: string; detail: string }[] = [
   {
     id: "runs.start",
     label: "Start runs",
-    detail: "Start and stop agents on tasks, and make profiles",
+    detail: "Start and stop runs, and make profiles",
   },
   {
     id: "terminals.drive",
     label: "Control terminals",
-    detail: "Type, send suggestions, take control or hand off",
+    detail: "Type, suggest, and control terminals",
   },
   {
     id: "browsers.use",
     label: "Use shared browsers",
-    detail: "Start, join and control them, which costs minutes",
+    detail: "Start, join and control them, which uses Hyperbeam minutes",
   },
   {
     id: "spaces.drive",
@@ -46,14 +46,14 @@ export const SCOPES: { id: string; label: string; detail: string }[] = [
   {
     id: "pairs.join",
     label: "Join Pairs",
-    detail: "With a pair code you give it, talk with people and runs outside the team",
+    detail: "Join cross-team Pairs with a pair code",
   },
   {
     id: "machines.manage",
-    label: "Change machine settings",
+    label: "Manage machines",
     detail: "Slots, access, profiles, link and unlink",
   },
-  { id: "team.admin", label: "Team settings", detail: "Roles and members" },
+  { id: "team.admin", label: "Team settings", detail: "Manage roles and members" },
 ];
 export const DEFAULT_SCOPES = ["messages.post", "room.read"];
 

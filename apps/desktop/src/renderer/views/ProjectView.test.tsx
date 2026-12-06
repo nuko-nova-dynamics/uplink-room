@@ -358,7 +358,7 @@ test.each(["project", "unassigned"] as const)(
     expect(host.textContent).toContain("Loading completed tasks…");
     mineHistory = { results: [], status: "Exhausted" };
     await render();
-    expect(host.textContent).toContain("No completed tasks you own in history.");
+    expect(host.textContent).toContain("No completed tasks you own.");
 
     act(() => findButton("Hide completed history")!.click());
     expect(host.textContent).toContain(place === "project"
@@ -450,7 +450,7 @@ test("the completed history query also stops while the Files tab is open", async
   history = { results: [], status: "Exhausted" };
   await show();
   act(() => findButton("Show completed history")!.click());
-  expect(host.textContent).toContain("No completed tasks in history.");
+  expect(host.textContent).toContain("No completed tasks.");
   mocks.query.mockClear();
   act(() => findButton("Files")!.click());
   await act(() => settle());
@@ -495,7 +495,7 @@ test("an unfinished run in completed history checks machine status without hidin
 test.each([
   ["waiting", false, "Waiting", "Waiting on you"],
   ["waiting", true, "Waiting, machine offline", "Waiting, Box offline"],
-  ["failed", false, "Failed", "The run failed"],
+  ["failed", false, "Failed", "Run failed"],
 ] as const)("closed history prioritizes closure over a %s run (offline: %s), but keeps its chip", async (
   state, offline, chipLabel, openNote,
 ) => {

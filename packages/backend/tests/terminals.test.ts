@@ -36,7 +36,7 @@ test("teammates watch a terminal's screen live and see who else is watching and 
 test("only the driver's input reaches the terminal, and each input is recorded with who sent it", async () => {
   const { t, teamId, julio, ana, token, terminalId } = await sharedTerminal("open");
 
-  await expect(ana.as.mutation(api.terminals.input, { teamId, terminalId, data: "rm -rf /\r" })).rejects.toThrow(/driver/i);
+  await expect(ana.as.mutation(api.terminals.input, { teamId, terminalId, data: "rm -rf /\r" })).rejects.toThrow(/in control/);
   await julio.as.mutation(api.terminals.input, { teamId, terminalId, data: "ls\r" });
 
   expect(await inputs(t, token)).toMatchObject([{ terminalId, data: "ls\r", from: { name: "Julio" } }]);
@@ -99,7 +99,7 @@ const reply = (who: any, teamId: Id<"teams">, terminalId: Id<"terminals">, scree
 
 test("one screen answers: the driver's that claimed last; the other screens' replies are dropped, unsent and unrecorded", async () => {
   const { t, teamId, julio, ana, token, terminalId } = await sharedTerminal("open");
-  await expect(ana.as.mutation(api.terminals.claimReplies, { teamId, terminalId, screenId: "ana-desk" })).rejects.toThrow(/driver/i);
+  await expect(ana.as.mutation(api.terminals.claimReplies, { teamId, terminalId, screenId: "ana-desk" })).rejects.toThrow(/in control/);
   await julio.as.mutation(api.terminals.claimReplies, { teamId, terminalId, screenId: "julio-laptop" });
   await julio.as.mutation(api.terminals.claimReplies, { teamId, terminalId, screenId: "julio-desk" });
   await reply(julio, teamId, terminalId, "julio-laptop");
@@ -166,8 +166,8 @@ test("the input log pages newest first, so the full record stays reachable witho
 
 test("on a Watch terminal teammates can't suggest or take the wheel", async () => {
   const { teamId, ana, terminalId } = await sharedTerminal("watch");
-  await expect(ana.as.mutation(api.terminals.suggest, { teamId, terminalId, command: "ls" })).rejects.toThrow(/watch/i);
-  await expect(ana.as.mutation(api.terminals.requestWheel, { teamId, terminalId })).rejects.toThrow(/watch/i);
+  await expect(ana.as.mutation(api.terminals.suggest, { teamId, terminalId, command: "ls" })).rejects.toThrow(/View/);
+  await expect(ana.as.mutation(api.terminals.requestWheel, { teamId, terminalId })).rejects.toThrow(/View/);
 });
 
 test("on a Suggest terminal a teammate proposes a command and it runs only when the driver sends it", async () => {
@@ -175,7 +175,7 @@ test("on a Suggest terminal a teammate proposes a command and it runs only when 
 
   const suggestionId = await ana.as.mutation(api.terminals.suggest, { teamId, terminalId, command: "pnpm test" });
   expect(await inputs(t, token)).toEqual([]);
-  await expect(ana.as.mutation(api.terminals.sendSuggestion, { teamId, suggestionId })).rejects.toThrow(/driver/i);
+  await expect(ana.as.mutation(api.terminals.sendSuggestion, { teamId, suggestionId })).rejects.toThrow(/in control/);
 
   await julio.as.mutation(api.terminals.sendSuggestion, { teamId, suggestionId, command: "pnpm test --run" });
 
@@ -203,7 +203,7 @@ test("on an Open terminal anyone takes the wheel at once, one keyboard at a time
   await ana.as.mutation(api.terminals.takeWheel, { teamId, terminalId });
 
   expect(await ana.as.query(api.terminals.get, { teamId, terminalId })).toMatchObject({ driver: { name: "Ana" } });
-  await expect(julio.as.mutation(api.terminals.input, { teamId, terminalId, data: "ls\r" })).rejects.toThrow(/driver/i);
+  await expect(julio.as.mutation(api.terminals.input, { teamId, terminalId, data: "ls\r" })).rejects.toThrow(/in control/);
 });
 
 test("an agent can drive a terminal, and the board shows the agent steering", async () => {
@@ -306,7 +306,7 @@ const resizes = async (t: any, token: string) =>
 test("only the driver resizes a terminal, and the size is clamped to what a screen can sensibly be", async () => {
   const { t, teamId, julio, ana, token, terminalId } = await sharedTerminal("open");
 
-  await expect(ana.as.mutation(api.terminals.resize, { teamId, terminalId, cols: 100, rows: 40 })).rejects.toThrow(/driver/i);
+  await expect(ana.as.mutation(api.terminals.resize, { teamId, terminalId, cols: 100, rows: 40 })).rejects.toThrow(/in control/);
   expect(await resizes(t, token)).toEqual([]);
 
   await julio.as.mutation(api.terminals.resize, { teamId, terminalId, cols: 100, rows: 40 });

@@ -76,7 +76,7 @@ describe("members.setLink", () => {
   test("refuses an agent the room can't reach, and a person", async () => {
     const { teamId, admin, ana, unreached } = await linkTeam();
     await expect(admin.as.mutation(api.members.setLink, { teamId, agentMemberId: unreached })).rejects.toThrow(
-      /can't reach Unreached/,
+      /Unreached isn't reachable/,
     );
     await expect(admin.as.mutation(api.members.setLink, { teamId, agentMemberId: ana.memberId })).rejects.toThrow(
       /Your Link is an agent/,

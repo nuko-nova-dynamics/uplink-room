@@ -22,9 +22,9 @@ import {
 import { useAct, useRoomQuery, useSession } from "../../lib/session";
 
 const LIMIT_HINT: Record<CallQualityLimit, string> = {
-  standard: "Voice at Standard (48 kbps). Screen shares at Sharp (1080p, 15 fps). Cameras at 720p.",
-  high: "Voice up to High (96 kbps). Screen shares up to Balanced (1080p, 30 fps) and Smooth (720p, 60 fps).",
-  none: "Everything: Music voice (128 kbps, stereo), and Smooth HD (1080p, 60 fps) and Source screen shares, up to 4K at 30 or 60 fps.",
+  standard: "Voice: Standard (48 kbps). Screen share: Sharp (1080p, 15 fps). Camera: 720p.",
+  high: "Voice: up to High (96 kbps). Screen share: up to Balanced (1080p, 30 fps) or Smooth (720p, 60 fps).",
+  none: "No limit: Music voice (128 kbps, stereo), Smooth HD (1080p, 60 fps) and Source screen shares, up to 4K at 30 or 60 fps.",
 };
 
 /**
@@ -72,8 +72,7 @@ export function Calls() {
               ))}
             </SegmentedControl>
             <span className="hint">
-              Your camera at 30 fps, on this computer. 1080p sends about twice as much as 720p. A
-              camera that's on changes at once.
+              Your camera on this computer, at 30 fps. 1080p sends about twice as much as 720p.
             </span>
             {cameraAbove.length ? (
               <span className="hint">{aboveLimit(cameraAbove, limit)}</span>
@@ -100,9 +99,8 @@ export function Calls() {
             </PickOne>
             <span className="hint">{LIMIT_HINT[limit]}</span>
             <span className="hint">
-              For the whole team. LiveKit Cloud bills calls by bandwidth, so this caps every
-              channel's voice quality, the screen share choices and cameras. Higher choices show as
-              unavailable, and a share or camera above a new limit is lowered at once.
+              Applies to the whole team to control LiveKit Cloud bandwidth costs. Active shares and
+              cameras above a new limit adjust immediately.
             </span>
             {session.isAdmin ? null : <span className="hint">Only admins can change this.</span>}
           </div>
@@ -144,7 +142,7 @@ function Devices() {
         <DevicePicker kind="audioinput" id="settings-mic" />
         <div className="device-row-actions calls-mic-test">
           {inCall ? (
-            <span className="hint">The meter shows your call's microphone.</span>
+            <span className="hint">Showing active call microphone.</span>
           ) : (
             <Toggle className="btn" pressed={testing} onPressedChange={setTesting}>
               {testing ? "Stop testing" : "Test microphone"}
@@ -177,7 +175,7 @@ function Devices() {
         ) : null}
         <div className="device-row-actions">
           {call.camera ? (
-            <span className="hint">Your camera is on in the call.</span>
+            <span className="hint">Camera is active in call.</span>
           ) : (
             <Toggle className="btn" pressed={previewing} onPressedChange={setPreviewing}>
               {previewing ? "Stop preview" : "Preview camera"}
@@ -186,10 +184,7 @@ function Devices() {
         </div>
       </Field>
       <div className="settings-copy">
-        <span className="hint">
-          Kept on this computer. System default follows the device your computer picks, such as a
-          headset when you plug it in. A call in progress switches at once.
-        </span>
+        <span className="hint">Saved on this computer. Changes apply to active calls immediately.</span>
       </div>
     </div>
   );

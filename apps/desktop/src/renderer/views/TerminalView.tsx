@@ -54,7 +54,7 @@ export function TerminalView({ terminalId, nav }: { terminalId: Id<"terminals">;
   const passWheel = useAct(api.terminals.passWheel, { success: "Handed off" });
   const [settle] = useActOnce(api.inbox.settle, { success: "Settled" });
   const stopSharingTab = useAct(api.rex.stopSharing, {
-    success: "Stopped sharing. The tab keeps running in Rex.",
+    success: "Stopped sharing. Tab stays open in Rex.",
   });
   const [runAgain, setRunAgain] = useState(false);
 
@@ -198,7 +198,7 @@ export function TerminalView({ terminalId, nav }: { terminalId: Id<"terminals">;
               className="muted where"
               title={
                 terminal.inRex
-                  ? "Rex sets this tab's size. While the tab is open in a Rex app, the app's size is kept."
+                  ? "Sized by Rex while open there."
                   : undefined
               }
             >
@@ -237,8 +237,7 @@ export function TerminalView({ terminalId, nav }: { terminalId: Id<"terminals">;
 
         {terminal && live && machine && !machine.online ? (
           <div className="note" style={{ margin: "10px 14px 0" }}>
-            {machine.name} is offline, so nothing reaches this terminal and the screen shows the
-            last output it sent. It comes back when its bridge does.
+            {machine.name} is offline. Input is paused until it reconnects.
           </div>
         ) : null}
         {terminal &&
@@ -258,10 +257,10 @@ export function TerminalView({ terminalId, nav }: { terminalId: Id<"terminals">;
           <div className="note ended-note" style={{ margin: "10px 14px 0" }}>
             <span className="grow">
               {terminal.status === "failed"
-                ? `This terminal failed to start${terminal.failReason ? `: ${failText(terminal.failReason)}` : "."}`
-                : `This terminal${terminal.machine ? ` (${harnessLabel(terminal.tool)} on ${terminal.machine.name})` : ""} has ended. The screen below is what it showed.`}
+                ? `Failed to start${terminal.failReason ? `: ${failText(terminal.failReason)}` : "."}`
+                : `Terminal ended${terminal.machine ? ` (${harnessLabel(terminal.tool)} on ${terminal.machine.name})` : ""}.`}
               {machineOffline && terminal.machine
-                ? ` ${terminal.machine.name} is offline now.`
+                ? ` ${terminal.machine.name} is offline.`
                 : ""}
             </span>
             {run?.taskId && run.machine && (run.state === "failed" || run.state === "stopped") ? (
@@ -375,7 +374,7 @@ function PassWheel({
           <MenuGroupLabel className="pop-title">Hand off to</MenuGroupLabel>
           {members.length === 0 ? (
             <div className="muted" style={{ padding: "6px 9px" }}>
-              Nobody can take it at this access level.
+              No one can take control at this access level.
             </div>
           ) : null}
           {members.map((m) => (
@@ -785,7 +784,7 @@ function TerminalSide({
                   type="button"
                   onClick={() => void answerWheel({ requestId: request.requestId, grant: true })}
                 >
-                  <span className="control-label">Hand it over</span>
+                  <span className="control-label">Hand off</span>
                 </button>
                 <button
                   className="btn"
@@ -824,7 +823,7 @@ function TerminalSide({
                 {/* Focusable while the machine is offline, so its hint can say why it's off. */}
                 <Tip
                   label={
-                    offline ? "Its machine is offline, so the command can't reach it." : undefined
+                    offline ? "The machine is offline, so this can't reach it." : undefined
                   }
                 >
                   <Button
@@ -861,10 +860,10 @@ function TerminalSide({
                 </button>
               </div>
             ) : (
-              <span className="hint">Only whoever is in control can send it.</span>
+              <span className="hint">Only the person in control can send suggestions.</span>
             )}
             {isDriver && offline ? (
-              <span className="hint">The machine is offline: send it once it's back.</span>
+              <span className="hint">The machine is offline. Send it once it's back.</span>
             ) : null}
           </div>
         ))}
@@ -885,7 +884,7 @@ function TerminalSide({
           <h2>Suggest a command</h2>
           <Input
             className="input mono"
-            placeholder={canSuggest ? "pnpm test" : "This terminal is on View"}
+            placeholder={canSuggest ? "pnpm test" : "View only"}
             disabled={!canSuggest}
             value={text}
             onValueChange={updateDraft}
@@ -902,7 +901,7 @@ function TerminalSide({
           </button>
           {!canSuggest ? (
             <span className="hint">
-              Teammates can suggest commands once the access is Suggest or more open.
+              Suggestions require Suggest access or higher.
             </span>
           ) : null}
         </form>
@@ -936,7 +935,7 @@ function TerminalSide({
             </b>
             {entry.kind === "reply" ? (
               // The screen answering the program on its own: recorded like typing, since a shell can read it as text.
-              <code className="log-reply" title="The screen answered the program on its own">
+              <code className="log-reply" title="Automatic terminal reply">
                 {showReply(entry.data).slice(0, 120)}
               </code>
             ) : (

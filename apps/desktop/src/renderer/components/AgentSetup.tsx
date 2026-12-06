@@ -40,28 +40,27 @@ function what(t: ToolCli): ReactNode {
   if (t.state === "stale") {
     return t.runs ? (
       <>
-        <span className="mono">{t.name}</span> runs another copy of Uplink Room: {path(t.target)}
-        .{" "}
+        <span className="mono">{t.name}</span> points to another copy: {path(t.target)}.{" "}
       </>
     ) : (
-      <>{path(t.found)} links to a copy of Uplink Room that's gone. </>
+      <>{path(t.found)} points to a removed copy. </>
     );
   }
   if (t.state === "other") {
     if (t.runs) {
       return (
         <>
-          <span className="mono">{t.name}</span> runs another program: {path(t.target ?? t.found)}
-          .{" "}
+          <span className="mono">{t.name}</span> points to another program:{" "}
+          {path(t.target ?? t.found)}.{" "}
         </>
       );
     }
     return t.target ? (
       <>
-        {path(t.found)} links to {path(t.target)}, which isn't Uplink Room's.{" "}
+        {path(t.found)} points to {path(t.target)}.{" "}
       </>
     ) : (
-      <>Something that doesn't run is at {path(t.found)}. </>
+      <>Non-executable file at {path(t.found)}. </>
     );
   }
   return null;
@@ -71,24 +70,17 @@ function describe(status: BridgeCli, tools: ToolCli[]): ReactNode {
   const off = tools.filter((t) => t.state !== "ours" || t.relativeFirst);
   if (!off.length) {
     return status.platform === "win32" ? (
-      <>
-        New terminals run this app's <span className="mono">uplink</span> and{" "}
-        <span className="mono">uplink-mcp</span>. A terminal opened before needs reopening.
-      </>
+      <>Ready in new terminals. Reopen existing terminals.</>
     ) : (
-      <>
-        New terminals run this app's <span className="mono">uplink</span> and{" "}
-        <span className="mono">uplink-mcp</span>, linked from{" "}
-        {path((tools[0]?.found ?? "").replace(/\/[^/]*$/, ""))}.
-      </>
+      <>Linked in {path((tools[0]?.found ?? "").replace(/\/[^/]*$/, ""))}.</>
     );
   }
   const first = off[0]!;
   if (first.state === "ours") {
     return (
       <>
-        A new terminal finds this app's <span className="mono">{names(off)}</span>, but your PATH
-        looks in a folder relative to the terminal's first, so what runs depends on where you are.
+        Found <span className="mono">{names(off)}</span>, but your PATH checks a folder relative to
+        the terminal first, so what runs depends on where you are.
       </>
     );
   }
@@ -105,44 +97,33 @@ function describe(status: BridgeCli, tools: ToolCli[]): ReactNode {
       .join(linking.length > 2 ? ", " : " and ")
       .replace(/, ([^,]*)$/, " and $1");
     const admin = linking.some((c) => c.install?.kind === "link" && c.install.admin)
-      ? ", and macOS asks for an administrator's password."
+      ? " (requires administrator password)."
       : ".";
-    return install.replaces ? (
+    return (
       <>
-        {what(first)}The app points <span className="mono">{list}</span> in {path(folder)} at its
-        own instead{admin}
-      </>
-    ) : (
-      <>
-        {what(first)}Add them to run <span className="mono">uplink login</span>,{" "}
-        <span className="mono">uplink join</span> and <span className="mono">uplink pair</span> from
-        any terminal. The app links <span className="mono">{list}</span> in {path(folder)} to its
-        own{admin}
+        {what(first)}
+        {install.replaces ? "Replaces " : "Links "}
+        <span className="mono">{list}</span> in {path(folder)} with links to this app's own{admin}
       </>
     );
   }
   if (install.kind === "user-path") {
     return (
       <>
-        {what(first)}Add them to run <span className="mono">uplink</span> from any terminal. The app
-        puts its bin folder first in your PATH; then open a new terminal.
+        {what(first)}Puts the app's bin folder first in your PATH. Then open a new terminal.
       </>
     );
   }
   switch (install.why) {
     case "appimage":
-      return (
-        <>
-          An AppImage can't go on PATH: its path changes on every launch. Install the .deb instead.
-        </>
-      );
+      return <>AppImage paths change on each launch. Install the .deb package instead.</>;
     case "package":
       return (
         <>
           {what(first)}
           {first.state === "missing"
-            ? `The .deb links /usr/bin/${names(off)} when it installs, and ${off.length > 1 ? "they aren't" : "it isn't"} there now. To add ${off.length > 1 ? "them" : "it"} in /usr/local/bin, run:`
-            : "To use this app's, remove that one, then run:"}
+            ? "To link in /usr/local/bin, run:"
+            : "Remove the existing install, then run:"}
         </>
       );
     case "shadowed":
@@ -150,21 +131,14 @@ function describe(status: BridgeCli, tools: ToolCli[]): ReactNode {
         <>
           {what(first)}
           {status.platform === "win32"
-            ? "That one is in the system PATH, which comes first, and changing it needs an administrator."
-            : "That one comes earlier on your PATH than /usr/local/bin, so the app can't put its own first."}
+            ? "A system PATH entry takes priority (requires administrator)."
+            : "Another install comes earlier on PATH than /usr/local/bin."}
         </>
       );
     case "occupied":
-      return (
-        <>{what(first)}The app doesn't replace what isn't its own. Remove it, then Add to PATH.</>
-      );
+      return <>{what(first)}Remove the existing file, then click Add to PATH.</>;
     case "folder-not-on-path":
-      return (
-        <>
-          {what(first)}Your terminal's PATH doesn't include /usr/local/bin, where the app would link
-          them.
-        </>
-      );
+      return <>{what(first)}Add /usr/local/bin to your PATH first.</>;
   }
 }
 
@@ -191,15 +165,10 @@ export function ToolsRow({ cli }: { cli: BridgeCliView }) {
       </span>
       <span className="setup-perm-text">
         <b>
-          <span className="mono">uplink</span> and <span className="mono">uplink-mcp</span> in a
-          terminal
+          <span className="mono">uplink</span> and <span className="mono">uplink-mcp</span>
         </b>
         <span className="muted">
-          {status
-            ? describe(status, tools)
-            : status === undefined
-              ? "Checking what a new terminal runs…"
-              : error}
+          {status ? describe(status, tools) : status === undefined ? "Checking PATH…" : error}
         </span>
       </span>
       {status && shown ? (
@@ -253,24 +222,22 @@ export function SkillRow({ target, agents }: { target: SkillTarget; agents: Agen
       </span>
       <span className="setup-perm-text">
         <b>
-          The <span className="mono">uplink</span> skill in {name}
+          <span className="mono">uplink</span> skill for {name}
         </b>
         <span className="muted">
-          Teaches {name} to join the room, pair with other people's agents and answer their messages
-          with <span className="mono">uplink</span>.{" "}
           {current ? (
-            <>In {path(skill.path)}.</>
+            <>Installed in {path(skill.path)}.</>
           ) : skill.state === "outdated" ? (
-            <>The copy in {path(skill.path)} is from an earlier version.</>
+            <>Outdated copy in {path(skill.path)}.</>
           ) : (
-            <>The app copies it to {path(skill.path)}.</>
+            <>Installs to {path(skill.path)}.</>
           )}
         </span>
       </span>
       <span className="setup-side">
         <span className={`setup-status${current ? " status-granted" : ""}`}>
           {current ? <Icon name="check" /> : null}
-          {current ? "Installed" : skill.state === "outdated" ? "Earlier version" : "Not installed"}
+          {current ? "Installed" : skill.state === "outdated" ? "Update available" : "Not installed"}
         </span>
         {current ? null : (
           // Pending while this one installs, and disabled while another row's work runs.
@@ -311,12 +278,11 @@ export function McpRow({ agents }: { agents: AgentSetupView }) {
       </span>
       <span className="setup-perm-text">
         <b>
-          <span className="mono">uplink-mcp</span> in an agent
+          <span className="mono">uplink-mcp</span> for an agent
         </b>
         <span className="muted">
           Gives the agent every Room API function as a tool, acting as you after{" "}
-          <span className="mono">uplink login</span>. The app runs the agent's own{" "}
-          <span className="mono">mcp add</span>, replacing an earlier server named{" "}
+          <span className="mono">uplink login</span>. Replaces an earlier server named{" "}
           <span className="mono">uplink</span>.
         </span>
       </span>
@@ -356,8 +322,7 @@ export function McpRow({ agents }: { agents: AgentSetupView }) {
         <span className="setup-perm-extra agent-added">
           <span className="setup-status status-granted">
             <Icon name="check" />
-            Added to {MCP_HARNESS_LABELS[agents.added.harness]}. A session started from now on has
-            it.
+            Added to {MCP_HARNESS_LABELS[agents.added.harness]}. Available in new sessions.
           </span>
           <span className="cli-manual">
             <code className="cmd-box">{agents.added.command}</code>

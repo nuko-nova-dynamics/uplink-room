@@ -192,7 +192,7 @@ export function ThreadView({ runId, nav }: { runId: Id<"runs">; nav: Nav }) {
                 <div className="access-menu-section">
                   <div className="pop-title">Hand off to</div>
                   {handOffTo.length === 0 ? (
-                    <span className="muted">Nobody can take control at this access level.</span>
+                    <span className="muted">No one can take control at this access level.</span>
                   ) : null}
                   {handOffTo.map((m) => (
                     <button
@@ -237,7 +237,7 @@ export function ThreadView({ runId, nav }: { runId: Id<"runs">; nav: Nav }) {
                         onPick={(runtimeMode) => void setMode({ runId, runtimeMode })}
                       />
                       <span className="hint access-line">
-                        {MODE_META[mode].line} A change applies from {harness}'s next step.
+                        {MODE_META[mode].line} Applies on the next step.
                       </span>
                     </>
                   ) : (
@@ -246,8 +246,8 @@ export function ThreadView({ runId, nav }: { runId: Id<"runs">; nav: Nav }) {
                       <span className="hint access-line">
                         <b>{MODE_META[mode].label}.</b> {MODE_META[mode].line}{" "}
                         {isDriver
-                          ? `The bridge on ${thread.machine?.name ?? "its machine"} is too old to change it from here. Change it in T3 Code.`
-                          : "Only whoever is in control changes it."}
+                          ? `Update Uplink Room on ${thread.machine?.name ?? "this machine"} to change this here, or change it in T3 Code.`
+                          : "Only the person in control can change this."}
                       </span>
                     </>
                   )}
@@ -314,15 +314,14 @@ export function ThreadView({ runId, nav }: { runId: Id<"runs">; nav: Nav }) {
           ) : null}
           {machineOffline && run?.machine ? (
             <div className="note">
-              <span className="mono">{run.machine.name}</span> is offline, so this is the thread as
-              it last was. Updates resume when its bridge is back.
+              <span className="mono">{run.machine.name}</span> is offline. Updates resume when it
+              reconnects.
             </div>
           ) : null}
           {thread && !thread.showsConversation && !machineOffline ? (
             <div className="note">
-              The bridge on <span className="mono">{thread.machine?.name ?? "its machine"}</span> is
-              too old to send this thread here. Update Uplink Room there
-              {thread.t3Link ? ", or open it in T3 Code" : ""}.
+              Update Uplink Room on <span className="mono">{thread.machine?.name ?? "this machine"}</span>{" "}
+              to view this thread here{thread.t3Link ? ", or open it in T3 Code" : ""}.
             </div>
           ) : null}
         </div>
@@ -376,7 +375,7 @@ export function ThreadView({ runId, nav }: { runId: Id<"runs">; nav: Nav }) {
                       type="button"
                       onClick={() => void answerWheel({ requestId: r.requestId, grant: true })}
                     >
-                      Hand it over
+                      Hand off
                     </button>
                     <button
                       className="btn"
@@ -506,7 +505,7 @@ export function ThreadFoot({
           type="button"
           onClick={() => setWriteAnyway(true)}
         >
-          {isDriver ? `Write ${harness} a message instead` : "Suggest a message instead"}
+          {isDriver ? `Message ${harness} instead` : "Suggest a message instead"}
         </button>
       ) : (isDriver || canSuggest) && reach ? (
         <form
@@ -530,7 +529,7 @@ export function ThreadFoot({
           <div className="composer-line">
             {takesFiles ? (
               <span className="composer-tool">
-                <Tip label="Attach images or files. You can also paste or drop them here.">
+                <Tip label="Attach files. You can also paste or drop them here.">
                   <button
                     className="icon-btn"
                     type="button"
@@ -566,11 +565,11 @@ export function ThreadFoot({
               placeholder={
                 isDriver
                   ? run.state === "waiting" && run.prompt?.kind === "question"
-                    ? "Type your answer, or talk about something else"
+                    ? "Type your answer…"
                     : busy
                       ? `Queue a message for ${harness}`
                       : `Message ${harness}`
-                  : `Suggest a message. ${thread.driver?.name ?? "Whoever is in control"} sends it or not.`
+                  : `Suggest a message. ${thread.driver?.name ?? "Whoever is in control"} decides whether to send it.`
               }
               onChange={(event) => updateDraft(event.target.value)}
               onPaste={(event) => {
@@ -593,12 +592,12 @@ export function ThreadFoot({
             <Tip
               label={
                 takesFiles && files.uploading
-                  ? "Waiting for the upload"
+                  ? "Uploading…"
                   : isDriver
                     ? busy
-                      ? `Queue: it goes to ${harness} when this turn ends`
-                      : "Send (Enter)"
-                    : "Suggest: it goes to the side panel for whoever is in control"
+                      ? `Queue for ${harness}'s next turn`
+                      : "Send"
+                    : "Suggest: it goes to whoever is in control"
               }
             >
               <button
@@ -614,13 +613,13 @@ export function ThreadFoot({
         </form>
       ) : !stopping && thread.open && !machineOffline && !thread.takesMessages && (isDriver || canSuggest) ? (
         <div className="hint thread-foot-note">
-          The bridge on <span className="mono">{thread.machine?.name ?? "its machine"}</span> is too
-          old to send messages from here. Update Uplink Room there, or write in T3 Code.
+          Update Uplink Room on <span className="mono">{thread.machine?.name ?? "this machine"}</span>{" "}
+          to send messages here, or use T3 Code.
         </div>
       ) : !stopping && thread.open && !isDriver && !canSuggest ? (
         <div className="hint thread-foot-note">
-          {thread.driver?.name ?? "Someone"} is in control of this thread. Teammates can suggest
-          messages once its access is Suggest or more open.
+          {thread.driver?.name ?? "Someone"} is in control. Suggestions require Suggest access or
+          higher.
         </div>
       ) : null}
       <div className="thread-state">
@@ -679,7 +678,7 @@ function ThreadSuggestions({
           )}
           {isDriver ? (
             <div className="row-flex" style={{ flexWrap: "wrap" }}>
-              <Tip label="The message can't reach the machine now." disabled={canSend}>
+              <Tip label="The machine is offline, so this can't reach it." disabled={canSend}>
                 <button
                   className="btn primary"
                   type="button"
@@ -716,7 +715,7 @@ function ThreadSuggestions({
               </button>
             </div>
           ) : (
-            <span className="hint">Only whoever is in control can send it.</span>
+            <span className="hint">Only the person in control can send suggestions.</span>
           )}
         </div>
       ))}
@@ -736,7 +735,7 @@ function SentLog({ runId }: { runId: Id<"runs"> }) {
     <div className="side-block">
       <h2>Who sent what</h2>
       {log.results.length === 0 ? (
-        <span className="muted">Nothing sent from the room yet.</span>
+        <span className="muted">Nothing sent from Uplink Room yet.</span>
       ) : null}
       {log.status === "CanLoadMore" || log.status === "LoadingMore" ? (
         <button
@@ -766,7 +765,7 @@ function SentLog({ runId }: { runId: Id<"runs"> }) {
             </span>
           ) : entry.status === "queued" ? (
             <span className="muted" style={{ flex: "none" }}>
-              waits for the turn
+              queued
             </span>
           ) : null}
         </div>
@@ -846,7 +845,7 @@ const Conversation = memo(function Conversation({
             </button>
             {history?.status === "failed" ? (
               <span className="hint state-failed">
-                Couldn't load them from T3 Code: {history.error}
+                Couldn't load from T3 Code: {history.error}
               </span>
             ) : null}
           </div>
@@ -854,7 +853,7 @@ const Conversation = memo(function Conversation({
         {loading ? <div className="thread-empty muted">Loading…</div> : null}
         {!loading && !blocks.length ? (
           <div className="thread-empty muted">
-            Nothing here yet. The thread shows once its bridge sends it.
+            Waiting for thread messages…
           </div>
         ) : null}
         {blocks.map((block) => (
@@ -942,7 +941,7 @@ function Message({ item, harness }: { item: RoomItem; harness: string }) {
           ) : (
             <Markdown source={item.text ?? ""} />
           )}
-          {item.cut ? <div className="hint">Long message: the rest is in T3 Code.</div> : null}
+          {item.cut ? <div className="hint">Truncated. View full message in T3 Code.</div> : null}
         </div>
       ) : null}
       {item.roomFiles?.length ? (
@@ -958,7 +957,7 @@ function Message({ item, harness }: { item: RoomItem; harness: string }) {
               <span
                 key={i}
                 className="chip"
-                title={`${f.name} went to ${harness} with this message.`}
+                title={`Sent to ${harness}.`}
               >
                 <Icon name={f.kind === "image" ? "image" : f.kind === "pdf" ? "pdf" : "file"} />{" "}
                 {f.name}
@@ -973,7 +972,7 @@ function Message({ item, harness }: { item: RoomItem; harness: string }) {
             <span
               key={i}
               className="chip"
-              title="T3 Code's link to the file is a credential, so the room shows only its name. Open the thread in T3 Code to see it."
+              title="Open in T3 Code to view this file."
             >
               <Icon name={a.kind === "image" ? "image" : "file"} /> {a.name}
               {a.size !== undefined ? <span className="muted"> {sizeText(a.size)}</span> : null}
@@ -1084,7 +1083,7 @@ function Step({ item }: { item: ThreadItem }) {
             ) : null}
             <pre className="mono">{body}</pre>
             {item.cut ? (
-              <div className="thread-output-cut">Cut to its last 4,000 characters.</div>
+              <div className="thread-output-cut">Showing last 4,000 characters.</div>
             ) : null}
           </div>
         )
@@ -1179,15 +1178,15 @@ function Checkpoint({ item, runId }: { item: ThreadItem; runId: Id<"runs"> }) {
       </div>
       {open ? (
         !diff || diff.status === "loading" ? (
-          <div className="thread-diff-state muted">Getting the diff from T3 Code…</div>
+          <div className="thread-diff-state muted">Loading diff from T3 Code…</div>
         ) : diff.status === "failed" ? (
-          <div className="thread-diff-state state-failed">Couldn't get the diff: {diff.error}</div>
+          <div className="thread-diff-state state-failed">Couldn't load diff: {diff.error}</div>
         ) : (
           <>
             <Diff text={diff.diff ?? ""} />
             {diff.cut ? (
               <div className="hint">
-                The diff is long: this is its first part. The rest is in T3 Code.
+                Truncated. View full diff in T3 Code.
               </div>
             ) : null}
           </>
@@ -1268,7 +1267,7 @@ function WaitingCard({
           <>
             <div>{prompt.text}</div>
             <span className="hint">
-              The bridge on its machine is too old to take answers. Answer it in T3 Code.
+              Update Uplink Room on this machine to answer here, or answer in T3 Code.
             </span>
           </>
         ) : machineOffline ? (
@@ -1277,12 +1276,12 @@ function WaitingCard({
           </span>
         ) : questionSent ? (
           <span className="hint">
-            Answer sent. Waiting for {run.machine?.name ?? "the machine"} to go on.
+            Answer sent. Waiting on {run.machine?.name ?? "the machine"}.
           </span>
         ) : (
           <>
             {questionFailed ? (
-              <span className="hint state-failed">Couldn't deliver your answer, try again.</span>
+              <span className="hint state-failed">Couldn't deliver answer. Try again.</span>
             ) : null}
             <QuestionForm
               key={prompt.promptId}
@@ -1295,7 +1294,7 @@ function WaitingCard({
       ) : prompt.kind !== "approval" ? (
         <div className="row-flex">
           <span className="hint grow">
-            {/T3 Code/.test(prompt.text) ? "" : "Answer it in T3 Code."}
+            {/T3 Code/.test(prompt.text) ? "" : "Answer in T3 Code."}
           </span>
           {thread.t3Link ? (
             <a className="btn" href={thread.t3Link} target="_blank" rel="noreferrer">
@@ -1322,7 +1321,7 @@ function WaitingCard({
         </span>
       ) : delivery === "sending" ? (
         <span className="hint">
-          Answer sent. Waiting for {run.machine?.name ?? "the machine"} to go on.
+          Answer sent. Waiting on {run.machine?.name ?? "the machine"}.
         </span>
       ) : (
         <div className="row-flex">

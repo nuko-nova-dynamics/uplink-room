@@ -98,7 +98,7 @@ export function notifySpec(request: NotifyRequest, platform: NodeJS.Platform): N
     const where = request.machine ? ` on ${clip(request.machine, 40)}` : "";
     return {
       title: "You have control",
-      body: `You're in control of ${clip(request.terminal, 60)}${where} now.`,
+      body: `You're in control of ${clip(request.terminal, 60)}${where}.`,
       buttons: [{ text: "Open", choice: "open" }],
     };
   }

@@ -91,7 +91,7 @@ test("only whoever the machine belongs to shares its Rex tabs, only found ones, 
 
   await expect(ana.as.mutation(api.rex.share, { teamId, machineId, tabRef: "block:agent", access: "watch" })).rejects.toThrow(/belongs to Julio/);
   await expect(julio.as.mutation(api.rex.share, { teamId, machineId, tabRef: "block:other", access: "watch" })).rejects.toThrow(/found/);
-  await expect(julio.as.mutation(api.rex.share, { teamId, machineId, tabRef: "block:agent", access: "open" })).rejects.toThrow(/at most drive/);
+  await expect(julio.as.mutation(api.rex.share, { teamId, machineId, tabRef: "block:agent", access: "open" })).rejects.toThrow(/at most Ask for control/);
   await julio.as.mutation(api.machines.stopSharing, { teamId, machineId });
   await expect(julio.as.mutation(api.rex.share, { teamId, machineId, tabRef: "block:agent", access: "watch" })).rejects.toThrow(/stopped/);
 });

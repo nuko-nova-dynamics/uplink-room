@@ -44,11 +44,11 @@ export class ChannelBoundary extends Component<
           <Empty
           action={
             <button className="btn" type="button" onClick={this.props.onLeave}>
-              Open your Inbox
+              Open Inbox
             </button>
           }
         >
-          You aren't in this channel any more.
+          You're no longer in this channel.
           </Empty>
         </>
       );

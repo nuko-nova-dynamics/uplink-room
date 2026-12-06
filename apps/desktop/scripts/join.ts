@@ -33,7 +33,7 @@ let token = "";
     await page.getByLabel("Email", { exact: true }).fill(SECOND_EMAIL);
     // No email: the second person is a test account, and the script carries the token itself.
     await page.getByLabel("Email them the invite").uncheck();
-    await page.getByRole("button", { name: "Make an invite" }).click();
+    await page.getByRole("button", { name: "Create invite" }).click();
     // The box shows the join link; the token is the part after "#".
     token = (await page.locator(".secret-box").textContent())!.trim().split("#").pop()!;
     console.log("invite token made:", token.slice(0, 6) + "…");
@@ -122,7 +122,7 @@ let token = "";
     await page.getByRole("option", { name: "julio-mbp (Julio Díaz's)" }).click();
     await page.getByLabel("Name").fill("My Claude login");
     await settle();
-    const make = page.getByRole("button", { name: "Make profile" });
+    const make = page.getByRole("button", { name: "Create profile" });
     console.log("make profile disabled before accepting:", await make.isDisabled());
     await both("16-profile-warning");
     await page.getByLabel(/I understand that/).check();

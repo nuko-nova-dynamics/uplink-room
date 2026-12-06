@@ -25,21 +25,19 @@ const path = (value: string | undefined) => (
 function what(s: BridgeCli): ReactNode {
   if (s.state === "stale") {
     return s.runs ? (
-      <>It runs another copy of Uplink Room: {path(s.target)}. </>
+      <>Points to another copy: {path(s.target)}. </>
     ) : (
-      <>
-        {path(s.found)} links to a copy of Uplink Room that's gone: {path(s.target)}.{" "}
-      </>
+      <>{path(s.found)} points to a removed copy: {path(s.target)}. </>
     );
   }
   if (s.state === "other") {
-    if (s.runs) return <>It runs another install: {path(s.target ?? s.found)}. </>;
+    if (s.runs) return <>Points to another install: {path(s.target ?? s.found)}. </>;
     return s.target ? (
       <>
-        {path(s.found)} links to {path(s.target)}, which isn't Uplink Room's.{" "}
+        {path(s.found)} points to {path(s.target)}.{" "}
       </>
     ) : (
-      <>Something that doesn't run is at {path(s.found)}. </>
+      <>Non-executable file at {path(s.found)}. </>
     );
   }
   return null;
@@ -52,14 +50,15 @@ function besides(s: BridgeCli): ReactNode {
     .map((t) => t.name);
   return more.length ? (
     <>
-      , with{" "}
+      {" "}
+      (and{" "}
       {more.map((name, index) => (
         <span key={name}>
           {index ? " and " : ""}
           <span className="mono">{name}</span>
         </span>
-      ))}{" "}
-      beside it
+      ))}
+      )
     </>
   ) : null;
 }
@@ -69,32 +68,27 @@ function describe(s: BridgeCli): ReactNode {
     if (s.relativeFirst) {
       return (
         <>
-          A new terminal finds this app's bridge at {path(s.found)}, but your PATH looks in a folder
-          relative to the terminal's first, so what uplink-bridge runs depends on where you are.
-          Commands here use the full path.
+          Found at {path(s.found)}, but your PATH checks a folder relative to the terminal first, so
+          what runs depends on where you are. Commands here use the full path.
         </>
       );
     }
     return s.platform === "win32" ? (
-      "New terminals run this app's bridge. A terminal opened before needs reopening."
+      "Ready in new terminals. Reopen existing terminals."
     ) : (
-      <>A new terminal runs this app's bridge, linked from {path(s.found)}.</>
+      <>Linked at {path(s.found)}.</>
     );
   }
   const install = s.install;
   if (!install) return what(s);
   if (install.kind === "link") {
-    const admin = install.admin ? ", and macOS asks for an administrator's password." : ".";
-    return install.replaces ? (
+    const admin = install.admin ? " (requires administrator password)." : ".";
+    return (
       <>
         {what(s)}
-        The app points {path(install.at)} at its own bridge instead{admin}
-      </>
-    ) : (
-      <>
-        {what(s)}
-        {s.state === "missing" ? "Add it to run the bridge from any terminal. " : ""}The app adds{" "}
-        {path(install.at)}, linked to its bridge{besides(s)}
+        {install.replaces ? "Points " : "Links "}
+        {path(install.at)} {install.replaces ? "at this app's bridge instead" : "to this app's bridge"}
+        {install.replaces ? "" : besides(s)}
         {admin}
       </>
     );
@@ -102,9 +96,7 @@ function describe(s: BridgeCli): ReactNode {
   if (install.kind === "user-path") {
     return (
       <>
-        {what(s)}
-        {s.state === "missing" ? "Add it to run the bridge from any terminal. " : ""}The app puts
-        its bin folder first in your PATH; then open a new terminal.
+        {what(s)}Puts the app's bin folder first in your PATH. Then open a new terminal.
       </>
     );
   }
@@ -112,8 +104,7 @@ function describe(s: BridgeCli): ReactNode {
     case "appimage":
       return (
         <>
-          {what(s)}An AppImage can't go on PATH: its path changes on every launch. Install the .deb
-          instead, or install the bridge with npm as Link a machine shows for another machine.
+          {what(s)}AppImage paths change on each launch. Use the .deb package or install via npm.
         </>
       );
     case "package":
@@ -121,8 +112,8 @@ function describe(s: BridgeCli): ReactNode {
         <>
           {what(s)}
           {s.state === "missing"
-            ? "The .deb links /usr/bin/uplink-bridge when it installs, and it isn't there now. To add one in /usr/local/bin, run:"
-            : "To use this app's, remove that one, then run:"}
+            ? "To link in /usr/local/bin, run:"
+            : "Remove the existing install, then run:"}
         </>
       );
     case "shadowed":
@@ -130,18 +121,14 @@ function describe(s: BridgeCli): ReactNode {
         <>
           {what(s)}
           {s.platform === "win32"
-            ? "That one is in the system PATH, which comes first, and changing it needs an administrator."
-            : "That one comes earlier on your PATH than /usr/local/bin, so the app can't put its own first."}
+            ? "A system PATH entry takes priority (requires administrator)."
+            : "Another install comes earlier on PATH than /usr/local/bin."}
         </>
       );
     case "occupied":
-      return <>{what(s)}The app doesn't replace what isn't its own. Remove it, then Add to PATH.</>;
+      return <>{what(s)}Remove the existing file, then click Add to PATH.</>;
     case "folder-not-on-path":
-      return (
-        <>
-          {what(s)}Your terminal's PATH doesn't include /usr/local/bin, where the app would link it.
-        </>
-      );
+      return <>{what(s)}Add /usr/local/bin to your PATH first.</>;
   }
 }
 
@@ -164,14 +151,10 @@ export function BridgeCliRow({ cli }: { cli: BridgeCliView }) {
         </span>
         <span className="setup-perm-text">
           <b>
-            <span className="mono">uplink-bridge</span> in a terminal
+            <span className="mono">uplink-bridge</span>
           </b>
           <span className="muted">
-            {status
-              ? describe(status)
-              : status === undefined
-                ? "Checking what a new terminal runs…"
-                : error}
+            {status ? describe(status) : status === undefined ? "Checking PATH…" : error}
           </span>
         </span>
         {status ? (

@@ -40,7 +40,7 @@ export function readPairing(read: () => string): PairingOnDisk {
 }
 
 export const ALREADY_LINKED =
-  "This computer is already linked. To replace its pairing, open Settings, Setup, choose Run setup again, then Replace this pairing.";
+  "This computer is already linked. To replace its pairing, open Settings, Setup, run setup again, and choose Replace pairing.";
 
 /** The renderer's request, or null when it isn't one. `replace` is true only when sent as true. */
 export function parsePairRequest(value: unknown): PairRequest | null {
@@ -51,7 +51,7 @@ export function parsePairRequest(value: unknown): PairRequest | null {
 }
 
 export const CANT_CHECK =
-  "Couldn't check whether this computer is already linked, so it wasn't linked again. Check again from setup's link step.";
+  "Couldn't check whether this computer is already linked, so it wasn't linked again. Try again from Setup.";
 
 /** Why this request must not pair the computer, or null when it may: a pairing that exists or can't be read needs replace. */
 export function pairRefusal(request: PairRequest, current: PairingOnDisk): string | null {

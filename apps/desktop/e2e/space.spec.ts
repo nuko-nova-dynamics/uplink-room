@@ -50,7 +50,7 @@ test("the driver who shared it can lower access but not pass the machine's limit
     // The driver's badge is just "Input on" since #101; the frame's title still names the driver.
     await expect(page.getByText("Input on", { exact: true })).toBeVisible();
     await expect(page.locator("iframe.space-frame")).toHaveAttribute("title", /you're driving/);
-    await expect(page.getByRole("button", { name: "Hand it over" })).toBeVisible();
+    await expect(page.getByRole("button", { name: "Hand off" })).toBeVisible();
     await expect(page.getByRole("button", { name: "Pass the wheel" })).toBeVisible();
     await expect(page.frameLocator("iframe.space-frame").getByRole("img")).toBeVisible();
     await shot(`28-space-driving-${theme}`);

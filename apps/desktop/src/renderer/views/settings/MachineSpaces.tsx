@@ -43,9 +43,7 @@ export function MachineSpaces({
     <div className="panel-section">
       <span className="label">Spaces</span>
       {found && found.length === 0 ? (
-        <span className="faint">
-          No Cua Spaces found here. Spaces made with Cua on this machine show up here.
-        </span>
+        <span className="faint">No Cua Spaces found on this machine.</span>
       ) : null}
       {(found ?? []).map((space) => {
         const live = shared?.find((s) => s.spaceId === space.spaceId);

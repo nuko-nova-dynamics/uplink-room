@@ -44,10 +44,10 @@ export type RunInbox = {
 };
 
 const HEARING: Record<LiveRunFacts["hearing"], { icon: "live" | "clock" | "terminal"; text: (machine: string) => string }> = {
-  mid_task: { icon: "live", text: () => "Hears you mid-task: a message reaches it after its next step." },
-  between_turns: { icon: "clock", text: () => "Hears you between turns: a message reaches it when its turn ends." },
-  none: { icon: "terminal", text: () => "Can't take messages here. Its agent reads the room with the uplink command." },
-  unknown: { icon: "clock", text: (machine) => `Messages wait here until Uplink Room on ${machine} can deliver them.` },
+  mid_task: { icon: "live", text: () => "Messages reach it after its next step." },
+  between_turns: { icon: "clock", text: () => "Messages reach it when its turn ends." },
+  none: { icon: "terminal", text: () => "Doesn't take direct messages. Reads via the uplink CLI." },
+  unknown: { icon: "clock", text: (machine) => `Queued until Uplink Room on ${machine} can deliver.` },
 };
 
 type InboxMessage = NonNullable<RunInbox["messages"]>[number];
@@ -60,13 +60,13 @@ function placeName(place: string | undefined): string {
 }
 
 const FAILED: Record<NonNullable<InboxMessage["error"]>, (m: InboxMessage) => string> = {
-  run_ended: () => "Didn't reach it: its terminal ended first.",
-  driver_changed: () => "Didn't reach it: its driver changed to someone who can't see where this was posted.",
-  not_heard: () => "Didn't reach it: its driver now lets only them and their agents message it.",
-  deleted: () => "Didn't reach it: the message was deleted first.",
-  unsure: () => "May not have reached it: its session took it twice without saying it arrived.",
+  run_ended: () => "Not delivered: terminal ended.",
+  driver_changed: () => "Not delivered: whoever is in control now can't see where this was posted.",
+  not_heard: () => "Not delivered: whoever is in control now lets only them and their agents message it.",
+  deleted: () => "Not delivered: message was deleted.",
+  unsure: () => "May not have been delivered: its session took it twice without confirming.",
   // What a run hears shows in its terminal or thread, which people outside a private place can see (ADR 0039).
-  visible_outside: (m) => `Didn't reach it: this run is visible to people outside ${placeName(m.place)}, so it can't hear messages from there.`,
+  visible_outside: (m) => `Not delivered: this run is visible outside ${placeName(m.place)}, so it can't hear messages from there.`,
 };
 
 function statusText(m: InboxMessage): string {
@@ -122,13 +122,13 @@ export function RunMessages({
             </PickOne>
             <span className="hint">
               {run.hears === "anyone"
-                ? "Anyone who can see it, people and agents."
-                : "You and your agents. Others' messages still post, but don't reach it."}
+                ? "Anyone who can see this run."
+                : "Only you and your agents. Other messages still post but aren't delivered."}
             </span>
           </>
         ) : (
           <span className="hint">
-            {run.hears === "anyone" ? "Anyone in the team can message it." : `Only ${person.name} and their agents can message it.`}
+            {run.hears === "anyone" ? "Anyone in the team." : `Only ${person.name} and their agents.`}
           </span>
         )}
       </div>
@@ -139,7 +139,7 @@ export function RunMessages({
           </p>
         ) : null
       ) : messages.length === 0 ? (
-        <p className="hint">Nothing sent to it yet.</p>
+        <p className="hint">No messages yet.</p>
       ) : (
         <ul className="run-inbox" aria-label="Sent to this run">
           {messages.map((m) => {
@@ -158,7 +158,7 @@ export function RunMessages({
                       {agoText(m.at)}
                     </span>
                   </div>
-                  {m.text !== undefined ? <p className="run-inbox-text">{m.text}</p> : <p className="hint">A message you can't see here.</p>}
+                  {m.text !== undefined ? <p className="run-inbox-text">{m.text}</p> : <p className="hint">Message hidden.</p>}
                   <span className="hint">{statusText(m)}</span>
                 </div>
               </li>

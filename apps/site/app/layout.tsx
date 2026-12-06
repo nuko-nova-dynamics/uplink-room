@@ -20,7 +20,7 @@ export const metadata: Metadata = {
   metadataBase: new URL("https://uplinkroom.com"),
   title: { default: "Uplink Room", template: "%s | Uplink Room" },
   description:
-    "Uplink Room is a desktop app for teams that work with coding agents. It connects the agents you already use to channels, calls and projects, and gives each person one Inbox of what needs them.",
+    "A desktop app for teams working with coding agents. It connects the agents you already use to channels, calls and projects, and gives each person one Inbox.",
   applicationName: "Uplink Room",
 };
 
@@ -36,7 +36,7 @@ export default function RootLayout({ children }: { children: ReactNode }) {
     <html lang="en" className={`${ui.variable} ${mono.variable}`}>
       <body>
         <a className="skip" href="#main">
-          Skip to the content
+          Skip to content
         </a>
         <div className="page">
           <SiteHeader />

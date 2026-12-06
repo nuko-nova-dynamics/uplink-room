@@ -417,15 +417,13 @@ export default function DocViewer({
       </div>
       {cantKeep ? (
         <div className="viewer-note">
-          This file has Markdown the rich editor can't keep, such as raw HTML, so it is edited as
-          source. Saving here keeps all of it.
+          This file has Markdown the rich editor can't keep, such as raw HTML, so you're editing its
+          source. Saving keeps all of it.
         </div>
       ) : null}
       {restorable ? (
         <div className="viewer-note" role="alert">
-          <span className="grow">
-            This doc has edits from earlier on this computer that weren't saved.
-          </span>
+          <span className="grow">Unsaved edits found on this computer.</span>
           <button
             className="btn"
             type="button"
@@ -434,7 +432,7 @@ export default function DocViewer({
               setRestorable(null);
             }}
           >
-            Discard them
+            Discard
           </button>
           <button
             className="btn primary"
@@ -446,7 +444,7 @@ export default function DocViewer({
               changed(restorable.content);
             }}
           >
-            Restore them
+            Restore
           </button>
         </div>
       ) : null}
@@ -533,7 +531,7 @@ export default function DocViewer({
                 type="button"
                 onClick={() => onPlace({ kind: "text", quote: sourceSelection.quote })}
               >
-                Comment on the selected text
+                Comment on selection
               </button>
             ) : null}
           </div>

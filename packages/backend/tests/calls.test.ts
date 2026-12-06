@@ -139,7 +139,7 @@ test("a participant whose heartbeat stops is dropped, ending the call if they we
     }
     // Ana's app went quiet 80 seconds ago.
     expect((await julio.as.query(api.calls.get, { teamId, callId })).participants.map((p) => p.name)).toEqual(["Julio"]);
-    await expect(ana.as.mutation(api.calls.heartbeat, { teamId, participationId: anaIn })).rejects.toThrow(/not in this call/i);
+    await expect(ana.as.mutation(api.calls.heartbeat, { teamId, participationId: anaIn })).rejects.toThrow(/no longer in this call/i);
 
     await t.finishAllScheduledFunctions(vi.runAllTimers);
     expect((await julio.as.query(api.calls.get, { teamId, callId })).endedAt).toEqual(expect.any(Number));
@@ -201,7 +201,7 @@ test("a webhook about one join leaves the member's other join in the call", asyn
   await t.fetch("/livekit/webhook", { method: "POST", headers: { authorization: await signer.toJwt() }, body });
   expect((await julio.as.query(api.calls.get, { teamId, callId: laptop.callId })).participants.map((p) => p.name)).toEqual(["Julio"]);
   await julio.as.mutation(api.calls.heartbeat, { teamId, participationId: phone.participationId });
-  await expect(julio.as.mutation(api.calls.heartbeat, { teamId, participationId: laptop.participationId })).rejects.toThrow(/not in this call/i);
+  await expect(julio.as.mutation(api.calls.heartbeat, { teamId, participationId: laptop.participationId })).rejects.toThrow(/no longer in this call/i);
 });
 
 test("a stale leave removes only its own join, never a newer one on another device", async () => {

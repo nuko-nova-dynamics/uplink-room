@@ -61,10 +61,10 @@ export function A2AChat({
     return { nameOf: (id) => names.get(id), me };
   }, [session.members, me]);
   const shown = showRun(open, now);
-  const stop = useAct(api.runs.stop, { success: "Asked the agent to stop" });
+  const stop = useAct(api.runs.stop, { success: "Stop requested" });
   // A run given to an agent (ADR 0044) stops here at once: nothing at the agent can be canceled.
   const stopGiven = useAct(api.runs.stop, { success: "Run stopped" });
-  const detach = useAct(api.runs.detach, { success: "No longer followed" });
+  const detach = useAct(api.runs.detach, { success: "Stopped following" });
   const stopping = a2a.cancel?.status === "pending" || a2a.cancel?.status === "sent";
   const cantCancel = a2a.canCancel === "unsupported" || a2a.cancel?.status === "unsupported";
   const finished = open.state === "done" || open.state === "stopped";
@@ -203,8 +203,8 @@ export function A2AChat({
                 <StateIcon state="waiting" size={14} />
                 <b>
                   {open.canReply
-                    ? `${name} is waiting on your answer`
-                    : `${name} is waiting on an answer`}
+                    ? `${name} is waiting for your reply`
+                    : `${name} is waiting for a reply`}
                 </b>
               </div>
             ) : null}
@@ -235,7 +235,7 @@ export function A2AChat({
         </div>
         <span className="grow" />
         {canKeep && finished ? (
-          <Tip label="Keeps this conversation's latest run as the task's result and closes the task.">
+          <Tip label="Keep the latest run as the result and close the task.">
             <button className="btn" type="button" onClick={() => onKeep(open)}>
               <Icon name="check" />
               <span className="control-label"> Keep this one</span>
@@ -244,7 +244,7 @@ export function A2AChat({
         ) : null}
         {open.given && open.canReply ? (
           <Tip
-            label={`Marks the run stopped here. ${name} isn't asked to stop, and its later reports are refused.`}
+            label={`Marks the run stopped here without telling ${name}. Its later reports are refused.`}
           >
             <button
               className="btn small danger"
@@ -257,11 +257,11 @@ export function A2AChat({
         ) : null}
         {a2a.following && !cantCancel && !stopping ? (
           <button className="btn" type="button" onClick={() => void stop({ runId: open.runId })}>
-            <span className="control-label">Ask it to stop</span>
+            <span className="control-label">Request stop</span>
           </button>
         ) : null}
         {a2a.following ? (
-          <Tip label="The room stops following the run. The agent may keep working on it.">
+          <Tip label="Stop following this run. The agent may keep working on it.">
             <button
               className="btn"
               type="button"
@@ -274,13 +274,12 @@ export function A2AChat({
       </div>
       {stopping ? (
         <p className="hint a2a-chat-note">
-          {a2a.cancel!.by.name} asked {name} to stop. Waiting for it to confirm.
+          {a2a.cancel!.by.name} requested a stop. Waiting for {name}…
         </p>
       ) : null}
       {a2a.cancel?.status === "unsupported" ? (
         <p className="hint a2a-chat-note">
-          {name}'s gateway can't cancel from the room. Stop following the run, or stop it at the
-          gateway.
+          {name}'s gateway doesn't support cancel. Stop following here or stop it at the gateway.
         </p>
       ) : null}
       <div ref={list} className="messages a2a-chat-messages">
@@ -384,16 +383,15 @@ export function A2AComposer({
           </div>
         </div>
       ) : run.given && ENDED.has(run.state) ? (
-        <p className="hint">This run ended. Give the task to {name} again to go on.</p>
+        <p className="hint">Run ended. Give the task to {name} again to continue.</p>
       ) : (
         <p className="hint">
-          Only the run's driver, whoever started it, the task's owner or an admin can write to{" "}
-          {name} here.
+          Only whoever is in control, whoever started the run, the task's owner or an admin can write here.
         </p>
       )}
       <div className="a2a-chat-under">
         <span className="muted truncate" aria-live="polite">
-          {writing ? `${writing}…` : a2a.place ? `It's posted in the chat this came from too.` : ""}
+          {writing ? `${writing}…` : a2a.place ? "Also posted in the original chat." : ""}
         </span>
         {a2a.place && onOpenPlace ? (
           <button className="link-btn" type="button" onClick={() => onOpenPlace(a2a.place!)}>

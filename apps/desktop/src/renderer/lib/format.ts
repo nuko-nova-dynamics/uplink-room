@@ -9,10 +9,10 @@ export function accessRank(access: Access): number {
 }
 
 export const ACCESS_META: Record<Access, { label: string; description: string }> = {
-  watch: { label: "View", description: "Teammates can see the terminal, and can't type." },
+  watch: { label: "View", description: "See the terminal without typing." },
   suggest: {
     label: "Suggest",
-    description: "Teammates can propose commands. Whoever is in control decides whether to send them.",
+    description: "Teammates propose commands. Whoever is in control decides whether to send them.",
   },
   drive: {
     label: "Ask for control",
@@ -20,7 +20,7 @@ export const ACCESS_META: Record<Access, { label: string; description: string }>
   },
   open: {
     label: "Take control",
-    description: "Anyone can take control. Only one keyboard is on at a time.",
+    description: "Anyone can take control, one at a time.",
   },
 };
 

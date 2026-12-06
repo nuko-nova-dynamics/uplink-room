@@ -35,6 +35,7 @@ import {
   requireMachineControl,
   actorMayDriveThere,
   requireMayDriveThere,
+  accessLabel,
 } from "./lib/machines";
 import { audit, inTeam, maybeView, memberView, nextDriverInChannel, runsInChannel, teamMember } from "./lib/members";
 import { sendToBridge } from "./lib/outbox";
@@ -94,7 +95,7 @@ function isDriver(actor: Actor, run: Doc<"runs">): boolean {
 }
 
 function requireDriver(actor: Actor, run: Doc<"runs">): void {
-  if (!isDriver(actor, run)) throw roomError("forbidden", "Only the thread's driver can do this. Ask for the wheel first.");
+  if (!isDriver(actor, run)) throw roomError("forbidden", "Only whoever is in control of this thread can do this. Ask for control first.");
 }
 
 /**
@@ -124,7 +125,7 @@ async function requireMayBeHandedWheel(ctx: QueryCtx, machine: Doc<"machines">, 
 function requireAtLeast(run: Doc<"runs">, access: "suggest" | "drive", what: string) {
   const current = threadAccessOf(run);
   if (accessRank(current) < accessRank(access)) {
-    throw roomError("forbidden", `This thread is set to ${current}, so teammates can't ${what}.`);
+    throw roomError("forbidden", `This thread is set to ${accessLabel(current)}, so teammates can't ${what}.`);
   }
 }
 
@@ -133,7 +134,7 @@ function requireDriverChanges(machine: Doc<"machines">) {
   if (!bridgeHandles(machine, "thread_driver")) {
     throw roomError(
       "invalid",
-      `The bridge on ${machine.name} is too old to pass a thread's wheel. Update Uplink Room there, then try again.`,
+      `The bridge on ${machine.name} is too old to hand off a thread. Update Uplink Room there, then try again.`,
     );
   }
 }
@@ -144,7 +145,7 @@ async function setDriver(ctx: MutationCtx, actor: Actor, run: ThreadRun, memberI
   // A thread from a private channel or direct message is driven only by someone still in it (ADR 0016).
   const channel = run.directChannelId ? await ctx.db.get(run.directChannelId) : null;
   if (channel && !(await memberCanSee(ctx, channel, member._id))) {
-    throw roomError("forbidden", "They're no longer in the channel this thread came from, so they can't drive it.");
+    throw roomError("forbidden", "They're no longer in the channel this thread came from, so they can't be in control of it.");
   }
   await ctx.db.patch(run._id, { driverId: member._id });
   const requests = await ctx.db
@@ -281,7 +282,7 @@ export const { person: setAccess, agent: setAccessAgent } = roomMutation({
     const run = await openThread(ctx, actor, args.runId);
     const machine = await machineOf(ctx, run);
     if (accessRank(args.access) > accessRank(machine.mostOpenAccess)) {
-      throw roomError("invalid", `This machine allows at most ${machine.mostOpenAccess}.`);
+      throw roomError("invalid", `This machine allows at most ${accessLabel(machine.mostOpenAccess)}.`);
     }
     const current = threadAccessOf(run);
     const lowering = accessRank(args.access) <= accessRank(current);
@@ -349,8 +350,8 @@ export const { person: requestWheel, agent: requestWheelAgent } = roomMutation({
   args: { runId: v.id("runs") },
   handler: async (ctx, actor, args) => {
     const run = await openThread(ctx, actor, args.runId);
-    if (isDriver(actor, run)) throw roomError("conflict", "You already drive this thread.");
-    requireAtLeast(run, "drive", "ask for the wheel");
+    if (isDriver(actor, run)) throw roomError("conflict", "You're already in control of this thread.");
+    requireAtLeast(run, "drive", "ask for control");
     const pending = await ctx.db
       .query("threadWheelRequests")
       .withIndex("by_run", (q) => q.eq("runId", run._id))
@@ -391,8 +392,8 @@ export const { person: answerWheelRequest, agent: answerWheelRequestAgent } = ro
     if (request.status !== "pending") throw roomError("conflict", "This request was already answered.");
     if (args.grant) {
       // Access may have dropped since the request was made.
-      requireAtLeast(run, "drive", "be handed the wheel");
-      await requireMayBeHandedWheel(ctx, machine, run, request.fromId, "be handed the wheel");
+      requireAtLeast(run, "drive", "be handed control");
+      await requireMayBeHandedWheel(ctx, machine, run, request.fromId, "be handed control");
       requireDriverChanges(machine);
       await setDriver(ctx, actor, run, request.fromId);
     } else {
@@ -415,11 +416,11 @@ export const { person: takeWheel, agent: takeWheelAgent } = roomMutation({
     const machine = await machineOf(ctx, run);
     // On a machine that takes runs only from its person, only whoever may be handed the wheel there
     // takes it, whatever the thread's own level (ADR 0025).
-    if (!(await requireMayBeHandedWheel(ctx, machine, run, actor.member._id, "take the wheel"))) {
-      if (access === "drive") throw roomError("forbidden", "This thread is set to drive: ask the driver for the wheel.");
+    if (!(await requireMayBeHandedWheel(ctx, machine, run, actor.member._id, "take control"))) {
+      if (access === "drive") throw roomError("forbidden", "This thread is set to Ask for control: ask whoever is in control.");
       // Below Drive the bridge takes a new driver only if it is exactly whoever started the thread.
       if (access !== "open" && actor.member._id !== run.startedBy) {
-        throw roomError("forbidden", `This thread is set to ${access}, so only whoever started it can take the wheel.`);
+        throw roomError("forbidden", `This thread is set to ${accessLabel(access)}, so only whoever started it can take control.`);
       }
     }
     requireDriverChanges(machine);
@@ -438,11 +439,11 @@ export const { person: passWheel, agent: passWheelAgent } = roomMutation({
     const run = await openThread(ctx, actor, args.runId);
     const isStarter = run.startedBy !== undefined && actsFor(actor, run.startedBy);
     if (!isDriver(actor, run) && !isStarter) {
-      throw roomError("forbidden", "Only the driver, or whoever started the thread, can pass the wheel.");
+      throw roomError("forbidden", "Only whoever is in control, or whoever started the thread, can hand it off.");
     }
     const machine = await machineOf(ctx, run);
-    const restricted = await requireMayBeHandedWheel(ctx, machine, run, args.to, "be handed the wheel");
-    if (!restricted && args.to !== run.startedBy) requireAtLeast(run, "drive", "be handed the wheel");
+    const restricted = await requireMayBeHandedWheel(ctx, machine, run, args.to, "be handed control");
+    if (!restricted && args.to !== run.startedBy) requireAtLeast(run, "drive", "be handed control");
     requireDriverChanges(machine);
     await setDriver(ctx, actor, run, args.to);
     return null;

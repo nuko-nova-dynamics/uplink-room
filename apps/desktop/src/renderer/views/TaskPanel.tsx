@@ -216,7 +216,7 @@ export function TaskPanel({
   const checkingMachines = needsMachinePresence && machines === undefined;
   const machinePresencePending = (run: RunView) => Boolean(checkingMachines && run.machine);
   const offline = offlineMachines(machines);
-  const keepRun = useAct(api.tasks.keepRun, { success: "Kept. The task is closed." });
+  const keepRun = useAct(api.tasks.keepRun, { success: "Run kept. Task closed." });
   const stopRun = useAct(api.runs.stop);
   const toast = useToast();
   const update = useAct(api.tasks.update, { success: "Task saved" });
@@ -426,7 +426,7 @@ export function TaskPanel({
             <div className="section-label">
               <span>Runs</span>
               {groups.length > 1 ? (
-                <span className="hint">Side by side, to compare what each one did.</span>
+                <span className="hint">Compare runs side by side.</span>
               ) : null}
             </div>
             {checkingMachines ? (
@@ -435,8 +435,7 @@ export function TaskPanel({
             {task.runs.length === 0 ? (
               <div className="runs-empty">
                 <p>
-                  No runs yet. Start one, or start several with different agents and keep the one
-                  that does it best.
+                  No runs yet. Start one, or run several agents and keep the best result.
                 </p>
               </div>
             ) : (
@@ -604,7 +603,7 @@ function EditTaskDialog({
           className="textarea"
           rows={5}
           value={description}
-          placeholder="What done looks like, so a run knows when to stop."
+          placeholder="What done looks like"
           onValueChange={(value) => setDescription(value)}
         />
       </Field>
@@ -761,8 +760,7 @@ function RunCard({
             <span className="hint">
               {run.lastAnswer.by.memberId === me ? "You" : run.lastAnswer.by.name}{" "}
               {run.lastAnswer.answer === "allow" ? "allowed" : "denied"} it{" "}
-              {answerAge}. Waiting for {run.machine?.name ?? "the machine"} to
-              go on.
+              {answerAge}. Waiting on {run.machine?.name ?? "the machine"}.
             </span>
           ) : deliveryDetail && answerLocked(delivery) ? (
             <span className="hint" role="status">{deliveryDetail}</span>
@@ -787,8 +785,8 @@ function RunCard({
           ) : !canAnswer || run.prompt.kind !== "approval" ? (
             <span className="hint">
               {run.driver && run.driver.memberId !== me
-                ? `${run.driver.name} is in control of this run, so it waits in ${run.driver.name}'s Inbox to answer.`
-                : "Answer it in its terminal."}
+                ? `${run.driver.name} is in control and can answer from their Inbox.`
+                : "Answer in the terminal."}
             </span>
           ) : null}
         </div>
@@ -851,7 +849,7 @@ function RunCard({
         ) : null}
         {/* Keeping a run closes the task, so it's offered once the run has finished its work. */}
         {canKeep && (run.state === "done" || run.state === "stopped") ? (
-          <Tip label="Keeps this run as the task's result and closes the task.">
+          <Tip label="Keep this run as the result and close the task.">
             <button className="btn" type="button" onClick={onKeep}>
               <Icon name="check" />
               <span className="control-label"> Keep this run</span>
@@ -870,10 +868,10 @@ function RunCard({
             label={
               run.threadRef && run.machine
                 ? machineOffline
-                  ? "Marks the run closed in Room. Its machine hasn’t confirmed it stopped."
+                  ? "Marks the run closed in Room. Its machine hasn't confirmed it stopped."
                   : "Asks the machine to stop this run."
                 : machineOffline
-                  ? `${run.machine?.name ?? "Its machine"} is offline: the run is marked stopped here now, and the machine gets the stop when its bridge is back.`
+                  ? `${run.machine?.name ?? "Its machine"} is offline. The run is marked stopped here, and the machine gets the stop when its bridge is back.`
                   : ""
             }
           >
@@ -894,7 +892,7 @@ function RunCard({
 function blockTag(block: string): string {
   const level = /is set to (View|Suggest): teammates/.exec(block)?.[1];
   if (level) return `Set to ${level}`;
-  if (block.startsWith("Its bridge is offline")) return "Offline";
+  if (block.startsWith("Bridge is offline")) return "Offline";
   if (block.startsWith("Sharing is stopped")) return "Sharing stopped";
   if (block.startsWith("No free slot")) return "No free slot";
   if (block.includes("deleted")) return "Being deleted";
@@ -971,13 +969,12 @@ export function WhereItRuns({
       {refusal ? <span className="hint">{refusal}</span> : null}
       {where === "rex" && rex?.machineName ? (
         <span className="hint">
-          Opens a new tab in Rex on <span className="mono">{rex.machineName}</span>, in its Uplink
-          Room session, so whoever is at that machine sees it too. Approvals are answered by typing
-          in it.
+          Opens a tab in Rex on <span className="mono">{rex.machineName}</span>, in its Uplink Room
+          session, so whoever is at that machine sees it too. Answer approvals by typing in it.
         </span>
       ) : rex?.block ? (
         <span className="hint" id={rexWhyId}>
-          In Rex is off. {rex.block}
+          {rex.block}
         </span>
       ) : null}
     </div>
@@ -1062,12 +1059,12 @@ export function StartRunDialog({
       : machines === undefined
         ? "Loading machines…"
         : machines.length === 0
-          ? "Pair a machine in Settings to start a run."
+          ? "Link a machine in Settings to start a run."
           : machines.some((row) => machineBlock(row, mineOn(row)) === null)
             ? null // The effect is about to pick an available machine.
             : onlyMachine
               ? `${onlyMachine.name}: ${machineBlock(onlyMachine, mineOn(onlyMachine))}`
-              : "No machine can take a run right now. Check the Machine list.";
+              : "No machine available. Check the list above.";
   const fromMachine = from
     ? machines?.find((m) => m.machineId === from.machineId)?.name
     : undefined;
@@ -1205,15 +1202,14 @@ export function StartRunDialog({
     >
       {from ? (
         <p className="run-again-note">
-          Starts the {harnessLabel(from.harness)} run{fromMachine ? ` from ${fromMachine}` : ""}{" "}
-          again
+          Re-runs {harnessLabel(from.harness)}{fromMachine ? ` on ${fromMachine}` : ""}
           {from.repo ? (
             <>
               {" "}
               in <span>{from.repo}</span>
             </>
           ) : null}
-          . Change anything below first.
+          .
         </p>
       ) : null}
       {agents.length > 0 ? (
@@ -1274,18 +1270,17 @@ export function StartRunDialog({
                     <span className="sub">
                       {agent.reach === "a2a" ? (
                         <>
-                          It runs on its own gateway. The room follows its task and shows what it
-                          reports.
+                          Runs on its gateway.
                           {peer?.cancel === "unsupported"
-                            ? " Its gateway can't be asked to stop."
+                            ? " Can't be canceled from here."
                             : ""}
                         </>
                       ) : agent.reach === "webhook" ? (
-                        "Its routine gets the task. It reports back here."
+                        "Sent to its routine webhook."
                       ) : agent.reach === "mcp_events" ? (
-                        "The room wakes it over MCP Events with the task. It reports back here."
+                        "Wakes via MCP Events."
                       ) : (
-                        "It sees the task when it checks the room."
+                        "Sees the task on next check-in."
                       )}
                     </span>
                   </Radio>
@@ -1298,7 +1293,7 @@ export function StartRunDialog({
             <Textarea
               id="a2a-prompt"
               className="textarea"
-              placeholder="Leave empty to send the task's title and description."
+              placeholder="Optional. Defaults to task title and description."
               value={prompt}
               onChange={(event) => setPrompt(event.target.value)}
             />
@@ -1324,7 +1319,7 @@ export function StartRunDialog({
             </SegmentedControl>
             {agents.length === 0 && !from ? (
               // One line, so the form (and Access) starts high enough to show at the smallest window.
-              <span className="hint">Outside agents and shared desktops join from Settings.</span>
+              <span className="hint">Add agents or shared desktops in Settings.</span>
             ) : null}
           </div>
 
@@ -1359,8 +1354,8 @@ export function StartRunDialog({
             <FieldDescription className="hint">
               {projectId
                 ? projectRepos.length
-                  ? "From the project's repo list."
-                  : "This project lists no repos yet. Add them on its board."
+                  ? "From this project's repos."
+                  : "No repos listed for this project. Add them on its board."
                 : "This task has no project, so type the repo."}
             </FieldDescription>
           </Field>
@@ -1399,7 +1394,7 @@ export function StartRunDialog({
                         ) : (
                           <span className="muted">
                             {mine
-                              ? "Yours, no slot used"
+                              ? "Yours (no slot used)"
                               : `${Math.max(0, free)} of ${m.slots} slot${m.slots === 1 ? "" : "s"} free`}
                           </span>
                         )}
@@ -1455,13 +1450,11 @@ export function StartRunDialog({
                 <FieldLabel className="label">Logins and settings</FieldLabel>
                 {where === "rex" ? (
                   <span className="hint">
-                    A run in Rex uses the machine setup: Rex starts the tab with its own
-                    environment, so a profile's logins can't be kept apart there.
+                    Rex tabs use the machine's own environment, so profiles don't apply.
                   </span>
                 ) : noProfile ? (
                   <span className="hint" title={noProfile}>
-                    {harnessLabel(harness)} uses the machine setup: the logins, settings and skills
-                    the machine already has.
+                    {harnessLabel(harness)} uses the machine's default setup.
                   </span>
                 ) : (
                   <Picker
@@ -1471,8 +1464,7 @@ export function StartRunDialog({
                     options={[
                       {
                         value: NONE,
-                        label:
-                          "Machine setup (the logins, settings and skills the machine already has)",
+                        label: "Machine default",
                       },
                       ...profilesHere.map((profile) => ({
                         value: profile.profileId as string,
@@ -1484,8 +1476,7 @@ export function StartRunDialog({
                 )}
                 {noProfile || where === "rex" ? null : (
                   <FieldDescription className="hint">
-                    To use your own logins, make a profile on this machine in Settings, then
-                    Profiles.
+                    To use your own logins, make a profile in Settings, Profiles.
                   </FieldDescription>
                 )}
               </Field>
@@ -1536,7 +1527,7 @@ export function StartRunDialog({
                 <span className="hint">
                   {accessLine(access, "terminal", { me: true })}
                   {machine && accessRank(machine.mostOpenAccess) < 3
-                    ? ` Levels above ${ACCESS_META[machine.mostOpenAccess].label} are off: ${machine.name} allows at most ${ACCESS_META[machine.mostOpenAccess].label}.`
+                    ? ` ${machine.name} allows at most ${ACCESS_META[machine.mostOpenAccess].label}.`
                     : ""}
                 </span>
               </div>
@@ -1560,13 +1551,13 @@ export function StartRunDialog({
               />
               <FieldDescription className="hint">
                 {runtimeMode === "approval-required" && where === "terminal"
-                  ? `${harnessLabel(harness)} starts with its own settings on the machine, as it always has.`
+                  ? `Uses ${harnessLabel(harness)}'s default settings on this machine.`
                   : MODE_META[runtimeMode].line}
                 {modeCap && modes.some((mode) => runtimeModeRank(mode) > runtimeModeRank(modeCap))
-                  ? ` ${machine?.name ?? "This machine"} allows up to ${MODE_META[modeCap].label}; whoever it belongs to can allow more in Settings, Machines.`
+                  ? ` ${machine?.name ?? "This machine"} allows up to ${MODE_META[modeCap].label}. Whoever it belongs to can allow more in Settings, Machines.`
                   : ""}
                 {where === "thread"
-                  ? " The driver can change it later from the thread's header."
+                  ? " Whoever is in control can change it from the thread's header."
                   : ""}
               </FieldDescription>
             </Field>
@@ -1601,7 +1592,7 @@ function pullRequestLine(pr: {
   error?: string;
 }): string {
   const name = `${pr.repo}#${pr.number}${pr.title ? ` ${pr.title}` : ""}`;
-  if (!pr.state) return `${name}: ${pr.error ?? "reading it from GitHub"}`;
+  if (!pr.state) return `${name}: ${pr.error ?? "loading from GitHub…"}`;
   const review = pr.review === "approved" ? "approved" : pr.review === "changes_requested" ? "changes requested" : null;
   const checks = pr.checks === "none" ? null : `checks ${pr.checks}`;
   return [`${name}: ${pr.state}`, review, checks].filter(Boolean).join(", ");
@@ -1639,7 +1630,7 @@ function TaskPlan({
         {task.queued ? (
           <li>
             <span className="task-plan-label">Queued</span>
-            {`Starts on ${task.queued.machine.name} by itself${open.length ? " once what it waits for is closed" : ""}`}
+            {`Starts on ${task.queued.machine.name}${open.length ? " once the tasks it needs are closed" : ""}`}
             {task.queued.lastRefusal ? `. Can't start yet: ${task.queued.lastRefusal}` : ""}
           </li>
         ) : null}

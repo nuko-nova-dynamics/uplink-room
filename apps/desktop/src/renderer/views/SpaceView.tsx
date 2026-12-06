@@ -59,11 +59,11 @@ type Uplink = {
 const desktop = (window as unknown as { uplink?: Uplink }).uplink;
 
 const FAIL_TEXT: Record<string, string> = {
-  space_not_shared: "the bridge isn't sharing this Space any more",
+  space_not_shared: "bridge stopped sharing this Space",
   sharing_stopped: "sharing is stopped on its machine",
-  unreachable: "Cua can't reach the Space on its machine",
-  cua_failed: "Cua didn't answer on its machine",
-  wheel_moved: "control moved while it opened",
+  unreachable: "Cua can't reach this Space",
+  cua_failed: "Cua didn't respond",
+  wheel_moved: "control changed while opening",
 };
 
 export function SpaceView({ spaceId, nav }: { spaceId: Id<"spaces">; nav: Nav }) {
@@ -86,7 +86,7 @@ export function SpaceView({ spaceId, nav }: { spaceId: Id<"spaces">; nav: Nav })
   const answerWheel = useAct(api.spaces.answerWheelRequest);
   const suggest = useAct(api.spaces.suggest, { success: "Suggested" });
   const answerSuggestion = useAct(api.spaces.answerSuggestion);
-  const stopSharing = useAct(api.spaces.stopSharing, { success: "Stopped sharing the Space" });
+  const stopSharing = useAct(api.spaces.stopSharing, { success: "Stopped sharing Space" });
 
   const live = space?.status === "live" || space?.status === "starting";
   const running = space?.power === "running";
@@ -159,9 +159,9 @@ export function SpaceView({ spaceId, nav }: { spaceId: Id<"spaces">; nav: Nav })
               : {
                   kind: "opening",
                   ...(view?.closedReason === "wheel_moved"
-                    ? { note: "Control moved. Reopening the Space…" }
+                    ? { note: "Control changed. Reopening Space…" }
                     : {}),
-                  ...(urlsKey && !desktop ? { note: "Spaces open only in the desktop app." } : {}),
+                  ...(urlsKey && !desktop ? { note: "Spaces require the desktop app." } : {}),
                 };
 
   const machine = machines?.find((m) => m.machineId === space?.machine?.machineId);
@@ -170,7 +170,7 @@ export function SpaceView({ spaceId, nav }: { spaceId: Id<"spaces">; nav: Nav })
       ? machine.belongsTo.member.memberId === me
       : session.isAdmin;
 
-  if (!space) return <div className="empty">Loading the Space…</div>;
+  if (!space) return <div className="empty">Loading Space…</div>;
   return (
     <SpaceScreen
       space={space}
@@ -350,7 +350,7 @@ export function SpaceScreen({
         {live && machineOffline ? (
           <div className="note space-offline">
             <span className="mono">{space.machine?.name ?? "Its machine"}</span> is offline, so this
-            Space can't be reached or controlled until its bridge is back.
+            Space can't be reached until its bridge is back.
           </div>
         ) : null}
         <SpaceStage stage={stage} space={space} isDriver={isDriver} onRetry={on.retry} />
@@ -373,7 +373,7 @@ export function SpaceScreen({
                     type="button"
                     onClick={() => on.answerWheel(request.requestId, true)}
                   >
-                    Hand it over
+                    Hand off
                   </button>
                   <button
                     className="btn"
@@ -504,7 +504,7 @@ function SpaceStage({
           {stage.kind === "opening" ? (
             <>
               <Icon name="working" className="spin" />
-              <h2>Opening the Space…</h2>
+              <h2>Opening Space…</h2>
               {stage.note ? <p>{stage.note}</p> : null}
             </>
           ) : stage.kind === "ended" ? (
@@ -518,7 +518,7 @@ function SpaceStage({
               <h2>Space {stage.power}</h2>
               <p>
                 This Space is {stage.power} on <span className="mono">{stage.machine}</span>. It
-                shows here again when it starts.
+                appears here once started.
               </p>
             </>
           ) : (
@@ -528,11 +528,11 @@ function SpaceStage({
               <p>
                 {stage.kind === "unreachable" ? (
                   <>
-                    Can't reach <span className="mono">{stage.machine}</span> from this computer. A
-                    Space opens on the same network as its machine, or over Tailscale.
+                    Can't reach <span className="mono">{stage.machine}</span>. Connect to the same
+                    network or Tailscale.
                   </>
                 ) : (
-                  <>The Space didn't open: {stage.reason.trim().replace(/[.]+$/, "")}.</>
+                  <>Couldn't open Space: {stage.reason.trim().replace(/[.]+$/, "")}.</>
                 )}
               </p>
               <button className="btn" type="button" onClick={onRetry}>
@@ -588,15 +588,15 @@ function SuggestForm({
         }
       }}
     >
-      <h2>Suggest to whoever is in control</h2>
+      <h2>Suggest an action</h2>
       <Input
         className="input"
-        placeholder={canSuggest ? "Open Settings, then Deploy" : "This Space is on View"}
+        placeholder={canSuggest ? "Open Settings, then Deploy" : "View only"}
         disabled={!canSuggest}
         value={text}
         maxLength={500}
         onValueChange={updateDraft}
-        aria-label="Suggest to whoever is in control"
+        aria-label="Suggest an action"
       />
       <button
         className="btn"
@@ -607,7 +607,7 @@ function SuggestForm({
         <Icon name="suggest" /> Suggest
       </button>
       {!canSuggest ? (
-        <span className="hint">Teammates can suggest once the access is Suggest or more open.</span>
+        <span className="hint">Suggestions require Suggest access or higher.</span>
       ) : null}
     </form>
   );
@@ -638,7 +638,7 @@ function PassWheel({
           <MenuGroupLabel className="pop-title">Hand off to</MenuGroupLabel>
           {candidates.length === 0 ? (
             <div className="muted" style={{ padding: "6px 9px" }}>
-              Nobody can take it at this access level.
+              No one can take control at this access level.
             </div>
           ) : null}
           {candidates.map((m) => (

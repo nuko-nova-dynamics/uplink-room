@@ -34,12 +34,12 @@ const KIND: Record<Format, { icon: IconName; label: string; hint: string }> = {
   markdown: {
     icon: "doc",
     label: "Doc",
-    hint: "To comment on a passage, select it in the doc and choose Comment.",
+    hint: "Select text to comment.",
   },
   html: { icon: "file", label: "HTML page", hint: "" },
-  pdf: { icon: "pdf", label: "PDF", hint: "Click the page where the comment goes." },
-  image: { icon: "image", label: "Image", hint: "Click the image where the comment goes." },
-  canvas: { icon: "canvas", label: "Canvas", hint: "Click the canvas where the comment goes." },
+  pdf: { icon: "pdf", label: "PDF", hint: "Click to place a comment." },
+  image: { icon: "image", label: "Image", hint: "Click to place a comment." },
+  canvas: { icon: "canvas", label: "Canvas", hint: "Click to place a comment." },
 };
 
 function sizeText(bytes: number): string {
@@ -150,10 +150,7 @@ export function FilesView({ projectId, initialFileId }: { projectId: Id<"project
           </button>
         ))}
         {files && files.length === 0 ? (
-          <div className="file-empty">
-            Docs, canvases, PDFs and images kept in this project show up here. People and agents can
-            pin comments to any spot in them.
-          </div>
+          <div className="file-empty">No files yet.</div>
         ) : null}
       </nav>
 
@@ -168,7 +165,7 @@ export function FilesView({ projectId, initialFileId }: { projectId: Id<"project
         />
       ) : (
         <div className="empty files-empty">
-          <p>{initialFileId && files && openId === initialFileId ? "That linked file is no longer in this project." : "No file open."}</p>
+          <p>{initialFileId && files && openId === initialFileId ? "This file is no longer in this project." : "No file open."}</p>
           <div className="row-flex" style={{ justifyContent: "center" }}>
             <button className="btn" type="button" onClick={() => setCreating(true)}>
               <Icon name="plus" /> New doc or canvas
@@ -527,7 +524,7 @@ function DeleteFileDialog({
       }
     >
       <p className="file-delete-copy">
-        The file and all of its comments are deleted for everyone in the team. This can't be undone.
+        Permanently deletes this file and all its comments for everyone. This can't be undone.
       </p>
     </Dialog>
   );
@@ -601,10 +598,10 @@ function NewFileDialog({
         </ToggleGroup>
         <span className="hint">
           {kind.format === "markdown"
-            ? "Rich text, kept as Markdown so agents read and write it too."
+            ? "Markdown document editable by people and agents."
             : kind.format === "canvas"
               ? "Shapes, arrows and text that people and agents draw on together."
-              : "A page that runs in a sandboxed frame, like an HTML message."}
+              : "Sandboxed HTML page."}
         </span>
       </div>
       <Field className="field">

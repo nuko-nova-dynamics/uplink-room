@@ -117,6 +117,6 @@ export function parseT3ThreadsView(value: unknown): T3ThreadsView {
 /** The bridge's refusal as the person reads it. An older bridge refuses the command it doesn't know. */
 export function t3BridgeError(message: string): string {
   if (message === "Local bridge command failed" || message === "Unknown local bridge command")
-    return "The bridge running on this computer can't list T3 Code threads. Restart Uplink Room, or update uplink-bridge if you run it yourself.";
+    return "This bridge version can't list T3 Code threads. Restart Uplink Room or update uplink-bridge.";
   return message.slice(0, 500);
 }

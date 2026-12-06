@@ -47,8 +47,8 @@ export function pairTitle(pair: Pick<PairView, "people">): string {
 export function pairEndedLine(pair: Pick<PairView, "endedAt" | "endReason">): string | undefined {
   if (pair.endedAt === undefined) return undefined;
   return pair.endReason === "too_few_people"
-    ? "This Pair ended when only one person was left in it. You can still read it."
-    : "This Pair has ended. You can still read it.";
+    ? "This Pair ended when only one person remained. History is read-only."
+    : "This Pair has ended. History is read-only.";
 }
 
 /**
@@ -58,9 +58,7 @@ export function pairEndedLine(pair: Pick<PairView, "endedAt" | "endReason">): st
 export function notDeliveredLine(labels: string[]): string | undefined {
   if (labels.length === 0) return undefined;
   const names = labels.length === 1 ? labels[0]! : `${labels.slice(0, -1).join(", ")} and ${labels.at(-1)!}`;
-  return labels.length === 1
-    ? `${names} didn't get it: its inbox is full. It's still in the Pair.`
-    : `${names} didn't get it: their inboxes are full. It's still in the Pair.`;
+  return `${names} missed this message (inbox full). Posted to the Pair.`;
 }
 
 /** "9:42" until a code expires, or null once it has. */
@@ -90,10 +88,10 @@ export function joinOutcome(result: { pairId: string } | Refusal): { pairId: str
   if (!("refused" in result)) return { pairId: result.pairId };
   const { code, message } = result.refused;
   if (code === "not_found") {
-    return { error: `That code didn't work. It may be mistyped, used already, or more than ${PAIR_CODE_MINUTES} minutes old. Ask for a new one.` };
+    return { error: `That code didn't work. It may be mistyped, already used, or more than ${PAIR_CODE_MINUTES} minutes old. Ask for a new one.` };
   }
-  const wait = /for (\d+ more minutes?)/.exec(message);
-  if (code === "forbidden" && wait) return { error: `Too many wrong codes. No code works for you for ${wait[1]}.` };
+  const wait = /for (\d+)(?: more)? (minutes?)/.exec(message);
+  if (code === "forbidden" && wait) return { error: `Too many wrong codes. Try again in ${wait[1]} ${wait[2]}.` };
   return { error: message };
 }
 

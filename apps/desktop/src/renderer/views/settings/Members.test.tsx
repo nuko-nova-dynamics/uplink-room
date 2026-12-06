@@ -93,7 +93,7 @@ test("a resend that emailed nothing shows the new link with a copy button instea
   const dialog = document.querySelector('[role="dialog"]')!;
   expect(dialog.textContent).toContain("The new link for ana@example.com wasn't emailed");
   expect(dialog.textContent).toContain(
-    "The email didn't go out, so send ana@example.com this link",
+    "Email failed. Send ana@example.com this link directly.",
   );
   expect(dialog.querySelector(".secret-box")?.textContent).toBe(mocks.resend.url);
   expect([...dialog.querySelectorAll("button")].map((b) => b.getAttribute("aria-label"))).toContain(
@@ -112,7 +112,7 @@ test("a resend that emailed says so and opens nothing", async () => {
   act(() => root.render(<Members />));
   await click("Resend email");
   expect(mocks.toasts).toEqual([
-    "Emailing ana@example.com a new link. The old one stopped working.",
+    "Sent a new link to ana@example.com. The previous one is invalid.",
   ]);
   expect(document.querySelector('[role="dialog"]')).toBeNull();
 });

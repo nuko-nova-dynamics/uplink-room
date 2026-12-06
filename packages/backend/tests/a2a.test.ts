@@ -1118,7 +1118,7 @@ test("an agent taken out of a private channel gets nothing more from it: no queu
     const row = await ctx.db.query("channelMembers").withIndex("by_channel_member", (q) => q.eq("channelId", channelId).eq("memberId", agentMemberId)).unique();
     await ctx.db.delete(row!._id);
   });
-  await expect(admin.as.mutation(api.runs.reply, { teamId, runId: askedRun, text: "the old key" })).rejects.toThrow(/isn't in the conversation/);
+  await expect(admin.as.mutation(api.runs.reply, { teamId, runId: askedRun, text: "the old key" })).rejects.toThrow(/no longer in that conversation/);
   // And the worker's next step stops following it, before anything else is sent.
   const detached = await until(
     t,

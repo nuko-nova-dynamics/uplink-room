@@ -182,7 +182,7 @@ export function MessageItem({
     [askLink, message.messageId],
   );
   const saveAttachment = useAct(api.files.saveAttachment, {
-    success: "Saved to the project's files.",
+    success: "Saved to project files.",
   });
   const [ownEditing, setOwnEditing] = useState(false);
   const editing = editingProp ?? ownEditing;
@@ -667,12 +667,8 @@ export function MessageItem({
                 render={(props) => <button {...props} type="button" />}
                 onSelect={() => {
                   copyText(messageLink(session.teamId, message.channelId, id)).then(
-                    () =>
-                      toast.show(
-                        "Link copied. It opens this message for anyone in the channel.",
-                        true,
-                      ),
-                    () => toast.show("Couldn't copy the link."),
+                    () => toast.show("Link copied.", true),
+                    () => toast.show("Couldn't copy link."),
                   );
                 }}
               >
@@ -760,11 +756,11 @@ export function MessageItem({
           </div>
           <p className="muted">
             {message.replyCount > 0
-              ? 'It has replies, so a "message deleted" line stays in its place. Its attachments are deleted.'
+              ? 'Removed for everyone, with its attachments. It has replies, so a "Message deleted" line stays in its place.'
               : message.attachments.length > 0
-                ? "It's removed for everyone, with its attachments."
-                : "It's removed for everyone."}
-            {mine ? "" : ` ${speaker} wrote it.`}
+                ? "Removed for everyone, including attachments."
+                : "Removed for everyone."}
+            {mine ? "" : ` Written by ${speaker}.`}
           </p>
         </Dialog>
       ) : null}
@@ -831,7 +827,7 @@ function AgentRunLine({
   const now = useNow(live ? 1000 : 60_000);
   if (!run) return null;
   const details = (
-    <Tip label="Open the run: its state, what was sent, and replies">
+    <Tip label="Open run details">
       <button className="link-btn" type="button" onClick={() => nav.openRun(run)}>
         Details
       </button>
@@ -886,9 +882,7 @@ function AgentAnswer({
   const rows = useContext(MessageRows);
   // Only those runs.reply takes (its driver, its starter, the task's owner, an admin) get the buttons.
   const choices = run.canReply ? questionChoices(question) : [];
-  const write = rows
-    ? `write your answer with @${agent} in the message box`
-    : "write your answer in the message box";
+  const write = rows ? `reply with @${agent} below` : "reply below";
   const send = async (answer: string) => {
     if (!answer.trim() || busy) return;
     setSelected(answer);
@@ -1019,11 +1013,10 @@ export function ThreadProposal({
           {left > 0 ? (
             <>
               Opens a thread{proposal.title ? ` for “${proposal.title}”` : ""} in{" "}
-              <span className="countdown">{left} s</span>
-              {proposal.canDecide ? " unless you say no." : "."}
+              <span className="countdown">{left}s</span>.
             </>
           ) : (
-            "Opening the thread…"
+            "Opening thread…"
           )}
         </span>
       </div>

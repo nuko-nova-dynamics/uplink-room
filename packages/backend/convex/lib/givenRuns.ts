@@ -171,7 +171,7 @@ export async function replyToGivenRun(
   if (!(await canSteer(ctx, actor, run))) {
     throw roomError(
       "forbidden",
-      "Only the run's driver, whoever started it, the task's owner or an admin can reply.",
+      "Only whoever is in control of the run, whoever started it, the task's owner or an admin can reply.",
     );
   }
   if (run.state === "stopped")
@@ -192,7 +192,7 @@ export async function replyToGivenRun(
   ) {
     throw roomError(
       "conflict",
-      "The agent isn't in the conversation this run came from any more, so it can't be sent more of it.",
+      "The agent is no longer in that conversation.",
     );
   }
   const body = cleanText(text, "A reply");

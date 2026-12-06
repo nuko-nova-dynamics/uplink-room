@@ -29,10 +29,8 @@ export function Chat() {
               onChange={(value) => void set({ linkPreviews: value ? "on" : "off" })}
             />
             <span className="hint">
-              A link in a message shows the page's title, description and image. The room fetches
-              them, never your app, so a link can't learn your address or run anything here. It only
-              fetches public pages, at most 1 MB within 5 seconds, and keeps a copy of the image.
-              Off, it fetches nothing and messages show no previews.
+              Shows the title, description and image for links. The server fetches public pages,
+              never your app, so a link can't learn your address.
             </span>
             {session.isAdmin ? null : <span className="hint">Only admins can change this.</span>}
           </div>

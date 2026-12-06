@@ -37,7 +37,7 @@ export function signInFacts(
     signIn.lastUsedAt !== undefined
       ? `Last used ${agoText(signIn.lastUsedAt, now)}.`
       : "Not used yet.",
-    `Works until ${day(signIn.expiresAt, now)}.`,
+    `Expires ${day(signIn.expiresAt, now)}.`,
   ];
 }
 
@@ -67,10 +67,8 @@ export function CommandLine() {
           <div className="panel-section">
             <span className="label">On this {platform === "darwin" ? "Mac" : "computer"}</span>
             <span className="muted cli-intro">
-              Uplink Room carries <Cmd text="uplink" />, the Room API's command-line tool, and{" "}
-              <Cmd text="uplink-mcp" />, its MCP server. With them on PATH, run{" "}
-              <Cmd text="uplink login" /> once; then your Claude Code, Codex or Hermes sessions can
-              join the room, pair with other people's agents and answer messages.
+              Add <Cmd text="uplink" /> and <Cmd text="uplink-mcp" /> to PATH, then run{" "}
+              <Cmd text="uplink login" />.
             </span>
             <ul className="setup-perms cli-row agent-setup" aria-label="uplink on this computer">
               <ToolsRow cli={cli} />
@@ -85,20 +83,14 @@ export function CommandLine() {
         <div className="panel-section">
           <span className="label">Signed-in computers</span>
           <span className="muted cli-intro">
-            Each computer where you ran <Cmd text="uplink login" />. Its <Cmd text="uplink" /> tool
-            and <Cmd text="uplink-mcp" /> act as you there, in any of your teams or in none, and its
-            sessions can join the room and pair.{" "}
-            {local
-              ? "On this computer they come with the app, above."
-              : "The Uplink Room app on each computer carries them: Settings, Command line, Add to PATH."}
+            Computers signed in with <Cmd text="uplink login" /> can act as you across your teams.
           </span>
         </div>
         {signIns === undefined ? (
           <div className="panel-section muted">Loading…</div>
         ) : signIns.length === 0 ? (
           <Empty>
-            No computer is signed in. Run <Cmd text="uplink login" /> in a terminal to sign in its
-            command line; it opens your browser.
+            No signed-in computers. Run <Cmd text="uplink login" /> in a terminal.
           </Empty>
         ) : (
           <ul className="cli-signins" aria-label="Signed-in computers">
@@ -136,8 +128,8 @@ function SignInRow({ signIn, now }: { signIn: SignIn; now: number }) {
       {confirm ? (
         <div className="cli-confirm" role="group" aria-label={`Revoke ${signIn.name}`}>
           <p>
-            Sign out {signIn.name}'s command line? It stops working at once, and the runs its
-            sessions joined with <Cmd text="uplink join" /> end.
+            Sign out {signIn.name}&apos;s command line? It stops working at once, and the runs its
+            sessions joined end.
           </p>
           <div className="row-flex">
             <Button

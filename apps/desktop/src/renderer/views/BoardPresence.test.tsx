@@ -143,7 +143,7 @@ test("Inbox setup waits for the projects list, counts closed history and unsubsc
   expect(fixture.queries.some(({ path }) => path === "tasks:boardPresence")).toBe(false);
   await fixture.answer("projects:list", noRows);
   const make = [...fixture.host.querySelectorAll(".get-started-row")]
-    .find((row) => row.querySelector("b")?.textContent === "Make a task");
+    .find((row) => row.querySelector("b")?.textContent === "Create a task");
   expect(make?.classList.contains("done")).toBe(true);
   expect(fixture.queries).toContainEqual({ path: "tasks:boardPresence", args: { teamId: "team1" } });
   expect(fixture.queries.some(({ path }) => path === "tasks:board")).toBe(false);

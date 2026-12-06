@@ -19,7 +19,7 @@ import { agentActorForKey, hasScope, memberStillActs, type Actor } from "./actor
 import { roomError } from "./errors";
 import { refusalOf } from "./refusals";
 import { isHarness, terminalModes, threadRefusal } from "./harnesses";
-import { requireMayStart } from "./machines";
+import { requireMayStart, accessLabel } from "./machines";
 import { inTeam } from "./members";
 import { aboveModeCap, bridgeHandles, modeCapText } from "./threads";
 
@@ -105,7 +105,7 @@ export async function queueRefusal(
   if (!isHarness(spec.harness)) return `Unknown harness ${spec.harness}.`;
   if (spec.via === "thread" && threadRefusal(spec.harness)) return threadRefusal(spec.harness)!;
   const access = spec.access ?? "watch";
-  if (accessRank(access) > accessRank(machine.mostOpenAccess)) return `${machine.name} allows at most ${machine.mostOpenAccess}.`;
+  if (accessRank(access) > accessRank(machine.mostOpenAccess)) return `${machine.name} allows at most ${accessLabel(machine.mostOpenAccess)}.`;
   const mode = spec.runtimeMode;
   if (mode && mode !== DEFAULT_RUNTIME_MODE) {
     if (aboveModeCap(machine, mode)) return modeCapText(machine);

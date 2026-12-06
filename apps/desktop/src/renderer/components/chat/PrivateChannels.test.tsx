@@ -81,16 +81,16 @@ test("a new channel is for everyone unless Private is chosen; a private one take
   const name = host.querySelector<HTMLInputElement>('input[aria-label="Channel name"]')!;
   expect(document.activeElement).toBe(name);
   expect(host.querySelector(".pick-list")).toBeNull();
-  expect(host.textContent).toContain("Everyone in Nuko Nova can see it");
+  expect(host.textContent).toContain("Visible to everyone in Nuko Nova.");
   expect(button(host, "Create").disabled).toBe(true);
 
   type(name, "#Launch");
   await click(button(host, "Private"));
-  expect(host.textContent).toContain("Only the people you add can see it, admins included.");
+  expect(host.textContent).toContain("Only the people you add can see it, even admins.");
   // You are in it already, so you aren't offered.
   expect(names(host, ".pick-list")).toEqual(["Julio", "Ben", "Deploy bot"]);
   await click(pickButton(host, "Ben"));
-  expect(host.textContent).toContain("1 added, and you.");
+  expect(host.textContent).toContain("1 selected.");
   await click(button(host, "Create"));
   expect(calls).toEqual([["channels:createPrivate", { name: "Launch", memberIds: ["mben"] }]]);
   expect(created).toHaveBeenCalledWith("cnew");
@@ -142,7 +142,7 @@ test("adding people offers only those not in it; leaving asks once more, in plac
 
   calls.length = 0;
   await click(button(host, "Leave #launch"));
-  expect(host.textContent).toContain("Leave #launch? Someone in it has to add you back.");
+  expect(host.textContent).toContain("Leave #launch? A member must add you back.");
   expect(calls).toEqual([]);
   await click(button(host, "Cancel"));
   expect(host.querySelector(".leave-confirm")).toBeNull();

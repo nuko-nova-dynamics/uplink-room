@@ -37,25 +37,25 @@ const COLUMNS: { key: TaskCard["column"]; label: string; dot: AnyState; rule: st
     key: "needs_someone",
     label: "Needs someone",
     dot: "waiting",
-    rule: "Tasks move here when a run waits on someone or fails.",
+    rule: "A run is waiting or failed.",
   },
   {
     key: "working",
     label: "Working",
     dot: "working",
-    rule: "Tasks move here while a run is working.",
+    rule: "A run is in progress.",
   },
   {
     key: "not_started",
     label: "Not started",
     dot: "not_started",
-    rule: "New tasks wait here until their first run.",
+    rule: "No runs started yet.",
   },
   {
     key: "done",
     label: "Done",
     dot: "done",
-    rule: "Tasks move here once every run is done or stopped, or once they're settled.",
+    rule: "All runs finished or task settled.",
   },
 ];
 
@@ -112,7 +112,7 @@ function ProjectSurface({ projectId, initialFileId, nav }: ProjectViewProps) {
           <TabsTab value="files">Files</TabsTab>
         </TabsList>
       ) : (
-        <span className="muted head-note">Tasks that belong to no project</span>
+        <span className="muted head-note">Tasks without a project</span>
       )}
       <span className="grow" />
       {project ? (
@@ -389,7 +389,7 @@ function CompletedHistory({
         <p className="muted" role="status">Loading completed tasks…</p>
       ) : history.status === "Exhausted" && history.results.length === 0 ? (
         <p className="muted">
-          {mine ? "No completed tasks you own in history." : "No completed tasks in history."}
+          {mine ? "No completed tasks you own." : "No completed tasks."}
         </p>
       ) : null}
       {history.results.map((task) => (
@@ -555,8 +555,8 @@ function TaskCardView({
             <StateIcon state="failed" size={14} />
             {failed === task.runs.length
               ? failed === 1
-                ? "The run failed"
-                : "Every run failed"
+                ? "Run failed"
+                : "All runs failed"
               : `${failed} of ${task.runs.length} runs failed`}
           </span>
         ) : working ? (
@@ -671,7 +671,7 @@ function ReposDialog({
   const [list, setList] = useState(repos);
   return (
     <Dialog
-      title="Repos this project touches"
+      title="Project repos"
       onClose={onClose}
       footer={
         <>
@@ -694,7 +694,7 @@ function ReposDialog({
         <FieldLabel className="label">Repos</FieldLabel>
         <RepoPicker inputId="repos" repos={list} onChange={setList} />
         <FieldDescription className="hint">
-          New runs offer these repos, and unfiled runs in them are suggested for this project.
+          Offered for new runs and used to suggest a project for unfiled runs.
         </FieldDescription>
       </Field>
     </Dialog>

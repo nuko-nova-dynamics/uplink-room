@@ -578,7 +578,7 @@ export const { person: answerProposal, agent: answerProposalAgent } = roomMutati
       throw roomError("conflict", proposal.status === "accepted" ? "The thread is already open." : "It was already answered: the agent answers where it is.");
     }
     if (!(await mayDecide(ctx, actor, message))) {
-      throw roomError("forbidden", "Only whoever wrote the message it would open under, the run's driver or an admin can answer.");
+      throw roomError("forbidden", "Only whoever wrote the message it would open under, whoever is in control of the run or an admin can answer.");
     }
     // The answer goes to the agent as its conversation's next message: A2A work, checked as runs.reply checks it.
     await checkDecider(ctx, actor, message);

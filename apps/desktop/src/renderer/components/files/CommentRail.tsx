@@ -260,9 +260,7 @@ export function CommentRail({
                 </div>
                 <Who author={thread.author} members={members} />
                 {isDetached ? (
-                  <div className="comment-detached">
-                    Detached: this passage is no longer in the doc.
-                  </div>
+                  <div className="comment-detached">Passage no longer in doc.</div>
                 ) : null}
                 <div className="comment-body">
                   <Markdown source={thread.body} wrapLongWords />

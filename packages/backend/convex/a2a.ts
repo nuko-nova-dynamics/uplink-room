@@ -48,7 +48,7 @@ export async function manageable(ctx: QueryCtx, actor: Actor, agentId: Id<"agent
   const agent = await inTeam(ctx, actor, agentId);
   const member = await agentMember(ctx, agent._id);
   if (!member || member.removedAt !== undefined)
-    throw roomError("not_found", `${agent.name} isn't in the team any more.`);
+    throw roomError("not_found", `${agent.name} is no longer in the team.`);
   const accountable = actor.kind === "person" && agent.addedBy === actor.member._id;
   // An admin agent also needs team.admin, as for other people's saved logins (ADR 0011).
   const admin =
@@ -57,7 +57,7 @@ export async function manageable(ctx: QueryCtx, actor: Actor, agentId: Id<"agent
     const person = await ctx.db.get(agent.addedBy);
     throw roomError(
       "forbidden",
-      `Only ${person?.name ?? "the person accountable for it"}, who is accountable for ${agent.name}, or an admin can change where the room sends it work.`,
+      `Only ${person?.name ?? "the accountable person"} or an admin can update ${agent.name}'s endpoint.`,
     );
   }
   return { agent, member };
@@ -296,8 +296,8 @@ export const { person: checkConnection, agent: checkConnectionAgent } = roomMuta
       throw roomError(
         "invalid",
         peer.status === "checking"
-          ? `${agent.name}'s Agent Card is still being read. Try again in a moment.`
-          : `${agent.name}'s Agent Card couldn't be read, so the room has no address to check: ${peer.error ?? "unknown error"}`,
+          ? `${agent.name}'s Agent Card is still loading. Try again shortly.`
+          : `Couldn't read ${agent.name}'s Agent Card: ${peer.error ?? "unknown error"}`,
       );
     }
     const now = Date.now();

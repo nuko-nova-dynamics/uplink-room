@@ -90,7 +90,7 @@ const syncButton = (host: HTMLElement) =>
 
 test("a sync past its stale time says it didn't finish, and Sync now starts it again", async () => {
   const stalled = render(Date.now() - 4 * MINUTE);
-  expect(stalled.textContent).toContain("Sync didn't finish. Sync now starts it again.");
+  expect(stalled.textContent).toContain("Sync stalled. Click Sync now to retry.");
   expect(syncButton(stalled).disabled).toBe(false);
   await act(async () => syncButton(stalled).click());
   expect(mocks.synced).toEqual([{ accountId: "acct1" }]);
@@ -166,16 +166,16 @@ test("a member sees her own account with its actions and the team's organization
   expect(groups(member)).toEqual([
     {
       label: "Your account",
-      rows: [{ login: "ana", buttons: ["Change which repos", "Sync now", "Disconnect"] }],
+      rows: [{ login: "ana", buttons: ["Change repos", "Sync now", "Disconnect"] }],
     },
     { label: "Organizations", rows: [{ login: "nuko", buttons: [] }] },
   ]);
   expect(member.textContent).toContain("connected by Julio");
   expect(member.textContent).toContain(
-    "If you leave the team, it's disconnected. The App stays installed on your GitHub account until you uninstall it there.",
+    "Disconnected automatically if you leave the team. Uninstall the App on GitHub to revoke access.",
   );
   expect(member.querySelector(".pane-title button")!.textContent).toContain(
-    "Connect another GitHub account",
+    "Connect another account",
   );
 
   const admin = show({
@@ -188,11 +188,11 @@ test("a member sees her own account with its actions and the team's organization
     { label: "Your account", rows: [] },
     {
       label: "Organizations",
-      rows: [{ login: "nuko", buttons: ["Change which repos", "Sync now", "Disconnect"] }],
+      rows: [{ login: "nuko", buttons: ["Change repos", "Sync now", "Disconnect"] }],
     },
     { label: "Other people's accounts", rows: [{ login: "bo", buttons: ["Disconnect"] }] },
   ]);
-  expect(admin.textContent).toContain("You haven't connected your GitHub account.");
+  expect(admin.textContent).toContain("Not connected.");
   expect(admin.textContent).toContain("connected by Bo");
 });
 
@@ -253,7 +253,7 @@ test("a connect GitHub sent back waits under Finish connecting: it names who sig
     "If ana isn't your GitHub account, someone else finished this on GitHub: choose Cancel.",
   );
   // Nothing else competes with it: no empty state while the first connect waits.
-  expect(host.textContent).not.toContain("No GitHub accounts connected yet");
+  expect(host.textContent).not.toContain("No GitHub accounts connected");
   // The account she installed the App on is the one primary Connect; the page's own Connect steps back.
   expect([...host.querySelectorAll("button.primary")].map((b) => b.textContent)).toEqual([
     "Connect",
