@@ -956,12 +956,16 @@ export function ShellView({
         {/* Settings opens over the view you were on, as Grok Bot's does; closing it puts you back there. */}
         {route.name === "settings" ? (
           <SettingsOverlay onClose={() => nav.go(behind.current)}>
-            <SettingsView
-              section={route.section}
-              nav={nav}
-              prefs={prefs}
-              permissions={permissions ?? desktopPermissions}
-            />
+            {/* The overlay sits outside the view's boundary, so it has its own (UPLINK-ROOM-DESKTOP-7):
+                without one, an error in Settings blanked the whole window. */}
+            <ViewBoundary onLeave={openInbox}>
+              <SettingsView
+                section={route.section}
+                nav={nav}
+                prefs={prefs}
+                permissions={permissions ?? desktopPermissions}
+              />
+            </ViewBoundary>
           </SettingsOverlay>
         ) : null}
         {taskId || runId ? (

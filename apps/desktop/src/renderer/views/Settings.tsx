@@ -10,6 +10,7 @@ import { useRoomQuery } from "../lib/session";
 import type { Preferences } from "../lib/theme";
 import { Icon } from "../components/Icon";
 import { Empty } from "../components/Empty";
+import { ViewBoundary } from "../components/ViewBoundary";
 import type { IconName } from "../lib/states";
 import type { Nav } from "../Shell";
 import { Machines } from "./settings/Machines";
@@ -115,26 +116,30 @@ export function SettingsView({
             ))}
           </nav>
           <div className="settings-pane" data-section={section}>
-            {section === "machines" && nav ? <Machines nav={nav} /> : null}
-            {section === "profiles" ? <Profiles /> : null}
-            {section === "agents" ? <Agents /> : null}
-            {section === "members" ? <Members /> : null}
-            {section === "github" ? <GitHub /> : null}
-            {section === "browsers" ? <Browsers /> : null}
-            {section === "chat" ? <Chat /> : null}
-            {section === "calls" ? <Calls /> : null}
-            {section === "appearance" ? <Appearance prefs={prefs} /> : null}
-            {section === "notifications" ? (
-              <Notifications prefs={prefs} permissions={permissions} />
-            ) : null}
-            {section === "privacy" ? <Privacy /> : null}
-            {section === "commandLine" ? <CommandLine /> : null}
-            {section === "updates" ? <Updates /> : null}
-            {section === "diagnostics" ? <Diagnostics /> : null}
-            {section === "activity" ? <Activity /> : null}
-            {section === "setup" ? (
-              <SetupSettings permissions={permissions} onRunSetup={nav?.runSetup} />
-            ) : null}
+            {/* A section that fails (a query the backend refuses or doesn't have) shows its error
+                here; Settings' own sections and the rest of the window stay. */}
+            <ViewBoundary key={section}>
+              {section === "machines" && nav ? <Machines nav={nav} /> : null}
+              {section === "profiles" ? <Profiles /> : null}
+              {section === "agents" ? <Agents /> : null}
+              {section === "members" ? <Members /> : null}
+              {section === "github" ? <GitHub /> : null}
+              {section === "browsers" ? <Browsers /> : null}
+              {section === "chat" ? <Chat /> : null}
+              {section === "calls" ? <Calls /> : null}
+              {section === "appearance" ? <Appearance prefs={prefs} /> : null}
+              {section === "notifications" ? (
+                <Notifications prefs={prefs} permissions={permissions} />
+              ) : null}
+              {section === "privacy" ? <Privacy /> : null}
+              {section === "commandLine" ? <CommandLine /> : null}
+              {section === "updates" ? <Updates /> : null}
+              {section === "diagnostics" ? <Diagnostics /> : null}
+              {section === "activity" ? <Activity /> : null}
+              {section === "setup" ? (
+                <SetupSettings permissions={permissions} onRunSetup={nav?.runSetup} />
+              ) : null}
+            </ViewBoundary>
           </div>
         </div>
       </div>
