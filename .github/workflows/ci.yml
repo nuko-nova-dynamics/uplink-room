@@ -46,25 +46,21 @@ concurrency:
 jobs:
   changes:
     name: Detect changed packages
-    runs-on: ${{ fromJSON(github.event_name != 'pull_request' && vars.CI_RUNS_ON || '"ubuntu-latest"') }}
-    container: ${{ contains(fromJSON(github.event_name != 'pull_request' && vars.CI_RUNS_ON || '"ubuntu-latest"'), 'fleet') && 'node:24-bookworm@sha256:9d266751ca3d7fdbe651c878ffd5ad0a42fed49a18c283509267c97f025b7496' || '' }}
+    runs-on: ubuntu-latest
     outputs:
       run_linux: ${{ steps.detect.outputs.run_linux }}
       linux_suites: ${{ steps.detect.outputs.linux_suites }}
       run_windows: ${{ steps.detect.outputs.run_windows }}
       windows_suites: ${{ steps.detect.outputs.windows_suites }}
     steps:
-      # The test jobs wait on this job's outputs and skip when it routes nothing to them, so a
-      # suite with nothing to check never asks instabox for a box. Pull requests and pushes to
-      # main route Linux suites by changed files; manual runs run every suite or the one picked.
+      # Pull requests run the suites their changed files can reach; pushes to main run every
+      # suite; manual runs run every suite or the one job picked.
       - id: detect
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
           EVENT_NAME: ${{ github.event_name }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
-          PUSH_BEFORE: ${{ github.event.before }}
-          PUSH_AFTER: ${{ github.sha }}
           ONLY_JOB: ${{ inputs.job }}
           TEST_FILES: ${{ inputs.test }}
         run: |
@@ -107,12 +103,14 @@ jobs:
             exit 0
           fi
 
-          # Pull requests list the PR's files; pushes list the commits the push added to main.
-          # Anything else (a new branch, a force push, a comparison GitHub cuts at 300 files) or
-          # any failed request lists nothing, never part of the list, and an empty list runs every suite.
-          files=""
-          if [ "$EVENT_NAME" = "pull_request" ] || [ "$EVENT_NAME" = "push" ]; then
-            files=$(python3 -c '
+          if [ "$EVENT_NAME" != "pull_request" ]; then
+            write true "$all_linux" true "$full_windows"
+            exit 0
+          fi
+
+          # A failed request lists nothing, never part of the PR's files, and an empty list runs
+          # every suite.
+          files=$(python3 -c '
           import json, os, urllib.request
           repo, token = os.environ["GITHUB_REPOSITORY"], os.environ["GH_TOKEN"]
 
@@ -132,28 +130,20 @@ jobs:
                   if item.get("previous_filename"):
                       names.append(item["previous_filename"])
 
-          if os.environ["EVENT_NAME"] == "pull_request":
-              pr, page = os.environ["PR_NUMBER"], 1
-              while True:
-                  batch = get(f"pulls/{pr}/files?per_page=100&page={page}")
-                  show(batch)
-                  if len(batch) < 100:
-                      break
-                  page += 1
-          else:
-              before, after = os.environ["PUSH_BEFORE"], os.environ["PUSH_AFTER"]
-              if before.strip("0"):
-                  diff = get(f"compare/{before}...{after}")
-                  if diff.get("status") == "ahead" and len(diff.get("files", [])) < 300:
-                      show(diff["files"])
+          pr, page = os.environ["PR_NUMBER"], 1
+          while True:
+              batch = get(f"pulls/{pr}/files?per_page=100&page={page}")
+              show(batch)
+              if len(batch) < 100:
+                  break
+              page += 1
           # Printed only once every page has arrived; a failed request exits before this.
           print("\n".join(names))
           ') || files=""
-          fi
 
           if [ -z "$files" ]; then
-            echo "::warning::Could not list the changed files; running every suite."
-            write true "$all_linux" true "$( [ "$EVENT_NAME" = "push" ] && echo "$full_windows" || echo "$all_windows" )"
+            echo "::warning::Could not list the PR's files; running every suite."
+            write true "$all_linux" true "$all_windows"
             exit 0
           fi
 
@@ -224,11 +214,6 @@ jobs:
               windows_out='[]'
             fi
           fi
-          # Pushes to main run every Windows suite, including the two pull requests never run,
-          # so a Windows-only failure outside the bridge still shows up after merge.
-          if [ "$EVENT_NAME" = "push" ]; then
-            windows_out=$full_windows
-          fi
           run_linux=false
           run_windows=false
           if [ "$linux_out" != "[]" ]; then run_linux=true; fi
@@ -238,8 +223,7 @@ jobs:
   check-linux-static:
     name: "${{ inputs.job && inputs.job != 'all' && 'manual: check (linux-static)' || 'check (linux-static)' }}"
     if: ${{ !inputs.job || inputs.job == 'all' || inputs.job == 'check (linux-static)' }}
-    runs-on: ${{ fromJSON(github.event_name != 'pull_request' && vars.CI_RUNS_ON || '"ubuntu-latest"') }}
-    container: ${{ contains(fromJSON(github.event_name != 'pull_request' && vars.CI_RUNS_ON || '"ubuntu-latest"'), 'fleet') && fromJSON('{"image":"node:24-bookworm@sha256:9d266751ca3d7fdbe651c878ffd5ad0a42fed49a18c283509267c97f025b7496","options":"--init"}') || '' }}
+    runs-on: ubuntu-latest
     env:
       ELECTRON_SKIP_BINARY_DOWNLOAD: "1"
       UPLINK_NO_TELEMETRY: "1"
@@ -253,16 +237,14 @@ jobs:
             !/design/
             !/research/
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
-        if: ${{ !job.container.id }}
         with:
           node-version: 24
       - uses: ./.github/actions/setup-pnpm
         with:
-          # On instabox, a direct npmjs fetch (~6.8 s) beat restoring a GitHub Actions cache tarball (~10 s + upload).
-          # Not measured again on ubuntu-latest, where this install takes ~16 s.
+          # Installs straight from npmjs (~16 s on ubuntu-latest); a cache restore was slower on
+          # instabox and hasn't been measured here.
           cache: "false"
           cache-scope: static
-          fleet-linux: ${{ job.container.id != '' }}
       # Keep full lockfile supply-chain verification on every run in this job.
       - run: pnpm install --frozen-lockfile
       - run: pnpm lint
@@ -283,10 +265,7 @@ jobs:
       fail-fast: false
       matrix:
         suite: ${{ fromJSON(needs.changes.outputs.linux_suites) }}
-    runs-on: ${{ fromJSON(github.event_name != 'pull_request' && vars.CI_RUNS_ON || '"instabox-large"') }}
-    # instabox VMs already run as an unprivileged user with systemd (PID 1) reaping orphans.
-    # Only self-hosted fleet runners need the pinned Docker container.
-    container: ${{ contains(fromJSON(github.event_name != 'pull_request' && vars.CI_RUNS_ON || '"instabox-large"'), 'fleet') && fromJSON('{"image":"node:24-bookworm@sha256:9d266751ca3d7fdbe651c878ffd5ad0a42fed49a18c283509267c97f025b7496","options":"--init"}') || '' }}
+    runs-on: ubuntu-latest
     env:
       ELECTRON_SKIP_BINARY_DOWNLOAD: "1"
       UPLINK_NO_TELEMETRY: "1"
@@ -300,16 +279,14 @@ jobs:
             !/design/
             !/research/
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
-        if: ${{ !job.container.id }}
         with:
           node-version: 24
       - uses: ./.github/actions/setup-pnpm
         with:
-          # Only desktop (~750 packages) benefits from actions/cache (~12 s warm vs ~34 s cold);
-          # smaller filtered slices install faster straight from npmjs on instabox (~3-6 s vs ~8-12 s restore).
+          # Measured on instabox: only desktop (~750 packages) benefited from actions/cache (~12 s
+          # warm vs ~34 s cold); smaller filtered slices installed faster straight from npmjs.
           cache: ${{ matrix.suite == 'desktop' }}
           cache-scope: linux-${{ startsWith(matrix.suite, 'backend-') && 'backend' || matrix.suite }}
-          fleet-linux: ${{ job.container.id != '' }}
       - name: Install dependencies for ${{ matrix.suite }}
         shell: bash
         run: |
@@ -332,7 +309,7 @@ jobs:
         if: startsWith(matrix.suite, 'backend-')
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          path: ${{ job.container.id && format('{0}/uplink-test-home/.cache/convex/binaries', runner.temp) || '~/.cache/convex/binaries' }}
+          path: ~/.cache/convex/binaries
           key: convex-local-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('pnpm-lock.yaml') }}
       - name: Run ${{ matrix.suite }} tests
         shell: bash
@@ -378,30 +355,19 @@ jobs:
             esac
           }
 
-          if [ -n "${{ job.container.id }}" ]; then
-            chown -R node:node "$GITHUB_WORKSPACE"
-            HOME="$RUNNER_TEMP/uplink-test-home"
-            mkdir -p "$HOME"
-            chown -R node:node "$HOME"
-            export HOME
-            export VITEST_MAX_WORKERS=2
-            setpriv --reuid=node --regid=node --init-groups bash -c "$(declare -f run_suite); run_suite"
-          else
-            # Root ignores file modes, so tests of a refused socket or an unwritable folder would
-            # pass without checking anything (t3Sharing.test.ts returns early as root).
-            if [ "$(id -u)" = 0 ]; then
-              echo "::error::The tests must run as an unprivileged user, not root."
-              exit 1
-            fi
-            run_suite
+          # Root ignores file modes, so tests of a refused socket or an unwritable folder would
+          # pass without checking anything (t3Sharing.test.ts returns early as root).
+          if [ "$(id -u)" = 0 ]; then
+            echo "::error::The tests must run as an unprivileged user, not root."
+            exit 1
           fi
+          run_suite
 
   check-linux:
     name: "${{ inputs.job && inputs.job != 'all' && 'manual: check (linux)' || 'check (linux)' }}"
     needs: [changes, linux-test]
     if: always()
-    runs-on: ${{ fromJSON(github.event_name != 'pull_request' && vars.CI_RUNS_ON || '"ubuntu-latest"') }}
-    container: ${{ contains(fromJSON(github.event_name != 'pull_request' && vars.CI_RUNS_ON || '"ubuntu-latest"'), 'fleet') && 'node:24-bookworm@sha256:9d266751ca3d7fdbe651c878ffd5ad0a42fed49a18c283509267c97f025b7496' || '' }}
+    runs-on: ubuntu-latest
     steps:
       - name: Verify Linux test results
         shell: bash
@@ -423,7 +389,7 @@ jobs:
       fail-fast: false
       matrix:
         suite: ${{ fromJSON(needs.changes.outputs.windows_suites) }}
-    runs-on: ${{ fromJSON(github.event_name != 'pull_request' && vars.CI_RUNS_ON_WINDOWS || '"windows-latest"') }}
+    runs-on: windows-latest
     env:
       ELECTRON_SKIP_BINARY_DOWNLOAD: "1"
       UPLINK_NO_TELEMETRY: "1"
@@ -444,7 +410,6 @@ jobs:
           # Direct install of the 195-package bridge closure (~6-7 s) beats actions/cache restore on Windows (~9-12 s).
           cache: "false"
           cache-scope: win-bridge
-          self-hosted-windows: ${{ runner.environment == 'self-hosted' }}
       - name: Install dependencies for ${{ matrix.suite }}
         shell: bash
         run: |
@@ -522,8 +487,7 @@ jobs:
     name: "${{ inputs.job && inputs.job != 'all' && 'manual: check (windows)' || 'check (windows)' }}"
     needs: [changes, windows-test]
     if: always()
-    runs-on: ${{ fromJSON(github.event_name != 'pull_request' && vars.CI_RUNS_ON || '"ubuntu-latest"') }}
-    container: ${{ contains(fromJSON(github.event_name != 'pull_request' && vars.CI_RUNS_ON || '"ubuntu-latest"'), 'fleet') && 'node:24-bookworm@sha256:9d266751ca3d7fdbe651c878ffd5ad0a42fed49a18c283509267c97f025b7496' || '' }}
+    runs-on: ubuntu-latest
     steps:
       - name: Verify Windows test results
         shell: bash
@@ -572,8 +536,7 @@ jobs:
   specs:
     name: "${{ inputs.job && inputs.job != 'all' && 'manual: Check the TLA+ models' || 'Check the TLA+ models' }}"
     if: ${{ !inputs.job || inputs.job == 'all' || inputs.job == 'Check the TLA+ models' }}
-    runs-on: ${{ fromJSON(github.event_name != 'pull_request' && vars.CI_RUNS_ON || '"ubuntu-latest"') }}
-    container: ${{ contains(fromJSON(github.event_name != 'pull_request' && vars.CI_RUNS_ON || '"ubuntu-latest"'), 'fleet') && 'node:24-bookworm@sha256:9d266751ca3d7fdbe651c878ffd5ad0a42fed49a18c283509267c97f025b7496' || '' }}
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -582,18 +545,9 @@ jobs:
             /scripts/specs.mjs
             /specs/
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
-        if: ${{ !job.container.id }}
         with:
           node-version: 24
-      - uses: actions/setup-java@77dd5b2ce225ea11469928ac317850245a74ae78 # v6.2.0
-        if: job.container.id
-        with:
-          distribution: temurin
-          java-version: "25"
-          java-package: jre
-          cache-jdk: true
       - name: Select Java 25 from the CI image
-        if: ${{ !job.container.id }}
         shell: bash
         run: echo "JAVA_HOME=${JAVA_HOME_25_X64:?Java 25 is missing from the CI image}" >> "$GITHUB_ENV"
       - name: Check the TLA+ models
