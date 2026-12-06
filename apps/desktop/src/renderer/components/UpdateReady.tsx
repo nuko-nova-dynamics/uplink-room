@@ -1,5 +1,5 @@
 import "./remaining.css";
-import { useContext, useEffect, useState, type ReactNode } from "react";
+import { useContext, useEffect, useRef, useState, type ReactNode } from "react";
 import { Button } from "@ui-sdk/react/button";
 import {
   AlertDialog,
@@ -66,21 +66,32 @@ function WithCall({
   const inCall = call.status !== "idle";
   const channels = useRoomQuery(api.channels.list, inCall ? {} : "skip");
   const channel = channels?.find((c) => c.channelId === call.channelId);
+  // Read after the terminal probe, not before: a call joined while it was pending must still be named.
+  const latest = useRef({ call, inCall, channel });
+  latest.current = { call, inCall, channel };
   const actions: RestartActions = {
-    cost: async () => ({
-      call: inCall
-        ? {
-            // As the channel's header names it (ChannelView.tsx, channelTitle).
-            name: channel ? (channel.kind === "channel" ? `#${channel.name}` : channel.name) : "",
-            direct: channel?.kind === "direct",
-          }
-        : null,
-      terminals: await restartTerminals(),
-    }),
+    cost: async () => {
+      const terminals = await restartTerminals();
+      const now = latest.current;
+      return {
+        call: now.inCall
+          ? {
+              // As the channel's header names it (ChannelView.tsx, channelTitle).
+              name: now.channel
+                ? now.channel.kind === "channel"
+                  ? `#${now.channel.name}`
+                  : now.channel.name
+                : "",
+              direct: now.channel?.kind === "direct",
+            }
+          : null,
+        terminals,
+      };
+    },
     // The same path as the call's Leave button, so others see you leave instead of timing out.
     leaveCall: () =>
       Promise.race([
-        call.leave(),
+        latest.current.call.leave(),
         new Promise<void>((resolve) => setTimeout(resolve, LEAVE_WAIT_MS)),
       ]),
     restart: restartToUpdate,
