@@ -52,6 +52,7 @@ import { RunPanel } from "./views/RunPanel";
 import { NewProjectDialog, NewTaskDialog } from "./components/NewWork";
 import { CallDock } from "./components/Call";
 import { VoiceRooms } from "./components/VoiceRooms";
+import { SwitchCallDialog } from "./components/SwitchCall";
 import { ViewBoundary } from "./components/ViewBoundary";
 import { CallProvider, useLiveCalls } from "./lib/call";
 import { UpdateReady } from "./components/UpdateReady";
@@ -867,6 +868,8 @@ export function ShellView({
         </nav>
 
         <CallDock onOpenChannel={(channelId) => nav.go({ name: "channel", channelId })} />
+        {/* Every Join asks here before it moves a call you're in to another room. */}
+        <SwitchCallDialog />
         <UpdateReady placement="sidebar" />
         <div className="sidebar-bottom">
           {account ?? <UserButton appearance={clerkAppearance(prefs.theme)} />}

@@ -52,6 +52,7 @@ import { useAct, useRoomQuery, useSession } from "../lib/session";
 import { Dialog } from "./Dialog";
 import { Face } from "./Faces";
 import { Icon } from "./Icon";
+import { useJoinCall } from "./SwitchCall";
 import { Tip } from "./Tip";
 import { useNow } from "./useNow";
 
@@ -671,6 +672,7 @@ export function CallBar({
   controls?: boolean;
 }) {
   const me = useCall();
+  const joinCall = useJoinCall();
   const now = useNow();
   const here = me.callId === call.callId && me.status !== "idle";
   useStageBar(here && controls);
@@ -719,7 +721,7 @@ export function CallBar({
               type="button"
               aria-label="Join call"
               disabled={me.status === "joining"}
-              onClick={() => void me.join(channelId)}
+              onClick={() => void joinCall(channelId)}
             >
               Join
             </button>
@@ -867,6 +869,7 @@ export function CallHeaderActions({
   call: LiveCall | undefined;
 }) {
   const me = useCall();
+  const joinCall = useJoinCall();
   if (call) return null;
   return (
     <div className="call-actions">
@@ -876,7 +879,7 @@ export function CallHeaderActions({
           type="button"
           disabled={me.status === "joining"}
           aria-label="Join call"
-          onClick={() => void me.join(channelId)}
+          onClick={() => void joinCall(channelId)}
         >
           <Icon name="volume" /> <span className="call-join-label">Join call</span>
         </button>

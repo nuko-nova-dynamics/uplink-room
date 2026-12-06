@@ -13,6 +13,8 @@ const call = vi.hoisted(() => ({
 vi.mock("../lib/call", () => ({ useCall: () => call }));
 vi.mock("../lib/log", () => ({ log: { info: () => {} } }));
 vi.mock("./Call", () => ({ ChannelCallMembers: () => <ul className="call-members" /> }));
+// The switch question is the shell's (CallWhileBrowsing.test.tsx); here a join goes straight through.
+vi.mock("./SwitchCall", () => ({ useJoinCall: () => call.join }));
 const { VoiceRooms } = await import("./VoiceRooms");
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;

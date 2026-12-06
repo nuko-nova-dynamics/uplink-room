@@ -285,6 +285,12 @@ export const STATES: GymState[] = [
   },
   { id: "call", title: "In a call", route: general, call: "connected" },
   {
+    id: "call-dm",
+    title: "In a call, reading a direct message",
+    route: (w) => ({ name: "channel", channelId: w.dm as never }),
+    call: "connected",
+  },
+  {
     id: "call-others",
     title: "A call you're not in, with an agent taking notes",
     route: general,

@@ -3739,6 +3739,70 @@
       }
     },
     {
+      "id": "switch-call-switch-call-dialog",
+      "name": "SwitchCallDialog",
+      "kind": "component",
+      "sources": ["apps/desktop/src/renderer/components/SwitchCall.tsx"],
+      "selector": ".overlay .dialog:has(.btn:text-is(\"Switch to #design\"))",
+      "zoom": false,
+      "states": [
+        {
+          "id": "default",
+          "gymState": "call-dm",
+          "steps": [
+            {
+              "do": "click",
+              "target": ".voice-rooms .voice-room:not([data-selected])"
+            }
+          ],
+          "target": ".overlay .dialog"
+        },
+        {
+          "id": "focus-visible",
+          "gymState": "call-dm",
+          "steps": [
+            {
+              "do": "click",
+              "target": ".voice-rooms .voice-room:not([data-selected])"
+            },
+            {
+              "do": "tab",
+              "to": ".overlay .dialog .btn.primary",
+              "max": 5
+            }
+          ],
+          "target": ".overlay .dialog"
+        },
+        {
+          "id": "overflow",
+          "gymState": "long-names",
+          "steps": [
+            {
+              "do": "click",
+              "target": ".voice-rooms .voice-room:has(.label-text:text-is(\"general\"))"
+            },
+            {
+              "do": "click",
+              "target": ".voice-rooms .voice-room:not([data-selected])"
+            }
+          ],
+          "target": ".overlay .dialog"
+        }
+      ],
+      "notApplicable": {
+        "hover": "This box has no hover presentation; its buttons are inventoried separately.",
+        "pressed": "This box has no pressed presentation; its buttons are inventoried separately.",
+        "open": "The default state is the open dialog: it only renders while it asks.",
+        "selected": "A question has nothing to select.",
+        "disabled": "Both answers are always available.",
+        "loading": "Switching runs after the dialog closes; the call bar and dock show Joining.",
+        "error": "A failed join shows in the channel under its title row (error-call), not in the question.",
+        "empty": "It always names the call you're in and the room you chose.",
+        "many": "It asks about one room at a time."
+      },
+      "role": "dialog"
+    },
+    {
       "id": "people-people-panel",
       "name": "PeoplePanel",
       "kind": "component",
