@@ -108,8 +108,8 @@ jobs:
           fi
 
           # Pull requests list the PR's files; pushes list the commits the push added to main.
-          # Anything else (a new branch, a force push, a comparison GitHub cuts at 300 files)
-          # lists nothing, and an empty list runs every suite.
+          # Anything else (a new branch, a force push, a comparison GitHub cuts at 300 files) or
+          # any failed request lists nothing, never part of the list, and an empty list runs every suite.
           files=""
           if [ "$EVENT_NAME" = "pull_request" ] || [ "$EVENT_NAME" = "push" ]; then
             files=$(python3 -c '
@@ -124,12 +124,13 @@ jobs:
               with urllib.request.urlopen(req, timeout=20) as resp:
                   return json.loads(resp.read().decode())
 
+          names = []
           def show(items):
               for item in items:
-                  print(item["filename"])
+                  names.append(item["filename"])
                   # A renamed file also counts against the folder it left.
                   if item.get("previous_filename"):
-                      print(item["previous_filename"])
+                      names.append(item["previous_filename"])
 
           if os.environ["EVENT_NAME"] == "pull_request":
               pr, page = os.environ["PR_NUMBER"], 1
@@ -145,7 +146,9 @@ jobs:
                   diff = get(f"compare/{before}...{after}")
                   if diff.get("status") == "ahead" and len(diff.get("files", [])) < 300:
                       show(diff["files"])
-          ' || true)
+          # Printed only once every page has arrived; a failed request exits before this.
+          print("\n".join(names))
+          ') || files=""
           fi
 
           if [ -z "$files" ]; then
@@ -263,6 +266,9 @@ jobs:
       # Keep full lockfile supply-chain verification on every run in this job.
       - run: pnpm install --frozen-lockfile
       - run: pnpm lint
+      # The lint-rule tests, including the check that every path AGENTS.md cites exists. They run
+      # here, on every pull request and push, because a docs-only change skips the client suite.
+      - run: pnpm exec vitest run --config scripts/ui-lint/vitest.config.mjs
       - run: pnpm typecheck
       - name: Bundle the bridge and run the bundle
         run: |
@@ -339,10 +345,18 @@ jobs:
             if [ -n "$TEST_FILES" ]; then
               read -r -a tests <<< "$TEST_FILES"
               case "${{ matrix.suite }}" in
-                backend-*) pnpm --filter @uplink-room/backend exec vitest run "${tests[@]}" ;;
-                desktop) pnpm --filter @uplink-room/desktop exec vitest run "${tests[@]}" ;;
-                bridge) pnpm --filter @uplink-room/bridge exec vitest run "${tests[@]}" ;;
+                backend-*) pkg=@uplink-room/backend dir=packages/backend ;;
+                desktop) pkg=@uplink-room/desktop dir=apps/desktop ;;
+                bridge) pkg=@uplink-room/bridge dir=packages/bridge ;;
               esac
+              # Vitest passes when a named file doesn't exist, so a typo would report success.
+              for t in "${tests[@]}"; do
+                if [ ! -f "$dir/$t" ]; then
+                  echo "::error::No test file $dir/$t"
+                  return 1
+                fi
+              done
+              pnpm --filter "$pkg" exec vitest run "${tests[@]}"
               return
             fi
             case "${{ matrix.suite }}" in
@@ -359,7 +373,6 @@ jobs:
                 pnpm --filter @uplink-room/bridge test
                 ;;
               client)
-                pnpm exec vitest run --config scripts/ui-lint/vitest.config.mjs
                 pnpm --filter @uplink-room/room-client --filter @uplink-room/notetaker --filter @uplink-room/site --parallel --no-bail test
                 ;;
             esac
@@ -479,7 +492,16 @@ jobs:
         env:
           TEST_FILES: ${{ inputs.test }}
           TEST_PACKAGE: ${{ startsWith(matrix.suite, 'win-bridge-') && '@uplink-room/bridge' || '@uplink-room/desktop' }}
-        run: pnpm --filter $env:TEST_PACKAGE exec vitest run @($env:TEST_FILES -split '\s+' | Where-Object { $_ })
+          TEST_DIR: ${{ startsWith(matrix.suite, 'win-bridge-') && 'packages/bridge' || 'apps/desktop' }}
+        run: |
+          $tests = @($env:TEST_FILES -split '\s+' | Where-Object { $_ })
+          # Vitest passes when a named file doesn't exist, so a typo would report success.
+          $missing = @($tests | Where-Object { -not (Test-Path -LiteralPath (Join-Path ${env:TEST_DIR} $_) -PathType Leaf) })
+          if ($missing.Count -gt 0) {
+            Write-Output "::error::No test file in ${env:TEST_DIR}: $($missing -join ', ')"
+            exit 1
+          }
+          pnpm --filter ${env:TEST_PACKAGE} exec vitest run @tests
       # Pushes to main and manual runs also run every other suite on Windows, as before the PR
       # routing, so a Windows-only failure outside the bridge still shows up after merge.
       # One command per step: PowerShell reports only the last command's exit code.
