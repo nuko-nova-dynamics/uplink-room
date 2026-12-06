@@ -22,7 +22,9 @@ import { Popover, PopoverContent, PopoverTrigger } from "@ui-sdk/react/popover";
 import { Radio, RadioGroup } from "@ui-sdk/react/radio";
 import { Toggle } from "@ui-sdk/react/toggle";
 import { api, type Id, type MemberRow } from "../lib/api";
-import { useCall, useLiveCalls, type LiveCall } from "../lib/call";
+import { useCall, useLiveCalls, type CallTile, type LiveCall } from "../lib/call";
+import { useStageMinimized } from "../lib/stageLayout";
+import { TileWithMenu } from "./CallTileMenu";
 import {
   effectiveShare,
   rememberedShare,
@@ -535,9 +537,14 @@ const MAX_TILES = 12;
  * The call stage under the call bar: shared screens largest, then a tile for each camera that's on.
  * People and agents with no camera have no tile; their faces are in the call bar. With no camera
  * and no screen, there is no stage.
+ *
+ * Minimized (the call bar's toggle, remembered per channel), it's one short strip of small tiles
+ * with Show at its end to bring the stage back. A shared screen can also pop out to a small tile that
+ * floats over the conversation, so the chat gets the column with the screen still in view.
  */
 export function CallStage({ call }: { call: LiveCall }) {
   const { tiles, speaking } = useCall();
+  const [minimized, setMinimized] = useStageMinimized(call.channelId);
   const screens = tiles.filter((t) => t.screen);
   const cameras = call.participants.flatMap((p) => {
     const tile = memberTile(tiles, p.memberId);
@@ -545,40 +552,65 @@ export function CallStage({ call }: { call: LiveCall }) {
   });
   // One shared screen at a time can fill the stage, so adaptive stream asks for its full size.
   const [expanded, setExpanded] = useState<string | null>(null);
-  const big = screens.some((t) => t.join === expanded) ? expanded : null;
+  const [popped, setPopped] = useState<string | null>(null);
+  const float = screens.find((t) => t.join === popped);
+  const onStage = screens.filter((t) => t !== float);
+  const big = onStage.some((t) => t.join === expanded) ? expanded : null;
   if (screens.length === 0 && cameras.length === 0) return null;
   const shown = cameras.length > MAX_TILES ? cameras.slice(0, MAX_TILES - 1) : cameras;
-  const sharing = screens.length > 0;
-  const screenTiles = screens.map((t) => {
-        const who = call.participants.find((p) => p.memberId === t.identity);
-        return (
-          <figure
-            key={`screen-${t.join}`}
-            className={`tile screen ${big === t.join ? "is-expanded" : ""}`}
-          >
-            <TrackVideo
-              track={t.screen!}
-              fit="contain"
-              label={who ? `${who.name}’s screen` : "Shared screen"}
-            />
-            <ScreenTools
-              join={t.join}
-              isLocal={t.isLocal}
-              expanded={big === t.join}
-              onExpand={() => setExpanded(big === t.join ? null : t.join)}
-            />
-            <figcaption className="tile-name">
-              <Icon name="screen" size={14} />{" "}
-              {t.isLocal ? "Your screen" : who ? `${who.name}'s screen` : "Shared screen"}
-            </figcaption>
-          </figure>
-        );
-  });
-  const cameraTiles = (
+  const sharing = onStage.length > 0;
+  const sharer = (t: CallTile) => call.participants.find((p) => p.memberId === t.identity);
+  const screenName = (t: CallTile) => {
+    const who = sharer(t);
+    return t.isLocal ? "Your screen" : who ? `${who.name}'s screen` : "Shared screen";
+  };
+  const screenTile = (t: CallTile, where: "stage" | "float" | "strip") => {
+    const who = sharer(t);
+    return (
+      <TileWithMenu
+        key={`screen-${t.join}`}
+        who={t.isLocal ? undefined : who}
+        join={t.join}
+        video="screen"
+        sharesScreen
+        trigger="none"
+        className={`tile screen ${big === t.join && where === "stage" ? "is-expanded" : ""} ${where === "float" ? "stage-float" : ""}`}
+      >
+        <TrackVideo
+          track={t.screen!}
+          fit="contain"
+          label={who ? `${who.name}’s screen` : "Shared screen"}
+        />
+        {where === "strip" ? null : (
+          <ScreenTools
+            join={t.join}
+            isLocal={t.isLocal}
+            who={who}
+            expanded={big === t.join}
+            onExpand={() => setExpanded(big === t.join ? null : t.join)}
+            popped={where === "float"}
+            onPop={() => {
+              setPopped(where === "float" ? null : t.join);
+              setExpanded(null);
+            }}
+          />
+        )}
+        <figcaption className="tile-name">
+          <Icon name="screen" size={14} /> <span className="truncate">{screenName(t)}</span>
+        </figcaption>
+      </TileWithMenu>
+    );
+  };
+  const cameraTiles = (where: "stage" | "strip") => (
     <>
       {shown.map(({ who, tile, camera }) => (
-        <figure
+        <TileWithMenu
           key={who.memberId}
+          who={tile.isLocal ? undefined : who}
+          join={tile.join}
+          video="camera"
+          sharesScreen={screens.some((t) => t.identity === who.memberId)}
+          trigger={where === "stage" ? "corner" : "none"}
           className={`tile ${who.kind} ${speaking.has(who.memberId) ? "speaking" : ""}`}
         >
           {/* Your own camera is mirrored, as in a mirror; the synthetic one has text, so it isn't. */}
@@ -594,7 +626,7 @@ export function CallStage({ call }: { call: LiveCall }) {
             ) : null}
             <span className="truncate">{who.name}</span>
           </figcaption>
-        </figure>
+        </TileWithMenu>
       ))}
       {cameras.length > MAX_TILES ? (
         <figure
@@ -609,22 +641,71 @@ export function CallStage({ call }: { call: LiveCall }) {
       ) : null}
     </>
   );
+  const floating = float ? screenTile(float, "float") : null;
+  if (minimized) {
+    return (
+      <>
+        <section className="call-stage minimized" aria-label="Call stage, minimized">
+          <div className="stage-strip">
+            {onStage.map((t) => screenTile(t, "strip"))}
+            {cameraTiles("strip")}
+          </div>
+          <Tip label="Show the stage">
+            <button className="btn stage-restore" type="button" onClick={() => setMinimized(false)}>
+              <Icon name="chevron-down" size={14} /> Show
+            </button>
+          </Tip>
+        </section>
+        {floating}
+      </>
+    );
+  }
   // With a screen up, the screens take the room the stage has and scale down with it, and the
   // cameras are one strip under them; the stage itself gives way to the conversation (calls.css).
   return (
-    <section
-      className={`call-stage ${sharing ? "has-screen" : ""} ${big ? "expanded" : ""} ${!sharing && cameras.length > 6 ? "compact" : ""}`}
-      aria-label="Call stage"
-    >
-      {sharing ? (
-        <>
-          <div className="stage-screens">{screenTiles}</div>
-          {cameras.length > 0 ? <div className="stage-strip">{cameraTiles}</div> : null}
-        </>
-      ) : (
-        cameraTiles
-      )}
-    </section>
+    <>
+      {sharing || cameras.length > 0 ? (
+        <section
+          className={`call-stage ${sharing ? "has-screen" : ""} ${big ? "expanded" : ""} ${!sharing && cameras.length > 6 ? "compact" : ""}`}
+          aria-label="Call stage"
+        >
+          {sharing ? (
+            <>
+              <div className="stage-screens">{onStage.map((t) => screenTile(t, "stage"))}</div>
+              {cameras.length > 0 ? (
+                <div className="stage-strip">{cameraTiles("stage")}</div>
+              ) : null}
+            </>
+          ) : (
+            cameraTiles("stage")
+          )}
+        </section>
+      ) : null}
+      {floating}
+    </>
+  );
+}
+
+/**
+ * The call bar's toggle for the stage: minimized, the stage is a strip and the conversation gets
+ * the column. Shown only while there's a stage (a camera on or a screen shared).
+ */
+function StageToggle({ channelId }: { channelId: Id<"channels"> }) {
+  const { tiles } = useCall();
+  const [minimized, setMinimized] = useStageMinimized(channelId);
+  if (!tiles.some((t) => t.camera || t.screen)) return null;
+  const label = minimized ? "Show the stage" : "Minimize the stage";
+  return (
+    <Tip label={label}>
+      <Toggle
+        className="btn icon stage-toggle"
+        aria-label={label}
+        pressed={minimized}
+        onPressedChange={(on) => setMinimized(on)}
+      >
+        <Icon name="chevron-down" />
+      </Toggle>
+    </Tip>
   );
 }
 
@@ -768,6 +849,7 @@ function CallBarControls({ call, channelId }: { call: LiveCall; channelId: Id<"c
     <>
       <MuteToggle />
       <ShareToggle onPick={() => setPicking(true)} />
+      <StageToggle channelId={channelId} />
       <div className="call-menu-wrap">
         <Menu
           open={menu}

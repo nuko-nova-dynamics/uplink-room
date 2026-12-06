@@ -21,6 +21,14 @@ import type { PermissionKind, PermissionsState } from "../../main/permissionsSpe
 import { redirectCopies } from "../lib/clipboard";
 import { FakeConvex } from "./fakeConvex";
 import { gymCameraTrack, gymScreenTrack } from "./fakeTracks";
+import {
+  videoChoices,
+  videoKey,
+  withVolume,
+  type MemberVolume,
+  type VideoKey,
+  type VideoView,
+} from "../lib/callVolume";
 import { World } from "./world";
 import { ChatWorld } from "./chat";
 import { GitHubWorld } from "./github";
@@ -394,6 +402,19 @@ const agentSetup: AgentSetupApi = {
   },
 };
 
+/** The layers the gym's share and cameras send: a share's full and half size, a camera's three. */
+const GYM_LAYERS = {
+  screen: [
+    { quality: 0, width: 960, height: 540 },
+    { quality: 2, width: 1920, height: 1080 },
+  ],
+  camera: [
+    { quality: 0, width: 320, height: 180 },
+    { quality: 1, width: 640, height: 360 },
+    { quality: 2, width: 1280, height: 720 },
+  ],
+};
+
 const initialsOf = (name: string) =>
   name
     .split(/\s+/)
@@ -435,6 +456,9 @@ function GymCall({ children }: { children: ReactNode }) {
     });
   });
   const [media, setMedia] = useState({ muted: false, camera: false, screen: false });
+  // What a viewer sets for others: only state here, with the layers a share and a camera send.
+  const [volumes, setVolumes] = useState<ReadonlyMap<string, MemberVolume>>(() => new Map());
+  const [videoViews, setVideoViews] = useState<ReadonlyMap<VideoKey, VideoView>>(() => new Map());
   const toast = useToast();
   const report = (media: { muted: boolean; camera: boolean; screen: boolean }) => {
     world.setMyMedia(session.me.memberId as string, media);
@@ -469,15 +493,20 @@ function GymCall({ children }: { children: ReactNode }) {
       shareQuality: null,
       changeShareQuality: async () => {},
       voice: "standard",
-      screenView: new Map(),
-      setScreenView: () => {},
+      videoViews,
+      setVideoView: (join, source, view) =>
+        setVideoViews((v) => new Map(v).set(videoKey(join, source), view)),
+      videoChoicesFor: (_join, source) => videoChoices(GYM_LAYERS[source], sharing),
+      volumes,
+      setVolume: (memberId, source, volume) =>
+        setVolumes((v) => withVolume(v, memberId, source, volume)),
       cameraQuality: "720p" as never,
       setCameraQuality: async () => {},
       micTrack: null,
       selfCamera: null,
       krisp: { state: "off", why: "the gym has no microphone" },
     }),
-    [call, media, session.me.memberId, toast, remoteTiles],
+    [call, media, session.me.memberId, toast, remoteTiles, volumes, videoViews, sharing],
   );
   return <CallContext.Provider value={value}>{children}</CallContext.Provider>;
 }

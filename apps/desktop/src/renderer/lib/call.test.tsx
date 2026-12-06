@@ -1135,3 +1135,101 @@ test("picking the device the call had again before a switch away from it finishe
   expect(mic.devices.at(-1)).toBe("default");
   expect(all(Track.Source.Microphone)).toHaveLength(1);
 });
+
+/** A remote participant in the fake room, with what the app asked of it. */
+function remoteParticipant(identity: string) {
+  const participant = {
+    identity,
+    volumes: [] as [number, string][],
+    publications: new Map<string, any>(),
+    setVolume(volume: number, source: string) {
+      this.volumes.push([volume, source]);
+    },
+    getTrackPublication(source: string) {
+      return this.publications.get(source);
+    },
+  };
+  room().remoteParticipants.set(identity, participant);
+  return participant;
+}
+
+/** A remote microphone subscribed, as LiveKit announces it. */
+async function subscribeMic(participant: ReturnType<typeof remoteParticipant>) {
+  const { RoomEvent } = await import("livekit-client");
+  const track = {
+    kind: "audio",
+    source: Track.Source.Microphone,
+    attachedElements: [] as HTMLMediaElement[],
+    mediaStreamTrack: {},
+    attach: () => document.createElement("audio"),
+    detach: () => [],
+  };
+  const publication = { source: Track.Source.Microphone, track };
+  participant.publications.set(Track.Source.Microphone, publication);
+  await act(async () => room().emit(RoomEvent.TrackSubscribed, track, publication, participant));
+}
+
+test("a volume set for a person reaches their microphone, holds on every join of theirs, and survives the next call", async () => {
+  await joined();
+  // Set before Ben is even here: it waits for his microphone.
+  await act(async () => call.setVolume("mben", "voice", { level: 0.5, muted: false }));
+  const ben = remoteParticipant("mben.join7");
+  await subscribeMic(ben);
+  expect(ben.volumes).toContainEqual([0.5, Track.Source.Microphone]);
+  // His screen's sound is its own level, still as sent.
+  expect(ben.volumes).toContainEqual([1, Track.Source.ScreenShareAudio]);
+
+  // Muted for you: silent, and the level is kept for when you unmute.
+  await act(async () => call.setVolume("mben", "voice", { level: 0.5, muted: true }));
+  expect(ben.volumes.at(-2)).toEqual([0, Track.Source.Microphone]);
+  // Past 100%, LiveKit's element volume stays at 1 and the app adds the rest as gain.
+  await act(async () => call.setVolume("mben", "voice", { level: 1.5, muted: false }));
+  expect(ben.volumes.at(-2)).toEqual([1, Track.Source.Microphone]);
+  expect(call.volumes.get("mben")?.voice).toEqual({ level: 1.5, muted: false });
+
+  // Ben on a second device: another join, the same member, the same level.
+  const benPhone = remoteParticipant("mben.join8");
+  await subscribeMic(benPhone);
+  expect(benPhone.volumes).toContainEqual([1, Track.Source.Microphone]);
+
+  // The next call (a new window's call, read from this computer) plays him at it too.
+  for (const root of roots.splice(0)) await act(async () => root.unmount());
+  await act(async () => endAppCall());
+  await joined();
+  expect(call.volumes.get("mben")?.voice).toEqual({ level: 1.5, muted: false });
+  const benAgain = remoteParticipant("mben.join9");
+  await subscribeMic(benAgain);
+  expect(benAgain.volumes).toContainEqual([1, Track.Source.Microphone]);
+  expect(JSON.parse(localStorage.getItem("uplink.callVolume")!)).toEqual({
+    mben: { voice: { level: 1.5, muted: false }, stream: { level: 1, muted: false } },
+  });
+});
+
+test("a viewer's quality choice for a shared screen asks LiveKit for that layer, and Auto lets go again", async () => {
+  const { VideoQuality } = await import("livekit-client");
+  await joined();
+  const ben = remoteParticipant("mben.join7");
+  const asked: number[] = [];
+  ben.publications.set(Track.Source.ScreenShare, {
+    source: Track.Source.ScreenShare,
+    isSubscribed: true,
+    simulcasted: true,
+    trackInfo: {
+      layers: [
+        { quality: 0, width: 960, height: 540 },
+        { quality: 2, width: 1920, height: 1080 },
+      ],
+    },
+    setVideoQuality: (quality: number) => asked.push(quality),
+  });
+  expect(call.videoChoicesFor("mben.join7", "screen").map((c) => c.label)).toEqual([
+    "Auto",
+    "Low, 540p",
+  ]);
+  await act(async () => call.setVideoView("mben.join7", "screen", "low"));
+  await settle();
+  expect(asked.at(-1)).toBe(VideoQuality.LOW);
+  await act(async () => call.setVideoView("mben.join7", "screen", "auto"));
+  await settle();
+  expect(asked.at(-1)).toBe(VideoQuality.HIGH);
+});

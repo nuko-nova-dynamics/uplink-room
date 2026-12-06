@@ -1,0 +1,225 @@
+/**
+ * What you hear and see of one person in a call, for you alone: how loud their voice and their
+ * screen's sound play (0 to 200%, as Discord allows), muting either for yourself, and the layer
+ * their camera or screen comes in at. Right-click their tile, or press the button that shows on it.
+ */
+import type { ReactNode } from "react";
+import {
+  Menu,
+  MenuCheckboxItem,
+  MenuContent,
+  MenuContextTrigger,
+  MenuGroup,
+  MenuGroupLabel,
+  MenuItemIndicator,
+  MenuRadioGroup,
+  MenuRadioItem,
+  MenuSeparator,
+  MenuTrigger,
+} from "@ui-sdk/react/menu";
+import {
+  Slider,
+  SliderControl,
+  SliderIndicator,
+  SliderThumb,
+  SliderTrack,
+  SliderValue,
+} from "@ui-sdk/react/slider";
+import { useCall, type AudioSource, type VideoView, type Volume } from "../lib/call";
+import { MAX_LEVEL, videoKey, volumeOf } from "../lib/callVolume";
+import { Icon } from "./Icon";
+import { Tip } from "./Tip";
+
+type Who = { memberId: string; name: string };
+
+/** A volume from silent to 200%, with 100% (as sent) marked on the track. */
+export function VolumeSlider({
+  label,
+  volume,
+  onChange,
+}: {
+  label: string;
+  volume: Volume;
+  onChange: (volume: Volume) => void;
+}) {
+  return (
+    <div className="volume-row" data-muted={volume.muted || volume.level === 0 || undefined}>
+      <Slider
+        value={volume.muted ? 0 : volume.level}
+        min={0}
+        max={MAX_LEVEL}
+        step={0.05}
+        largeStep={0.25}
+        format={{ style: "percent", maximumFractionDigits: 0 }}
+        onValueChange={(level) => onChange({ level: level as number, muted: false })}
+      >
+        <div className="volume-head">
+          <span className="volume-label">{label}</span>
+          <SliderValue className="volume-value" />
+        </div>
+        <SliderControl>
+          <SliderTrack>
+            <span className="volume-full" aria-hidden="true" />
+            <SliderIndicator />
+            <SliderThumb aria-label={label} />
+          </SliderTrack>
+        </SliderControl>
+      </Slider>
+    </div>
+  );
+}
+
+/** The menu's body: volumes, mutes for you, and the video's layer. */
+function TileMenuContent({
+  who,
+  join,
+  video,
+  sharesScreen,
+}: {
+  who: Who;
+  join: string;
+  video: "camera" | "screen";
+  sharesScreen: boolean;
+}) {
+  const call = useCall();
+  const volume = volumeOf(call.volumes, who.memberId);
+  const set = (source: AudioSource, next: Volume) => call.setVolume(who.memberId, source, next);
+  const choices = call.videoChoicesFor(join, video);
+  const view = call.videoViews.get(videoKey(join, video)) ?? "auto";
+  const first = who.name.split(/\s+/)[0] ?? who.name;
+  return (
+    <MenuContent
+      className="pop call-menu tile-menu"
+      aria-label={`${who.name}, for you`}
+      collisionPadding={8}
+    >
+      <div className="pop-title">{who.name}</div>
+      <div className="tile-menu-volumes">
+        <VolumeSlider label="Voice" volume={volume.voice} onChange={(next) => set("voice", next)} />
+        {sharesScreen ? (
+          <VolumeSlider
+            label="Screen sound"
+            volume={volume.stream}
+            onChange={(next) => set("stream", next)}
+          />
+        ) : null}
+      </div>
+      <MenuCheckboxItem
+        value="mute-voice"
+        checked={volume.voice.muted}
+        onCheckedChange={(muted) =>
+          set("voice", {
+            ...volume.voice,
+            muted,
+            level: !muted && volume.voice.level === 0 ? 1 : volume.voice.level,
+          })
+        }
+      >
+        <MenuItemIndicator keepMounted className="tile-menu-check">
+          <Icon name="check" size={14} />
+        </MenuItemIndicator>
+        <span className="grow">Mute {first} for you</span>
+      </MenuCheckboxItem>
+      {sharesScreen ? (
+        <MenuCheckboxItem
+          value="mute-stream"
+          checked={volume.stream.muted}
+          onCheckedChange={(muted) =>
+            set("stream", {
+              ...volume.stream,
+              muted,
+              level: !muted && volume.stream.level === 0 ? 1 : volume.stream.level,
+            })
+          }
+        >
+          <MenuItemIndicator keepMounted className="tile-menu-check">
+            <Icon name="check" size={14} />
+          </MenuItemIndicator>
+          <span className="grow">Mute the screen's sound for you</span>
+        </MenuCheckboxItem>
+      ) : null}
+      {choices.length > 1 ? (
+        <>
+          <MenuSeparator />
+          <MenuRadioGroup
+            value={view}
+            onValueChange={(next) => call.setVideoView(join, video, next as VideoView)}
+          >
+            <MenuGroupLabel className="pop-title">
+              {video === "screen" ? "Screen quality" : "Camera quality"}
+            </MenuGroupLabel>
+            {choices.map((choice) => (
+              <MenuRadioItem key={choice.view} value={choice.view} label={choice.label}>
+                <MenuItemIndicator keepMounted className="tile-menu-check">
+                  <Icon name="check" size={14} />
+                </MenuItemIndicator>
+                <span className="grow">{choice.label}</span>
+              </MenuRadioItem>
+            ))}
+          </MenuRadioGroup>
+        </>
+      ) : null}
+      <MenuGroup>
+        <div className="muted call-menu-note">Only you hear and see these changes.</div>
+      </MenuGroup>
+    </MenuContent>
+  );
+}
+
+/**
+ * A remote person's tile with its menu: right-click (or Shift+F10 on the focused tile) opens it at
+ * the pointer, and the button on the tile opens it beside the button. Your own tile has no menu.
+ */
+export function TileWithMenu({
+  who,
+  join,
+  video,
+  sharesScreen,
+  className,
+  children,
+  trigger,
+}: {
+  who: Who | undefined;
+  join: string;
+  video: "camera" | "screen";
+  sharesScreen: boolean;
+  className: string;
+  children: ReactNode;
+  /** Where the visible button goes: in the tile's corner, or in a screen's tools. */
+  trigger: "corner" | "none";
+}) {
+  if (!who) return <figure className={className}>{children}</figure>;
+  return (
+    <Menu>
+      <MenuContextTrigger
+        render={<figure className={className} />}
+        tabIndex={0}
+        aria-label={`${who.name}: volume and quality`}
+      >
+        {children}
+        {trigger === "corner" ? <TileMenuButton who={who} /> : null}
+      </MenuContextTrigger>
+      <TileMenuContent who={who} join={join} video={video} sharesScreen={sharesScreen} />
+    </Menu>
+  );
+}
+
+/** The visible way into a tile's menu, for people who don't right-click. */
+export function TileMenuButton({
+  who,
+  className = "tile-menu-btn",
+}: {
+  who: Who;
+  className?: string;
+}) {
+  return (
+    <Tip label={`Volume and quality for ${who.name}`}>
+      <MenuTrigger
+        className={`btn icon ${className}`}
+        aria-label={`Volume and quality for ${who.name}`}
+      >
+        <Icon name="volume" size={14} />
+      </MenuTrigger>
+    </Tip>
+  );
+}
