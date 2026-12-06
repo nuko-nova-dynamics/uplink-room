@@ -1,6 +1,7 @@
 import { useState } from "react";
 import { BrowserFrame } from "../components/BrowserFrame";
 import type { Id, MemberRow } from "../lib/api";
+import type { BrowserVolume } from "../lib/browserVolume";
 import type { TableNames } from "@uplink-room/backend/dataModel";
 import {
   BrowserPanel,
@@ -11,6 +12,8 @@ import {
 import type { SavedLoginRow } from "../views/browser/SavedLogins";
 
 export function InventoryBrowser({ scene: state }: { scene: string }) {
+  // Not remembered here, so every gym run starts the same.
+  const [volume, setVolume] = useState<BrowserVolume>({ level: 0.6, muted: false });
   const id = <T extends TableNames>(s: string) => s as Id<T>;
   const julio = { memberId: id<"members">("m-julio"), name: "Rosa Vega", kind: "person" as const };
   const ana = { memberId: id<"members">("m-ana"), name: "Ana Ruiz", kind: "person" as const };
@@ -142,6 +145,7 @@ export function InventoryBrowser({ scene: state }: { scene: string }) {
     passWheel() {},
     answerWheelRequest() {},
     reconnect() {},
+    setVolume,
     setKeep() {},
     rename() {},
     forget() {},
@@ -164,6 +168,7 @@ export function InventoryBrowser({ scene: state }: { scene: string }) {
       stage: <BrowserFrame connect={null} title="Sample browser frame" />,
       connection: { state: "playing" },
       savedLogins,
+      volume,
     };
     if (["driver", "error", "starting"].includes(state)) {
       return {

@@ -3,12 +3,15 @@
  * `uplink-frame://browser/`, an origin apart from the app's, because
  * Hyperbeam's web SDK downloads its client code at runtime and runs it here.
  *
- * The app posts one `connect` message with the embed URL and a one-time
- * ticket. The SDK hands the ticket to Hyperbeam, which checks it with our
- * auth webhook. The frame reports its state back; it never sends anything
- * the app gave it.
+ * The app posts one `connect` message with the embed URL, a one-time ticket
+ * and this viewer's volume, then a `volume` message whenever the viewer
+ * changes it. The SDK hands the ticket to Hyperbeam, which checks it with our
+ * auth webhook. Volume is local playback only: it changes what this viewer
+ * hears, not the shared browser. The frame reports its state back; it never
+ * sends anything the app gave it.
  */
-import Hyperbeam from "@hyperbeam/web";
+import Hyperbeam, { type HyperbeamEmbed } from "@hyperbeam/web";
+import { readAppMessage } from "./lib/browserFrameMessage";
 
 type FrameState =
   | { type: "state"; state: "waiting" | "connecting" | "playing" | "reconnecting" | "failed" }
@@ -20,34 +23,45 @@ const parent = window.parent;
 const tell = (message: FrameState | { type: "ready" }) =>
   parent.postMessage({ source: "uplink-browser-frame", ...message }, "*");
 
-/** Only Hyperbeam session pages, as the REST API returns them. */
-const EMBED_URL = /^https:\/\/[a-z0-9-]+\.hyperbeam\.com\//;
-
 let connected = false;
+let embed: HyperbeamEmbed | null = null;
+let volume = 1;
 
 addEventListener("message", (event) => {
-  const data = event.data as { source?: string; type?: string; embedUrl?: unknown; ticket?: unknown } | null;
-  if (connected || event.source !== parent || data?.source !== "uplink-room" || data.type !== "connect") return;
-  if (typeof data.embedUrl !== "string" || typeof data.ticket !== "string" || !EMBED_URL.test(data.embedUrl)) {
-    tell({ type: "error", message: "The room sent a browser link this frame won't open." });
+  if (event.source !== parent) return;
+  const message = readAppMessage(event.data);
+  if (message === null) return;
+  if (message === "bad-connect") {
+    if (!connected) tell({ type: "error", message: "The room sent a browser link this frame won't open." });
     return;
   }
+  if (message.type === "volume") {
+    volume = message.volume;
+    if (embed) embed.volume = volume;
+    return;
+  }
+  if (connected) return;
   connected = true;
-  void connect(data.embedUrl, data.ticket);
+  volume = message.volume;
+  void connect(message.embedUrl, message.ticket);
 });
 
 async function connect(embedUrl: string, ticket: string) {
   tell({ type: "state", state: "connecting" });
   try {
-    await Hyperbeam(document.getElementById("browser") as HTMLDivElement, embedUrl, {
+    embed = await Hyperbeam(document.getElementById("browser") as HTMLDivElement, embedUrl, {
       webhookUserdata: { ticket },
       timeout: 10_000,
+      // Start at this viewer's level, so a muted viewer never hears the page before the next message.
+      volume,
       onConnectionStateChange: (e) =>
         tell({ type: "state", state: e.state }),
       onCloseWarning: (e) =>
         tell({ type: "closing", inMs: e.deadline ? e.deadline.delay : null, reason: e.type }),
       onDisconnect: (e) => tell({ type: "ended", reason: e.type }),
     });
+    // The viewer may have changed the level while the SDK was connecting.
+    embed.volume = volume;
   } catch (error) {
     tell({ type: "error", message: error instanceof Error ? error.message : String(error) });
   }

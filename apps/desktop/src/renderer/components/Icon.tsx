@@ -324,6 +324,12 @@ const PATHS: Record<IconName, React.ReactNode> = {
       <path {...stroke} d="M10.6 6a2.8 2.8 0 0 1 0 4M12.4 4.4a5.2 5.2 0 0 1 0 7.2" />
     </>
   ),
+  "volume-off": (
+    <>
+      <path {...stroke} d="M2.8 6.2h2.1L8 3.6v8.8L4.9 9.8H2.8z" />
+      <path {...stroke} d="m10.4 6.2 3.6 3.6M14 6.2l-3.6 3.6" />
+    </>
+  ),
   transcript: (
     <>
       <path {...stroke} d="M3 3.2h10v7.4H8.4L5.4 13v-2.4H3z" />

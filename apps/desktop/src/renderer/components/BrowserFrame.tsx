@@ -16,8 +16,9 @@ export type FrameEvent =
 /**
  * Hosts a shared browser (spec #7, ADR 0006). Hyperbeam's SDK runs inside
  * the iframe, on `uplink-frame://browser`, never in the app's own origin. The
- * app hands it the embed URL and a one-time ticket, posted to that exact
- * origin so nothing else can receive them, and listens only to that iframe.
+ * app hands it the embed URL, a one-time ticket and the viewer's volume,
+ * posted to that exact origin so nothing else can receive them, and listens
+ * only to that iframe.
  * A new ticket (a reconnect) gets a new iframe.
  *
  * `allow-same-origin` here keeps the frame's own origin (it is not the
@@ -26,10 +27,13 @@ export type FrameEvent =
  */
 export function BrowserFrame({
   connect,
+  volume = 1,
   onEvent,
   title,
 }: {
   connect: { embedUrl: string; ticket: string } | null;
+  /** This viewer's playback level, 0 to 1. It changes only what this window hears. */
+  volume?: number;
   onEvent?: (event: FrameEvent) => void;
   title: string;
 }) {
@@ -39,6 +43,8 @@ export function BrowserFrame({
   const sent = useRef<string | null>(null);
   const onEventRef = useRef(onEvent);
   onEventRef.current = onEvent;
+  const volumeRef = useRef(volume);
+  volumeRef.current = volume;
 
   const send = () => {
     const target = ref.current?.contentWindow;
@@ -50,10 +56,18 @@ export function BrowserFrame({
         type: "connect",
         embedUrl: connect.embedUrl,
         ticket: connect.ticket,
+        volume: volumeRef.current,
       },
       BROWSER_FRAME_ORIGIN,
     );
   };
+
+  // Once the frame has its connect message, later levels go as their own message.
+  useEffect(() => {
+    const target = ref.current?.contentWindow;
+    if (!target || !ready.current || sent.current === null) return;
+    target.postMessage({ source: "uplink-room", type: "volume", volume }, BROWSER_FRAME_ORIGIN);
+  }, [volume]);
 
   useEffect(() => {
     const listener = (event: MessageEvent) => {

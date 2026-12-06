@@ -7,6 +7,7 @@ import { Tip } from "../../components/Tip";
 import { Toggle } from "@ui-sdk/react/toggle";
 import { BrowserPanel, type BrowserActions, type BrowserPanelData } from "./BrowserPanel";
 import { track } from "../../lib/analytics";
+import { playbackLevel, useBrowserVolume } from "../../lib/browserVolume";
 
 const WATCH_EVERY_MS = 15_000;
 
@@ -108,6 +109,7 @@ export function BrowserDock({
     ticket: string;
   } | null>(null);
   const [connection, setConnection] = useState<BrowserPanelData["connection"]>(null);
+  const [volume, setVolume] = useBrowserVolume();
   const joinAttempt = useRef(0);
   const isLive = browser?.status === "live";
   const join = act.join;
@@ -178,6 +180,7 @@ export function BrowserDock({
       connect && connect.browserId === browserId ? (
         <BrowserFrame
           connect={connect}
+          volume={playbackLevel(volume)}
           onEvent={onFrame}
           title={`Shared browser in #${channelName}`}
         />
@@ -188,6 +191,7 @@ export function BrowserDock({
       ),
     connection,
     savedLogins: savedLogins ?? [],
+    volume,
   };
 
   const actions: BrowserActions = useMemo(
@@ -210,10 +214,11 @@ export function BrowserDock({
       setKeep: (savedLoginId, keep) => void act.setKeep({ savedLoginId, keep }),
       rename: (savedLoginId, name) => void act.rename({ savedLoginId, name }),
       forget: (savedLoginId) => void act.forget({ savedLoginId }),
+      setVolume,
     }),
     // The act functions are stable per team; the browser and channel change what they act on.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [browserId, channelId, rejoin],
+    [browserId, channelId, rejoin, setVolume],
   );
 
   return (

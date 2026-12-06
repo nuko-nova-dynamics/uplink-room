@@ -74,6 +74,7 @@ export type IconName =
   | "screen"
   | "leave"
   | "volume"
+  | "volume-off"
   | "transcript"
   | "smile"
   | "edit"

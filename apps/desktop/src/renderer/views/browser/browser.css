@@ -176,3 +176,49 @@
 .browser-title {
   text-box: trim-both cap alphabetic;
 }
+
+/* This viewer's volume, at the end of the line under the page: mute, then a short slider. */
+.browser-volume {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-6);
+  flex: none;
+}
+.browser-volume [data-slot="slider"] {
+  width: calc(var(--space-48) * 2);
+}
+.browser-volume [data-slot="slider-control"] {
+  display: flex;
+  align-items: center;
+  height: var(--space-20);
+  cursor: pointer;
+}
+.browser-volume [data-slot="slider-track"] {
+  position: relative;
+  width: 100%;
+  height: var(--space-4);
+  border-radius: var(--radius-pill);
+  background: var(--line);
+}
+.browser-volume [data-slot="slider-indicator"] {
+  height: 100%;
+  border-radius: inherit;
+  background: var(--text);
+}
+.browser-volume [data-slot="slider-thumb"] {
+  top: 50%;
+  width: var(--space-12);
+  height: var(--space-12);
+  border-radius: var(--radius-pill);
+  background: var(--text);
+  border: var(--pixel-pair) solid var(--ground);
+  translate: -50% -50%;
+}
+.browser-volume [data-slot="slider-thumb"]:has(:focus-visible) {
+  outline: var(--focus-width) solid var(--focus-color);
+  outline-offset: var(--focus-gap);
+}
+.browser-volume[data-muted] [data-slot="slider-indicator"],
+.browser-volume[data-muted] [data-slot="slider-thumb"] {
+  background: var(--faint);
+}
