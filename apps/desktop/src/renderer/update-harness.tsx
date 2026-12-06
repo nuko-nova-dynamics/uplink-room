@@ -3,7 +3,7 @@ import { Input } from "@ui-sdk/react/input";
 import "./styles.css";
 import type { UpdateState } from "../main/updateSpec";
 import { Icon } from "./components/Icon";
-import { UpdateReadyView } from "./components/UpdateReady";
+import { UpdateReadyView, type RestartActions } from "./components/UpdateReady";
 import { UpdatesView } from "./views/settings/Updates";
 import type { LoginItemState } from "../main/loginItemSpec";
 import "./look.css";
@@ -11,8 +11,10 @@ import "./look.css";
 /**
  * Sample data only. Renders the real "Restart to update" prompt in a sidebar and the real Settings,
  * Updates pane, with no sign-in and no backend, so review screenshots can show each state:
- * `update-harness.html?theme=dark|light&state=ready|call|downloading|preparing|failed|signature|channel|idle|off|deb`,
- * with `&login=on|off|approval|none` for the "Open at login" panel (on by default).
+ * `update-harness.html?theme=dark|light&state=ready|call|terminals|both|downloading|preparing|failed|signature|channel|idle|off|deb`,
+ * with `&login=on|off|approval|none` for the "Open at login" panel (on by default). In `call`,
+ * `terminals` and `both`, "Restart to update" asks first, as it would in a call in #general, with
+ * two terminals running, or both.
  * The sidebar around the prompt is a static stand-in with sample names.
  */
 const params = new URLSearchParams(location.search);
@@ -30,6 +32,8 @@ const base: UpdateState = {
 const STATES: Record<string, UpdateState> = {
   ready: { ...base, phase: "ready", next: "0.2.1" },
   call: { ...base, phase: "ready", next: "0.2.1", inCall: true },
+  terminals: { ...base, phase: "ready", next: "0.2.1" },
+  both: { ...base, phase: "ready", next: "0.2.1", inCall: true },
   downloading: { ...base, phase: "downloading", next: "0.2.1", percent: 42 },
   preparing: { ...base, phase: "preparing", next: "0.2.1" },
   failed: { ...base, phase: "failed" },
@@ -40,8 +44,18 @@ const STATES: Record<string, UpdateState> = {
   off: { ...base, phase: "off", off: "development", version: "0.2.0" },
   deb: { ...base, phase: "off", off: "linux-package" },
 };
-const state = STATES[params.get("state") ?? "ready"] ?? STATES["ready"]!;
+const name = params.get("state") ?? "ready";
+const state = STATES[name] ?? STATES["ready"]!;
 const noop = async () => false;
+/** What a restart would end in each sample: nothing, a call in #general, two terminals, or both. */
+const actions: RestartActions = {
+  cost: async () => ({
+    call: name === "call" || name === "both" ? { name: "#general", direct: false } : null,
+    terminals: name === "terminals" || name === "both" ? 2 : 0,
+  }),
+  leaveCall: async () => {},
+  restart: noop,
+};
 const LOGIN: Record<string, LoginItemState | null> = {
   on: { supported: true, on: true, needsApproval: false },
   off: { supported: true, on: false, needsApproval: false },
@@ -112,7 +126,7 @@ function Harness() {
             </div>
           ))}
         </nav>
-        <UpdateReadyView placement="sidebar" state={state} onRestart={noop} />
+        <UpdateReadyView placement="sidebar" state={state} actions={actions} />
         <div className="sidebar-bottom">
           <span className="grow truncate muted">Ana Ruiz</span>
           <button className="icon-btn" type="button" aria-label="Settings" aria-pressed>
@@ -137,7 +151,7 @@ function Harness() {
               </button>
             </nav>
             <div className="settings-pane">
-              <UpdatesView state={state} onCheck={noop} onRestart={noop} openAtLogin={login} />
+              <UpdatesView state={state} onCheck={noop} restart={actions} openAtLogin={login} />
             </div>
           </div>
         </div>

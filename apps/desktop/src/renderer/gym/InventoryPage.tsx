@@ -18,11 +18,18 @@ import { Wordmark } from "../components/Wordmark";
 import { PendingFileChips, PendingFileErrors, type Pending } from "../components/chat/FileUploads";
 import { ReactionChips } from "../components/chat/Reactions";
 import { UpdatesView } from "../views/settings/Updates";
-import { UpdateReadyView } from "../components/UpdateReady";
+import { UpdateReadyView, type RestartActions } from "../components/UpdateReady";
 import { HtmlFrame } from "../components/MessageBody";
 import type { UpdateState } from "../../main/updateSpec";
 import type { AnyState } from "../lib/states";
 import "./inventory.css";
+
+/** A restart that ends nothing and never finishes, for the update specimens. */
+const restartForever: RestartActions = {
+  cost: async () => ({ call: null, terminals: 0 }),
+  leaveCall: async () => {},
+  restart: () => new Promise(() => {}),
+};
 
 export type InventoryVariant =
   | "default"
@@ -115,7 +122,7 @@ export function InventoryPage({
           <UpdateReadyView
             placement="sidebar"
             state={{ ...update, phase: "ready" }}
-            onRestart={() => new Promise(() => {})}
+            actions={restartForever}
           />
         </section>
       </main>
@@ -411,7 +418,7 @@ export function InventoryPage({
         <UpdatesView
           state={update}
           onCheck={async () => {}}
-          onRestart={() => new Promise(() => {})}
+          restart={restartForever}
         />
       </section>
       {dialog ? (

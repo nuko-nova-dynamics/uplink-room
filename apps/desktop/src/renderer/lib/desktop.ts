@@ -29,6 +29,7 @@ type DesktopBridge = {
   updateState?: () => Promise<UpdateState | null>;
   checkForUpdates?: () => Promise<UpdateState | null>;
   restartToUpdate?: () => Promise<boolean>;
+  restartTerminals?: () => Promise<number | null>;
   setInCall?: (inCall: boolean) => Promise<void>;
   onUpdateState?: (listener: (state: UpdateState) => void) => () => void;
   openAtLogin?: () => Promise<LoginItemState | null>;

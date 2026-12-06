@@ -10,8 +10,8 @@
  *    before it downloads.
  *  - An update downloads in the background. Its signature is checked (updateSignature.ts) once it's
  *    downloaded, or found already downloaded, before it can install, and on macOS Squirrel.Mac then
- *    stages it. Only then does the app offer "Restart to update". While you're in a call it neither
- *    offers the restart nor restarts.
+ *    stages it. Only then does the app offer "Restart to update" (isReady), during a call too. When
+ *    restarting would end a call or terminals, the button asks first (restartWarnings).
  *  - A ready update also installs on its own: the app restarts itself once nobody is using the
  *    computer (no input for 30 minutes, or the screen is locked), nobody here is in a call, and the
  *    app's bridge has no terminal that quitting would end (autoRestartDue). It opens again afterwards.
@@ -189,11 +189,46 @@ export function canCheckNow(state: UpdateState): boolean {
 }
 
 /**
- * Whether to show "Restart to update", and whether a restart may happen: an update that's
- * downloaded, checked and staged, and no call. The app asks again right before it quits.
+ * Whether to show "Restart to update": an update that's downloaded, checked and staged. It shows
+ * during a call too; clicking it then asks first (restartWarnings).
+ */
+export function isReady(state: UpdateState): boolean {
+  return state.phase === "ready";
+}
+
+/**
+ * Whether the app may restart without asking anyone: a ready update and no call. The automatic
+ * restart (autoRestartDue) needs it, and asks again right before it quits.
  */
 export function canRestart(state: UpdateState): boolean {
-  return state.phase === "ready" && !state.inCall;
+  return isReady(state) && !state.inCall;
+}
+
+/** What "Restart to update" would end right now. */
+export type RestartCost = {
+  /**
+   * The call you're in, or null with none: its channel as the header names it (#general, or a
+   * direct message's other members), "" while unknown.
+   */
+  call: { name: string; direct: boolean } | null;
+  /** Terminals the app's bridge would end, or null when it couldn't tell. */
+  terminals: number | null;
+};
+
+/**
+ * What to say before a clicked "Restart to update", one line for each thing it ends. Empty when it
+ * ends nothing, and the app restarts at once.
+ */
+export function restartWarnings(cost: RestartCost): string[] {
+  const lines: string[] = [];
+  if (cost.call) {
+    const { name, direct } = cost.call;
+    lines.push(name ? `This ends your call ${direct ? "with" : "in"} ${name}.` : "This ends your call.");
+  }
+  if (cost.terminals === null) lines.push("Terminals on this computer may stop.");
+  else if (cost.terminals === 1) lines.push("1 terminal stops.");
+  else if (cost.terminals > 1) lines.push(`${cost.terminals} terminals stop.`);
+  return lines;
 }
 
 /** Seconds without keyboard or mouse input before the app may restart itself to install an update. */

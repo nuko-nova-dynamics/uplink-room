@@ -109,9 +109,11 @@ contextBridge.exposeInMainWorld("uplink", {
   /** The running version and where its update stands (Settings, Updates; the restart prompt). */
   updateState: (): Promise<UpdateState | null> => ipcRenderer.invoke("uplink:update-state"),
   checkForUpdates: (): Promise<UpdateState | null> => ipcRenderer.invoke("uplink:update-check"),
-  /** False when main refused: nothing is ready, or this person is in a call. */
+  /** "Restart to update", after the renderer asked and left the call. False when nothing is ready. */
   restartToUpdate: (): Promise<boolean> => ipcRenderer.invoke("uplink:update-restart"),
-  /** Whether this person is in a call, which holds the restart prompt back. */
+  /** Terminals the app's bridge would end by quitting now, or null when it couldn't tell. */
+  restartTerminals: (): Promise<number | null> => ipcRenderer.invoke("uplink:update-restart-terminals"),
+  /** Whether this person is in a call, which holds the automatic restart back. */
   setInCall: (inCall: boolean): Promise<void> => ipcRenderer.invoke("uplink:update-in-call", inCall),
   /** "Open at login" (main/loginItem.ts): read it, and Settings' switch. */
   openAtLogin: (): Promise<LoginItemState | null> => ipcRenderer.invoke("uplink:open-at-login"),

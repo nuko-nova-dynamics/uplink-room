@@ -1,25 +1,29 @@
-import { canCheckNow, canRestart, type UpdateState } from "../../../main/updateSpec";
+import { canCheckNow, type UpdateState } from "../../../main/updateSpec";
 import { agoText } from "../../lib/format";
 import type { LoginItemState } from "../../../main/loginItemSpec";
-import { checkForUpdates, restartToUpdate, useOpenAtLogin, useUpdates } from "../../lib/updates";
-import { UpdateReadyView } from "../../components/UpdateReady";
+import { checkForUpdates, useOpenAtLogin, useUpdates } from "../../lib/updates";
+import { UpdateReadyView, WithRestartActions, type RestartActions } from "../../components/UpdateReady";
 import { OnOff } from "./Notifications";
 
 /**
- * Settings, Updates: the running version, "Check for updates", where the next version stands
- * (main/updates.ts), and "Open at login" (main/loginItem.ts).
+ * Settings, Updates: the running version, "Check for updates", "Restart to update" once a version
+ * is ready, where the next version stands (main/updates.ts), and "Open at login" (main/loginItem.ts).
  */
 export function Updates() {
   const state = useUpdates();
   const [login, setLogin] = useOpenAtLogin();
   return (
-    <UpdatesView
-      state={state}
-      onCheck={checkForUpdates}
-      onRestart={restartToUpdate}
-      openAtLogin={login}
-      onOpenAtLogin={setLogin}
-    />
+    <WithRestartActions>
+      {(actions) => (
+        <UpdatesView
+          state={state}
+          onCheck={checkForUpdates}
+          restart={actions}
+          openAtLogin={login}
+          onOpenAtLogin={setLogin}
+        />
+      )}
+    </WithRestartActions>
   );
 }
 
@@ -27,13 +31,13 @@ export function Updates() {
 export function UpdatesView({
   state,
   onCheck,
-  onRestart,
+  restart,
   openAtLogin = null,
   onOpenAtLogin = () => {},
 }: {
   state: UpdateState | null;
   onCheck: () => Promise<unknown>;
-  onRestart: () => Promise<boolean>;
+  restart: RestartActions;
   openAtLogin?: LoginItemState | null;
   onOpenAtLogin?: (on: boolean) => void;
 }) {
@@ -52,31 +56,26 @@ export function UpdatesView({
         </div>
         <div className="panel-section">
           <div className="row-flex update-actions">
-            {state && canRestart(state) ? (
-              <UpdateReadyView placement="settings" state={state} onRestart={onRestart} />
-            ) : (
-              <>
-                <button
-                  className="btn"
-                  type="button"
-                  disabled={!state || !canCheckNow(state)}
-                  onClick={() => void onCheck()}
-                >
-                  {state?.phase === "checking" ? "Checking" : "Check for updates"}
-                </button>
-                <span className="hint" role="status">
-                  {state ? status(state) : "This build of the app doesn't update itself."}
-                </span>
-              </>
-            )}
+            <button
+              className="btn"
+              type="button"
+              disabled={!state || !canCheckNow(state)}
+              onClick={() => void onCheck()}
+            >
+              {state?.phase === "checking" ? "Checking" : "Check for updates"}
+            </button>
+            <UpdateReadyView placement="settings" state={state} actions={restart} />
+            <span className="hint" role="status">
+              {state ? status(state) : "This build of the app doesn't update itself."}
+            </span>
           </div>
           {state && state.phase !== "off" ? (
             <span className="hint update-note">
               Uplink Room checks when it opens and every 4 hours, and downloads new versions in the
               background. A downloaded update installs when you restart or quit. If you don't, the
               app restarts for it on its own once nobody has used this computer for 30 minutes or
-              the screen is locked, and opens again. It never restarts during a call, or while
-              terminals run on this computer.
+              the screen is locked, and opens again. It never restarts on its own during a call, or
+              while terminals run on this computer.
             </span>
           ) : null}
         </div>
@@ -129,9 +128,7 @@ function status(state: UpdateState): string {
     case "preparing":
       return `Checking version ${state.next ?? ""} before it can install.`;
     case "ready":
-      return state.inCall
-        ? `Version ${state.next ?? ""} is ready. You can restart for it after your call.`
-        : `Version ${state.next ?? ""} is ready.`;
+      return `${state.next ?? "An update"} is ready.`;
     case "failed":
       if (state.failure === "signature")
         return `The last update wasn't signed by Nuko Nova, so it wasn't installed.${checked}`;

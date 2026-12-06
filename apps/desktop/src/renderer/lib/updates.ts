@@ -24,12 +24,17 @@ export async function checkForUpdates(): Promise<UpdateState | null> {
   return (await desktop.checkForUpdates?.()) ?? null;
 }
 
-/** False when the main process refused (nothing ready, or a call started). */
+/** Restarts to install the ready update. False when the main process refused (nothing ready). */
 export async function restartToUpdate(): Promise<boolean> {
   return (await desktop.restartToUpdate?.()) ?? false;
 }
 
-/** Tells the main process whether this person is in a call, which holds the restart prompt back. */
+/** Terminals the app's bridge would end by restarting now (0 outside the app), or null when it couldn't tell. */
+export async function restartTerminals(): Promise<number | null> {
+  return desktop.restartTerminals ? desktop.restartTerminals() : 0;
+}
+
+/** Tells the main process whether this person is in a call, which holds the automatic restart back. */
 export function reportInCall(inCall: boolean): void {
   void desktop.setInCall?.(inCall);
 }

@@ -525,10 +525,12 @@ function registerIpc(): void {
     if (fromAppWindow(event)) analytics.identify(parseIdentity(value), typeof deviceId === "string" ? deviceId : undefined);
   });
   // Updates (updates.ts): the state for Settings and the prompt, "Check for updates", "Restart to
-  // update", and whether this person is in a call, which holds the prompt and the restart back.
+  // update", and whether this person is in a call, which holds the automatic restart back.
   ipcMain.handle("uplink:update-state", (event) => (fromAppWindow(event) ? updates.current : null));
   ipcMain.handle("uplink:update-check", (event) => (fromAppWindow(event) ? updates.check() : null));
-  ipcMain.handle("uplink:update-restart", (event) => (fromAppWindow(event) ? updates.restart() : false));
+  ipcMain.handle("uplink:update-restart", (event) => (fromAppWindow(event) ? updates.restart(true) : false));
+  // What "Restart to update" would end: the bridge's terminals (the call is the renderer's to tell).
+  ipcMain.handle("uplink:update-restart-terminals", (event) => (fromAppWindow(event) ? bridgeBusyTerminals() : null));
   ipcMain.handle("uplink:update-in-call", (event, inCall: unknown) => {
     if (fromAppWindow(event) && typeof inCall === "boolean") updates.setInCall(inCall);
   });

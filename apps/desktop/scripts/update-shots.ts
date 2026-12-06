@@ -5,7 +5,8 @@ import { appDir } from "./lib.ts";
 
 /**
  * Review screenshots of the update prompt and Settings, Updates, from the built app's sample-data
- * page (src/renderer/update-harness.tsx). It needs no sign-in and no backend:
+ * page (src/renderer/update-harness.tsx), and for `call`, `terminals` and `both` the question
+ * "Restart to update" asks there. It needs no sign-in and no backend:
  *
  *   pnpm --filter @uplink-room/desktop build
  *   node scripts/update-shots.ts [out-dir]
@@ -17,6 +18,8 @@ for (const theme of ["dark", "light"] as const) {
   for (const state of [
     "ready",
     "call",
+    "terminals",
+    "both",
     "downloading",
     "preparing",
     "failed",
@@ -43,6 +46,12 @@ for (const theme of ["dark", "light"] as const) {
       await page.evaluate(() => document.fonts.ready);
       await page.waitForTimeout(300);
       await page.screenshot({ path: join(outDir, `update-${state}-${theme}.png`) });
+      if (state === "call" || state === "terminals" || state === "both") {
+        await page.locator(".update-ready-settings button").click();
+        await page.getByRole("alertdialog").waitFor();
+        await page.waitForTimeout(300);
+        await page.screenshot({ path: join(outDir, `update-${state}-confirm-${theme}.png`) });
+      }
     } finally {
       await app.close();
     }

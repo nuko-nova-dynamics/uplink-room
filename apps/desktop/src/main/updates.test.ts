@@ -299,3 +299,25 @@ test("a ready Windows update restarts the app on its own once the computer is qu
   expect(await updates.restartIfQuiet()).toBe(true);
   await vi.waitFor(() => expect(fake.quitAndInstall).toHaveBeenCalledWith(true, true));
 });
+
+test("a clicked Restart to update installs during a call; the automatic restart still waits for the call to end", async () => {
+  const file = await installer("Uplink-Room-Setup-0.2.1-x64.exe", "the 0.2.1 installer");
+  sign("latest", "Uplink-Room-Setup-0.2.1-x64.exe", file.sha512, { channel: "latest", version: "0.2.1" });
+  fake.feed = offer("0.2.1", [{ url: "Uplink-Room-Setup-0.2.1-x64.exe", sha512: file.sha512 }]);
+  fake.download = async () => {
+    fake.downloaded(file.path);
+    return [file.path];
+  };
+  const updates = new Updates("win32", { quiet: async () => ({ idle: "idle", terminals: 0 }) });
+  updates.setInCall(true);
+  updates.start();
+  await vi.waitFor(() => expect(updates.current.phase).toBe("ready"));
+
+  expect(await updates.restartIfQuiet()).toBe(false);
+  expect(updates.restart()).toBe(false);
+  await new Promise((resolve) => setImmediate(resolve));
+  expect(fake.quitAndInstall).not.toHaveBeenCalled();
+
+  expect(updates.restart(true)).toBe(true);
+  await vi.waitFor(() => expect(fake.quitAndInstall).toHaveBeenCalledWith(true, true));
+});
