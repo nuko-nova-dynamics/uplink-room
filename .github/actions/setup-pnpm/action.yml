@@ -1,0 +1,122 @@
+name: Setup pnpm
+description: Install the pinned standalone pnpm executable and restore its per-slice store cache.
+
+inputs:
+  cache:
+    description: Whether to cache the pnpm store with actions/cache.
+    required: false
+    default: "true"
+  cache-scope:
+    description: Store cache partition key (e.g. full, backend, desktop, bridge, client).
+    required: false
+    default: "full"
+  fleet-linux:
+    description: Whether this job runs on a self-hosted fleet Linux runner with a shared store.
+    required: false
+    default: "false"
+  self-hosted-windows:
+    description: Whether this job runs on a self-hosted Windows runner with a shared store.
+    required: false
+    default: "false"
+
+runs:
+  using: composite
+  steps:
+    - name: Install pnpm executable
+      shell: bash
+      run: |
+        set -euo pipefail
+        expected="12.16.1"
+        declared=$(sed -n 's/.*"packageManager"[[:space:]]*:[[:space:]]*"pnpm@\([^"]*\)".*/\1/p' package.json | head -n 1)
+        if [ "$declared" != "$expected" ]; then
+          echo "::error::package.json declares pnpm@$declared, but .github/actions/setup-pnpm expects pnpm@$expected. Update the version and SHA-256 digests in .github/actions/setup-pnpm/action.yml."
+          exit 1
+        fi
+
+        case "${RUNNER_OS}:${RUNNER_ARCH}" in
+          Linux:X64)
+            asset="pnpm-linux-x64.tar.gz"
+            sha256="565ff81174a14f6f7bd5d84c1b17e51031a80230d370a1fe24be5d16bd02a825"
+            ;;
+          Linux:ARM64)
+            asset="pnpm-linux-arm64.tar.gz"
+            sha256="f5847699e5d528f8f8e9bcfb385e58cb9fba7482af1b1aa7b70737be42277f81"
+            ;;
+          macOS:ARM64)
+            asset="pnpm-darwin-arm64.tar.gz"
+            sha256="6661212a6ec725634b0d3268e5bc9408e3152506dab5997891e38fa1ef22bf9c"
+            ;;
+          macOS:X64)
+            asset="pnpm-darwin-x64.tar.gz"
+            sha256="f2c52f20f631a31011a6e33e3812d136db89c4a5c1d23123b92cbe62ecec82a6"
+            ;;
+          Windows:X64)
+            asset="pnpm-win32-x64.zip"
+            sha256="253cd5caa8cdf3859a92995bdf1819d3b433690157616cc372af00d22eb0c6a4"
+            ;;
+          Windows:ARM64)
+            asset="pnpm-win32-arm64.zip"
+            sha256="9b401cc731e86d70de4407621d4916a5ff3ad7c3de86b42d623280b629af9dda"
+            ;;
+          *)
+            echo "::error::Unsupported platform ${RUNNER_OS}:${RUNNER_ARCH}"
+            exit 1
+            ;;
+        esac
+
+        dest="${RUNNER_TEMP}/setup-pnpm-${expected}"
+        mkdir -p "$dest"
+        archive="${RUNNER_TEMP}/${asset}"
+        curl -fsSL --retry 3 --retry-delay 2 "https://github.com/pnpm/pnpm/releases/download/v${expected}/${asset}" -o "$archive"
+        if command -v sha256sum >/dev/null 2>&1; then
+          echo "${sha256}  ${archive}" | sha256sum -c -
+        else
+          echo "${sha256}  ${archive}" | shasum -a 256 -c -
+        fi
+
+        case "$asset" in
+          *.tar.gz)
+            tar -xzf "$archive" -C "$dest"
+            chmod +x "${dest}/pnpm"
+            ;;
+          *.zip)
+            unzip -qo "$archive" -d "$dest"
+            ;;
+        esac
+        rm -f "$archive"
+        if [ "$RUNNER_OS" = "Windows" ] && command -v cygpath >/dev/null 2>&1; then
+          dest_out=$(cygpath -w "$dest")
+        else
+          dest_out="$dest"
+        fi
+        echo "$dest_out" >> "$GITHUB_PATH"
+        echo "PNPM_HOME=$dest_out" >> "$GITHUB_ENV"
+
+    - name: Configure pnpm store path
+      shell: bash
+      env:
+        FLEET_LINUX: ${{ inputs.fleet-linux }}
+        SELF_HOSTED_WINDOWS: ${{ inputs.self-hosted-windows }}
+        CACHE_SCOPE: ${{ inputs.cache-scope }}
+      run: |
+        set -euo pipefail
+        if [ "$FLEET_LINUX" = "true" ]; then
+          store="$(dirname "$(dirname "$GITHUB_WORKSPACE")")/.pnpm-store"
+        elif [ "$SELF_HOSTED_WINDOWS" = "true" ]; then
+          store="$RUNNER_TOOL_CACHE/pnpm-store"
+        else
+          store="$RUNNER_TEMP/pnpm-store-$CACHE_SCOPE"
+        fi
+        if [ "$RUNNER_OS" = "Windows" ] && command -v cygpath >/dev/null 2>&1; then
+          store=$(cygpath -w "$store")
+        fi
+        echo "pnpm_config_store_dir=$store" >> "$GITHUB_ENV"
+
+    - name: Restore pnpm store cache
+      if: inputs.cache == 'true' && inputs.fleet-linux != 'true' && inputs.self-hosted-windows != 'true'
+      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ${{ runner.temp }}/pnpm-store-${{ inputs.cache-scope }}
+        key: pnpm-store-v1-${{ runner.os }}-${{ runner.arch }}-${{ inputs.cache-scope }}-${{ hashFiles('pnpm-lock.yaml') }}
+        restore-keys: |
+          pnpm-store-v1-${{ runner.os }}-${{ runner.arch }}-${{ inputs.cache-scope }}-

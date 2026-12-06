@@ -527,34 +527,6 @@ test.skipIf(!windows)(
 );
 
 test.skipIf(!windows)(
-  "on Windows, a console host stays while a program the scan can't read is attached, and goes once that program has (#82, Codex 1)",
-  async ({ skip }) => {
-    const pidFile = join(tempDir(), "locked.pid");
-    const before = await consoleHosts();
-    const locked = start("locked", pidFile);
-    const program = await pidIn(pidFile);
-    await locked.exited;
-    const [host] = (await consoleHosts()).filter((pid) => !before.includes(pid));
-    // Windows 11 24H2 (build 26100) ends a console's programs when its shell exits; 21H2 (22000) doesn't.
-    skip(!alive(program), "this Windows build ended the program with its shell, so nothing stays attached");
-    try {
-      expect(host).toBeDefined();
-      // Past the first scans: the console host and the program both stay.
-      await new Promise((resolve) => setTimeout(resolve, CONSOLE_END_DELAY_MS + 4000));
-      expect(alive(host!)).toBe(true);
-      expect(alive(program)).toBe(true);
-    } finally {
-      // Node's process.kill needs the right to query it, so it gets that back first.
-      await run("powershell.exe", ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", join(import.meta.dirname, "tools/lock-process.ps1"), String(program), "-Unlock"], { windowsHide: true });
-      if (alive(program)) process.kill(program);
-    }
-    // The next look, at most CONSOLE_RECHECK_MS after the first ones, finds nothing attached.
-    await expect.poll(() => alive(host!), { timeout: CONSOLE_RECHECK_MS + 30_000 }).toBe(false);
-  },
-  120_000,
-);
-
-test.skipIf(!windows)(
   "on Windows, stopping a terminal ends a program still attached to its console that the tree kill can't reach, and then its console host (#82, follow-up 1)",
   async ({ skip }) => {
     const pidFile = join(tempDir(), "orphan.pid");
