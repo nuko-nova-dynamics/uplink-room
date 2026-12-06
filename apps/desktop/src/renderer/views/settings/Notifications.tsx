@@ -82,9 +82,7 @@ export function Notifications({
             </span>
             <OnOff labelledBy="sounds-label" on={prefs.sounds} onChange={prefs.setSounds} />
             <span className="hint">
-              Short wood cues for what needs you, control, messages for you, calls, settling and
-              Inbox zero. Allowing an approval makes no sound. Link reacts to each cue, sound on or
-              off.
+              Audio cues for requests, control changes, mentions, and calls.
             </span>
             <div className="cue-list" role="list" aria-label="Play a cue">
               {CUE_ORDER.map((cue) => (
@@ -116,7 +114,7 @@ export function Notifications({
           {blocked ? (
             <div className="notification-blocked" role="status">
               <Icon name="alert" />
-              <span>System notifications are blocked in your operating system settings.</span>
+              <span>Blocked in system settings.</span>
               <button
                 className="btn"
                 type="button"
@@ -127,17 +125,11 @@ export function Notifications({
             </div>
           ) : null}
           <span className="hint">
-            A banner when something needs you, you get control, or a message is for you: a direct
-            message, a mention, @everyone or a reply. Only while you're in another app.
+            Show banners for requests, control changes, mentions, and direct messages while the app
+            is in the background.
           </span>
           <span className="hint">
-            Each channel's bell chooses how much it tells you about: all messages, mentions and
-            replies (the default for channels), or nothing. Direct messages tell you about every
-            message.
-          </span>
-          <span className="hint">
-            Allow is on the banner only when the action can be undone. A deploy, or anything else
-            hard to undo, shows Open, so you decide in the app.
+            Risky approvals open the app instead of showing Allow on the banner.
           </span>
         </div>
         <div className="banner-stack" aria-label="Preview of the banners">
@@ -163,8 +155,8 @@ function EmailNotifications() {
           <span className="label">Email notifications</span>
           <span className="hint">
             {settings?.email
-              ? `Uplink Room emails ${settings.email}, the address you sign in with.`
-              : "Uplink Room has no email address for you, so it sends you none."}
+              ? `Sent to ${settings.email}.`
+              : "No email address on your account."}
           </span>
           <span className="label" id="joined-emails-label" style={{ marginTop: 8 }}>
             Someone you invited joins
@@ -176,8 +168,7 @@ function EmailNotifications() {
             onChange={(on) => void set({ joined: on ? "on" : "off" })}
           />
           <span className="hint">
-            An email when a person you, or an agent you added, invited to this team accepts the
-            invite. The invites, reminders and welcome emails other people get don't depend on it.
+            Email you when someone accepts an invite you or your agents sent.
           </span>
         </div>
       </div>

@@ -152,7 +152,7 @@ export function Members() {
         </table>
       </div>
       {!session.isAdmin ? (
-        <div className="note">Only admins can invite people, change roles and remove members.</div>
+        <div className="note">Only admins can manage members and invites.</div>
       ) : null}
 
       {(invites?.length ?? 0) > 0 ? (
@@ -221,8 +221,8 @@ export function Members() {
         >
           <p>
             {removing.kind === "person"
-              ? `${removing.name} loses access to the team, and the agents they added stop.`
-              : `${removing.name} loses access to the team.`}
+              ? `${removing.name} loses access to this team, and agents they added stop.`
+              : `${removing.name} loses access to this team.`}
             <LeavingGitHub memberId={removing.memberId} />
           </p>
         </Dialog>
@@ -243,8 +243,8 @@ function LeavingGitHub({ memberId }: { memberId: Id<"members"> }) {
     .map((a) => a.login);
   if (theirs.length === 0) return null;
   return theirs.length === 1
-    ? ` Their GitHub account ${theirs[0]} is disconnected, and its repos leave the repo pickers. The App stays installed on it until they uninstall it on GitHub.`
-    : ` Their GitHub accounts ${theirs.join(", ")} are disconnected, and their repos leave the repo pickers. The App stays installed on them until they uninstall it on GitHub.`;
+    ? ` Disconnects their GitHub account ${theirs[0]} and removes its repos from pickers. Uninstall the App on GitHub to revoke GitHub access.`
+    : ` Disconnects their GitHub accounts ${theirs.join(", ")} and removes their repos from pickers. Uninstall the App on GitHub to revoke GitHub access.`;
 }
 
 type Line = { text: string; icon: IconName; failed?: boolean };
@@ -312,9 +312,9 @@ function WaitingInvite({
   const email = emailLine(invite);
   const expired = invite.expiresAt !== null && invite.expiresAt <= now;
   const copyBlocked = !invite.canCopyLink
-    ? "This invite's link can't be shown again. Regenerate the token for a new one."
+    ? "Link can't be copied again. Regenerate the token for a new one."
     : expired
-      ? "The link expired. Resend the email or regenerate the token for a new one."
+      ? "Invite expired. Resend or regenerate for a new link."
       : undefined;
 
   return (
@@ -361,7 +361,7 @@ function WaitingInvite({
               // the only way in now, so show it for sending by hand.
               if (made.emailed)
                 toast.show(
-                  `Emailing ${invite.email} a new link. The old one stopped working.`,
+                  `Sent a new link to ${invite.email}. The previous one is invalid.`,
                   true,
                 );
               else onRegenerated({ ...made, email: invite.email, emailWanted: true });
@@ -436,10 +436,7 @@ function RevokeDialog({ invite, onClose }: { invite: InviteRow; onClose: () => v
           <span>{error}</span>
         </p>
       ) : null}
-      <p>
-        The link and token stop working at once, even if {invite.email} already has the email. You
-        can invite them again later.
-      </p>
+      <p>The invite link and token stop working immediately.</p>
     </Dialog>
   );
 }
@@ -464,8 +461,7 @@ function InviteReminders() {
             onChange={(value) => void set({ inviteReminders: value ? "on" : "off" })}
           />
           <span className="hint">
-            An invite nobody has accepted after 3 days gets one reminder email, never more.
-            Revoking, regenerating or resending an invite turns its reminder off.
+            Sends one reminder email after 3 days if an invite isn't accepted.
             {session.isAdmin ? "" : " Only admins can change this."}
           </span>
         </div>
@@ -513,12 +509,12 @@ function InviteResult({ made, replaced = false }: { made: Made; replaced?: boole
     <>
       <p>
         {made.emailed
-          ? `Uplink Room is emailing ${made.email} a link to join ${session.team.name}.`
+          ? `Emailing ${made.email} an invite to ${session.team.name}.`
           : made.emailWanted
-            ? `The email didn't go out, so send ${made.email} this link to join ${session.team.name} yourself.`
+            ? `Email failed. Send ${made.email} this link directly.`
             : `Send ${made.email} this link to join ${session.team.name}.`}{" "}
-        {replaced ? "The old token stopped working. " : ""}
-        It works once, until {day(made.expiresAt)}.
+        {replaced ? "The previous token is invalid. " : ""}
+        Single-use, expires {day(made.expiresAt)}.
       </p>
       {made.emailed || made.emailWanted ? (
         <EmailStatus inviteId={made.inviteId} emailed={made.emailed} />
@@ -529,8 +525,7 @@ function InviteResult({ made, replaced = false }: { made: Made; replaced?: boole
         <CopyButton text={made.token} label="Copy token" />
       </div>
       <p className="hint">
-        The token is the part after #. If the link doesn't open Uplink Room, they can paste the
-        token where the app asks to join a team.
+        If the link doesn't open the app, they can paste the token (after #) when joining.
       </p>
     </>
   );
@@ -590,7 +585,7 @@ function InviteDialog({ onClose }: { onClose: () => void }) {
               }}
             >
               {(state) =>
-                state.pending ? "Sending…" : sendEmail ? "Send invite" : "Make an invite"
+                state.pending ? "Sending…" : sendEmail ? "Send invite" : "Create invite"
               }
             </Button>
           </>
@@ -659,11 +654,7 @@ function InviteDialog({ onClose }: { onClose: () => void }) {
             />
             <span>Email them the invite</span>
           </label>
-          <span className="hint">
-            {sendEmail
-              ? "They get a link to join, with the token in case the link can't open the app. It works once, for 7 days."
-              : "You get the link to send yourself. It works once, for 7 days."}
-          </span>
+          <span className="hint">Single-use link, valid for 7 days.</span>
         </form>
       )}
     </Dialog>

@@ -39,7 +39,7 @@ export function UpdateReadyView({
         Version {state.next} is ready{placement === "settings" ? "." : ""}
       </span>
       {/* Pending while main restarts, and still Restarting after: the app is closing. */}
-      <Tip label="Uplink Room closes, installs the update and opens again.">
+      <Tip label="Installs the update and restarts Uplink Room.">
         <Button
           className={placement === "settings" ? "btn primary" : "btn"}
           disabled={restarting}

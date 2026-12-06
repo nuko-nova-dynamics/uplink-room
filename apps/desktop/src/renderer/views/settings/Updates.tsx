@@ -65,18 +65,14 @@ export function UpdatesView({
                   {state?.phase === "checking" ? "Checking" : "Check for updates"}
                 </button>
                 <span className="hint" role="status">
-                  {state ? status(state) : "This build of the app doesn't update itself."}
+                  {state ? status(state) : "Updates aren't available in this build."}
                 </span>
               </>
             )}
           </div>
           {state && state.phase !== "off" ? (
             <span className="hint update-note">
-              Uplink Room checks when it opens and every 4 hours, and downloads new versions in the
-              background. A downloaded update installs when you restart or quit. If you don't, the
-              app restarts for it on its own once nobody has used this computer for 30 minutes or
-              the screen is locked, and opens again. It never restarts during a call, or while
-              terminals run on this computer.
+              Updates download in the background and install when you restart.
             </span>
           ) : null}
         </div>
@@ -92,14 +88,10 @@ export function UpdatesView({
               on={openAtLogin.on}
               onChange={onOpenAtLogin}
             />
-            <span className="hint">
-              Opens Uplink Room when you log in to this computer, so you're in the room and its
-              bridge is running without opening the app yourself.
-            </span>
+            <span className="hint">Starts Uplink Room and its bridge when you log in.</span>
             {openAtLogin.needsApproval ? (
               <span className="hint">
-                macOS needs your OK first: allow Uplink Room in System Settings, General, Login
-                Items.
+                Allow Uplink Room in System Settings, General, Login Items.
               </span>
             ) : null}
           </div>
@@ -113,30 +105,28 @@ function status(state: UpdateState): string {
   const checked = state.checkedAt ? ` Checked ${agoText(state.checkedAt)}.` : "";
   switch (state.phase) {
     case "off":
-      if (state.off === "development")
-        return "This is a development build, so it doesn't update itself.";
+      if (state.off === "development") return "Development builds don't auto-update.";
       if (state.off === "linux-package")
-        return "This install doesn't update itself. Get new versions from uplinkroom.com/download.";
-      if (state.off === "turned-off")
-        return "Updates are turned off on this computer (UPLINK_NO_UPDATES).";
-      return "This version belongs to no release channel, so it doesn't update itself.";
+        return "Download updates from uplinkroom.com/download.";
+      if (state.off === "turned-off") return "Updates are disabled (UPLINK_NO_UPDATES).";
+      return "Updates aren't available for this build.";
     case "idle":
-      return state.checkedAt ? `You have the latest version.${checked}` : "Not checked yet.";
+      return state.checkedAt ? `Up to date.${checked}` : "Not checked yet.";
     case "checking":
-      return "Checking for a new version.";
+      return "Checking for updates.";
     case "downloading":
-      return `Downloading version ${state.next ?? ""}${state.percent ? `, ${state.percent}%` : ""}.`;
+      return `Downloading ${state.next ?? ""}${state.percent ? ` (${state.percent}%)` : ""}.`;
     case "preparing":
-      return `Checking version ${state.next ?? ""} before it can install.`;
+      return `Verifying ${state.next ?? ""}.`;
     case "ready":
       return state.inCall
-        ? `Version ${state.next ?? ""} is ready. You can restart for it after your call.`
+        ? `Version ${state.next ?? ""} is ready. Restart after your call.`
         : `Version ${state.next ?? ""} is ready.`;
     case "failed":
       if (state.failure === "signature")
-        return `The last update wasn't signed by Nuko Nova, so it wasn't installed.${checked}`;
+        return `Update blocked: not signed by Nuko Nova.${checked}`;
       if (state.failure === "channel")
-        return `The last update was for another release channel, so it wasn't installed.${checked}`;
-      return `The last check or download didn't finish. Try again.${checked}`;
+        return `Update skipped: wrong release channel.${checked}`;
+      return `Update failed. Try again.${checked}`;
   }
 }

@@ -74,10 +74,10 @@ export function GitHubView({
   // their own account and the team's organizations; the repo pickers still offer every account's repos.
   const others = admin ? accounts.filter((a) => a.type === "User" && !a.mine) : [];
   const connectLabel = admin
-    ? "Connect a GitHub account or organization"
+    ? "Connect GitHub"
     : mine.length > 0
-      ? "Connect another GitHub account"
-      : "Connect your GitHub account";
+      ? "Connect another account"
+      : "Connect GitHub";
   const rows = (list: Account[]) =>
     list.map((account) => (
       <AccountRow
@@ -107,21 +107,19 @@ export function GitHubView({
       </div>
       <p className="muted" style={{ maxWidth: 520 }}>
         {admin
-          ? "Connect GitHub organizations and personal accounts, and the repos they give Uplink Room show in everyone's repo pickers, for new projects, a project's repos and runs. Everyone in the team sees their names."
-          : "Connect your personal GitHub account, and the repos you give Uplink Room show in everyone's repo pickers, for new projects, a project's repos and runs. Everyone in the team sees their names."}
+          ? "Connected organizations and personal accounts appear in everyone's repo pickers. The whole team sees their repo names."
+          : "Repos from your connected account appear in everyone's repo pickers. The whole team sees their names."}
       </p>
 
       {!configured ? (
         <div className="note warn">
-          GitHub isn't set up on this deployment yet. An admin registers the App with{" "}
-          <code className="mono">packages/backend/scripts/github-app.ts</code>, which puts its
-          settings in the Convex environment.
+          GitHub isn't configured. Run{" "}
+          <code className="mono">packages/backend/scripts/github-app.ts</code> to set it up.
         </div>
       ) : null}
       {waiting && live.length === 0 ? (
         <div className="note" role="status">
-          Finish in your browser: pick the account and its repos on GitHub. GitHub then sends you
-          back here to confirm, and nothing is connected until you do.
+          Finish picking an account and repos on GitHub, then confirm here.
         </div>
       ) : null}
       {configured
@@ -133,8 +131,8 @@ export function GitHubView({
         <div className="panel">
           <Empty>
             {admin
-              ? "No GitHub accounts connected yet. Connect your organization or your personal account to pick its repos when you make a project."
-              : "No GitHub accounts connected yet. Connect your personal account to pick its repos when you make a project. An admin connects the team's organizations."}
+              ? "No GitHub accounts connected."
+              : "No GitHub accounts connected. Admins connect team organizations."}
           </Empty>
         </div>
       ) : (
@@ -143,18 +141,14 @@ export function GitHubView({
             {mine.length > 0 ? (
               rows(mine)
             ) : (
-              <p className="gh-none">You haven't connected your GitHub account.</p>
+              <p className="gh-none">Not connected.</p>
             )}
           </Group>
           {orgs.length > 0 ? (
             <Group
               id="gh-orgs"
               label="Organizations"
-              hint={
-                admin
-                  ? "Admins connect organizations they own on GitHub, and sync and disconnect them. Change which repos opens GitHub, where the organization's owners pick them."
-                  : "Admins connect organizations they own on GitHub, and sync, change and disconnect them."
-              }
+              hint="Managed by team admins."
             >
               {rows(orgs)}
             </Group>
@@ -163,7 +157,7 @@ export function GitHubView({
             <Group
               id="gh-others"
               label="Other people's accounts"
-              hint="Each belongs to the person who connected it: only they sync it and change its repos. You can disconnect one to take its repos away from the team."
+              hint="Owned by each member. Admins can disconnect them from the team."
             >
               {rows(others)}
             </Group>
@@ -177,10 +171,8 @@ export function GitHubView({
 
 function yoursHint(connected: boolean): string {
   const leave =
-    "If you leave the team, it's disconnected. The App stays installed on your GitHub account until you uninstall it there.";
-  return connected
-    ? `Yours to sync, change and disconnect. An admin can disconnect it too. ${leave}`
-    : `Once you connect it, it's yours to sync, change and disconnect. ${leave}`;
+    "Disconnected automatically if you leave the team. Uninstall the App on GitHub to revoke access.";
+  return connected ? `Admins can also disconnect it. ${leave}` : leave;
 }
 
 /** One group of accounts: its label, a panel of rows, and what the group's rules are. */
@@ -264,7 +256,7 @@ function FinishConnecting({ flow, now }: { flow: Connect; now: number }) {
     <Group
       id={id}
       label="Finish connecting"
-      hint={`Everyone in ${flow.teamName} will see the names of the repos the account you connect gives Uplink Room, and can pick them for projects and runs. If ${flow.githubLogin} isn't your GitHub account, someone else finished this on GitHub: choose Cancel.`}
+      hint={`Everyone in ${flow.teamName} will see the connected repo names. If ${flow.githubLogin} isn't your account, click Cancel.`}
     >
       <div className="gh-account gh-finish">
         <div className="gh-who">
@@ -457,18 +449,14 @@ function AccountRow({
           )}
         </div>
         {account.suspended ? (
-          <div className="sub gh-error">
-            Suspended on GitHub. Its repos stay listed until it's unsuspended or uninstalled there.
-          </div>
+          <div className="sub gh-error">Suspended on GitHub.</div>
         ) : stalled ? (
           <div className="sub gh-error">
-            {account.canSync
-              ? "Sync didn't finish. Sync now starts it again."
-              : "Sync didn't finish. The daily sync starts it again."}
+            {account.canSync ? "Sync stalled. Click Sync now to retry." : "Sync stalled."}
           </div>
         ) : account.syncState === "failed" ? (
           <div className="sub gh-error">
-            Last sync failed: {account.syncError ?? "no reason given"}
+            Last sync failed: {account.syncError ?? "unknown error"}
           </div>
         ) : null}
       </div>
@@ -476,7 +464,7 @@ function AccountRow({
         <div className="gh-actions">
           {account.canChangeRepos && account.settingsUrl ? (
             <button className="btn" type="button" onClick={() => window.open(account.settingsUrl)}>
-              Change which repos
+              Change repos
             </button>
           ) : null}
           {account.canSync ? (
@@ -516,11 +504,10 @@ function SyncStatus({ account, stalled }: { account: Account; stalled: boolean }
 
 /** What stays on GitHub after a disconnect, and whose it is to uninstall. */
 function staysOnGitHub(account: Account): string {
-  if (account.mine)
-    return "The App stays installed on your GitHub account until you uninstall it there.";
+  if (account.mine) return "Uninstall the App on GitHub to remove it from your account.";
   if (account.type === "Organization")
-    return `The App stays installed on ${account.login} until one of its owners uninstalls it on GitHub.`;
-  return `The App stays installed on ${account.login} until ${account.connectedBy} uninstalls it there, and ${account.connectedBy} can connect it again.`;
+    return `An owner must uninstall the App on GitHub to remove it from ${account.login}.`;
+  return `${account.connectedBy} must uninstall the App on GitHub to remove it from ${account.login}.`;
 }
 
 function DisconnectDialog({ account, onClose }: { account: Account; onClose: () => void }) {
@@ -554,8 +541,8 @@ function DisconnectDialog({ account, onClose }: { account: Account; onClose: () 
       }
     >
       <p className="github-disconnect">
-        Its repos leave the repo pickers. Projects keep the repos they list, which then show as not
-        connected. {staysOnGitHub(account)}
+        Removes its repos from pickers. Existing projects keep listed repos as disconnected.{" "}
+        {staysOnGitHub(account)}
       </p>
       {error ? (
         <p className="gh-disconnect-error" role="alert">

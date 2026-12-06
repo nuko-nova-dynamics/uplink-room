@@ -54,7 +54,7 @@ test("each signed-in computer says where, when it signed in and was last used, a
   await act(async () => root.render(<CommandLine />));
   const rows = [...document.querySelectorAll(".cli-signin")].map((r) => r.textContent);
   expect(rows[0]).toContain("rosa-mbp");
-  expect(rows[0]).toContain("Signed in 3d ago. Last used 2h ago. Works until Dec 2.");
+  expect(rows[0]).toContain("Signed in 3d ago. Last used 2h ago. Expires Dec 2.");
   expect(rows[0]).toContain("urs_3f9a");
   expect(rows[1]).toContain("Not used yet.");
 });
@@ -64,7 +64,7 @@ test("Revoke asks once more, then signs that computer out", async () => {
   await act(async () => root.render(<CommandLine />));
   await click("Revoke");
   expect(mocks.sent).toEqual([]);
-  expect(document.querySelector(".cli-confirm")?.textContent).toContain("the runs its sessions joined with uplink join end");
+  expect(document.querySelector(".cli-confirm")?.textContent).toContain("its joined runs end");
   await click("Revoke");
   expect(mocks.sent).toEqual([{ name: "people:revokeSignIn", args: { signInId: "s1" } }]);
   expect(mocks.toasts).toEqual(["Signed out rosa-mbp"]);

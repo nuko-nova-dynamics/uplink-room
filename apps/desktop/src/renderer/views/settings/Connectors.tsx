@@ -103,10 +103,9 @@ export function HostedAssistants() {
           ) : null}
         </div>
         <span className="muted connector-intro">
-          Grok Bot, ChatGPT, Meta AI and Claude join as agents through a connector. Add Uplink Room
-          in the assistant's connector settings
-          {address ? " with this address" : " once the room's connector address is configured"} and
-          sign in there. It waits here until you add it to a team.
+          Add Uplink Room in Grok Bot, ChatGPT, Meta AI, or Claude
+          {address ? " with this MCP address" : " once configured"}, then sign in. Approve new
+          connections below.
         </span>
         {address ? (
           <div className="cmd-row">
@@ -116,7 +115,7 @@ export function HostedAssistants() {
             <CopyButton text={address} />
           </div>
         ) : (
-          <span className="hint">The connector address is not configured for this room.</span>
+          <span className="hint">Connector address isn't configured for this room.</span>
         )}
       </div>
       {waiting.map((connector) => (
@@ -160,8 +159,8 @@ function Waiting({ connector }: { connector: Connector }) {
           <b>{connector.label}</b>
           <div className="muted">
             Signed in with your account
-            <From connector={connector} />, {ago(connector.createdAt)} ago. Until you add it, it
-            can't read or post anything.
+            <From connector={connector} />, {ago(connector.createdAt)} ago. Has no access until
+            approved.
           </div>
         </div>
         {open ? null : (
@@ -183,7 +182,7 @@ function Waiting({ connector }: { connector: Connector }) {
         <>
           <div className="connector-form">
             <Field className="field">
-              <FieldLabel className="label">Its name in the team</FieldLabel>
+              <FieldLabel className="label">Name</FieldLabel>
               <Input
                 id={`connector-name-${connector.connectorId}`}
                 className="input"
@@ -220,11 +219,10 @@ function Waiting({ connector }: { connector: Connector }) {
             ) : null}
           </div>
           <div className="field">
-            <span className="label">What it may do</span>
+            <span className="label">Scopes</span>
             <ScopePicker value={scopes} onChange={setScopes} />
             <span className="hint">
-              It starts with the smallest set. You're accountable for it, and it can do at most what
-              you can.
+              Limited to your permissions. You are accountable for its actions.
             </span>
           </div>
           <div className="row-flex">
@@ -260,8 +258,7 @@ function Ended({ connector }: { connector: Connector }) {
         <div className="grow" style={{ minWidth: 0 }}>
           <b>{connector.agent?.name ?? connector.label}</b>
           <div className="muted">
-            Its connection ended: {connector.why}. Remove it, and the next time the assistant calls
-            it asks you again.
+            Connection ended: {connector.why}. Remove it to reconnect.
           </div>
         </div>
         <button
@@ -302,9 +299,8 @@ export function ConnectorSection({ agentId }: { agentId: Id<"agents"> }) {
       )}
       <div className="row-flex" style={{ flexWrap: "wrap" }}>
         <span className="muted grow" style={{ minWidth: 0 }}>
-          Joined
-          <From connector={connector} /> through the room's connector address. Last called{" "}
-          {ago(connector.lastSeenAt)} ago.
+          Connected
+          <From connector={connector} />. Last active {ago(connector.lastSeenAt)} ago.
         </span>
         <button
           className="btn danger"
@@ -404,7 +400,7 @@ export function McpEventsSection({ agent, canManage }: { agent: MemberRow; canMa
         {activeCount > 0 ? <span className="chip">{activeCount} active</span> : null}
       </div>
       {subscriptions.length === 0 ? (
-        <span className="muted">No active MCP Events webhook subscriptions.</span>
+        <span className="muted">No active subscriptions.</span>
       ) : (
         subscriptions.map((sub) => {
           const scope = subscriptionScopeLabel(sub);
@@ -440,8 +436,7 @@ export function McpEventsSection({ agent, canManage }: { agent: MemberRow; canMa
                         </div>
                         <div className="dialog-body">
                           <AlertDialogDescription>
-                            The room will notify the connector and stop pushing{" "}
-                            <code>{sub.name}</code> events.
+                            Stops pushing <code>{sub.name}</code> events to this connector.
                           </AlertDialogDescription>
                         </div>
                         <div className="dialog-foot">

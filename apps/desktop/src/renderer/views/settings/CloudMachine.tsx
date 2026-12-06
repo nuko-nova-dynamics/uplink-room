@@ -112,25 +112,24 @@ export function CloudMachineView({
   if (cloud.state === "running" && cloud.stopsIdleAt) {
     detail =
       machine.liveTerminals > 0
-        ? `Live work keeps it running. It stops ${cloud.idleMinutes} minutes after the last of it ends.`
-        : `Stops by itself in ${timeLeft(cloud.stopsIdleAt, now).replace(" left", "")} unless a terminal or run starts.`;
+        ? `Stops ${cloud.idleMinutes} min after active work ends.`
+        : `Stops in ${timeLeft(cloud.stopsIdleAt, now).replace(" left", "")} if idle.`;
   } else if (cloud.state === "stopped") {
-    detail = `Stopped${cloud.stoppedAt ? ` ${agoText(cloud.stoppedAt, now)}` : ""}${cloud.stopReason ? `: ${STOP_REASON[cloud.stopReason]}` : ""}. Its disk, settings and profiles are kept. Starting a terminal or run here starts it.`;
+    detail = `Stopped${cloud.stoppedAt ? ` ${agoText(cloud.stoppedAt, now)}` : ""}${cloud.stopReason ? `: ${STOP_REASON[cloud.stopReason]}` : ""}. Disk, settings, and profiles are kept. Wakes automatically when needed.`;
   } else if (cloud.state === "creating") {
-    detail = "Installing and pairing its bridge. This takes a few minutes the first time.";
+    detail = "Installing and pairing bridge. Takes a few minutes the first time.";
   } else if (cloud.state === "starting") {
-    detail = "Booting from its kept disk. Terminals started now wait until its bridge is back.";
+    detail = "Booting from saved disk. New terminals wait for the bridge.";
   } else if (cloud.state === "stopping") {
     detail = cloud.startsAfterStop
-      ? "Saving its disk. Something asked for it meanwhile, so it starts again right after."
-      : "Saving its disk before it stops.";
+      ? "Saving disk before restarting."
+      : "Saving disk before stopping.";
   } else if (cloud.state === "failed" && cloud.stopFailed) {
-    detail =
-      "The room couldn't stop its box, so it may still cost money. The room keeps stopping it, or an admin can stop it now.";
+    detail = "Couldn't stop this machine; it may still incur charges. Retrying automatically.";
   } else if (cloud.state === "failed") {
-    detail = "The last start didn't finish. Start it again, or check the error below.";
+    detail = "Start failed. Try again or check the error below.";
   } else {
-    detail = "Its box and disk are being deleted.";
+    detail = "Deleting machine and disk.";
   }
 
   return (
@@ -153,8 +152,8 @@ export function CloudMachineView({
           {stateLabel(cloud)}
         </span>
         <span className="muted">
-          Linux on Vercel Sandbox in {cloud.region}, with {cloud.vcpus} vCPU
-          {cloud.vcpus === 1 ? "" : "s"} and {cloud.vcpus * 2} GB of memory.
+          Linux on Vercel Sandbox ({cloud.region}) · {cloud.vcpus} vCPU
+          {cloud.vcpus === 1 ? "" : "s"}, {cloud.vcpus * 2} GB RAM
         </span>
       </div>
       <span className="hint">{detail}</span>
@@ -194,8 +193,8 @@ export function CloudMachineView({
         </div>
       ) : null}
       <span className="hint">
-        It starts when a terminal or run needs it and stops after {cloud.idleMinutes} minutes with
-        no live work. A stop keeps the disk; runs going when it stops don&apos;t come back.
+        Wakes on demand and stops after {cloud.idleMinutes} min idle. Disk is kept; running jobs
+        don&apos;t resume.
       </span>
 
       {confirm ? (
@@ -222,8 +221,8 @@ export function CloudMachineView({
           <p>
             <span className="mono">{machine.name}</span>
             {confirm === "stop"
-              ? ` stops now. Its ${machine.liveTerminals} live terminal${machine.liveTerminals === 1 ? "" : "s"} end, and its runs stop. Its disk, settings and profiles are kept.`
-              : ", its disk and every profile on it are deleted, and the room loses access to it at once. This can't be undone."}
+              ? ` stops now. ${machine.liveTerminals} active terminal${machine.liveTerminals === 1 ? "" : "s"} and running jobs end. Disk and profiles are kept.`
+              : ", its disk, and all profiles will be permanently deleted. This can't be undone."}
           </p>
         </Dialog>
       ) : null}
@@ -279,7 +278,7 @@ export function CloudMachineDialogView({
               if (made) onClose();
             }}
           >
-            Add it
+            Add machine
           </Button>
         </>
       }
@@ -331,10 +330,8 @@ export function CloudMachineDialogView({
         </Select>
       </Field>
       <span className="hint">
-        A Linux team machine on Vercel Sandbox in {settings?.region ?? "iad1"} (Washington, D.C.).
-        It sets itself up now, then starts whenever a terminal or run needs it and stops after{" "}
-        {settings?.idleMinutes ?? 15} minutes with no live work, keeping its disk, settings and
-        profiles. It is billed only while it runs, plus its kept disk.
+        Linux on Vercel Sandbox ({settings?.region ?? "iad1"}). Wakes on demand, stops after{" "}
+        {settings?.idleMinutes ?? 15} min idle, and bills while running plus disk storage.
       </span>
     </Dialog>
   );
@@ -386,8 +383,8 @@ export function StuckDeletesView({
         <div key={d.machineId} className="note warn cloud-stuck">
           <div className="row-flex">
             <span>
-              Couldn't stop the cloud machine <span className="mono">{d.name}</span>{" "}
-              {agoText(d.since, now)}. It may cost money until its box stops. The room keeps trying.
+              Couldn't stop <span className="mono">{d.name}</span> ({agoText(d.since, now)}). May
+              still incur charges; retrying.
             </span>
             <Button className="btn" onClick={() => stopNow(d.machineId)}>
               Stop now
@@ -404,9 +401,8 @@ export function StuckDeletesView({
         <div key={d.machineId} className="note warn cloud-stuck">
           <div className="row-flex">
             <span>
-              Still deleting the cloud machine <span className="mono">{d.name}</span>, started{" "}
-              {agoText(d.since, now)}. It may cost money until the provider confirms it's gone. The
-              room keeps trying.
+              Still deleting <span className="mono">{d.name}</span> (started{" "}
+              {agoText(d.since, now)}). May still incur charges until confirmed; retrying.
             </span>
             <Button className="btn" onClick={() => retry(d.machineId)}>
               Retry now

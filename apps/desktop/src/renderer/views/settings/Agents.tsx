@@ -56,12 +56,12 @@ export function Agents() {
         <h2>Agents</h2>
         <button className="btn primary" type="button" onClick={() => setAdding(true)}>
           <Icon name="plus" />
-          <span className="control-label"> Add an agent</span>
+          <span className="control-label"> Add agent</span>
         </button>
       </div>
       <p className="muted" style={{ maxWidth: 640 }}>
-        Agents are team members that aren't people. Each is added by a person, who is accountable
-        for it, and can do at most what that person can.
+        Each agent is added by a person who is accountable for it, and inherits at most their
+        permissions.
       </p>
       <RunningTools />
       <HostedAssistants />
@@ -69,9 +69,7 @@ export function Agents() {
         <div className="panel">
           {/* Start from a role: each opens Add an agent with its name and character set. */}
           <div className="agent-templates">
-            <p className="muted">
-              No team agents yet. Start from a role, or add your own with Add an agent.
-            </p>
+            <p className="muted">No agents yet. Start from a template or add your own.</p>
             {TEMPLATES.map((t) => (
               <div key={t.name} className="agent-template">
                 <CharacterView
@@ -131,7 +129,7 @@ function AgentPanel({ agent }: { agent: MemberRow }) {
   const agentId = agent.agentId;
   const keys = useRoomQuery(api.agents.keys, agentId ? { agentId } : "skip");
   const setRole = useAct(api.members.setRole);
-  const revoke = useAct(api.agents.revokeKey, { success: "Key revoked. It stops working now." });
+  const revoke = useAct(api.agents.revokeKey, { success: "Key revoked." });
   const setScopes = useAct(api.agents.setKeyScopes, { success: "Scopes saved" });
   const [making, setMaking] = useState(false);
   const mine = agent.addedBy?.memberId === session.me.memberId;
@@ -144,18 +142,15 @@ function AgentPanel({ agent }: { agent: MemberRow }) {
           <div className="grow agent-identity">
             <b>{agent.name}</b>
             <div className="muted">
-              {agent.addedBy ? `Added by ${agent.addedBy.name}, who is accountable for it. ` : ""}It
-              can do at most what {agent.addedBy?.name ?? "that person"} can.
+              {agent.addedBy
+                ? `Added by ${agent.addedBy.name}. Inherits at most ${agent.addedBy.name}'s permissions.`
+                : "Inherits at most its owner's permissions."}
             </div>
             {agent.reach === "checks_in" ? (
-              <div className="muted">
-                {CHECKS_IN}: it reads and posts through its connector when it runs, so messages to
-                it wait until it next checks.
-              </div>
+              <div className="muted">{CHECKS_IN}. Messages wait until it next checks in.</div>
             ) : agent.reach === "mcp_events" ? (
               <div className="muted">
-                {MCP_EVENTS_REACH}: its connector holds an active MCP Events subscription, so the
-                room wakes it automatically when messages or tasks arrive.
+                {MCP_EVENTS_REACH}. Wakes automatically on new messages or tasks.
               </div>
             ) : null}
           </div>
@@ -175,8 +170,8 @@ function AgentPanel({ agent }: { agent: MemberRow }) {
         </div>
         {agent.role === "admin" ? (
           <div className="note warn">
-            An admin agent's key is as powerful as an admin's, including opening a team machine's
-            terminals. Scopes narrow it; revoking a key stops it at once.
+            Admin agents have full admin access, including team machine terminals. Limit access with
+            scopes, or revoke keys immediately.
           </div>
         ) : null}
       </div>
@@ -207,12 +202,10 @@ function AgentPanel({ agent }: { agent: MemberRow }) {
         </div>
         {!mine ? (
           <span className="hint">
-            Only {agent.addedBy?.name ?? "the person who added it"} can make keys for this agent.
+            Only {agent.addedBy?.name ?? "the person who added it"} can manage keys.
           </span>
         ) : null}
-        {keys && keys.length === 0 ? (
-          <span className="muted">No keys. Make one for each place the agent runs.</span>
-        ) : null}
+        {keys && keys.length === 0 ? <span className="muted">No keys yet.</span> : null}
         {(keys ?? []).map((key) => (
           <div key={key.keyId} className="key-row">
             <div className="row-flex">
@@ -349,7 +342,7 @@ function NewKey({
                 if (made) setSecret(made.secret);
               }}
             >
-              <span className="control-label">Make key</span>
+              <span className="control-label">Create key</span>
             </Button>
           </>
         )
@@ -358,18 +351,17 @@ function NewKey({
       {secret ? (
         <>
           <div className="note warn">
-            This is the only time the secret is shown. Copy it now and store it where the agent
-            runs. Lose it, and you make a new key.
+            Shown once. Copy and store it now; if lost, create a new key.
           </div>
           <div className="secret-box">{secret}</div>
           <div>
-            <CopyButton text={secret} label="Copy the secret" />
+            <CopyButton text={secret} label="Copy secret" />
           </div>
         </>
       ) : (
         <>
           <Field className="field">
-            <FieldLabel className="label">Where will it run?</FieldLabel>
+            <FieldLabel className="label">Key name</FieldLabel>
             <Input
               id="key-name"
               className="input"
@@ -379,12 +371,8 @@ function NewKey({
             />
           </Field>
           <div className="field">
-            <span className="label">What this key may do</span>
+            <span className="label">Scopes</span>
             <ScopePicker value={scopes} onChange={setScopes} />
-            <span className="hint">
-              Starts with the smallest set. Starting runs, answering approvals, inviting people and
-              changing machine settings are each granted on purpose.
-            </span>
           </div>
         </>
       )}
@@ -401,21 +389,21 @@ const TEMPLATES: AgentTemplate[] = [
     body: "notetaker",
     color: "sage",
     tool: "notetaker",
-    line: "Joins calls, writes the notes, and proposes tasks from them.",
+    line: "Joins calls, posts notes, and proposes tasks.",
   },
   {
     name: "Deploy bot",
     body: "deploy",
     color: "blue",
     tool: "deploy",
-    line: "Ships a release when someone asks, and says what went out.",
+    line: "Ships releases on request and reports status.",
   },
   {
     name: "Release-notes writer",
     body: "scribe",
     color: "lilac",
     tool: "scribe",
-    line: "Drafts release notes from the work that merged.",
+    line: "Drafts release notes from merged work.",
   },
 ];
 
@@ -468,19 +456,18 @@ function AddAgent({
   return (
     <Dialog
       wide
-      title="Add an agent"
+      title="Add agent"
       onClose={onClose}
       footer={
         <>
           <span className="muted grow">
-            Added by {session.me.name}. It can do at most what you can, and you're accountable for
-            it.
+            Added by {session.me.name}. Limited to your permissions.
           </span>
           <button className="btn" type="button" onClick={onClose}>
             <span className="control-label">Cancel</span>
           </button>
           <Button className="btn primary" disabled={!name.trim()} onClick={submit}>
-            <span className="control-label">Add to team</span>
+            <span className="control-label">Add agent</span>
           </Button>
         </>
       }
@@ -532,7 +519,7 @@ function AddAgent({
           {connection === "a2a" ? (
             <>
               <Field className="field">
-                <FieldLabel className="label">Its A2A address (optional now)</FieldLabel>
+                <FieldLabel className="label">A2A address (optional)</FieldLabel>
                 <Input
                   id="agent-a2a-url"
                   className="input"
@@ -541,8 +528,7 @@ function AddAgent({
                   onValueChange={setAddress}
                 />
                 <FieldDescription className="hint">
-                  The room sends it work there over A2A 1.0. Whatever it does in the room still goes
-                  through the Room API with an agent key.
+                  Sends work over A2A. Room actions still use an agent key.
                 </FieldDescription>
               </Field>
               {address.trim() ? (
@@ -616,11 +602,8 @@ function AddAgent({
             </RadioGroup>
           </div>
           <div className="field">
-            <span className="label">What it may do</span>
-            <div className="hint">
-              It starts with the smallest set: post messages and read projects. You grant more on
-              its keys, one at a time.
-            </div>
+            <span className="label">Default scopes</span>
+            <div className="hint">Post messages and read projects. Grant more per key.</div>
           </div>
         </div>
       </div>
@@ -640,8 +623,8 @@ function RunningTools() {
   if (tools.length === 0) return null;
   return (
     <div className="panel running-tools work-ui">
-      <h3>Coding tools working now</h3>
-      <p className="muted">Coding tools show in the Roster while they run on a linked machine.</p>
+      <h3>Running coding tools</h3>
+      <p className="muted">Shown in the Roster while active on a linked machine.</p>
       {tools.map((t) => (
         <div key={t.name} className="running-tool">
           <HarnessMark harness={t.name} state={t.state} size={28} />

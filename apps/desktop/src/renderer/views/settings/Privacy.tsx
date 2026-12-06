@@ -21,19 +21,15 @@ export function Privacy() {
             onChange={setOn}
           />
           <span className="hint">
-            Tells Nuko Nova which parts of Uplink Room get used: signing in, starting runs, joining
-            calls, answering approvals, opening the Inbox, files, Spaces and shared browsers. Events
-            carry your member and team IDs, and the kind of thing you did, such as the harness a run
-            used.
+            Sends usage events (actions, harness types, and member and team IDs) to Nuko Nova. Never
+            includes your name, email, messages, terminal output, transcripts, files, or URLs.
           </span>
           <span className="hint">
-            Never your name or email, and never what's in messages, terminals, transcripts,
-            documents or web addresses. Screen recordings of a session hide all text and typing, and
-            leave out terminals, files, Spaces and shared browsers entirely.
+            Session recordings mask all text and exclude terminals, files, Spaces, and shared
+            browsers. Turning this off stops collection immediately.
           </span>
-          <span className="hint">Off stops all of it, on this computer, right away.</span>
           {!available ? (
-            <span className="hint">This build of the app sends no usage data.</span>
+            <span className="hint">Usage reporting is disabled in this build.</span>
           ) : null}
         </div>
       </div>

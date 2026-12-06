@@ -504,17 +504,17 @@ export function t3PairingText(
       chip: "T3 Code needs pairing again",
       why:
         t3.reason === "expired"
-          ? `Its pairing with T3 Code ended${t3.expiresAt ? ` on ${new Date(t3.expiresAt).toLocaleDateString([], { month: "short", day: "numeric" })}` : ""}.`
-          : "T3 Code refused its pairing: it was revoked in T3 Code, or T3 Code was set up again.",
+          ? `T3 Code pairing expired${t3.expiresAt ? ` on ${new Date(t3.expiresAt).toLocaleDateString([], { month: "short", day: "numeric" })}` : ""}.`
+          : "T3 Code refused the pairing (revoked or reset).",
       pairAgain: true,
-      before: "The bridge couldn't pair again by itself. Open T3 Code there and it tries again within 5 minutes.",
-      after: "Until then its threads show Unknown.",
+      before: "Open T3 Code there to re-pair automatically.",
+      after: "Threads show Unknown until paired.",
       needsYou: true,
     };
   if (t3.state === "unreachable")
     return {
       chip: "T3 Code isn't answering",
-      why: "The bridge can't reach T3 Code. Open T3 Code on the machine; the bridge connects again on its own.",
+      why: "Open T3 Code on the machine to reconnect.",
       pairAgain: false,
       needsYou: false,
     };
@@ -522,10 +522,10 @@ export function t3PairingText(
     const left = Math.max(1, Math.ceil((t3.expiresAt - now) / (24 * 60 * 60 * 1000)));
     return {
       chip: `T3 Code pairing ends in ${left} day${left === 1 ? "" : "s"}`,
-      why: "The bridge couldn't renew it by itself.",
+      why: "Auto-renewal failed.",
       pairAgain: true,
-      before: "Open T3 Code there so it can before then.",
-      after: "The bridge picks that up when it next restarts.",
+      before: "Open T3 Code there to renew.",
+      after: "Takes effect when the bridge restarts.",
       needsYou: false,
     };
   }

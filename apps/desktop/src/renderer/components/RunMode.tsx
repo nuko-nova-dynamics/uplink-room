@@ -19,22 +19,22 @@ export const MODE_META: Record<
 > = {
   "approval-required": {
     label: "Ask before acting",
-    line: "Asks before it runs a command or changes a file. You answer here or in T3 Code.",
+    line: "Asks before running commands or editing files.",
     icon: "lock",
   },
   "auto-accept-edits": {
     label: "Edit files without asking",
-    line: "Changes files in the project on its own, and asks before it runs a command.",
+    line: "Edits project files automatically; asks before running commands.",
     icon: "edit",
   },
   auto: {
     label: "Approve safe steps itself",
-    line: "A reviewer answers most of its requests, and asks you about the risky ones.",
+    line: "Auto-approves safe steps; asks for risky ones.",
     icon: "sliders",
   },
   "full-access": {
     label: "Full access",
-    line: "Runs commands and changes files anywhere on the machine without asking.",
+    line: "Runs commands and edits files anywhere without asking.",
     icon: "alert",
   },
 };
@@ -56,9 +56,8 @@ export function modeBlock(
   },
 ): string | undefined {
   if (cap && runtimeModeRank(mode) > runtimeModeRank(cap))
-    return `${machineName ?? "This machine"} allows up to ${MODE_META[cap].label}. Whoever it belongs to can allow more in Settings, Machines.`;
-  if (modes && !modes.includes(mode))
-    return "T3 Code's provider for this harness doesn't offer it.";
+    return `Limited to ${MODE_META[cap].label} on ${machineName ?? "this machine"}. Change in Settings → Machines.`;
+  if (modes && !modes.includes(mode)) return "Not supported by this harness.";
   return undefined;
 }
 

@@ -94,5 +94,5 @@ test("a delete with no attempts becomes visible after five minutes without a new
   act(() => vi.advanceTimersByTime(5 * 60_000));
   expect(host.textContent).toBe("");
   act(() => vi.advanceTimersByTime(30_000));
-  expect(host.textContent).toContain("Still deleting the cloud machine Fixture");
+  expect(host.textContent).toContain("Still deleting Fixture");
 });
