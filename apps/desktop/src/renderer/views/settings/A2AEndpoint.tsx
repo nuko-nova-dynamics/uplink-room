@@ -220,7 +220,9 @@ export function A2AEndpoint({ agent, canManage }: { agent: MemberRow; canManage:
                   className="btn"
                   focusableWhenDisabled
                   disabled={!peer.endpointUrl || peer.connection?.status === "checking"}
-                  onClick={() => void checkConnection({ agentId })}
+                  onClick={async () => {
+                    await checkConnection({ agentId });
+                  }}
                 >
                   <span className="control-label">Check connection</span>
                 </Button>

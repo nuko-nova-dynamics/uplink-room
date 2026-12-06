@@ -304,3 +304,13 @@ test("native HTML form controls, button title hints, and browser dialogs require
   expect(tsxRules('const A = () => { alert("Hi"); return null; };')).toContain("use-ui-sdk-controls");
   expect(tsxRules('const A = () => { const confirm = (x: unknown) => x; confirm({ id: 1 }); return null; };')).not.toContain("use-ui-sdk-controls");
 });
+
+test("UI SDK Button is reserved for async Promise handlers (or focusableWhenDisabled), never manual aria-busy or sync close/clear", () => {
+  const imp = 'import { Button } from "@ui-sdk/react/button";\n';
+  expect(tsxRules(`${imp}const A = ({ busy }) => <Button aria-busy={busy} onClick={save}>Save</Button>;`)).toContain("button-async-only");
+  expect(tsxRules(`${imp}const A = () => <Button onClick={() => void save()}>Save</Button>;`)).toContain("button-async-only");
+  expect(tsxRules(`${imp}const A = ({ onClose }) => <Button onClick={onClose}>Cancel</Button>;`)).toContain("button-async-only");
+  expect(tsxRules(`${imp}const A = ({ setText }) => <Button onClick={() => setText("")}>Clear</Button>;`)).toContain("button-async-only");
+  expect(tsxRules(`${imp}const A = () => <Button onClick={async () => { await save(); }}>Save</Button>;`)).not.toContain("button-async-only");
+  expect(tsxRules(`${imp}const A = ({ setOpen }) => <Button focusableWhenDisabled disabled onClick={() => setOpen(true)}>Add</Button>;`)).not.toContain("button-async-only");
+});

@@ -13,7 +13,8 @@
     "ui/icon-scale": "error",
     "ui/icon-geometry": "error",
     "ui/no-ui-sdk-web-css": "error",
-    "ui/use-ui-sdk-controls": "error"
+    "ui/use-ui-sdk-controls": "error",
+    "ui/button-async-only": "error"
   },
   "ignorePatterns": ["**/*.test.*", "**/gym/**"]
 }

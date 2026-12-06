@@ -13,6 +13,7 @@ export const nativeControlExceptions = {
     "Custom @mention trigger composer built directly on a textarea ref.",
 };
 const BROWSER_DIALOGS = new Set(["alert", "confirm", "prompt"]);
+const SYNC_BUTTON_HANDLER = /^(?:onClose|onCancel|close|cancel|clear|reset)$/i;
 const pixelProperty =
   /^(?:(?:min|max)?(?:Width|Height)|width|height|top|left|right|bottom|inset.*|gap|rowGap|columnGap|padding.*|margin.*|border.*Width|border.*Radius|flexBasis|fontSize|letterSpacing|outlineOffset|outlineWidth|textIndent)$/;
 export function walk(node, visit) {
@@ -70,6 +71,7 @@ export function checkTsx(program, file) {
   const out = [];
   const constants = new Map();
   const localBindings = new Set();
+  let importsUiSdkButton = false;
   const recordPattern = (pat) => {
     if (!pat) return;
     if (pat.type === "Identifier") localBindings.add(pat.name);
@@ -89,6 +91,9 @@ export function checkTsx(program, file) {
         constants.set(node.id.name, node.init.value);
     }
     if (node.type === "FunctionDeclaration" && node.id?.type === "Identifier") localBindings.add(node.id.name);
+    if (node.type === "ImportDeclaration" && node.source?.value === "@ui-sdk/react/button") {
+      importsUiSdkButton = true;
+    }
     if (node.type === "ImportSpecifier" && node.local?.type === "Identifier") localBindings.add(node.local.name);
     if (node.type === "FunctionDeclaration" || node.type === "FunctionExpression" || node.type === "ArrowFunctionExpression") {
       (node.params ?? []).forEach(recordPattern);
@@ -154,6 +159,45 @@ export function checkTsx(program, file) {
         a.title,
         "Use Tip from components/Tip.tsx for a control's hint instead of the native title attribute.",
       );
+    }
+    if (importsUiSdkButton && tag === "Button") {
+      if (a["aria-busy"]) {
+        add(
+          "button-async-only",
+          a["aria-busy"],
+          "Do not set aria-busy manually on UI SDK Button; return a Promise from onClick so Button manages pending state.",
+        );
+      }
+      const onClickExpr = a.onClick?.value?.type === "JSXExpressionContainer" ? a.onClick.value.expression : null;
+      if (
+        onClickExpr?.type === "ArrowFunctionExpression" &&
+        !onClickExpr.async &&
+        onClickExpr.body?.type === "UnaryExpression" &&
+        onClickExpr.body.operator === "void"
+      ) {
+        add(
+          "button-async-only",
+          a.onClick,
+          "Return the Promise from UI SDK Button onClick instead of discarding it with void.",
+        );
+      }
+      if (!a.focusableWhenDisabled && onClickExpr) {
+        const isSyncIdent =
+          onClickExpr.type === "Identifier" && SYNC_BUTTON_HANDLER.test(onClickExpr.name);
+        const isSyncSetter =
+          onClickExpr.type === "ArrowFunctionExpression" &&
+          !onClickExpr.async &&
+          onClickExpr.body?.type === "CallExpression" &&
+          onClickExpr.body.callee?.type === "Identifier" &&
+          (/^set[A-Z]/.test(onClickExpr.body.callee.name) || SYNC_BUTTON_HANDLER.test(onClickExpr.body.callee.name));
+        if (isSyncIdent || isSyncSetter) {
+          add(
+            "button-async-only",
+            open,
+            "Use a native <button type=\"button\"> for plain synchronous click handlers; reserve UI SDK Button for async handlers returning a Promise (or focusableWhenDisabled).",
+          );
+        }
+      }
     }
     if (tag === "svg" && !file.endsWith("/components/Icon.tsx") && !artFiles[file])
       add(
