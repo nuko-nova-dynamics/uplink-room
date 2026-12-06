@@ -33,8 +33,8 @@ jobs:
           PR_NUMBER: ${{ github.event.pull_request.number }}
         run: |
           set -euo pipefail
-          all_linux='["backend-1","backend-2","desktop","bridge-1","bridge-2","client"]'
-          all_windows='["win-bridge-1","win-bridge-2","win-bridge-3"]'
+          all_linux='["backend-1","backend-2","backend-3","desktop","bridge-1","bridge-2","client"]'
+          all_windows='["win-bridge-1","win-bridge-2","win-bridge-3","win-bridge-4"]'
 
           if [ "$EVENT_NAME" != "pull_request" ]; then
             echo "run_linux=true" >> "$GITHUB_OUTPUT"
@@ -135,7 +135,7 @@ jobs:
           fi
 
           linux=()
-          [ "$need_backend" = "true" ] && linux+=('"backend-1"' '"backend-2"')
+          [ "$need_backend" = "true" ] && linux+=('"backend-1"' '"backend-2"' '"backend-3"')
           [ "$need_desktop" = "true" ] && linux+=('"desktop"')
           [ "$need_bridge" = "true" ] && linux+=('"bridge-1"' '"bridge-2"')
           [ "$need_client" = "true" ] && linux+=('"client"')
@@ -181,6 +181,8 @@ jobs:
           node-version: 24
       - uses: ./.github/actions/setup-pnpm
         with:
+          # Direct npmjs fetch on instabox (~6.8 s) is faster than restoring a GitHub Actions cache tarball (~10 s + upload).
+          cache: "false"
           cache-scope: static
           fleet-linux: ${{ job.container.id != '' }}
       # Keep full lockfile supply-chain verification on every run in this job.
@@ -222,6 +224,8 @@ jobs:
           node-version: 24
       - uses: ./.github/actions/setup-pnpm
         with:
+          # Filtered installs from npmjs on instabox (~3-5 s) beat actions/cache restore (~8-12 s).
+          cache: "false"
           cache-scope: linux-${{ startsWith(matrix.suite, 'backend-') && 'backend' || (startsWith(matrix.suite, 'bridge-') && 'bridge' || matrix.suite) }}
           fleet-linux: ${{ job.container.id != '' }}
       - name: Install dependencies for ${{ matrix.suite }}
@@ -243,7 +247,7 @@ jobs:
               ;;
           esac
       - name: Restore the Convex local backend download
-        if: matrix.suite == 'backend-1' || matrix.suite == 'backend-2'
+        if: startsWith(matrix.suite, 'backend-')
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ job.container.id && format('{0}/uplink-test-home/.cache/convex/binaries', runner.temp) || '~/.cache/convex/binaries' }}
@@ -255,10 +259,13 @@ jobs:
           run_suite() {
             case "${{ matrix.suite }}" in
               backend-1)
-                pnpm --filter @uplink-room/backend exec vitest run --shard=1/2
+                pnpm --filter @uplink-room/backend exec vitest run --shard=1/3
                 ;;
               backend-2)
-                pnpm --filter @uplink-room/backend exec vitest run --shard=2/2
+                pnpm --filter @uplink-room/backend exec vitest run --shard=2/3
+                ;;
+              backend-3)
+                pnpm --filter @uplink-room/backend exec vitest run --shard=3/3
                 ;;
               desktop)
                 pnpm --filter @uplink-room/desktop test
@@ -333,28 +340,35 @@ jobs:
           node-version: 24
       - uses: ./.github/actions/setup-pnpm
         with:
+          # Direct install of the 195-package bridge closure (~6-7 s) beats actions/cache restore on Windows (~9-12 s).
+          cache: "false"
           cache-scope: win-bridge
           self-hosted-windows: ${{ runner.environment == 'self-hosted' }}
       - run: pnpm --filter @uplink-room/bridge... install --frozen-lockfile --trust-lockfile
       # Windows keeps its own shell: Git's bash would put its own whoami.exe ahead of Windows'.
-      - name: Run bridge shard 1/3
+      # Heavy ConPTY/console files are balanced across 3 shards; shard 4 runs every remaining
+      # (and any newly added) bridge test plus the Windows-sensitive non-bridge tests and bundle check.
+      - name: Run Windows console recheck test
         if: matrix.suite == 'win-bridge-1'
-        run: pnpm --filter @uplink-room/bridge exec vitest run --shard=1/3
-      - name: Run bridge shard 2/3
+        run: pnpm --filter @uplink-room/bridge exec vitest run test/windowsConsolesRecheck.test.ts
+      - name: Run bridge heavy group A
         if: matrix.suite == 'win-bridge-2'
-        run: pnpm --filter @uplink-room/bridge exec vitest run --shard=2/3
+        run: pnpm --filter @uplink-room/bridge exec vitest run test/windowsConsoles.test.ts test/runMessages.test.ts test/bridgeT3.test.ts
+      - name: Run bridge heavy group B
+        if: matrix.suite == 'win-bridge-3'
+        run: pnpm --filter @uplink-room/bridge exec vitest run test/bridge.test.ts test/spaces.test.ts test/bridgeProfiles.test.ts
+      - name: Run remaining bridge tests
+        if: matrix.suite == 'win-bridge-4'
+        run: pnpm --filter @uplink-room/bridge exec vitest run --exclude test/windowsConsolesRecheck.test.ts --exclude test/windowsConsoles.test.ts --exclude test/runMessages.test.ts --exclude test/bridgeT3.test.ts --exclude test/bridge.test.ts --exclude test/spaces.test.ts --exclude test/bridgeProfiles.test.ts
       - name: Run Windows-sensitive non-bridge tests
-        if: matrix.suite == 'win-bridge-2' || matrix.suite == 'win-other'
+        if: matrix.suite == 'win-bridge-4' || matrix.suite == 'win-other'
         run: pnpm --filter @uplink-room/bridge exec vitest run --root ../.. packages/room-client/test/processes.test.ts apps/desktop/src/main/bridgeCli.test.ts apps/desktop/src/main/shellQuote.test.ts
       - name: Bundle the bridge
-        if: matrix.suite == 'win-bridge-2'
+        if: matrix.suite == 'win-bridge-4'
         run: pnpm --filter @uplink-room/bridge build
       - name: Smoke-test the bridge bundle
-        if: matrix.suite == 'win-bridge-2'
+        if: matrix.suite == 'win-bridge-4'
         run: node packages/bridge/dist/uplink-bridge.mjs limits
-      - name: Run bridge shard 3/3
-        if: matrix.suite == 'win-bridge-3'
-        run: pnpm --filter @uplink-room/bridge exec vitest run --shard=3/3
 
   check-windows:
     name: check (windows)

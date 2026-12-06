@@ -4,9 +4,6 @@ import { defineConfig } from "vitest/config";
 export default defineConfig({
   test: {
     environment: "edge-runtime",
-    // Each test constructs its own isolated convexTest(schema, modules) database. Reusing the
-    // worker's module graph avoids re-importing every Convex function once per test file (~2x faster).
-    isolate: false,
     // A worker exits when Vitest's process is gone, though convex-test's timers would keep it.
     execArgv: ["--require", fileURLToPath(new URL("../../scripts/vitest-exit-with-parent.cjs", import.meta.url))],
     // convex-test runs every query in memory, and a few tests write hundreds of rows. Those take
