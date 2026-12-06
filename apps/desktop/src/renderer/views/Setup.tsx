@@ -137,10 +137,10 @@ export function Setup({
           <div className="ob-main">
             {step === "welcome" ? (
               <>
-                <h2 id="setup-title">Hi {first}, I'm Link.</h2>
+                <h2 id="setup-title">Welcome, {first}</h2>
                 <p>
-                  Welcome to <b>{team}</b>. I'll get this computer ready for calls and for your team's
-                  agents. It takes a minute, and you can change any of it later in Settings, Setup.
+                  Set up this computer for calls and your team's agents in <b>{team}</b>. You can
+                  change any of this later in Settings.
                 </p>
                 <ol className="setup-plan">
                   {steps.slice(1, -1).map((s) => (
@@ -149,10 +149,10 @@ export function Setup({
                         name={s === "devices" ? "mic" : s === "permissions" ? "lock" : "machine"}
                       />
                       {s === "devices"
-                        ? "Pick your microphone, speaker and camera"
+                        ? "Choose microphone, speaker, and camera"
                         : s === "permissions"
-                          ? "Allow the microphone, camera, screen sharing and banners"
-                          : "Link this computer's bridge"}
+                          ? "Allow call and notification permissions"
+                          : "Link this computer"}
                     </li>
                   ))}
                 </ol>
@@ -161,8 +161,8 @@ export function Setup({
               <DevicesStep />
             ) : step === "permissions" ? (
               <>
-                <h2 id="setup-title">What I need on this Mac</h2>
-                <p>Calls and banners use these four. I'll never ask for anything else.</p>
+                <h2 id="setup-title">macOS permissions</h2>
+                <p>Needed for calls and notifications.</p>
                 <PermissionList api={permissions} state={perms.state} onState={perms.setState} />
               </>
             ) : step === "pair" ? (
@@ -198,7 +198,7 @@ export function Setup({
               ) : null}
               {showContinue ? (
                 <button className="btn primary" type="button" onClick={forward}>
-                  {last ? "Open my Inbox" : step === "welcome" ? "Get started" : "Continue"}
+                  {last ? "Open Inbox" : step === "welcome" ? "Get started" : "Continue"}
                 </button>
               ) : pv === "form" ? (
                 // The form's own submit runs the link, so its busy flag disables this; it keeps focus.
@@ -221,22 +221,22 @@ export function Setup({
 }
 
 const PERMISSION_META: Record<PermissionKind, { label: string; icon: IconName; why: string }> = {
-  microphone: { label: "Microphone", icon: "mic", why: "So people hear you in calls." },
-  camera: { label: "Camera", icon: "camera", why: "When you turn your camera on in a call." },
+  microphone: { label: "Microphone", icon: "mic", why: "For voice in calls." },
+  camera: { label: "Camera", icon: "camera", why: "For video in calls." },
   screen: {
     label: "Screen Recording",
     icon: "screen",
-    why: "When you share your screen in a call.",
+    why: "For screen sharing in calls.",
   },
-  notifications: { label: "Notifications", icon: "bell", why: "Banners when something needs you." },
+  notifications: { label: "Notifications", icon: "bell", why: "Alerts when something needs you." },
 };
 
 const STATUS_LABEL: Record<PermissionStatus, string> = {
   granted: "Allowed",
   denied: "Off",
-  "not-determined": "Not asked yet",
+  "not-determined": "Not requested",
   restricted: "Managed by your organization",
-  unknown: "Not tested yet",
+  unknown: "Not tested",
 };
 
 /** Each permission with its state, what it is for, and the one thing to do about it. */
@@ -267,7 +267,7 @@ export function PermissionList({
               <b>{meta.label}</b>
               <span className="muted">
                 {action === "switch-on" && opened === kind
-                  ? "Switch it on there, then reopen the app."
+                  ? "Enable it in System Settings, then reopen the app."
                   : meta.why}
               </span>
             </span>
@@ -278,7 +278,7 @@ export function PermissionList({
                 ) : status === "denied" ? (
                   <Icon name="x" />
                 ) : null}
-                {kind === "notifications" && tested ? "Sent. Look for it" : STATUS_LABEL[status]}
+                {kind === "notifications" && tested ? "Sent" : STATUS_LABEL[status]}
               </span>
               {action === "ask" ? (
                 <button
@@ -311,7 +311,7 @@ export function PermissionList({
                     await api.testNotification();
                   }}
                 >
-                  Send a test
+                  Send test
                 </button>
               ) : null}
             </span>
@@ -338,11 +338,11 @@ export function PermissionList({
                 <span className="hint">
                   {opened === "screen"
                     ? state.packaged
-                      ? "Drag it into the list, or switch it on there. Then reopen the app."
-                      : "Switch it on in the list, then reopen the app."
+                      ? "Drag Uplink Room into the list or toggle it on, then reopen the app."
+                      : "Toggle it on in the list, then reopen the app."
                     : state.packaged
-                      ? "Open System Settings, then drag this into the list."
-                      : "Open System Settings, then switch it on in the list."}
+                      ? "Open System Settings and drag this into the list."
+                      : "Open System Settings and toggle it on."}
                 </span>
               </span>
             ) : null}
@@ -382,37 +382,36 @@ function PairStep({
   const cli = useBridgeCli();
   return (
     <>
-      <h2 id="setup-title">Can I link this computer?</h2>
+      <h2 id="setup-title">Link this computer</h2>
       <p>
-        Then your team's agents can run terminals here, inside limits you set. I run its bridge
-        while the app is open, and you can stop sharing any time in Settings, Machines.
+        Lets your team's agents run terminals here within limits you set. Stop sharing anytime in
+        Settings → Machines.
       </p>
       {view === "checking" ? (
-        <p className="hint setup-pair">Checking whether this computer is linked…</p>
+        <p className="hint setup-pair">Checking link status…</p>
       ) : view === "linked" && linked ? (
         <p className="setup-linked" role="status">
-          <Icon name="check" /> {linked} is linked. Its bridge is running.
+          <Icon name="check" /> {linked} is linked and running.
         </p>
       ) : view === "linked" ? (
         <div className="setup-pair">
           <p className="setup-linked" role="status">
-            <Icon name="check" /> This computer is linked as{" "}
-            {pair.current?.status === "paired" ? pair.current.name : "a machine"}. Its bridge is
+            <Icon name="check" /> Linked as{" "}
+            {pair.current?.status === "paired" ? pair.current.name : "a machine"}. Bridge is
             running.
           </p>
           <button className="btn" type="button" onClick={() => onReplace("asked")}>
-            Replace this pairing…
+            Replace pairing…
           </button>
         </div>
       ) : view === "unknown" ? (
         <div className="note warn setup-replace" role="alert">
           <p>
-            Couldn't check this computer's link
+            Couldn't check link status
             {pair.current?.status === "unknown"
               ? ` (${pair.current.error.replace(/\.$/, "")})`
               : ""}
-            . It may already be linked, and linking it again would replace that pairing, so check
-            again first.
+            . Retry before linking again to avoid replacing an existing pairing.
           </p>
           <div className="row-flex">
             <button className="btn" type="button" onClick={() => void pair.refresh?.()}>
@@ -423,14 +422,14 @@ function PairStep({
       ) : view === "confirm-replace" ? (
         <div className="note warn setup-replace" role="alert">
           <p>
-            Replace this computer's pairing with{" "}
-            {pair.current?.status === "paired" ? pair.current.name : "its machine"}? Linking it
-            again stops its running terminals, deletes the profiles and threads saved on it, and
-            gives it a new identity in the room. Teammates can't reach it until it's linked again.
+            Replace pairing for{" "}
+            {pair.current?.status === "paired" ? pair.current.name : "this machine"}? This stops
+            running terminals, deletes saved profiles and threads on this computer, and assigns a
+            new identity. Teammates can't reach it until linked again.
           </p>
           <div className="row-flex">
             <button className="btn" type="button" onClick={() => onReplace("no")}>
-              Keep this pairing
+              Keep pairing
             </button>
             <button
               className="btn shell-danger"
@@ -467,24 +466,24 @@ function PairStep({
             />
           }
         >
-          <FieldLabel className="label">Name it</FieldLabel>
+          <FieldLabel className="label">Machine name</FieldLabel>
           <Input id="setup-machine" className="input" value={name} onValueChange={setName} />
           <FieldDescription className="hint" render={<span />}>
-            Teammates see this name in the Roster and on its terminals.
+            Shown in the Roster and on terminals.
           </FieldDescription>
         </Field>
       ) : (
         <p className="note">
-          The installed app carries the bridge. Link a computer later from Settings, Machines.
+          Link a computer anytime in Settings → Machines.
         </p>
       )}
       {error && !linked ? (
         <p className="note setup-error-note" role="alert">
           <Icon name="alert" />
           <span>
-            This computer isn't linked:{" "}
-            {error.charAt(0).toLowerCase() + error.slice(1).replace(/\.$/, "")}. Try again, or skip
-            and link it later in Settings, Machines.
+            Couldn't link this computer:{" "}
+            {error.charAt(0).toLowerCase() + error.slice(1).replace(/\.$/, "")}. Try again, or link
+            later in Settings → Machines.
           </span>
         </p>
       ) : null}
@@ -507,41 +506,41 @@ function DoneStep({
   const everything = (platform !== "darwin" || allowed === media.length) && linked !== null;
   return (
     <>
-      <h2 id="setup-title">{everything ? "You're all set" : "That's it for now"}</h2>
+      <h2 id="setup-title">{everything ? "All set" : "Ready to start"}</h2>
       <ul className="setup-summary">
         {platform === "darwin" ? (
           <li className={allowed === media.length ? "set" : ""}>
             <Icon name={allowed === media.length ? "check" : "clock"} />
             {allowed === media.length
-              ? "Calls can use the microphone, camera and screen."
-              : `${allowed} of ${media.length} call permissions allowed. I'll ask again when a call needs the rest.`}
+              ? "Microphone, camera, and screen sharing allowed."
+              : `${allowed} of ${media.length} call permissions allowed.`}
           </li>
         ) : null}
         <li className={linked ? "set" : ""}>
           <Icon name={linked ? "check" : "clock"} />
           {linked
-            ? `This computer is linked as ${linked}.`
-            : "This computer isn't linked. Link it any time in Settings, Machines."}
+            ? `Linked as ${linked}.`
+            : "Not linked. Link anytime in Settings → Machines."}
         </li>
       </ul>
-      <h3 className="setup-subhead">Three things work differently here</h3>
+      <h3 className="setup-subhead">How Uplink Room works</h3>
       <ul className="setup-ideas">
         <li>
           <Icon name="inbox" />
           <span>
-            <b>Your Inbox</b> holds what needs you, what's working and what's done.
+            <b>Inbox</b> tracks what needs you, what's running, and what's done.
           </span>
         </li>
         <li>
           <Icon name="user" />
           <span>
-            <b>The roster</b> shows each agent and what it's doing.
+            <b>Roster</b> shows every agent and its status.
           </span>
         </li>
         <li>
           <Icon name="wheel" />
           <span>
-            <b>Control</b> passes between people: one person is in control of an agent at a time.
+            <b>Control</b> passes between teammates, one person at a time.
           </span>
         </li>
       </ul>
@@ -571,9 +570,9 @@ function DevicesStep() {
   });
   return (
     <>
-      <h2 id="setup-title">How should I hear and see you?</h2>
+      <h2 id="setup-title">Audio and video</h2>
       <p>
-        Pick what calls use on this computer. You can change it in any call, or in Settings, Calls.
+        Choose your call devices. You can change these anytime in a call or Settings.
       </p>
       <div className="setup-devices">
         <div className="setup-device">
@@ -589,7 +588,7 @@ function DevicesStep() {
           {testing ? (
             <MicLevel source={mic} label="Your microphone's level" />
           ) : (
-            <span className="hint">Test it, then speak: the bar moves with your voice.</span>
+            <span className="hint">Click Test and speak to check your mic.</span>
           )}
         </div>
         <div className="setup-device">
@@ -615,7 +614,7 @@ function DevicesStep() {
             <div className="camera-frame setup-camera">
               <CameraPicture stream={preview.stream} mirror={!fakeMedia} />
               {preview.starting ? (
-                <span className="camera-frame-note">Opening the camera…</span>
+                <span className="camera-frame-note">Starting camera…</span>
               ) : null}
               {preview.error ? <span className="camera-frame-note">{preview.error}</span> : null}
             </div>

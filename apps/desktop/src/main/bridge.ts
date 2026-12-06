@@ -298,7 +298,7 @@ export async function shareT3Threads(request: T3ShareRequest): Promise<T3Threads
     log.info("t3-sharing", "threads shared from this computer saved", { shared: request.threads.length });
     return view;
   } catch (error) {
-    if (bridgeOff(error)) throw new Error("The bridge isn't running on this computer, so nothing changed.");
+    if (bridgeOff(error)) throw new Error("Bridge isn't running. No changes saved.");
     const message = t3BridgeError(error instanceof Error ? error.message : String(error));
     log.warn("t3-sharing", "saving threads shared from this computer failed", { error: message });
     throw new Error(message);

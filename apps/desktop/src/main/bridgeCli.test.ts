@@ -108,9 +108,9 @@ unix("macOS: a folder it can't write goes through the administrator prompt, whic
   await mkdir(join(n.root, "usr", "local"), { recursive: true });
   await chmod(join(n.root, "usr", "local"), 0o555);
   n.osascript.mockRejectedValueOnce(new Error("0:180: execution error: User canceled. (-128)"));
-  await expect(installBridgeCli(n.deps)).rejects.toThrow("Nothing changed: the administrator prompt was cancelled.");
+  await expect(installBridgeCli(n.deps)).rejects.toThrow("Canceled. No changes made.");
   n.osascript.mockRejectedValueOnce(new Error("7:98: execution error: The command exited with a non-zero status. (17)"));
-  await expect(installBridgeCli(n.deps)).rejects.toThrow(`Something appeared at ${n.link} meanwhile, so the app left it alone. Nothing changed.`);
+  await expect(installBridgeCli(n.deps)).rejects.toThrow(`${n.link} already exists. No changes made.`);
   expect((await readBridgeCli(n.deps)).state).toBe("missing");
 });
 
@@ -184,7 +184,7 @@ unix("macOS: a link to another copy of Uplink Room is replaced through Use this 
       return n.deps.command(onPath);
     },
   };
-  await expect(installBridgeCli(racing)).rejects.toThrow(`${n.link} changed meanwhile, so the app left it alone. Nothing changed.`);
+  await expect(installBridgeCli(racing)).rejects.toThrow(`${n.link} changed during install. No changes made.`);
   expect(await readlink(n.link)).toBe("/opt/someone-else/uplink-bridge");
 });
 
@@ -202,7 +202,7 @@ unix("macOS: Add to PATH never replaces a file that appeared after the check", a
       return m.deps.command(onPath);
     },
   };
-  await expect(installBridgeCli(racing)).rejects.toThrow(`Something appeared at ${m.link} meanwhile, so the app left it alone. Nothing changed.`);
+  await expect(installBridgeCli(racing)).rejects.toThrow(`${m.link} already exists. No changes made.`);
   expect(await readFile(m.link, "utf8")).toBe("mine\n");
 });
 
@@ -543,7 +543,7 @@ unix("macOS: with the bridge on PATH from an earlier version, Add to PATH adds o
   await mkdir(join(n.root, "usr", "local"), { recursive: true });
   await chmod(join(n.root, "usr", "local"), 0o555);
   n.osascript.mockRejectedValueOnce(new Error("0:180: execution error: User canceled. (-128)"));
-  await expect(installAppCommands(n.deps)).rejects.toThrow("Nothing changed: the administrator prompt was cancelled.");
+  await expect(installAppCommands(n.deps)).rejects.toThrow("Canceled. No changes made.");
   expect(n.osascript.mock.calls[0]![0]).toBe(linksScript(["create", "create", "create"]));
 });
 

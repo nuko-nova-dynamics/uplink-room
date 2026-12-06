@@ -71,6 +71,6 @@ export function registerPermissions(fromAppWindow: (event: Electron.IpcMainInvok
   // A test banner: the first one from the signed app is what makes macOS ask about notifications.
   ipcMain.handle("uplink:notify-test", (event) => {
     if (!fromAppWindow(event) || quiet || !Notification.isSupported()) return;
-    new Notification({ title: "Uplink Room", body: "Banners work. You'll see one when something needs you." }).show();
+    new Notification({ title: "Uplink Room", body: "Notifications are working." }).show();
   });
 }
