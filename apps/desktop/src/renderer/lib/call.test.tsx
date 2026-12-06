@@ -852,12 +852,12 @@ test("the chosen microphone unplugged mid-call moves the call to the system defa
   await act(async () => fake.deviceListeners.forEach((l) => l()));
   await settle();
   expect(mic().devices.at(-1)).toBe("default");
-  expect(fake.toasts.at(-1)).toBe("Your microphone was unplugged, so the call uses the system default.");
+  expect(fake.toasts.at(-1)).toBe("Microphone unplugged. Using system default.");
   fake.unplugged.length = 0;
   await act(async () => fake.deviceListeners.forEach((l) => l()));
   await settle();
   expect(mic().devices.at(-1)).toBe("mic-usb");
-  expect(fake.toasts.at(-1)).toBe("Your microphone is back.");
+  expect(fake.toasts.at(-1)).toBe("Microphone reconnected.");
   expect(all(Track.Source.Microphone)).toHaveLength(1);
 });
 
@@ -912,7 +912,7 @@ test("a saved microphone that isn't plugged in doesn't fail the first join: the 
   await act(async () => saveDevice("audioinput", "mic-gone"));
   await joined();
   expect(fake.opened.filter((t) => t.kind === "audio").at(-1).options.deviceId).toBe("default");
-  expect(fake.toasts.filter((t) => t.includes("isn't connected"))).toEqual(["The microphone you chose isn't connected, so the call uses the system default."]);
+  expect(fake.toasts.filter((t) => t.includes("isn't connected"))).toEqual(["Selected microphone isn't connected. Using system default."]);
   // A later microphone (a voice change) opens the default again, without saying it twice.
   await act(async () => update(() => (fake.store.voice = "high")));
   await settle();
@@ -1120,7 +1120,7 @@ test("a heartbeat the room refuses for good (no access to the channel) ends the 
   expect(call.status).toBe("idle");
   expect(lk.state).toBe("disconnected");
   expect(mic.stopped).toBe(true);
-  expect(fake.toasts).toContain("You're no longer in this channel's call.");
+  expect(fake.toasts).toContain("You're no longer in this call.");
   expect(fake.joins).toBe(1);
 });
 
@@ -1131,7 +1131,7 @@ test("the call gone from calls.live for this person ends it here, not only a cat
   await settle();
   expect(call.status).toBe("idle");
   expect(lk.state).toBe("disconnected");
-  expect(fake.toasts).toContain("You're no longer in this channel's call.");
+  expect(fake.toasts).toContain("You're no longer in this call.");
   // Listed without this person (the room dropped the join): the call asks the room, and stays.
   fake.liveCalls = null;
   await act(async () => void call.join("general" as never));
