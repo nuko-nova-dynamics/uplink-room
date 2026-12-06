@@ -190,6 +190,8 @@ test("in the call: whoever talks comes first, and the menu holds the camera, dev
   // choices, and Escape (once more, if the menu is still open) returns to the menu's button.
   await click(button(host, "More call controls"));
   const voice = menuItem("Voice qualityStandard")!;
+  // ui-sdk.css lays out menu rows by data-slot: a submenu trigger is `menu-trigger` with role menuitem.
+  expect([voice.dataset["slot"], voice.getAttribute("role")]).toEqual(["menu-trigger", "menuitem"]);
   await act(async () => voice.focus());
   await key(voice, "ArrowRight");
   expect(document.querySelectorAll('.quality-choices [role="menuitemradio"]')).toHaveLength(3);

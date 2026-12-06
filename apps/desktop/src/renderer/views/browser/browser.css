@@ -92,8 +92,11 @@
   gap: var(--space-8);
 }
 
-/* Keep every access track on pixels, including the four tracks in the dock. */
+/* Keep every access track on pixels, including the four tracks in the dock. `.surface-seg` makes a
+   segment group a wrapping flex row (files/controls.css), where the buttons' width: 100% below put
+   each level on a line of its own, so this group is a grid again for its column rules. */
 :root .browser-panel .seg:has(.segment-content) {
+  display: grid;
   grid-auto-columns: max-content;
   max-width: 100%;
   grid-auto-flow: initial;

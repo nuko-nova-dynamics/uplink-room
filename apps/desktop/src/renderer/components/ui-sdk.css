@@ -30,12 +30,14 @@
   color: var(--text);
   overflow: auto;
 }
+/* A submenu's trigger renders as `menu-trigger` with role menuitem (UI SDK has no `menu-sub-trigger`
+   slot), so it is matched that way. :where keeps the selector at the other items' specificity. */
 :where(.pop)
   :is(
     [data-slot="menu-item"],
     [data-slot="menu-checkbox-item"],
     [data-slot="menu-radio-item"],
-    [data-slot="menu-sub-trigger"],
+    :where([data-slot="menu-trigger"][role="menuitem"]),
     [data-slot="select-item"],
     [data-slot="combobox-item"]
   ) {
@@ -56,13 +58,13 @@
     [data-slot="menu-item"],
     [data-slot="menu-checkbox-item"],
     [data-slot="menu-radio-item"],
-    [data-slot="menu-sub-trigger"],
+    :where([data-slot="menu-trigger"][role="menuitem"]),
     [data-slot="select-item"],
     [data-slot="combobox-item"]
   ):is([data-highlighted], :hover):not([data-disabled]) {
   background: var(--hover);
 }
-:where(.pop) [data-disabled]:is([data-slot$="-item"], [data-slot="menu-sub-trigger"]) {
+:where(.pop) [data-disabled]:is([data-slot$="-item"], :where([data-slot="menu-trigger"][role="menuitem"])) {
   opacity: 0.45;
 }
 :where(.pop) [data-slot="menu-separator"],
