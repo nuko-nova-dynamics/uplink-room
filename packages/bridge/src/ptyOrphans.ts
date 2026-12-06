@@ -3,7 +3,8 @@
 import { execFile } from "node:child_process";
 import { realpathSync } from "node:fs";
 import { createRequire } from "node:module";
-import { dirname, join } from "node:path";
+// POSIX paths on every OS: they are macOS paths, and Windows runs this module's tests too.
+import { dirname, join } from "node:path/posix";
 import { setTimeout as delay } from "node:timers/promises";
 import { promisify } from "node:util";
 
