@@ -149,6 +149,14 @@ contextBridge.exposeInMainWorld("uplink", {
     ipcRenderer.on("uplink:power", handler);
     return () => ipcRenderer.removeListener("uplink:power", handler);
   },
+  /** The app is quitting (main/quitGuard.ts). Returns a function that stops listening. */
+  onAppQuitting: (listener: () => void) => {
+    const handler = () => listener();
+    ipcRenderer.on("uplink:app-quitting", handler);
+    return () => ipcRenderer.removeListener("uplink:app-quitting", handler);
+  },
+  /** This window has left its call (or had none): the main process can close it and quit. */
+  quitReady: (): void => ipcRenderer.send("uplink:app-quit-ready"),
   /** Settings, Diagnostics: opens the logs folder, and the main process's half of "Copy diagnostics". */
   openLogs: (): Promise<boolean> => ipcRenderer.invoke("uplink:logs-open"),
   diagnostics: (): Promise<unknown> => ipcRenderer.invoke("uplink:diagnostics"),
