@@ -40,6 +40,8 @@ export type GymState = {
   loading?: boolean;
   /** A channel whose queries answer not_found, as when you're removed from it while it's open. */
   gone?: (w: World) => string;
+  /** A query the backend doesn't have yet (an app released before its backend was deployed), failing as Convex does. */
+  missingFunction?: string;
   /** Reshapes the sample team before the shell renders. */
   world?: (w: World) => void;
   /** The chat scene (gym/chat.ts): a team that talks, and chat that answers sends, edits and reactions. */
@@ -949,6 +951,17 @@ export const STATES: GymState[] = [
     title: "Error: removed from a private channel while it's open",
     route: (w) => ({ name: "channel", channelId: w.privateChannel as never }),
     gone: (w) => w.privateChannel,
+  },
+  // 0.2.29 asked a backend that wasn't deployed yet for connectors:subscriptions: Settings, Agents
+  // shows its error and Try again, and the call, sidebar and Settings' sections stay (UPLINK-ROOM-DESKTOP-7).
+  {
+    id: "error-missing-function",
+    title: "Error: Settings, Agents asks for a function the backend doesn't have yet",
+    route: () => ({ name: "settings", section: "agents" }),
+    missingFunction: "connectors:subscriptions",
+    // Duet, an agent: its panel is what asks for its MCP Events subscriptions.
+    world: (w) => w.connectors({ waiting: false }),
+    call: "connected",
   },
   { id: "error-call", title: "Error: a call can't start", route: general, call: "join-fails" },
   {
