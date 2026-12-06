@@ -45,7 +45,7 @@ jobs:
           fi
 
           if command -v gh >/dev/null 2>&1; then
-            files=$(gh api --paginate "repos/${GITHUB_REPOSITORY}/pulls/${PR_NUMBER}/files" --jq '.[].filename' || true)
+            files=$(gh api --paginate "repos/${GITHUB_REPOSITORY}/pulls/${PR_NUMBER}/files" --jq '.[] | .filename, (.previous_filename // empty)' || true)
           else
             files=$(python3 -c '
           import json, os, urllib.request
@@ -62,6 +62,9 @@ jobs:
                   break
               for item in batch:
                   print(item["filename"])
+                  # A renamed file also counts against the folder it left.
+                  if item.get("previous_filename"):
+                      print(item["previous_filename"])
               if len(batch) < 100:
                   break
               page += 1
