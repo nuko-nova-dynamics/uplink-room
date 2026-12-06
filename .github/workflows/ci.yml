@@ -33,7 +33,7 @@ jobs:
           PR_NUMBER: ${{ github.event.pull_request.number }}
         run: |
           set -euo pipefail
-          all_linux='["backend-1","backend-2","backend-3","desktop","bridge-1","bridge-2","client"]'
+          all_linux='["backend-1","backend-2","desktop","bridge","client"]'
           all_windows='["win-bridge-1","win-bridge-2","win-bridge-3","win-bridge-4"]'
 
           if [ "$EVENT_NAME" != "pull_request" ]; then
@@ -135,9 +135,9 @@ jobs:
           fi
 
           linux=()
-          [ "$need_backend" = "true" ] && linux+=('"backend-1"' '"backend-2"' '"backend-3"')
+          [ "$need_backend" = "true" ] && linux+=('"backend-1"' '"backend-2"')
           [ "$need_desktop" = "true" ] && linux+=('"desktop"')
-          [ "$need_bridge" = "true" ] && linux+=('"bridge-1"' '"bridge-2"')
+          [ "$need_bridge" = "true" ] && linux+=('"bridge"')
           [ "$need_client" = "true" ] && linux+=('"client"')
 
           if [ ${#linux[@]} -gt 0 ]; then
@@ -224,10 +224,10 @@ jobs:
           node-version: 24
       - uses: ./.github/actions/setup-pnpm
         with:
-          # Only desktop (~750 packages) benefits from actions/cache (~10 s warm vs ~34 s cold);
+          # Only desktop (~750 packages) benefits from actions/cache (~12 s warm vs ~34 s cold);
           # smaller filtered slices install faster straight from npmjs on instabox (~3-6 s vs ~8-12 s restore).
           cache: ${{ matrix.suite == 'desktop' }}
-          cache-scope: linux-${{ startsWith(matrix.suite, 'backend-') && 'backend' || (startsWith(matrix.suite, 'bridge-') && 'bridge' || matrix.suite) }}
+          cache-scope: linux-${{ startsWith(matrix.suite, 'backend-') && 'backend' || matrix.suite }}
           fleet-linux: ${{ job.container.id != '' }}
       - name: Install dependencies for ${{ matrix.suite }}
         shell: bash
@@ -240,7 +240,7 @@ jobs:
             desktop)
               pnpm --filter @uplink-room/desktop... install --frozen-lockfile --trust-lockfile
               ;;
-            bridge-*)
+            bridge)
               pnpm --filter uplink-room --filter @uplink-room/bridge... install --frozen-lockfile --trust-lockfile
               ;;
             client)
@@ -260,22 +260,16 @@ jobs:
           run_suite() {
             case "${{ matrix.suite }}" in
               backend-1)
-                pnpm --filter @uplink-room/backend exec vitest run --shard=1/3
+                pnpm --filter @uplink-room/backend exec vitest run --shard=1/2
                 ;;
               backend-2)
-                pnpm --filter @uplink-room/backend exec vitest run --shard=2/3
-                ;;
-              backend-3)
-                pnpm --filter @uplink-room/backend exec vitest run --shard=3/3
+                pnpm --filter @uplink-room/backend exec vitest run --shard=2/2
                 ;;
               desktop)
                 pnpm --filter @uplink-room/desktop test
                 ;;
-              bridge-1)
-                pnpm --filter @uplink-room/bridge exec vitest run --shard=1/2
-                ;;
-              bridge-2)
-                pnpm --filter @uplink-room/bridge exec vitest run --shard=2/2
+              bridge)
+                pnpm --filter @uplink-room/bridge test
                 ;;
               client)
                 pnpm exec vitest run --config scripts/ui-lint/vitest.config.mjs
