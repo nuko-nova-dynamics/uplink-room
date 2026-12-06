@@ -171,6 +171,11 @@ const convex = new FakeConvex(
     // A channel you were removed from answers not_found, as the backend does (ADR 0016).
     if (state.gone && args["channelId"] === gone)
       throw new ConvexError({ code: "not_found", message: "Not found in this team" });
+    // A function the deployment doesn't have: the error convex/browser throws for it.
+    if (udfPath === state.missingFunction)
+      throw new Error(
+        `[CONVEX Q(${udfPath})] [Request ID: gym] Server Error\nCould not find public function for '${udfPath}'. Did you forget to run \`npx convex dev\` or \`npx convex deploy\`?`,
+      );
     // Sample data: the bridge release another machine installs from (machines.bridgeRelease).
     if (udfPath === "machines:bridgeRelease") return state.noRelease ? null : SAMPLE_RELEASE;
     const said = chat?.answer(udfPath, args);

@@ -46,6 +46,15 @@ export function startTelemetry(): void {
     Sentry.captureException(new TelemetryTestError("Renderer telemetry test"));
 }
 
+/**
+ * Reports an error an error boundary caught. React 19 passes a caught error to `console.error`
+ * only, not to the page's error handlers, and console capture is off here, so without this a
+ * view that crashed and showed its error state would never reach Sentry.
+ */
+export function reportCaught(error: unknown): void {
+  if (started) Sentry.captureException(error);
+}
+
 /** Ties reports to the signed-in member of the open team, by member id only. Null clears it. */
 export function setTelemetryMember(memberId: string | null): void {
   if (started) Sentry.setUser(memberId ? { id: memberId } : null);
