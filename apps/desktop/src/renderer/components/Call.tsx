@@ -548,12 +548,8 @@ export function CallStage({ call }: { call: LiveCall }) {
   const big = screens.some((t) => t.join === expanded) ? expanded : null;
   if (screens.length === 0 && cameras.length === 0) return null;
   const shown = cameras.length > MAX_TILES ? cameras.slice(0, MAX_TILES - 1) : cameras;
-  return (
-    <section
-      className={`call-stage ${screens.length > 0 ? "has-screen" : ""} ${big ? "expanded" : ""} ${cameras.length > 6 ? "compact" : ""}`}
-      aria-label="Call stage"
-    >
-      {screens.map((t) => {
+  const sharing = screens.length > 0;
+  const screenTiles = screens.map((t) => {
         const who = call.participants.find((p) => p.memberId === t.identity);
         return (
           <figure
@@ -577,7 +573,9 @@ export function CallStage({ call }: { call: LiveCall }) {
             </figcaption>
           </figure>
         );
-      })}
+  });
+  const cameraTiles = (
+    <>
       {shown.map(({ who, tile, camera }) => (
         <figure
           key={who.memberId}
@@ -609,6 +607,23 @@ export function CallStage({ call }: { call: LiveCall }) {
           <span className="more-count">+{cameras.length - (MAX_TILES - 1)}</span>
         </figure>
       ) : null}
+    </>
+  );
+  // With a screen up, the screens take the room the stage has and scale down with it, and the
+  // cameras are one strip under them; the stage itself gives way to the conversation (calls.css).
+  return (
+    <section
+      className={`call-stage ${sharing ? "has-screen" : ""} ${big ? "expanded" : ""} ${!sharing && cameras.length > 6 ? "compact" : ""}`}
+      aria-label="Call stage"
+    >
+      {sharing ? (
+        <>
+          <div className="stage-screens">{screenTiles}</div>
+          {cameras.length > 0 ? <div className="stage-strip">{cameraTiles}</div> : null}
+        </>
+      ) : (
+        cameraTiles
+      )}
     </section>
   );
 }

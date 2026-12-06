@@ -36,7 +36,8 @@ export type GymState = {
   linkedAs?: string;
   /** The pairing couldn't be read: setup's link step offers Retry, not the link form. */
   linkError?: string;
-  call?: "connected" | "many" | "join-fails";
+  /** `share` and `share-many`: someone shares a screen and the others have cameras on (gym/fakeTracks.ts). */
+  call?: "connected" | "many" | "share" | "share-many" | "join-fails";
   loading?: boolean;
   /** A channel whose queries answer not_found, as when you're removed from it while it's open. */
   gone?: (w: World) => string;
@@ -1010,6 +1011,25 @@ export const STATES: GymState[] = [
     title: "A call with many people",
     route: general,
     call: "many",
+    world: (w) => void w.addPeople(MANY_PEOPLE.slice(0, 10)),
+  },
+  // A screen shared over a channel's conversation: the stage must leave the chat room to read,
+  // scroll and type, at any window size.
+  {
+    id: "call-share",
+    title: "A call with a shared screen and cameras, over the conversation",
+    route: general,
+    call: "share",
+    chat: true,
+    flows: [],
+  },
+  {
+    id: "call-share-many",
+    title: "A shared screen and many cameras, over the conversation",
+    route: general,
+    call: "share-many",
+    chat: true,
+    flows: [],
     world: (w) => void w.addPeople(MANY_PEOPLE.slice(0, 10)),
   },
   // The chat scene, for chat's judge: channels and direct messages as a team uses them.

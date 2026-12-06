@@ -645,3 +645,69 @@
   align-items: center;
   padding-left: var(--space-4);
 }
+
+/* The stage and the conversation share the channel's column (0.2.29: a big shared screen pushed the
+   composer below the window and left the messages a strip that couldn't scroll). The conversation
+   always keeps room to read and scroll, the composer is never squeezed, and the stage takes what's
+   left: it gives way first, its screen scaling down inside it. */
+:root .channel-col.has-stage {
+  --chat-min: clamp(calc(var(--space-40) * 3), 26vh, calc(var(--space-40) * 5 + var(--space-20)));
+}
+:root .channel-col.has-stage > .messages {
+  flex: 1 1 0;
+  min-height: var(--chat-min);
+}
+:root .channel-col.has-stage > :is(.main-head, .stage-bar, .composer, .jump-bar) {
+  flex: none;
+}
+:root .channel-col.has-stage > .call-stage {
+  flex: 0 1 auto;
+  min-height: 0;
+}
+/* With a screen up: the screens fill the stage's height and scale down with it (the picture keeps
+   its shape inside its tile), and the cameras are one strip under them. */
+:root .call-stage.has-screen {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-10);
+  height: min(46vh, calc(var(--space-40) * 14));
+  max-height: none;
+  overflow: hidden;
+  /* Its height comes from the column, never from its tiles, so the strip can drop out below. */
+  container-type: size;
+}
+/* Expand: as much of the column as a shorter conversation leaves. */
+:root .channel-col.has-stage:has(> .call-stage.expanded) {
+  --chat-min: clamp(calc(var(--space-40) * 3), 16vh, calc(var(--space-40) * 4));
+}
+:root .call-stage.has-screen.expanded {
+  flex: 1 1 auto;
+  height: 100%;
+}
+:root .stage-screens {
+  flex: 1 1 0;
+  min-height: 0;
+  display: flex;
+  gap: var(--space-10);
+}
+:root .stage-screens > .tile.screen,
+:root .stage-screens > .tile.screen.is-expanded {
+  flex: 1 1 0;
+  min-width: 0;
+  height: auto;
+}
+:root .stage-strip {
+  flex: none;
+  display: flex;
+  justify-content: safe center;
+  gap: var(--space-8);
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+:root .stage-strip > .tile {
+  flex: none;
+  /* Under a third of the stage's height, so a short window's stage keeps most of it for the screen. */
+  height: min(calc(var(--space-48) * 2), 30cqh);
+  width: auto;
+  aspect-ratio: 16 / 10;
+}
