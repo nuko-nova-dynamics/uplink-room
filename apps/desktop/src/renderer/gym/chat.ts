@@ -150,6 +150,8 @@ export class ChatWorld {
   private readonly members: Json[];
   private messages: Msg[] = [];
   private readonly reads = new Map<string, number>();
+  /** Direct messages closed with channels.close: the channel's last seq when it was closed. */
+  private readonly closed = new Map<string, number>();
   private readonly firstPage = new Map<string, number>();
   private readonly cache = new Map<string, { version: number; value: unknown }>();
   private version = 0;
@@ -886,7 +888,16 @@ export class ChatWorld {
     const row = (c: Json): Json => {
       const id = c["channelId"] as string;
       const last = this.messages.filter((m) => m.channelId === id).sort((a, b) => b.seq - a.seq)[0];
-      return { ...c, lastSeq: this.lastSeq(id), readSeq: this.readSeq(id), ...this.unread(id), ...(last ? { lastMessageAt: last.postedAt } : {}) };
+      const closedThrough = this.closed.get(id);
+      return {
+        ...c,
+        lastSeq: this.lastSeq(id),
+        readSeq: this.readSeq(id),
+        ...this.unread(id),
+        ...(last ? { lastMessageAt: last.postedAt } : {}),
+        // A direct message closed with channels.close, with nothing posted since.
+        closed: closedThrough !== undefined && this.lastSeq(id) <= closedThrough,
+      };
     };
     const theo = this.members.find((m) => m["memberId"] === "k57gymtheopark0")!;
     const me = this.members.find((m) => m["memberId"] === this.me)!;
@@ -1148,6 +1159,17 @@ export class ChatWorld {
         else delete m.pinned;
         this.changed();
         return null;
+      case "channels:close": {
+        const channelId = args["channelId"] as string;
+        this.closed.set(channelId, this.lastSeq(channelId));
+        this.reads.set(channelId, this.lastSeq(channelId));
+        this.changed();
+        return null;
+      }
+      case "channels:reopen": {
+        if (this.closed.delete(args["channelId"] as string)) this.changed();
+        return null;
+      }
       case "channels:markRead": {
         const channelId = args["channelId"] as string;
         const upTo = args["upTo"] ? this.find(args["upTo"] as string)?.seq : this.lastSeq(channelId);
@@ -1182,8 +1204,12 @@ export class ChatWorld {
         this.changed();
         return { runId: run["runId"], hears: args["hears"] };
       }
-      case "channels:openDirect":
-        return { channelId: (args["runIds"] as string[] | undefined)?.length ? this.channels.runDm : this.channels.theo, warnings: [] };
+      case "channels:openDirect": {
+        const channelId = (args["runIds"] as string[] | undefined)?.length ? this.channels.runDm : this.channels.theo;
+        // Opening one you closed brings it back, as in the room.
+        if (this.closed.delete(channelId)) this.changed();
+        return { channelId, warnings: [] };
+      }
       case "channels:markSeen":
       case "channels:setNotify":
       case "channels:typing":

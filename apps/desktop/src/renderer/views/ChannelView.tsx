@@ -58,6 +58,7 @@ import { Composer, fileDrop, type ComposerHandle } from "../components/chat/Comp
 import { OutputHeadNote } from "../components/chat/OutputWarning";
 import { NewDivider } from "../components/chat/InlineEditor";
 import { ChannelMembers } from "../components/chat/ChannelMembers";
+import { useCloseConversation } from "../components/chat/CloseConversation";
 import { PeoplePanel } from "../components/People";
 import { useStoredFlag } from "../lib/storedFlag";
 import { SearchPages, type SearchSpec } from "./SearchView";
@@ -177,6 +178,13 @@ export function ChannelView({
   const [holdRead, setHoldRead] = useState(false);
   // Under Settings the channel stays mounted but unseen: nothing in it is marked read.
   const covered = useContext(Covered);
+  // A direct message you closed comes back to the sidebar once you open it, from a link or a mention.
+  const reopen = useAct(api.channels.reopen);
+  const closed = channel?.closed === true;
+  useEffect(() => {
+    if (closed && !covered) void reopen({ channelId });
+  }, [closed, covered, channelId, reopen]);
+  const closeConversation = useCloseConversation(() => nav.go({ name: "inbox" }));
   const composer = useRef<ComposerHandle>(null);
 
   const [side, setSide] = useState<
@@ -872,7 +880,15 @@ export function ChannelView({
                     <Icon name="pushpin" />
                   </Toggle>
                 </Tip>
-                <ChannelMenu channel={channel} onMarkRead={markAllRead} />
+                <ChannelMenu
+                  channel={channel}
+                  onMarkRead={markAllRead}
+                  onClose={
+                    channel?.kind === "direct"
+                      ? () => void closeConversation(channel.channelId, true)
+                      : undefined
+                  }
+                />
               </>
             ) : null}
           </header>
@@ -1277,14 +1293,17 @@ export function ChannelView({
   );
 }
 
-/** The channel's menu: how much it tells you about (spec #63), and marking it read. */
+/** The channel's menu: how much it tells you about (spec #63), marking it read, and closing a direct message. */
 function ChannelMenu({
   channel,
   onMarkRead,
+  onClose,
 }: {
   channel: ChannelRow | undefined;
   /** The view's own Mark as read: it also lets read marks follow what's on screen again after Mark unread. */
   onMarkRead: () => void;
+  /** Closes a direct message for you (channels.close). Absent for channels. */
+  onClose?: (() => void) | undefined;
 }) {
   const setNotify = useAct(api.channels.setNotify);
   if (!channel) return null;
@@ -1334,6 +1353,7 @@ function ChannelMenu({
             <span className="channel-menu-reason">All messages read</span>
           ) : null}
         </MenuItem>
+        {onClose ? <MenuItem onSelect={onClose}>Close conversation</MenuItem> : null}
       </MenuContent>
     </Menu>
   );

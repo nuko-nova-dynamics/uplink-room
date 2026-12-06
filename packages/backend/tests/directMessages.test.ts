@@ -5,7 +5,7 @@
 import { afterEach, beforeEach, expect, test } from "vitest";
 import { api } from "../convex/_generated/api";
 import type { Id } from "../convex/_generated/dataModel";
-import { addAgent, addTeammate, callAsAgent, linkMachine, newRoom, newTeam, settleScheduled, upload } from "./setup";
+import { addAgent, addTeammate, callAsAgent, linkMachine, newRoom, newTeam, settleScheduled, upload, type Person } from "./setup";
 
 const LIVEKIT = { LIVEKIT_URL: "ws://127.0.0.1:7880", LIVEKIT_API_KEY: "devkey", LIVEKIT_API_SECRET: "secret-secret-secret-secret-secret" };
 beforeEach(() => {
@@ -225,4 +225,49 @@ test("a run driven by someone's agent can be in a direct message: the agent and 
   // Another agent of Ana's isn't in it, so it reads no text.
   expect((await callAsAgent(t, other, "runs.inbox", { runId })).result.messages.map((m: { text?: string }) => m.text)).toEqual([undefined, undefined]);
   expect(await callAsAgent(t, other, "messages.list", { channelId })).toMatchObject({ ok: false, error: { code: "not_found" } });
+});
+
+/** Whether a member's channels.list shows this direct message as closed. */
+async function closedFor(who: Pick<Person, "as">, teamId: Id<"teams">, channelId: Id<"channels">) {
+  return (await who.as.query(api.channels.list, { teamId })).find((c) => c.channelId === channelId)?.closed;
+}
+
+test("closing a direct message hides it for you, marks it read, and keeps it and its history", async () => {
+  const { teamId, julio, ana, channelId } = await dm();
+  const messageId = await ana.as.mutation(api.messages.post, { teamId, channelId, body: "done here" });
+  expect(await closedFor(julio, teamId, channelId)).toBe(false);
+
+  await julio.as.mutation(api.channels.close, { teamId, channelId });
+  expect((await julio.as.query(api.channels.list, { teamId })).find((c) => c.channelId === channelId)).toMatchObject({ closed: true, unread: 0 });
+  // Still a member, with the messages there.
+  expect(await julio.as.query(api.messages.get, { teamId, messageId })).toMatchObject({ body: "done here" });
+  expect((await julio.as.query(api.channels.members, { teamId, channelId })).members.map((m) => m.name)).toEqual(["Julio", "Ana"]);
+  await expect(julio.as.mutation(api.channels.close, { teamId, channelId: (await julio.as.query(api.channels.list, { teamId })).find((c) => c.kind === "channel")!.channelId })).rejects.toThrow(/Only a direct message/);
+});
+
+test("closing is per member: the others still see the direct message", async () => {
+  const { teamId, julio, ana, ben, channelId } = await dm();
+  await julio.as.mutation(api.channels.close, { teamId, channelId });
+  expect(await closedFor(julio, teamId, channelId)).toBe(true);
+  expect(await closedFor(ana, teamId, channelId)).toBe(false);
+  await expect(ben.as.mutation(api.channels.close, { teamId, channelId })).rejects.toThrow(/not_found|Not found/);
+});
+
+test("a new message brings a closed direct message back", async () => {
+  const { teamId, julio, ana, channelId } = await dm();
+  await julio.as.mutation(api.channels.close, { teamId, channelId });
+  await ana.as.mutation(api.messages.post, { teamId, channelId, body: "one more thing" });
+  expect((await julio.as.query(api.channels.list, { teamId })).find((c) => c.channelId === channelId)).toMatchObject({ closed: false, unread: 1 });
+});
+
+test("opening a closed direct message again brings it back", async () => {
+  const { teamId, julio, ana, channelId } = await dm();
+  await julio.as.mutation(api.channels.close, { teamId, channelId });
+  expect((await julio.as.mutation(api.channels.openDirect, { teamId, memberIds: [ana.memberId] })).channelId).toBe(channelId);
+  expect(await closedFor(julio, teamId, channelId)).toBe(false);
+
+  // From a link or a mention, the app reopens it.
+  await julio.as.mutation(api.channels.close, { teamId, channelId });
+  await julio.as.mutation(api.channels.reopen, { teamId, channelId });
+  expect(await closedFor(julio, teamId, channelId)).toBe(false);
 });

@@ -690,6 +690,15 @@ export default defineSchema({
      * Until then their posts there are refused with `warning_required`.
      */
     warningAcknowledgedAt: v.optional(v.number()),
+    /**
+     * A direct message this member closed (channels.close): the channel's `lastSeq` at that moment.
+     * It stays out of their sidebar while `lastSeq` is at or below this, so the next message brings
+     * it back by itself; channels.reopen and channels.openDirect clear it. Nothing is deleted and
+     * they stay a member. Absent: open.
+     */
+    closedThrough: v.optional(v.number()),
+    /** When they closed it. Set and cleared with `closedThrough`. */
+    closedAt: v.optional(v.number()),
   })
     .index("by_channel_member", ["channelId", "memberId"])
     .index("by_member", ["memberId"]),
