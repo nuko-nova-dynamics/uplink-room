@@ -256,10 +256,10 @@ export function useMicLevel(source: MediaStreamTrack | string | null): { level: 
 export function deviceError(error: unknown, what: "microphone" | "camera"): string {
   const name = (error as { name?: string } | null)?.name;
   if (name === "NotAllowedError")
-    return `Uplink Room isn't allowed to use the ${what}. Allow it in System Settings, Privacy & Security, ${what === "camera" ? "Camera" : "Microphone"}.`;
-  if (name === "NotFoundError" || name === "OverconstrainedError") return `That ${what} isn't connected.`;
-  if (name === "NotReadableError") return `Another app is using the ${what}, or it stopped responding.`;
-  return `The ${what} didn't open.`;
+    return `Allow ${what} access in System Settings → Privacy & Security → ${what === "camera" ? "Camera" : "Microphone"}.`;
+  if (name === "NotFoundError" || name === "OverconstrainedError") return `Selected ${what} isn't connected.`;
+  if (name === "NotReadableError") return `The ${what} is in use by another app or not responding.`;
+  return `Couldn't open ${what}.`;
 }
 
 // ---------- the camera's preview ----------

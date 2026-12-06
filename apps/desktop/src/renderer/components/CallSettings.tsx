@@ -30,21 +30,21 @@ import { useCallQualityLimit } from "./CallQuality";
 import { CameraPicture, DevicePicker, MicLevel, SpeakerTest } from "./Devices";
 
 const KRISP_LINE = {
-  on: "Krisp noise cancellation is on.",
-  starting: "Krisp noise cancellation is starting.",
+  on: "Krisp noise cancellation on.",
+  starting: "Starting Krisp noise cancellation…",
 };
 
 /** Why noise cancellation is what it is, in one line. */
 function krispLine(state: string, why: string): string {
   if (state === "on" || state === "starting") return KRISP_LINE[state];
   if (why === "Music voice quality")
-    return "Krisp is off for Music voice quality: it would damage music.";
+    return "Krisp is off in Music mode.";
   if (why === "not LiveKit Cloud")
-    return "Krisp runs on LiveKit Cloud only. The browser's noise suppression is on.";
-  if (why === "not in a call") return "Krisp turns on when you join a call.";
+    return "Krisp requires LiveKit Cloud. Using browser noise suppression.";
+  if (why === "not in a call") return "Krisp turns on during calls.";
   if (why === "synthetic media")
-    return "Krisp needs a microphone device; this window uses synthetic media.";
-  return "Krisp couldn't start, so the browser's noise suppression is on.";
+    return "Krisp is unavailable with synthetic media.";
+  return "Krisp unavailable. Using browser noise suppression.";
 }
 
 /** Which of the call settings popover's two faces is open: the devices, or the camera's preview. */
@@ -123,21 +123,21 @@ function CallSettingsBody({ mode, onClose }: { mode: CallPanel; onClose: () => v
               <CameraPicture stream={preview.stream} mirror={!fakeMedia} />
             )}
             {preview.starting ? (
-              <span className="camera-frame-note">Opening the camera…</span>
+              <span className="camera-frame-note">Opening camera…</span>
             ) : null}
             {preview.error ? <span className="camera-frame-note">{preview.error}</span> : null}
           </div>
-          <span className="hint">Only you see this until you turn the camera on.</span>
+          <span className="hint">Private preview until you turn the camera on.</span>
         </div>
       ) : (
         <>
           <Field className="call-settings-group">
             <FieldLabel className="label">Microphone</FieldLabel>
             <DevicePicker kind="audioinput" id="call-mic" />
-            <MicLevel source={call.micTrack} label="Your microphone's level" />
+            <MicLevel source={call.micTrack} label="Microphone level" />
             <span className="hint">
               {call.muted
-                ? "You're muted: the room hears nothing."
+                ? "Muted."
                 : krispLine(call.krisp.state, call.krisp.why)}
             </span>
           </Field>
@@ -189,7 +189,7 @@ function CallSettingsBody({ mode, onClose }: { mode: CallPanel; onClose: () => v
           </button>
         </div>
       ) : null}
-      {scrolls ? <div className="call-settings-scroll-cue">Scroll for more settings</div> : null}
+      {scrolls ? <div className="call-settings-scroll-cue">Scroll for more</div> : null}
     </div>
   );
 }

@@ -91,7 +91,7 @@ function CallMemberRow({ who, speaking }: { who: Person; speaking: boolean }) {
       <span className="truncate">{who.name}</span>
       <span className="call-member-icons">
         {who.takesNotes ? <Icon name="transcript" size={14} aria-label="Taking notes" /> : null}
-        {who.screen ? <Icon name="screen" size={14} aria-label="Sharing a screen" /> : null}
+        {who.screen ? <Icon name="screen" size={14} aria-label="Sharing screen" /> : null}
         {who.camera ? <Icon name="camera" size={14} aria-label="Camera on" /> : null}
         {who.muted ? (
           <Icon name="mic-off" size={14} className="is-muted" aria-label="Muted" />
@@ -106,7 +106,7 @@ export function ChannelCallMembers({ call }: { call: LiveCall }) {
   const { speaking, callId } = useCall();
   const inThisCall = callId === call.callId;
   return (
-    <ul className="call-members" aria-label="In the call">
+    <ul className="call-members" aria-label="In call">
       {call.participants.slice(0, SHOWN_IN_SIDEBAR).map((p) => (
         <CallMemberRow key={p.memberId} who={p} speaking={inThisCall && speaking.has(p.memberId)} />
       ))}
@@ -192,7 +192,7 @@ export function CallDock({
         </div>
       ) : null}
       {call.camera && call.selfCamera ? (
-        <div className="call-dock-self" aria-label="Your camera, as others see it, mirrored">
+        <div className="call-dock-self" aria-label="Your camera preview">
           <CameraPicture track={call.selfCamera} mirror={!fakeMedia} />
         </div>
       ) : null}
@@ -216,7 +216,7 @@ export function CallControls({ className = "call-dock-controls" }: { className?:
         <MuteToggle />
         <CameraToggle panel={panel} />
         <ShareToggle onPick={() => setPicking(true)} />
-        <Tip label="Microphone, speaker and camera">
+        <Tip label="Call settings">
           <PopoverTrigger
             controller={panel}
             payload={"settings" satisfies CallPanel}
@@ -267,7 +267,7 @@ function CameraToggle({ panel }: { panel: CallPanelController }) {
   const call = useCall();
   const disabled = call.status !== "connected";
   return (
-    <Tip label={call.camera ? "Turn camera off" : "Turn camera on: preview it first"}>
+    <Tip label={call.camera ? "Turn camera off" : "Turn camera on"}>
       <PopoverTrigger
         controller={panel}
         payload={"camera" satisfies CallPanel}
@@ -292,7 +292,7 @@ function CameraToggle({ panel }: { panel: CallPanelController }) {
 /** Share a screen: pressed while you share one. Off, it opens the screen picker. */
 function ShareToggle({ onPick }: { onPick: () => void }) {
   const call = useCall();
-  const label = call.screen ? "Stop sharing" : "Share a screen";
+  const label = call.screen ? "Stop sharing" : "Share screen";
   return (
     <Tip label={label}>
       <Toggle
@@ -311,11 +311,11 @@ function ShareToggle({ onPick }: { onPick: () => void }) {
 function LeaveButton() {
   const call = useCall();
   return (
-    <Tip label="Leave the call">
+    <Tip label="Leave call">
       <button
         type="button"
         className="btn icon leave"
-        aria-label="Leave the call"
+        aria-label="Leave call"
         onClick={() => void call.leave()}
       >
         <Icon name="leave" />
@@ -364,7 +364,7 @@ export function ScreenPicker({
     : Math.max(0, ...(sources ?? []).map((s) => s.refreshRate ?? 0)) || null;
   const windowsFps = desktop.platform === "win32" ? windowsCaptureFps(hz) : null;
   const windowsNote = windowsFps
-    ? `${choice ? "This display runs" : "Your fastest display runs"} at ${hz} Hz, so on Windows 11 a 60 fps share runs at about ${windowsFps} fps: Chromium's Windows capture can't hold 60 there yet.`
+    ? `${choice ? "This display" : "Your fastest display"} runs at ${hz} Hz. On Windows 11, 60 fps shares capture at ~${windowsFps} fps.`
     : null;
   const groups: [string, ScreenSource[]][] = [
     ["Screens", (sources ?? []).filter((s) => s.kind === "screen")],
@@ -372,14 +372,14 @@ export function ScreenPicker({
   ];
   return (
     <Dialog
-      title="Share a screen or window"
+      title="Share screen"
       onClose={onClose}
       wide
       footer={
         <>
           <label className="check-row grow">
             <Checkbox checked={audio} onCheckedChange={(checked) => setAudio(checked === true)} />
-            Share its sound
+            Share audio
           </label>
           <button className="btn" type="button" onClick={onClose}>
             Cancel
@@ -411,11 +411,11 @@ export function ScreenPicker({
         </div>
         {failed ? <p className="hint">Couldn't list screens: {failed}</p> : null}
         {sources === null && !failed ? (
-          <p className="hint">Looking for screens and windows…</p>
+          <p className="hint">Loading screens and windows…</p>
         ) : null}
         {sources !== null && sources.length === 0 ? (
           <p className="hint">
-            No screens to share. On macOS, allow Uplink Room in System Settings, Privacy & Security,
+            No screens available. Allow Uplink Room in System Settings → Privacy & Security →
             Screen & System Audio Recording.
           </p>
         ) : null}
@@ -520,7 +520,7 @@ export function TrackVideo({
             />
           )}
           <span className="truncate">{name}</span>
-          <span className="muted">{label ? "Waiting for the screen" : "Video unavailable"}</span>
+          <span className="muted">{label ? "Waiting for screen" : "Video unavailable"}</span>
         </div>
       ) : null}
     </div>
@@ -626,7 +626,7 @@ function CallWho({ call, talking }: { call: LiveCall; talking: ReadonlySet<strin
     <div className="call-who">
       <Popover>
         <Tip label={people.map((p) => p.name).join(", ")}>
-          <PopoverTrigger className="call-faces" aria-label={`${people.length} in the call`}>
+          <PopoverTrigger className="call-faces" aria-label={`${people.length} in call`}>
             <span className="call-face-stack">
               {people.slice(0, FACES_IN_BAR).map((p) => (
                 <CallFace key={p.memberId} who={p} speaking={talking.has(p.memberId)} size={24} />
@@ -637,13 +637,13 @@ function CallWho({ call, talking }: { call: LiveCall; talking: ReadonlySet<strin
         </Tip>
         <PopoverContent
           className="pop call-people"
-          aria-label="In the call"
+          aria-label="In call"
           side="bottom"
           align="start"
           sideOffset={8}
           collisionPadding={8}
         >
-          <div className="pop-title">In the call</div>
+          <div className="pop-title">In call</div>
           <ul className="call-members">
             {people.map((p) => (
               <CallMemberRow key={p.memberId} who={p} speaking={talking.has(p.memberId)} />
@@ -690,7 +690,7 @@ export function CallBar({
           </span>
         ) : (
           <span className="call-drop call-drop-time">
-            <span className="call-time" title="How long the call has run">
+            <span className="call-time" title="Call duration">
               {clock(call.startedAt, now)}
             </span>
           </span>
@@ -761,7 +761,7 @@ function CallBarControls({ call, channelId }: { call: LiveCall; channelId: Id<"c
             if (!open && which) void panel.open({ payload: which });
           }}
         >
-          <Tip label="Camera, devices, voice quality and agents">
+          <Tip label="More call controls">
             <MenuTrigger
               ref={moreButton}
               className={`btn icon ${me.camera ? "is-on" : ""}`}
@@ -789,7 +789,7 @@ function CallBarControls({ call, channelId }: { call: LiveCall; channelId: Id<"c
             </MenuItem>
             <MenuItem onSelect={() => (pendingPanel.current = "settings")}>
               <Icon name="sliders" />
-              <span className="grow">Microphone, speaker and camera</span>
+              <span className="grow">Audio & video</span>
             </MenuItem>
             <MenuSub>
               <MenuSubTrigger>
@@ -808,12 +808,12 @@ function CallBarControls({ call, channelId }: { call: LiveCall; channelId: Id<"c
             </MenuSub>
             <MenuSeparator />
             <MenuGroup>
-              <MenuGroupLabel className="pop-title">Ask an agent to join</MenuGroupLabel>
+              <MenuGroupLabel className="pop-title">Invite an agent</MenuGroupLabel>
               {askable.length === 0 ? (
                 <div className="muted call-menu-note">
                   {session.members.some((m) => m.kind === "agent")
-                    ? "Every agent is already here."
-                    : "No agents yet. Add one in Settings, Agents."}
+                    ? "All agents are in the call."
+                    : "No agents yet. Add one in Settings → Agents."}
                 </div>
               ) : null}
               {askable.map((agent) => (
@@ -870,7 +870,7 @@ export function CallHeaderActions({
   if (call) return null;
   return (
     <div className="call-actions">
-      <Tip label="Join the call here: teammates can join you from Voice in the sidebar">
+      <Tip label="Join call">
         <button
           className="btn call-head-join"
           type="button"

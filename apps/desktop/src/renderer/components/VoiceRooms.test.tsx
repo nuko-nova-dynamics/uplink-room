@@ -70,7 +70,7 @@ test("one click on an empty room joins it, which starts its call, and opens the 
 test("a room with a call says who's there and joins it; the room you're in only opens", async () => {
   const live = [{ channelId: "ops", participants: [{ memberId: "a", name: "Ana" }] }];
   const first = await render(live);
-  expect(first.room("ops").getAttribute("aria-label")).toBe("#ops, join the call with Ana");
+  expect(first.room("ops").getAttribute("aria-label")).toBe("#ops, join call with Ana");
   await act(async () => first.room("ops").click());
   expect(call.join).toHaveBeenCalledWith("ops");
   call.join.mockClear();

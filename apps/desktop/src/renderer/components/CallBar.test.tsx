@@ -128,7 +128,7 @@ test("outside the call: three faces and +N, the time, who's taking notes, and Jo
       <CallStage call={live as never} />
     </>,
   );
-  expect(button(host, "5 in the call")?.textContent).toContain("+2");
+  expect(button(host, "5 in call")?.textContent).toContain("+2");
   expect(faces(host)).toEqual(["Rosa Vega", "Ana Ruiz", "Ben Okafor"]);
   expect(host.querySelector(".call-time")?.textContent).toBe("01:05");
   expect(host.querySelector(".call-notes")?.getAttribute("title")).toBe(
@@ -145,7 +145,7 @@ test("outside the call: three faces and +N, the time, who's taking notes, and Jo
   await click(button(host, "Join call"));
   expect(state.call["join"]).toHaveBeenCalledWith("cgeneral");
 
-  await click(button(host, "5 in the call"));
+  await click(button(host, "5 in call"));
   expect(
     [...document.querySelectorAll(".call-people .call-member .truncate")].map((n) => n.textContent),
   ).toEqual(["Rosa Vega", "Ana Ruiz", "Ben Okafor", "Chloe Martin", "Notetaker"]);
@@ -168,7 +168,7 @@ test("in the call: whoever talks comes first, and the menu holds the camera, dev
     "Chloe Martin",
   );
   expect(button(host, "Join call")).toBeUndefined();
-  for (const label of ["Mute", "Share a screen", "More call controls", "Leave the call"])
+  for (const label of ["Mute", "Share screen", "More call controls", "Leave call"])
     expect(button(host, label), label).toBeDefined();
 
   await click(button(host, "More call controls"));
@@ -177,7 +177,7 @@ test("in the call: whoever talks comes first, and the menu holds the camera, dev
   );
   expect(items).toEqual([
     "Turn camera on",
-    "Microphone, speaker and camera",
+    "Audio & video",
     "Voice qualityStandard",
     "Scout",
   ]);

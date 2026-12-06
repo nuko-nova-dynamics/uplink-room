@@ -81,10 +81,10 @@ export function VoiceRooms({
               side="right"
               label={
                 here
-                  ? "You're in this call"
+                  ? "In this call"
                   : who.length
-                    ? "Join the call"
-                    : "Join voice: anyone can join you"
+                    ? "Join call"
+                    : "Join voice"
               }
             >
               <ListboxItem
@@ -94,9 +94,9 @@ export function VoiceRooms({
                 aria-current={room.channelId === openChannelId ? "page" : undefined}
                 aria-label={
                   here
-                    ? `${label}, you're in this call`
+                    ? `${label}, in this call`
                     : who.length
-                      ? `${label}, join the call with ${who.join(", ")}`
+                      ? `${label}, join call with ${who.join(", ")}`
                       : `${label}, join voice`
                 }
                 // The room you're in opens on a click or Enter (Space types into the jump-to search).
