@@ -90,3 +90,13 @@ test("shipped Convex run inserts go through the initial state stamp, not the raw
   expect(rules(run, "packages/backend/convex/lib/runStateRevision.ts")).toEqual([]);
   expect(rules(run, "packages/backend/tests/runFollowing.test.ts")).toEqual([]);
 });
+
+test("shipped code never embeds literal room secrets or personal home paths", () => {
+  const file = "packages/room-client/src/cli.ts";
+  expect(rules('const k = "urk_0123456789abcdef0123";', file)).toEqual(["no-hardcoded-secrets"]);
+  expect(rules('const s = "whsec_abcdefghijklmnopqrstuv";', file)).toEqual(["no-hardcoded-secrets"]);
+  expect(rules('const p = "/Users/alice/projects/app";', file)).toEqual(["no-hardcoded-secrets"]);
+  expect(rules('const w = "C:\\\\Users\\\\alice\\\\repo";', file)).toEqual(["no-hardcoded-secrets"]);
+  expect(rules('const ok = "urk_"; const doc = "~/src/app";', file)).toEqual([]);
+  expect(rules('const k = "urk_0123456789abcdef0123";', "packages/room-client/test/cli.test.ts")).toEqual([]);
+});

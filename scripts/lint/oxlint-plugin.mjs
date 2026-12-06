@@ -1,6 +1,6 @@
 import { checkRoom } from "./room.mjs";
 const cache = new WeakMap();
-const names = ["entry-handles-closed-output", "public-functions-answer-refusals", "convex-calls-accept-refusals", "run-by-name-through-catalog", "room-api-reads-runs-through-access", "child-process-reports-start-failure", "room-inserts-stamped-runs"];
+const names = ["entry-handles-closed-output", "public-functions-answer-refusals", "convex-calls-accept-refusals", "run-by-name-through-catalog", "room-api-reads-runs-through-access", "child-process-reports-start-failure", "room-inserts-stamped-runs", "no-hardcoded-secrets"];
 export default {
   meta: { name: "room" },
   rules: Object.fromEntries(

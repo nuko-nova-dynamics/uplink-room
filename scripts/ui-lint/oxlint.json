@@ -11,7 +11,9 @@
     "ui/no-inline-px": "error",
     "ui/no-emoji-icon": "error",
     "ui/icon-scale": "error",
-    "ui/icon-geometry": "error"
+    "ui/icon-geometry": "error",
+    "ui/no-ui-sdk-web-css": "error",
+    "ui/use-ui-sdk-controls": "error"
   },
   "ignorePatterns": ["**/*.test.*", "**/gym/**"]
 }

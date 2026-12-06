@@ -1,4 +1,5 @@
 import { createRoot } from "react-dom/client";
+import { Input } from "@ui-sdk/react/input";
 import "./styles.css";
 import type { UpdateState } from "../main/updateSpec";
 import { Icon } from "./components/Icon";
@@ -92,7 +93,7 @@ function Harness() {
         </div>
         <form className="sidebar-search" role="search" onSubmit={(event) => event.preventDefault()}>
           <Icon name="search" />
-          <input type="search" placeholder="Search messages" aria-label="Search messages" />
+          <Input type="search" placeholder="Search messages" aria-label="Search messages" />
         </form>
         <nav className="sidebar-scroll" aria-label="Sample sidebar">
           {SECTIONS.map((section) => (

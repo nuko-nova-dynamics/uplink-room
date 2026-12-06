@@ -27,6 +27,9 @@
  *   reads its `error`. A program that can't start (not found, or ENOEXEC: a file with no `#!` line,
  *   as a half-installed pnpm was on the release Mac) has status null, and a check on status alone
  *   says only "exit null" (the 0.2.22 release, docs/releases.md).
+ * - room/no-hardcoded-secrets: non-test shipped code never embeds literal Uplink Room secret tokens
+ *   (`urk_`, `ubt_`, `uri_`, `urj_`, `whsec_`) or personal machine home paths (`/Users/<name>/`,
+ *   `C:\Users\<name>\`) in string literals.
  */
 
 /** Calls the visitor on every node under `node`, depth first. */
@@ -57,7 +60,9 @@ const isSpawnSync = (node) =>
   ((node.callee.type === "Identifier" && node.callee.name === "spawnSync") ||
     (node.callee.type === "MemberExpression" && node.callee.property.type === "Identifier" && node.callee.property.name === "spawnSync"));
 
-const isTest = (file) => /\.test\.[cm]?[jt]sx?$/.test(file) || /(^|\/)(test|tests)\//.test(file);
+const isTest = (file) => /\.test\.[cm]?[jt]sx?$/.test(file) || /(^|\/)(test|tests|gym)\//.test(file);
+const SECRET_LITERAL = /\b(?:urk|ubt|uri|urj)_[A-Za-z0-9_-]{16,}\b|\bwhsec_[A-Za-z0-9+/=_-]{16,}\b/;
+const PERSONAL_HOME_PATH = /(?:^|[^A-Za-z0-9_])(?:\/Users\/[A-Za-z0-9._-]+\/|[A-Za-z]:\\Users\\[A-Za-z0-9._-]+\\)/;
 
 const isSource = (file) => /(^|\/)(apps|packages)\/[^/]+\/src\//.test(file) && !/\.test\.[cm]?[jt]sx?$/.test(file);
 
@@ -277,6 +282,46 @@ export function checkRoom(program, file, source) {
         );
       }
     }
+  }
+
+  if (!isTest(file) && !/(^|\/)_generated\//.test(file)) {
+    const checkSecrets = (node) => {
+      if (!node || typeof node.type !== "string") return;
+      if (
+        node.type === "AssignmentExpression" &&
+        node.left?.type === "MemberExpression" &&
+        node.left.property?.type === "Identifier" &&
+        node.left.property.name === "PreviewProps"
+      )
+        return;
+      const text =
+        node.type === "Literal" && typeof node.value === "string"
+          ? node.value
+          : node.type === "TemplateElement"
+            ? (node.value?.cooked ?? node.value?.raw ?? "")
+            : null;
+      if (text) {
+        if (SECRET_LITERAL.test(text)) {
+          hit(
+            "no-hardcoded-secrets",
+            node,
+            "Do not embed literal room tokens or webhook secrets (urk_, ubt_, uri_, urj_, whsec_) in shipped code; this repo is public.",
+          );
+        } else if (PERSONAL_HOME_PATH.test(text)) {
+          hit(
+            "no-hardcoded-secrets",
+            node,
+            "Do not embed personal home directory paths (/Users/... or C:\\Users\\...) in shipped code; this repo is public.",
+          );
+        }
+      }
+      for (const [k, value] of Object.entries(node)) {
+        if (k === "parent") continue;
+        if (Array.isArray(value)) for (const child of value) checkSecrets(child);
+        else if (value && typeof value === "object" && typeof value.type === "string") checkSecrets(value);
+      }
+    };
+    checkSecrets(program);
   }
 
   return hits;
