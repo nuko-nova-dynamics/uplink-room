@@ -160,6 +160,7 @@ const noop: BrowserActions = {
   passWheel() {},
   answerWheelRequest() {},
   reconnect() {},
+  setVolume() {},
   setKeep() {},
   rename() {},
   forget() {},
@@ -182,6 +183,7 @@ function data(): BrowserPanelData {
     stage: <SamplePage />,
     connection: { state: "playing" },
     savedLogins,
+    volume: { level: 1, muted: false },
   };
   if (state === "driver") {
     return {

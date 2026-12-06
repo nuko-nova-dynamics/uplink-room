@@ -27,6 +27,7 @@ beforeEach(() => {
 afterEach(() => {
   act(() => root.unmount());
   document.body.innerHTML = "";
+  localStorage.clear();
   vi.restoreAllMocks();
 });
 
@@ -157,4 +158,31 @@ test("a late join from the previous channel cannot replace the current frame", a
   expect(current).not.toBeNull();
   await act(async () => a.resolve({ ticket: "a", embedUrl: "https://example.invalid" }));
   expect(host.querySelector("iframe")).toBe(current);
+});
+
+test("the volume control sends this viewer's level to the frame and remembers it", async () => {
+  localStorage.setItem("uplink.browserVolume", JSON.stringify({ level: 0.5, muted: false }));
+  const join = vi.fn<() => Promise<Join>>().mockResolvedValue({
+    ticket: "t1",
+    embedUrl: "https://example.invalid",
+  });
+  const { host } = await mount(join);
+  const target = host.querySelector("iframe")!.contentWindow!;
+  const sent = vi.spyOn(target, "postMessage").mockImplementation(() => {});
+  frameEvent(target, { type: "ready" });
+  frameEvent(target, { type: "state", state: "playing" });
+  expect(sent).toHaveBeenCalledWith(
+    expect.objectContaining({ type: "connect", volume: 0.5 }),
+    "uplink-frame://browser",
+  );
+  const mute = host.querySelector<HTMLButtonElement>('[aria-label="Mute the browser for you"]');
+  act(() => mute!.click());
+  expect(sent).toHaveBeenLastCalledWith(
+    { source: "uplink-room", type: "volume", volume: 0 },
+    "uplink-frame://browser",
+  );
+  expect(JSON.parse(localStorage.getItem("uplink.browserVolume")!)).toEqual({
+    level: 0.5,
+    muted: true,
+  });
 });

@@ -3,6 +3,13 @@ import { Button } from "@ui-sdk/react/button";
 import { Field, FieldLabel } from "@ui-sdk/react/field";
 import { Input } from "@ui-sdk/react/input";
 import {
+  Slider,
+  SliderControl,
+  SliderIndicator,
+  SliderThumb,
+  SliderTrack,
+} from "@ui-sdk/react/slider";
+import {
   Menu,
   MenuContent,
   MenuGroup,
@@ -31,6 +38,7 @@ import {
 import "../../components/files/controls.css";
 import "./browser.css";
 import { NO_CAPTURE } from "../../lib/analytics";
+import type { BrowserVolume } from "../../lib/browserVolume";
 
 export type BrowserRow = FunctionReturnType<typeof api.browsers.get>;
 type Member = { memberId: Id<"members">; name: string; kind: "person" | "agent" };
@@ -57,6 +65,8 @@ export type BrowserPanelData = {
   connection: { state: string; closingInMs?: number | null; message?: string } | null;
   /** The channel's saved logins (ADR 0011), and those forgotten lately. */
   savedLogins: SavedLoginRow[];
+  /** How loud the page plays for this viewer only, remembered on this computer. */
+  volume: BrowserVolume;
 };
 
 export type BrowserActions = SavedLoginActions & {
@@ -77,6 +87,7 @@ export type BrowserActions = SavedLoginActions & {
   passWheel(to: Id<"members">): void;
   answerWheelRequest(id: Id<"browserWheelRequests">, grant: boolean): void;
   reconnect(): void;
+  setVolume(volume: BrowserVolume): void;
 };
 
 const ACCESS_ICON = { watch: "eye", suggest: "suggest", drive: "wheel", open: "open" } as const;
@@ -573,7 +584,9 @@ function StageStatus({
     const seconds = Math.max(1, Math.round(c.closingInMs / 1000));
     return (
       <div className="browser-status needs">
-        <Icon name="clock" /> <span>Ends in {seconds} seconds unless someone uses it</span>
+        <Icon name="clock" />{" "}
+        <span className="grow">Ends in {seconds} seconds unless someone uses it</span>
+        <VolumeControl volume={data.volume} onChange={actions.setVolume} />
       </div>
     );
   }
@@ -591,11 +604,56 @@ function StageStatus({
   return (
     <div className="browser-status">
       <Icon name={isDriver ? "wheel" : "eye"} />
-      <span>
+      <span className="grow">
         {isDriver
           ? "Your mouse and keyboard reach the page."
           : `You're watching. Only ${driverName}'s input reaches the page.`}
       </span>
+      <VolumeControl volume={data.volume} onChange={actions.setVolume} />
+    </div>
+  );
+}
+
+/** Mute and a level for this viewer's speakers only; nobody else hears the change. */
+function VolumeControl({
+  volume,
+  onChange,
+}: {
+  volume: BrowserVolume;
+  onChange: (volume: BrowserVolume) => void;
+}) {
+  const silent = volume.muted || volume.level === 0;
+  const muteLabel = volume.muted ? "Unmute the browser for you" : "Mute the browser for you";
+  return (
+    <div className="browser-volume" data-muted={silent || undefined}>
+      <Tip label={muteLabel}>
+        <Toggle
+          className="icon-btn"
+          aria-label={muteLabel}
+          pressed={volume.muted}
+          onPressedChange={(muted) =>
+            // Unmuting at 0 would stay silent, so it comes back at full volume.
+            onChange({ muted, level: !muted && volume.level === 0 ? 1 : volume.level })
+          }
+        >
+          <Icon name={silent ? "volume-off" : "volume"} />
+        </Toggle>
+      </Tip>
+      <Slider
+        value={volume.muted ? 0 : volume.level}
+        min={0}
+        max={1}
+        step={0.05}
+        format={{ style: "percent" }}
+        onValueChange={(level) => onChange({ level, muted: false })}
+      >
+        <SliderControl>
+          <SliderTrack>
+            <SliderIndicator />
+            <SliderThumb aria-label="Browser volume for you" />
+          </SliderTrack>
+        </SliderControl>
+      </Slider>
     </div>
   );
 }
