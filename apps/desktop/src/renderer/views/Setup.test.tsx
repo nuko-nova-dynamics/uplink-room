@@ -38,7 +38,7 @@ test("setup reads the pairing each time it opens, and a linked computer gets no 
   const first = open({ available: true, current: { status: "paired", name: "Rosa's Mac" }, pair, refresh });
   await act(async () => {});
   expect(refresh).toHaveBeenCalledTimes(1);
-  expect(first.host.textContent).toContain("This computer is linked as Rosa's Mac");
+  expect(first.host.textContent).toContain("Linked as Rosa's Mac");
   expect(first.host.querySelector("#setup-pair-form")).toBeNull();
   first.close();
   roots.pop();
@@ -55,7 +55,7 @@ test("only the replace confirmation sends replace: true", async () => {
   await act(async () => {});
   const click = (label: string) =>
     act(() => [...host.querySelectorAll("button")].find((b) => b.textContent?.includes(label))!.click());
-  click("Replace this pairing");
+  click("Replace pairing…");
   click("Replace pairing");
   const form = host.querySelector<HTMLFormElement>("#setup-pair-form")!;
   await act(async () => form.requestSubmit());
@@ -75,7 +75,7 @@ test("a pairing that couldn't be read offers Retry and no way to link", async ()
   const pair = vi.fn(async () => {});
   const { host } = open({ available: true, current: { status: "unknown", error: "EACCES: permission denied" }, pair, refresh });
   await act(async () => {});
-  expect(host.textContent).toContain("Couldn't check this computer's link");
+  expect(host.textContent).toContain("Couldn't check link status");
   expect(host.querySelector("#setup-pair-form")).toBeNull();
   const labels = [...host.querySelectorAll("button")].map((b) => b.textContent ?? "");
   expect(labels.some((l) => l.includes("Link this computer"))).toBe(false);
@@ -88,8 +88,8 @@ test("Continue past an existing pairing reports it as linked in the summary", as
   const { host } = open({ available: true, current: { status: "paired", name: "Rosa's Mac" }, pair: vi.fn(async () => {}) });
   await act(async () => {});
   act(() => [...host.querySelectorAll("button")].find((b) => b.textContent === "Continue")!.click());
-  expect(host.textContent).toContain("This computer is linked as Rosa's Mac.");
-  expect(host.textContent).not.toContain("This computer isn't linked");
+  expect(host.textContent).toContain("Linked as Rosa's Mac.");
+  expect(host.textContent).not.toContain("Not linked");
 });
 
 test("Shift+Tab right after setup opens wraps to the dialog's last control instead of leaving it", async () => {

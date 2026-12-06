@@ -278,9 +278,9 @@ async function linkAll(d: BridgeCliDeps, links: Link[]): Promise<void> {
     ]);
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
-    if (/-128\b|User cancel/i.test(message)) throw new Error("Nothing changed: the administrator prompt was cancelled.");
+    if (/-128\b|User cancel/i.test(message)) throw new Error("Canceled. No changes made.");
     if (message.includes(`(${APPEARED})`) || message.includes(`(${CHANGED})`)) {
-      throw new Error(`Something changed at ${at} meanwhile, so the app left them alone. Nothing changed.`);
+      throw new Error(`${at} changed during install. No changes made.`);
     }
     throw new Error(`Couldn't link ${at}: ${message.trim().split("\n").pop()}`);
   }
@@ -315,8 +315,8 @@ export function linksScript(modes: ("create" | "replace")[], admin = true): stri
 /** Makes one link without a prompt. False when the folder needs an administrator. */
 async function linkDirect(d: BridgeCliDeps, install: Link, launcher: string): Promise<boolean> {
   const { at, replaces } = install;
-  const appeared = () => new Error(`Something appeared at ${at} meanwhile, so the app left it alone. Nothing changed.`);
-  const changed = () => new Error(`${at} changed meanwhile, so the app left it alone. Nothing changed.`);
+  const appeared = () => new Error(`${at} already exists. No changes made.`);
+  const changed = () => new Error(`${at} changed during install. No changes made.`);
   try {
     if (replaces === undefined) {
       await mkdir(d.linkDir, { recursive: true });
@@ -353,9 +353,9 @@ async function linkWithPrompt(d: BridgeCliDeps, install: Extract<BridgeCliInstal
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
     // -128 is AppleScript's "User canceled"; a shell's exit status comes last, in parentheses.
-    if (/-128\b|User cancel/i.test(message)) throw new Error("Nothing changed: the administrator prompt was cancelled.");
-    if (message.includes(`(${APPEARED})`)) throw new Error(`Something appeared at ${at} meanwhile, so the app left it alone. Nothing changed.`);
-    if (message.includes(`(${CHANGED})`)) throw new Error(`${at} changed meanwhile, so the app left it alone. Nothing changed.`);
+    if (/-128\b|User cancel/i.test(message)) throw new Error("Canceled. No changes made.");
+    if (message.includes(`(${APPEARED})`)) throw new Error(`${at} already exists. No changes made.`);
+    if (message.includes(`(${CHANGED})`)) throw new Error(`${at} changed during install. No changes made.`);
     throw new Error(`Couldn't link ${at}: ${message.trim().split("\n").pop()}`);
   }
 }

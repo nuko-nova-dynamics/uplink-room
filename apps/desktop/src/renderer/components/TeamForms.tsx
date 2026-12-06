@@ -59,7 +59,7 @@ export function TeamForms({ onJoined }: { onJoined: (teamId: Id<"teams">) => voi
           </Button>
         </div>
         <FieldDescription className="hint" render={<span />}>
-          You become its first admin, and it starts with #general.
+          You'll be its first admin.
         </FieldDescription>
       </Field>
 
@@ -89,7 +89,7 @@ export function TeamForms({ onJoined }: { onJoined: (teamId: Id<"teams">) => voi
           <Input
             id="invite-token"
             className="input"
-            placeholder="Paste the token an admin sent you"
+            placeholder="Paste invite token"
             value={token}
             onValueChange={setToken}
           />

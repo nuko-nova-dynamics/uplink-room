@@ -44,13 +44,13 @@ export class ViewBoundary extends Component<
             </button>
             {onLeave ? (
               <button className="btn small view-boundary-action" type="button" onClick={onLeave}>
-                Open your Inbox
+                Go to Inbox
               </button>
             ) : null}
           </div>
         }
       >
-        This view hit an error. Your call and the rest of the app are still running.
+        This view couldn't load. Active calls and the rest of the app are unaffected.
       </Empty>
     );
   }

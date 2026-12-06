@@ -19,7 +19,7 @@ import type { SettingsSection } from "../views/Settings";
 export type PendingOpen = { teamId: string; path: string[] };
 type State = { invite: string | null; open: PendingOpen | null };
 
-export const NOTHING_TO_OPEN = "This link doesn't open anything you can see.";
+export const NOTHING_TO_OPEN = "This link isn't accessible.";
 
 const INVITE_KEY = "uplink.pendingInvite";
 const OPEN_KEY = "uplink.pendingOpen";

@@ -62,7 +62,7 @@ export function JoinInviteView({
   if (preview === undefined) {
     return (
       <Dialog title="Join a team" onClose={onClose}>
-        <p className="muted">Checking the invite</p>
+        <p className="muted">Checking invite…</p>
       </Dialog>
     );
   }
@@ -74,10 +74,9 @@ export function JoinInviteView({
   );
   if (preview.state === "invalid") {
     return (
-      <Dialog title="This invite isn't valid" onClose={onClose} footer={close}>
+      <Dialog title="Invalid invite" onClose={onClose} footer={close}>
         <p>
-          The link may have been cut short, or replaced by a newer one. Ask whoever invited you to
-          send it again.
+          The link may be incomplete or replaced. Ask whoever invited you for a new one.
         </p>
       </Dialog>
     );
@@ -99,21 +98,21 @@ export function JoinInviteView({
           </>
         }
       >
-        <p>This invite stays unused, so it still works for the person it was meant for.</p>
+        <p>This invite remains unused.</p>
       </Dialog>
     );
   }
   if (preview.state !== "valid") {
     const titles = {
-      expired: "This invite expired",
-      used: "This invite was already used",
-      revoked: "This invite was revoked",
+      expired: "Invite expired",
+      used: "Invite already used",
+      revoked: "Invite revoked",
     } as const;
     return (
       <Dialog title={titles[preview.state]} onClose={onClose} footer={close}>
         <p>
           {preview.state === "used"
-            ? `An invite works once. Ask ${from} for a new one to join ${preview.teamName}.`
+            ? `Invites are single-use. Ask ${from} for a new one to join ${preview.teamName}.`
             : `Ask ${from} for a new invite to join ${preview.teamName}.`}
         </p>
       </Dialog>
@@ -125,8 +124,8 @@ export function JoinInviteView({
       <Dialog
         title={
           preview.account === "other"
-            ? "This invite is for another account"
-            : "Your email isn't verified"
+            ? "Invite is for another account"
+            : "Unverified email"
         }
         onClose={onClose}
         footer={
@@ -164,8 +163,8 @@ export function JoinInviteView({
           )}
         </p>
         <p className="muted">
-          Switch account signs you out. Sign in with <Address value={preview.inviteFor} /> and the
-          invite will be waiting.
+          Switch account signs you out. Sign in with <Address value={preview.inviteFor} /> to
+          accept this invite.
         </p>
         {failure ? <InviteFailure message={failure} next="Try switching accounts again." /> : null}
       </Dialog>
@@ -209,12 +208,12 @@ export function JoinInviteView({
         {from} invited {preview.email} to join {preview.teamName} as {role}.
       </p>
       <p className="muted">
-        Joining shows you its channels, calls, projects and agents, and shows you to its members.
+        You'll see the team's channels, calls, projects, and agents, and members will see you.
       </p>
       {failure ? (
         <InviteFailure
           message={failure}
-          next={`Try again. If joining still fails, ask ${from} for a new invite.`}
+          next={`Try again, or ask ${from} for a new invite.`}
         />
       ) : null}
     </Dialog>
