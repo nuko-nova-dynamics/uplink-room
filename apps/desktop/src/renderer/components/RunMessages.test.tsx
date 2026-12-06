@@ -28,7 +28,7 @@ function show(facts: LiveRunFacts) {
 test("Message this run says first that the whole team sees a team run's output, so a direct message with it won't stay private (ADR 0039)", () => {
   const host = show({ ...run, visibleToTeam: true });
   const actions = host.querySelector(".run-message-action")!;
-  expect(actions.querySelector(".output-warn")!.textContent).toBe("Claude Code (Ana)'s output is visible to the whole team, so what you send it won't stay private.");
+  expect(actions.querySelector(".output-warn")!.textContent).toBe("Claude Code (Ana)'s output is visible to the whole team, so messages to it aren't private.");
   expect(actions.querySelector("button")!.textContent?.trim()).toBe("Message this run");
 
   // A run from a direct message or private channel shows its output only to that place's members: no warning.

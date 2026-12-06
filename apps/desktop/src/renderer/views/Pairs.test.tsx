@@ -207,7 +207,7 @@ test("an ended Pair can still be read, says it ended in place of the message box
   mocks.answers["pairs:get"] = { ...PAIR, runs: [], endedAt: Date.UTC(2026, 10, 5, 10), endReason: "ended" };
   await act(async () => root.render(<PairConversation pairId="pair1" onLeft={() => {}} />));
   expect(document.querySelectorAll(".messages-inner .msg")).toHaveLength(2);
-  expect(document.querySelector(".pair-ended")?.textContent).toBe("This Pair has ended. You can still read it.");
+  expect(document.querySelector(".pair-ended")?.textContent).toBe("This Pair has ended. History is read-only.");
   expect(document.querySelector("textarea")).toBeNull();
   expect(button("Make a code")).toBeUndefined();
 });
@@ -219,7 +219,7 @@ test("leaving asks once more, then leaves and says so to the page", async () => 
   await act(async () => document.querySelector<HTMLButtonElement>(".members-btn")!.click());
   expect(document.querySelector(".pair-people")?.textContent).toContain("Live runs");
   await click("Leave this Pair");
-  expect(document.querySelector(".leave-confirm")?.textContent).toContain("You can't read it after");
+  expect(document.querySelector(".leave-confirm")?.textContent).toContain("You lose access");
   await click("Leave");
   expect(mocks.sent).toContainEqual({ name: "pairs:leave", args: { pairId: "pair1" } });
   expect(onLeft).toHaveBeenCalled();
@@ -231,7 +231,7 @@ test("a fresh code shows once with its time left and a Copy button", async () =>
   await act(async () => root.render(<Popover defaultOpen><PairCodePop pairId="pair1" /></Popover>));
   expect(mocks.sent.filter((s) => s.name === "pairs:code")).toHaveLength(1);
   expect(document.querySelector(".pair-code")?.textContent).toBe("RIVER-4821-MAPLE-0937");
-  expect(document.querySelector(".pair-code-pop")?.textContent).toMatch(/It works once, for the next (10:00|9:5\d)\./);
+  expect(document.querySelector(".pair-code-pop")?.textContent).toMatch(/Single-use, expires in (10:00|9:5\d)\./);
   expect(document.querySelector(".pair-code-pop")?.textContent).toContain("uplink pair RIVER-4821-MAPLE-0937");
   expect(document.querySelector("button[aria-label=Copy]")).not.toBeNull();
 });
@@ -249,7 +249,7 @@ test("a refused code reads plainly under the box, and a good one opens its Pair"
   // The field's error (UI SDK FieldError) describes the box and is announced.
   const error = () => document.querySelector('[data-slot="field-error"]');
   expect(error()?.textContent).toBe(
-    "That code didn't work. It may be mistyped, used already, or more than 10 minutes old. Ask for a new one.",
+    "Code invalid, used, or expired (valid 10 min). Ask for a new one.",
   );
   expect(input.getAttribute("aria-describedby")).toBe(error()?.id);
   expect(opened).not.toHaveBeenCalled();
@@ -281,7 +281,7 @@ test("a Pair opens on its own, however far down your Pairs it is, and says so on
   await act(async () => root.render(<PairConversation pairId="pair1" onLeft={() => {}} />));
   expect(document.querySelector(".main-head h1")?.textContent).toBe("Pair with Pepe Ortiz");
   await act(async () => root.render(<PairConversation key="gone" pairId="pair-gone" onLeft={() => {}} />));
-  expect(document.querySelector(".pair-gone")?.textContent).toBe("You aren't in this Pair any more.");
+  expect(document.querySelector(".pair-gone")?.textContent).toBe("You're no longer in this Pair.");
 });
 
 test("the sidebar pages through every Pair, latest activity first", async () => {
@@ -344,10 +344,10 @@ test("opening a Pair marks read only through the messages it loaded, not older u
   mocks.answers["pairs:messagesPage"] = manyMessages(500);
   await act(async () => root.render(<PairConversation pairId="pair1" onLeft={() => {}} />));
   expect(shownSeqs()).toHaveLength(400);
-  expect(document.querySelector(".unread-above")?.textContent).toContain("Unread messages go on above.");
+  expect(document.querySelector(".unread-above")?.textContent).toContain("More unread messages above.");
   expect(mocks.sent.filter((x) => x.name === "pairs:markRead")).toEqual([]);
-  await click("Load them");
-  await click("Load them");
+  await click("Load");
+  await click("Load");
   expect(shownSeqs()[0]).toBe(1);
   expect(mocks.sent.filter((x) => x.name === "pairs:markRead")).toEqual([{ name: "pairs:markRead", args: { pairId: "pair1", seq: 500 } }]);
 });
@@ -372,7 +372,7 @@ test("a message a run's full inbox didn't take names that run under the box, unt
   await type(box, "first");
   await act(async () => box.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true })));
   expect(document.querySelector(".pair-not-delivered")?.textContent).toBe(
-    "Claude Code (Pepe Ortiz) and Codex (Rosa Vega) didn't get it: their inboxes are full. It's still in the Pair.",
+    "Claude Code (Pepe Ortiz) and Codex (Rosa Vega) missed this message (inbox full). Posted to the Pair.",
   );
   await type(box, "second");
   await act(async () => box.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true })));

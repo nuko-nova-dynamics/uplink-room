@@ -207,9 +207,9 @@ test("who reacted, and files the room would refuse, said before uploading", () =
   expect(reactedBy(["Julio"], 1, "👍")).toBe("Julio reacted with 👍");
   expect(reactedBy(["Julio", "Ana"], 2, "👍")).toBe("Julio and Ana reacted with 👍");
   expect(reactedBy(["Julio", "Ana", "Ben"], 5, "🎉")).toBe("Julio, Ana, Ben and 2 others reacted with 🎉");
-  expect(attachmentProblem({ name: "logo.svg", size: 10, type: "image/svg+xml" })).toMatch(/SVG files can't be attached/);
-  expect(attachmentProblem({ name: "big.png", size: 21 * 1024 * 1024, type: "image/png" })).toMatch(/Images can be at most 20 MB/);
-  expect(attachmentProblem({ name: "big.pdf", size: 51 * 1024 * 1024, type: "application/pdf" })).toMatch(/PDFs can be at most 50 MB/);
+  expect(attachmentProblem({ name: "logo.svg", size: 10, type: "image/svg+xml" })).toMatch(/SVG files aren't supported/);
+  expect(attachmentProblem({ name: "big.png", size: 21 * 1024 * 1024, type: "image/png" })).toMatch(/max 20 MB/);
+  expect(attachmentProblem({ name: "big.pdf", size: 51 * 1024 * 1024, type: "application/pdf" })).toMatch(/max 50 MB/);
   expect(attachmentProblem({ name: "log.txt", size: 1000, type: "text/plain" })).toBeNull();
 });
 

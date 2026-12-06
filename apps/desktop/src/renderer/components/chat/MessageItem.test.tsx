@@ -101,13 +101,13 @@ test("PDF and image rows retain Save to a project, and stop observing when attac
   try {
     f.render([row(1, { attachments: [pdf] }), row(2, { attachments: [image] })]);
     expect(f.active.size).toBe(2);
-    expect(f.host.querySelector(".attachment-file")?.textContent).toContain("Save to a project");
+    expect(f.host.querySelector(".attachment-file")?.textContent).toContain("Save to project");
     await act(async () => {
       f.host.querySelector<HTMLButtonElement>(".attachment-image")!.click();
       await settle();
     });
     const save = [...document.querySelectorAll<HTMLButtonElement>("button")]
-      .find((b) => b.textContent?.trim() === "Save to a project" && !f.host.contains(b));
+      .find((b) => b.textContent?.trim() === "Save to project" && !f.host.contains(b));
     expect(save).toBeDefined();
     await act(async () => { save!.click(); await settle(); });
     f.setProjects([{ projectId: "p2", name: "Design review" }]);

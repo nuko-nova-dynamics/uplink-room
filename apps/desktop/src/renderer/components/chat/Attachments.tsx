@@ -263,7 +263,7 @@ function SaveMenu({
     <Menu>
       <MenuTrigger className="btn ghost">
         <Icon name="folder" size={14} />{" "}
-        <span className="lightbox-action-label">Save to a project</span>
+        <span className="lightbox-action-label">Save to project</span>
       </MenuTrigger>
       <MenuContent
         className="pop attachment-save-menu"
@@ -274,7 +274,7 @@ function SaveMenu({
       >
         <MenuGroup>
           <MenuGroupLabel className="pop-title">
-            Keep in a project<span className="attachment-save-name">{attachment.name}</span>
+            Save to project<span className="attachment-save-name">{attachment.name}</span>
           </MenuGroupLabel>
           {projects.map((p) => (
             <MenuItem
@@ -436,11 +436,11 @@ function Lightbox({
               <Icon name="chevron" size={18} style={{ transform: "rotate(180deg)" }} />
             </button>
           ) : null}
-          <Tip label={zoom ? "Fit to the window" : "Show at full size"}>
+          <Tip label={zoom ? "Fit to window" : "Full size"}>
             <img
               role="button"
               tabIndex={0}
-              aria-label={zoom ? "Fit image to the window" : "Show image at full size"}
+              aria-label={zoom ? "Fit image to window" : "Show image at full size"}
               onKeyDown={(event) => {
                 if (event.key === "Enter" || event.key === " ") {
                   event.preventDefault();
@@ -491,7 +491,7 @@ function PdfAttachment({ url, name }: { url: string; name: string }) {
   return (
     <div className="attachment-pdf">
       {failed ? (
-        <div className="viewer-note">This PDF couldn't be downloaded: {failed}</div>
+        <div className="viewer-note">Couldn't load PDF: {failed}</div>
       ) : data ? (
         <PdfFrame
           data={data}
@@ -554,11 +554,11 @@ export function LinkPreviews({ previews, onHide }: { previews: Preview[]; onHide
               <img className="link-preview-image" src={p.imageUrl} alt="" loading="lazy" />
             ) : null}
             {onHide ? (
-              <Tip label="Remove the previews">
+              <Tip label="Remove previews">
                 <button
                   className="icon-btn link-preview-hide"
                   type="button"
-                  aria-label="Remove the previews"
+                  aria-label="Remove previews"
                   onClick={onHide}
                 >
                   <Icon name="close" size={14} />

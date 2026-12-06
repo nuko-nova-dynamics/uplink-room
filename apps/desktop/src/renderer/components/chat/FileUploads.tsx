@@ -113,7 +113,7 @@ export function useUploads<U extends string>(target: UploadTarget<U>) {
       void (async () => {
         const to = await target();
         if (!to || to === true)
-          return update(key, { status: "failed", error: "Couldn't get an upload address." });
+          return update(key, { status: "failed", error: "Couldn't start upload." });
         const type = uploadType(file);
         try {
           const response = await fetch(to.uploadUrl, {
@@ -134,7 +134,7 @@ export function useUploads<U extends string>(target: UploadTarget<U>) {
         } catch (error) {
           update(key, {
             status: "failed",
-            error: `${file.name} didn't upload: ${error instanceof Error ? error.message : String(error)}`,
+            error: `Couldn't upload ${file.name}: ${error instanceof Error ? error.message : String(error)}`,
           });
         }
       })();

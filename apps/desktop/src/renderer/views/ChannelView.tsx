@@ -848,8 +848,8 @@ export function ChannelView({
                     showPeople
                       ? "Hide people"
                       : repliesShown
-                        ? "Close the replies to see people"
-                        : "People: who's here and what they're doing"
+                        ? "Close replies to view people"
+                        : "People"
                   }
                 >
                   <Toggle
@@ -948,7 +948,7 @@ export function ChannelView({
           <div className="messages" ref={scroller} onScroll={onScroll}>
             {unreadAbove && !(mode === "live" && paged.status === "LoadingMore") ? (
               <div className="unread-above">
-                <span>Unread messages go on above.</span>
+                <span>More unread messages above.</span>
                 {mode === "live" ? (
                   <button
                     className="btn ghost"
@@ -956,7 +956,7 @@ export function ChannelView({
                     onClick={loadOlder}
                     disabled={paged.status !== "CanLoadMore"}
                   >
-                    Load them
+                    Load
                   </button>
                 ) : null}
               </div>
@@ -1013,8 +1013,8 @@ export function ChannelView({
                 {channel?.kind === "direct" && !onlyAgentMember?.addedBy ? null : (
                   <span>
                     {channel?.kind === "direct" && onlyAgentMember?.addedBy
-                      ? `An agent added by ${onlyAgentMember.addedBy.name}. It can do at most what ${onlyAgentMember.addedBy.name} can.`
-                      : `This is the start of ${title}.`}
+                      ? `Added by ${onlyAgentMember.addedBy.name}. Limited to ${onlyAgentMember.addedBy.name}'s permissions.`
+                      : `Start of ${title}.`}
                   </span>
                 )}
               </div>
@@ -1028,11 +1028,7 @@ export function ChannelView({
             {paged.status !== "LoadingFirstPage" &&
             messages.length === 0 &&
             (calls ?? []).length === 0 ? (
-              <Empty>
-                {channel?.kind === "direct"
-                  ? "No messages yet. Say hello."
-                  : "No messages yet. Say hello, or press Join call to talk."}
-              </Empty>
+              <Empty>No messages yet.</Empty>
             ) : null}
             <div className="messages-inner" ref={inner}>
               {(() => {
@@ -1160,7 +1156,7 @@ export function ChannelView({
               <span className={unreadBelow > 0 ? "jump-count" : "muted"}>
                 {unreadBelow > 0
                   ? `${unreadBelow} new message${unreadBelow === 1 ? "" : "s"} below`
-                  : "You're looking at older messages."}
+                  : "Viewing older messages"}
               </span>
               <span className="grow" />
               {unreadBelow > 0 ? (
@@ -1169,7 +1165,7 @@ export function ChannelView({
                 </button>
               ) : null}
               <button className="btn" type="button" onClick={toNewest}>
-                <span>Jump to the newest</span> <Icon name="chevron-down" size={14} />
+                <span>Jump to latest</span> <Icon name="chevron-down" size={14} />
               </button>
             </div>
           ) : null}
@@ -1194,16 +1190,16 @@ export function ChannelView({
                   onClick={() => replyTo(first.message.messageId)}
                 >
                   <Icon name="reply" size={14} />{" "}
-                  {waiting.length > 1 ? "Open the newest" : "Open the thread"}
+                  {waiting.length > 1 ? "Open latest" : "Open thread"}
                 </button>
               </div>
             );
           })()}
           {mode === "around" ? (
             <div className="jump-bar">
-              <span className="muted">You're looking at older messages.</span>
+              <span className="muted">Viewing older messages</span>
               <button className="btn" type="button" onClick={backToPresent}>
-                Jump to the newest
+                Jump to latest
               </button>
             </div>
           ) : null}
@@ -1582,7 +1578,7 @@ function PinnedPanel({
       </header>
       <div className="messages">
         {pins !== undefined && pins.length === 0 ? (
-          <Empty>Nothing is pinned in {title}. Pin a message from its actions.</Empty>
+          <Empty>No pinned messages in {title}.</Empty>
         ) : null}
         {(pins ?? []).map((message) => (
           <div key={message.messageId} className="pinned-item">
@@ -1591,7 +1587,7 @@ function PinnedPanel({
               <span className="muted">Pinned by {message.pinned?.by.name}</span>
               <span className="grow" />
               <button className="btn" type="button" onClick={() => onJump(message.messageId)}>
-                Jump to it
+                Jump
               </button>
             </div>
           </div>
@@ -1707,7 +1703,7 @@ function SearchPanel({
           type="button"
           onClick={() => nav.go({ name: "search", query: spec.query })}
         >
-          Open in Search to change filters
+          Edit filters in Search
         </button>
       </footer>
     </aside>
@@ -1730,10 +1726,10 @@ export function filesNote(
   const stay = runs.filter((r) => r.files === "stay").map((r) => r.label);
   const lines = [
     saved.length
-      ? `${list(saved)} ${saved.length === 1 ? "takes" : "take"} no files with a message, so ${saved.length === 1 ? "it gets" : "they get"} copies saved in ${saved.length === 1 ? "its" : "their"} workspace, in .uplink-room/files, with the paths in the message.`
+      ? `${list(saved)} ${saved.length === 1 ? "gets" : "get"} file copies in .uplink-room/files (paths included in the message).`
       : "",
     stay.length
-      ? `${list(stay)} only ${stay.length === 1 ? "hears" : "hear"} that files are attached: they stay in the room.`
+      ? `${list(stay)} ${stay.length === 1 ? "sees" : "see"} only that files are attached; files stay in Uplink Room.`
       : "",
   ].filter(Boolean);
   return lines.length ? lines.join(" ") : undefined;

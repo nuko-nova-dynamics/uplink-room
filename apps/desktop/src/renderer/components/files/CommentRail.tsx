@@ -19,7 +19,7 @@ function Who({ author, members }: { author: Author; members: MemberRow[] }) {
       <MemberFace member={author} members={members} size={18} />
       <b>{author.name}</b>
       {author.kind === "agent" ? (
-        <span className="tag" title="Agents can do at most what the person who added them can.">
+        <span className="tag" title="Limited to its owner's permissions.">
           Agent{author.addedBy ? `, added by ${author.addedBy.name}` : ""}
         </span>
       ) : null}
@@ -260,9 +260,7 @@ export function CommentRail({
                 </div>
                 <Who author={thread.author} members={members} />
                 {isDetached ? (
-                  <div className="comment-detached">
-                    Detached: this passage is no longer in the doc.
-                  </div>
+                  <div className="comment-detached">Passage no longer in doc.</div>
                 ) : null}
                 <div className="comment-body">
                   <Markdown source={thread.body} wrapLongWords />

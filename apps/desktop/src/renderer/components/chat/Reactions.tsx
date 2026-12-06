@@ -317,7 +317,7 @@ export function EmojiPicker({
               grid(found, "Matches", true)
             ) : (
               <div className="emoji-none muted">
-                No emoji named "{query.trim()}". Paste one, or try another word.
+                No emoji matches "{query.trim()}".
               </div>
             )
           ) : (
@@ -353,9 +353,7 @@ export function EmojiPicker({
                 <span className="muted emoji-foot-key">Enter</span>
               ) : null}
             </>
-          ) : (
-            <span className="muted">Point at an emoji to see its name</span>
-          )}
+          ) : null}
         </div>
       </PopoverContent>
     </Popover>

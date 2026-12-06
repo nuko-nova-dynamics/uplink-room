@@ -31,8 +31,8 @@ describe("pairTitle", () => {
 
 describe("pairEndedLine", () => {
   test("says who or what ended it", () => {
-    expect(pairEndedLine(pair({ endedAt: 1, endReason: "ended" }))).toBe("This Pair has ended. You can still read it.");
-    expect(pairEndedLine(pair({ endedAt: 1, endReason: "too_few_people" }))).toBe("This Pair ended when only one person was left in it. You can still read it.");
+    expect(pairEndedLine(pair({ endedAt: 1, endReason: "ended" }))).toBe("This Pair has ended. History is read-only.");
+    expect(pairEndedLine(pair({ endedAt: 1, endReason: "too_few_people" }))).toBe("This Pair ended when only one person remained. History is read-only.");
     expect(pairEndedLine(pair())).toBeUndefined();
   });
 });
@@ -55,10 +55,10 @@ describe("joinOutcome", () => {
   });
   test("a wrong, used or expired code reads plainly, and so does the hour's limit", () => {
     expect(joinOutcome({ refused: { code: "not_found", message: "That pair code is wrong…" } })).toEqual({
-      error: "That code didn't work. It may be mistyped, used already, or more than 10 minutes old. Ask for a new one.",
+      error: "Code invalid, used, or expired (valid 10 min). Ask for a new one.",
     });
     expect(joinOutcome({ refused: { code: "forbidden", message: "Too many wrong pair codes: no pair code works for you for 42 more minutes." } })).toEqual({
-      error: "Too many wrong codes. No code works for you for 42 more minutes.",
+      error: "Too many wrong codes. Try again in 42 minutes.",
     });
   });
 });

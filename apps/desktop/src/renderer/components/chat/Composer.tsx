@@ -350,7 +350,7 @@ export function Composer({
             onArrowUpEmpty={onEditLast}
             onCancel={() => body === "" && onEscape?.()}
             label={replyTo ? "Reply" : "Message"}
-            placeholder={format === "html" ? "Paste an HTML page. ⌘↵ posts it." : words}
+            placeholder={format === "html" ? "Paste HTML. ⌘↵ sends." : words}
             onSubmit={send}
             onPaste={(event) => {
               const files = [...event.clipboardData.files];
@@ -400,9 +400,9 @@ export function Composer({
           <Tip
             label={
               uploading
-                ? "Waiting for the upload"
+                ? "Uploading…"
                 : waiting
-                  ? "Loading the conversation"
+                  ? "Loading…"
                   : replyTo
                     ? "Reply"
                     : "Send"
