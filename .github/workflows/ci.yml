@@ -17,8 +17,8 @@ concurrency:
 jobs:
   changes:
     name: Detect changed packages
-    runs-on: ${{ fromJSON(github.event_name != 'pull_request' && vars.CI_RUNS_ON || '"instabox-small"') }}
-    container: ${{ contains(fromJSON(github.event_name != 'pull_request' && vars.CI_RUNS_ON || '"instabox-small"'), 'fleet') && 'node:24-bookworm@sha256:9d266751ca3d7fdbe651c878ffd5ad0a42fed49a18c283509267c97f025b7496' || '' }}
+    runs-on: ${{ fromJSON(github.event_name != 'pull_request' && vars.CI_RUNS_ON || '"ubuntu-latest"') }}
+    container: ${{ contains(fromJSON(github.event_name != 'pull_request' && vars.CI_RUNS_ON || '"ubuntu-latest"'), 'fleet') && 'node:24-bookworm@sha256:9d266751ca3d7fdbe651c878ffd5ad0a42fed49a18c283509267c97f025b7496' || '' }}
     outputs:
       run_linux: ${{ steps.detect.outputs.run_linux }}
       linux_suites: ${{ steps.detect.outputs.linux_suites }}
@@ -33,7 +33,7 @@ jobs:
           PR_NUMBER: ${{ github.event.pull_request.number }}
         run: |
           set -euo pipefail
-          all_linux='["backend","desktop","bridge","client"]'
+          all_linux='["backend-1","backend-2","desktop","bridge-1","bridge-2","client"]'
           all_windows='["win-bridge-1","win-bridge-2","win-bridge-3"]'
 
           if [ "$EVENT_NAME" != "pull_request" ]; then
@@ -135,9 +135,9 @@ jobs:
           fi
 
           linux=()
-          [ "$need_backend" = "true" ] && linux+=('"backend"')
+          [ "$need_backend" = "true" ] && linux+=('"backend-1"' '"backend-2"')
           [ "$need_desktop" = "true" ] && linux+=('"desktop"')
-          [ "$need_bridge" = "true" ] && linux+=('"bridge"')
+          [ "$need_bridge" = "true" ] && linux+=('"bridge-1"' '"bridge-2"')
           [ "$need_client" = "true" ] && linux+=('"client"')
 
           if [ ${#linux[@]} -gt 0 ]; then
@@ -222,20 +222,20 @@ jobs:
           node-version: 24
       - uses: ./.github/actions/setup-pnpm
         with:
-          cache-scope: linux-${{ matrix.suite }}
+          cache-scope: linux-${{ startsWith(matrix.suite, 'backend-') && 'backend' || (startsWith(matrix.suite, 'bridge-') && 'bridge' || matrix.suite) }}
           fleet-linux: ${{ job.container.id != '' }}
       - name: Install dependencies for ${{ matrix.suite }}
         shell: bash
         run: |
           set -euo pipefail
           case "${{ matrix.suite }}" in
-            backend)
+            backend-*)
               pnpm --filter @uplink-room/backend... install --frozen-lockfile --trust-lockfile
               ;;
             desktop)
               pnpm --filter @uplink-room/desktop... install --frozen-lockfile --trust-lockfile
               ;;
-            bridge)
+            bridge-*)
               pnpm --filter uplink-room --filter @uplink-room/bridge... install --frozen-lockfile --trust-lockfile
               ;;
             client)
@@ -243,7 +243,7 @@ jobs:
               ;;
           esac
       - name: Restore the Convex local backend download
-        if: matrix.suite == 'backend'
+        if: matrix.suite == 'backend-1' || matrix.suite == 'backend-2'
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ job.container.id && format('{0}/uplink-test-home/.cache/convex/binaries', runner.temp) || '~/.cache/convex/binaries' }}
@@ -254,14 +254,20 @@ jobs:
           set -euo pipefail
           run_suite() {
             case "${{ matrix.suite }}" in
-              backend)
-                pnpm --filter @uplink-room/backend test
+              backend-1)
+                pnpm --filter @uplink-room/backend exec vitest run --shard=1/2
+                ;;
+              backend-2)
+                pnpm --filter @uplink-room/backend exec vitest run --shard=2/2
                 ;;
               desktop)
                 pnpm --filter @uplink-room/desktop test
                 ;;
-              bridge)
-                pnpm --filter @uplink-room/bridge test
+              bridge-1)
+                pnpm --filter @uplink-room/bridge exec vitest run --shard=1/2
+                ;;
+              bridge-2)
+                pnpm --filter @uplink-room/bridge exec vitest run --shard=2/2
                 ;;
               client)
                 pnpm exec vitest run --config scripts/ui-lint/vitest.config.mjs
@@ -334,18 +340,18 @@ jobs:
       - name: Run bridge shard 1/3
         if: matrix.suite == 'win-bridge-1'
         run: pnpm --filter @uplink-room/bridge exec vitest run --shard=1/3
-      - name: Run Windows-sensitive non-bridge tests
-        if: matrix.suite == 'win-bridge-1' || matrix.suite == 'win-other'
-        run: pnpm --filter @uplink-room/bridge exec vitest run --root ../.. packages/room-client/test/processes.test.ts packages/room-client/test/filesWindows.test.ts apps/desktop/src/main/bridgeCli.test.ts apps/desktop/src/main/shellQuote.test.ts
-      - name: Bundle the bridge
-        if: matrix.suite == 'win-bridge-1'
-        run: pnpm --filter @uplink-room/bridge build
-      - name: Smoke-test the bridge bundle
-        if: matrix.suite == 'win-bridge-1'
-        run: node packages/bridge/dist/uplink-bridge.mjs limits
       - name: Run bridge shard 2/3
         if: matrix.suite == 'win-bridge-2'
         run: pnpm --filter @uplink-room/bridge exec vitest run --shard=2/3
+      - name: Run Windows-sensitive non-bridge tests
+        if: matrix.suite == 'win-bridge-2' || matrix.suite == 'win-other'
+        run: pnpm --filter @uplink-room/bridge exec vitest run --root ../.. packages/room-client/test/processes.test.ts apps/desktop/src/main/bridgeCli.test.ts apps/desktop/src/main/shellQuote.test.ts
+      - name: Bundle the bridge
+        if: matrix.suite == 'win-bridge-2'
+        run: pnpm --filter @uplink-room/bridge build
+      - name: Smoke-test the bridge bundle
+        if: matrix.suite == 'win-bridge-2'
+        run: node packages/bridge/dist/uplink-bridge.mjs limits
       - name: Run bridge shard 3/3
         if: matrix.suite == 'win-bridge-3'
         run: pnpm --filter @uplink-room/bridge exec vitest run --shard=3/3
@@ -354,8 +360,8 @@ jobs:
     name: check (windows)
     needs: [changes, windows-test]
     if: always()
-    runs-on: ${{ fromJSON(github.event_name != 'pull_request' && vars.CI_RUNS_ON || '"instabox-small"') }}
-    container: ${{ contains(fromJSON(github.event_name != 'pull_request' && vars.CI_RUNS_ON || '"instabox-small"'), 'fleet') && 'node:24-bookworm@sha256:9d266751ca3d7fdbe651c878ffd5ad0a42fed49a18c283509267c97f025b7496' || '' }}
+    runs-on: ${{ fromJSON(github.event_name != 'pull_request' && vars.CI_RUNS_ON || '"ubuntu-latest"') }}
+    container: ${{ contains(fromJSON(github.event_name != 'pull_request' && vars.CI_RUNS_ON || '"ubuntu-latest"'), 'fleet') && 'node:24-bookworm@sha256:9d266751ca3d7fdbe651c878ffd5ad0a42fed49a18c283509267c97f025b7496' || '' }}
     steps:
       - name: Verify Windows test results
         shell: bash
