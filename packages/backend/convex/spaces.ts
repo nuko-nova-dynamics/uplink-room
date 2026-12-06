@@ -9,7 +9,7 @@ import type { Doc, Id } from "./_generated/dataModel";
 import { internalMutation, type MutationCtx, type QueryCtx } from "./_generated/server";
 import { actsFor, type Actor } from "./lib/actor";
 import { roomError } from "./lib/errors";
-import { requireMachineControl } from "./lib/machines";
+import { requireMachineControl, accessLabel } from "./lib/machines";
 import { audit, hiddenByRun, inTeam, maybeView, memberView, nextDriverInChannel, runsInChannel, teamMember } from "./lib/members";
 import { sendToBridge } from "./lib/outbox";
 import { roomMutation, roomQuery } from "./lib/room";
@@ -93,12 +93,12 @@ function interactiveFor(member: Doc<"members">, space: Doc<"spaces">) {
 }
 
 function requireDriver(actor: Actor, space: Doc<"spaces">) {
-  if (!isDriver(actor, space)) throw roomError("forbidden", "Only the Space's driver can do this. Ask for the wheel first.");
+  if (!isDriver(actor, space)) throw roomError("forbidden", "Only whoever is in control of this Space can do this. Ask for control first.");
 }
 
 function requireAtLeast(space: Doc<"spaces">, access: "suggest" | "drive", what: string) {
   if (accessRank(space.access) < accessRank(access)) {
-    throw roomError("forbidden", `This Space is set to ${space.access}, so teammates can't ${what}.`);
+    throw roomError("forbidden", `This Space is set to ${accessLabel(space.access)}, so teammates can't ${what}.`);
   }
 }
 
@@ -200,7 +200,7 @@ export const { person: share, agent: shareAgent } = roomMutation({
       throw roomError("conflict", "This Space is already shared.");
     }
     if (accessRank(args.access) > accessRank(machine.mostOpenAccess)) {
-      throw roomError("invalid", `This machine allows at most ${machine.mostOpenAccess}.`);
+      throw roomError("invalid", `This machine allows at most ${accessLabel(machine.mostOpenAccess)}.`);
     }
     const task = args.taskId ? await inTeam(ctx, actor, args.taskId) : null;
     if (task?.closedAt !== undefined) throw roomError("invalid", "This task is closed.");
@@ -273,7 +273,7 @@ export const { person: setAccess, agent: setAccessAgent } = roomMutation({
     const space = await liveSpace(ctx, actor, args.spaceId);
     const machine = await machineOf(ctx, space);
     if (accessRank(args.access) > accessRank(machine.mostOpenAccess)) {
-      throw roomError("invalid", `This machine allows at most ${machine.mostOpenAccess}.`);
+      throw roomError("invalid", `This machine allows at most ${accessLabel(machine.mostOpenAccess)}.`);
     }
     const lowering = accessRank(args.access) <= accessRank(space.access);
     if (!actsFor(actor, space.sharedBy) && !(lowering && (await canControlMachine(ctx, actor, machine)))) {
@@ -477,8 +477,8 @@ export const { person: requestWheel, agent: requestWheelAgent } = roomMutation({
   args: { spaceId: v.id("spaces") },
   handler: async (ctx, actor, args) => {
     const space = await liveSpace(ctx, actor, args.spaceId);
-    if (isDriver(actor, space)) throw roomError("conflict", "You already drive this Space.");
-    requireAtLeast(space, "drive", "ask for the wheel");
+    if (isDriver(actor, space)) throw roomError("conflict", "You're already in control of this Space.");
+    requireAtLeast(space, "drive", "ask for control");
     return await ctx.db.insert("spaceWheelRequests", { spaceId: space._id, fromId: actor.member._id, status: "pending" });
   },
 });
@@ -512,7 +512,7 @@ export const { person: answerWheelRequest, agent: answerWheelRequestAgent } = ro
     requireDriver(actor, space);
     if (request.status !== "pending") throw roomError("conflict", "This request was already answered.");
     if (args.grant) {
-      requireAtLeast(space, "drive", "be handed the wheel");
+      requireAtLeast(space, "drive", "be handed control");
       await setDriver(ctx, actor, space, request.fromId);
     } else {
       await ctx.db.patch(request._id, { status: "denied", answeredBy: actor.member._id });
@@ -530,10 +530,10 @@ export const { person: takeWheel, agent: takeWheelAgent } = roomMutation({
   handler: async (ctx, actor, args) => {
     const space = await liveSpace(ctx, actor, args.spaceId);
     if (isDriver(actor, space)) return null;
-    if (space.access === "drive") throw roomError("forbidden", "This Space is set to drive: ask the driver for the wheel.");
+    if (space.access === "drive") throw roomError("forbidden", "This Space is set to Ask for control: ask whoever is in control.");
     // Below Drive the bridge accepts only whoever shared the Space as a new driver.
     if (space.access !== "open" && actor.member._id !== space.sharedBy) {
-      throw roomError("forbidden", `This Space is set to ${space.access}, so only whoever shared it can take the wheel.`);
+      throw roomError("forbidden", `This Space is set to ${accessLabel(space.access)}, so only whoever shared it can take control.`);
     }
     await setDriver(ctx, actor, space, actor.member._id);
     return null;
@@ -549,9 +549,9 @@ export const { person: passWheel, agent: passWheelAgent } = roomMutation({
   handler: async (ctx, actor, args) => {
     const space = await liveSpace(ctx, actor, args.spaceId);
     if (!isDriver(actor, space) && !actsFor(actor, space.sharedBy)) {
-      throw roomError("forbidden", "Only the driver, or whoever shared the Space, can pass the wheel.");
+      throw roomError("forbidden", "Only whoever is in control, or whoever shared the Space, can hand it off.");
     }
-    if (args.to !== space.sharedBy) requireAtLeast(space, "drive", "be handed the wheel");
+    if (args.to !== space.sharedBy) requireAtLeast(space, "drive", "be handed control");
     await setDriver(ctx, actor, space, args.to);
     return null;
   },

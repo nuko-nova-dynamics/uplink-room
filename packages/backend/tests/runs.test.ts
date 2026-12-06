@@ -57,11 +57,11 @@ test("a terminal can't be opened further than its machine allows", async () => {
 
   await expect(
     admin.as.mutation(api.runs.start, { teamId, taskId, harness: "codex", machineId, access: "open" }),
-  ).rejects.toThrow(/allows at most drive/i);
+  ).rejects.toThrow(/allows at most Ask for control/);
   const { terminalId } = await admin.as.mutation(api.runs.start, { teamId, taskId, harness: "codex", machineId, access: "drive" });
   await expect(
     admin.as.mutation(api.terminals.setAccess, { teamId, terminalId: terminalId!, access: "open" }),
-  ).rejects.toThrow(/allows at most drive/i);
+  ).rejects.toThrow(/allows at most Ask for control/);
 });
 
 test("lowering a machine's limit lowers the terminals above it, marked with what they were", async () => {
@@ -508,7 +508,7 @@ test("only a run's driver narrows who may message it, to themselves and their ag
   const mine = await addAgent(t, teamId, admin, "Builder", ["room.read", "terminals.drive"]);
   const anas = await addAgent(t, teamId, ana, "Scout", ["room.read", "terminals.drive"]);
 
-  await expect(ana.as.mutation(api.runs.setHears, { teamId, runId, hears: "driver" })).rejects.toThrow(/Only the run's driver/);
+  await expect(ana.as.mutation(api.runs.setHears, { teamId, runId, hears: "driver" })).rejects.toThrow(/Only whoever is in control of the run/);
   expect(await callAsAgent(t, anas.key, "runs.setHears", { runId, hears: "driver" })).toMatchObject({ ok: false, error: { code: "forbidden" } });
 
   expect(await admin.as.mutation(api.runs.setHears, { teamId, runId, hears: "driver" })).toEqual({ runId, hears: "driver" });

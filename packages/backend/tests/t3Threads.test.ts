@@ -58,7 +58,7 @@ test("a thread run takes its access when it starts, up to the machine's limit, a
   const taskId = await julio.as.mutation(api.tasks.create, { teamId, title: "Another" });
   await expect(
     julio.as.mutation(api.runs.start, { teamId, taskId, harness: "codex", machineId, via: "thread", access: "open" }),
-  ).rejects.toThrow(/at most suggest/);
+  ).rejects.toThrow(/at most Suggest/);
 });
 
 test("only whoever started a thread opens up its access, and whoever the machine belongs to can lower it", async () => {
@@ -104,7 +104,7 @@ test("on Drive teammates ask for the wheel, and dropping below Drive cancels wha
   const { t, teamId, julio, ana, machineId, token } = await teamWithMachine();
   await bridgeSays(t, token, { type: "bridge_features", features: ["thread_driver"] });
   const { runId } = await threadRun(t, teamId, julio, machineId, token, "drive");
-  await expect(ana.as.mutation(api.threads.takeWheel, { teamId, runId })).rejects.toThrow(/ask the driver/);
+  await expect(ana.as.mutation(api.threads.takeWheel, { teamId, runId })).rejects.toThrow(/ask whoever is in control/);
   const requestId = await ana.as.mutation(api.threads.requestWheel, { teamId, runId });
   expect(await julio.as.query(api.threads.wheelRequests, { teamId, runId })).toMatchObject([{ requestId, from: { name: "Ana" } }]);
 
@@ -115,7 +115,7 @@ test("on Drive teammates ask for the wheel, and dropping below Drive cancels wha
   );
   // Below Drive the wheel only goes back to whoever started the thread.
   await expect(julio.as.mutation(api.threads.passWheel, { teamId, runId, to: ana.memberId as Id<"members"> })).rejects.toThrow(
-    /set to suggest/,
+    /set to Suggest/,
   );
 });
 
@@ -410,7 +410,7 @@ test("only a thread's driver sends it a message, through a bridge that takes the
   const { runId, threadRef } = await threadRun(t, teamId, julio, machineId, token, "open");
   await expect(julio.as.mutation(api.threads.send, { teamId, runId, text: "Add the station name" })).rejects.toThrow(/too old/);
   await bridgeSays(t, token, { type: "bridge_features", features: ALL });
-  await expect(ana.as.mutation(api.threads.send, { teamId, runId, text: "Add the station name" })).rejects.toThrow(/Only the thread's driver/);
+  await expect(ana.as.mutation(api.threads.send, { teamId, runId, text: "Add the station name" })).rejects.toThrow(/Only whoever is in control of this thread/);
   const { messageId } = await julio.as.mutation(api.threads.send, { teamId, runId, text: "  Add the station name  " });
   expect((await sent(t, token, "send_thread_message")).at(-1)).toMatchObject({ threadRef, messageId, from: { name: "Julio" }, text: "Add the station name" });
   const log = () => ana.as.query(api.threads.messages, { teamId, runId, paginationOpts: { numItems: 10, cursor: null } });
@@ -459,7 +459,7 @@ test("teammates propose messages on a Suggest thread, the driver sends one edite
   const { t, teamId, julio, ana, machineId, token } = await teamWithMachine();
   await bridgeSays(t, token, { type: "bridge_features", features: ALL });
   const { runId } = await threadRun(t, teamId, julio, machineId, token, "watch");
-  await expect(ana.as.mutation(api.threads.suggest, { teamId, runId, text: "Use the station id" })).rejects.toThrow(/set to watch/);
+  await expect(ana.as.mutation(api.threads.suggest, { teamId, runId, text: "Use the station id" })).rejects.toThrow(/set to View/);
   await julio.as.mutation(api.threads.setAccess, { teamId, runId, access: "suggest" });
   const first = await ana.as.mutation(api.threads.suggest, { teamId, runId, text: "Use the station id" });
   await ana.as.mutation(api.threads.suggest, { teamId, runId, text: "Leave it empty" });

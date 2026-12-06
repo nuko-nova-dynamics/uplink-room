@@ -417,7 +417,7 @@ describe("runs.reply on a given run", () => {
     const ben = await addTeammate(t, teamId, admin, "Ben");
     const runId = await give(ana, teamId, keyed.agentId, { prompt: "Check the build" });
     await expect(ben.as.mutation(api.runs.reply, { teamId, runId, text: "hi" })).rejects.toThrow(
-      /Only the run's driver/,
+      /Only whoever is in control of the run/,
     );
     expect((await ben.as.query(api.runs.get, { teamId, runId })).canReply).toBe(false);
   });

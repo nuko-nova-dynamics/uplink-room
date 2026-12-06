@@ -194,7 +194,7 @@ test("its person opens a joined run to the team and closes it again, and joining
   ]);
   // Only its driver changes it.
   await expect(julio.as.mutation(api.runs.setOpen, { teamId, runId, open: false })).rejects.toThrow(
-    /Only the run's driver/,
+    /Only whoever is in control of the run/,
   );
 
   // Its person closes it from the app or the command line, and it's gone for Julio again.

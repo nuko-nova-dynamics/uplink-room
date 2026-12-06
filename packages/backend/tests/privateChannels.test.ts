@@ -335,7 +335,7 @@ test("lowering a machine below Drive leaves a private channel's run with nobody 
 
   expect((await ben.as.query(api.terminals.get, { teamId, terminalId: terminalId! })).driver).toBeUndefined();
   expect((await bridgeInbox(t, token)).filter((m) => m.type === "driver_changed").at(-1)).toEqual({ v: 1, type: "driver_changed", terminalId });
-  await expect(ben.as.mutation(api.terminals.input, { teamId, terminalId: terminalId!, data: "ls\r" })).rejects.toThrow(/driver/);
+  await expect(ben.as.mutation(api.terminals.input, { teamId, terminalId: terminalId!, data: "ls\r" })).rejects.toThrow(/in control/);
 });
 
 /** A task from a call in #launch, so its runs are the channel's (ADR 0016). */
@@ -371,7 +371,7 @@ test("a machine's person leaving a private channel doesn't hand its run back to 
     threadRef: thread.runId,
     starterId: ben.memberId,
   });
-  await expect(ben.as.mutation(api.terminals.input, { teamId, terminalId: terminalId!, data: "ls\r" })).rejects.toThrow(/driver/);
+  await expect(ben.as.mutation(api.terminals.input, { teamId, terminalId: terminalId!, data: "ls\r" })).rejects.toThrow(/in control/);
 });
 
 test("lowering a machine below Drive takes a private channel's run from the person's own agent too when the person isn't in the channel (ADR 0025)", async () => {

@@ -245,7 +245,7 @@ export const { person: answer, agent: answerAgent } = roomMutation({
     if (!(await canAnswer(ctx, actor, run))) {
       throw roomError(
         "forbidden",
-        "Only the run's driver, the task's owner or an admin can answer this.",
+        "Only whoever is in control of the run, the task's owner or an admin can answer this.",
       );
     }
     if (args.promptId !== (run.prompt.promptId ?? "")) {
@@ -268,7 +268,7 @@ export const { person: answer, agent: answerAgent } = roomMutation({
     if (!driver)
       throw roomError(
         "conflict",
-        "This run has no driver right now, so the answer can't reach it.",
+        "Nobody is in control of this run right now, so the answer can't reach it.",
       );
     if (!run.machineId)
       throw roomError("invalid", "This run isn't on a machine, so there is no approval to answer.");
@@ -338,7 +338,7 @@ export const { person: answerQuestion, agent: answerQuestionAgent } = roomMutati
       throw roomError("conflict", "This run isn't waiting for a question the room can answer.");
     }
     if (!(await canAnswer(ctx, actor, run))) {
-      throw roomError("forbidden", "Only the run's driver, the task's owner or an admin can answer this.");
+      throw roomError("forbidden", "Only whoever is in control of the run, the task's owner or an admin can answer this.");
     }
     if (args.promptId !== run.prompt.promptId) {
       throw roomError("conflict", "This question is outdated. Answer the current prompt.");
@@ -363,7 +363,7 @@ export const { person: answerQuestion, agent: answerQuestionAgent } = roomMutati
     }
     // The bridge takes answers only from the driver, so the room sends it as the driver's.
     const driver = run.driverId ? await ctx.db.get(run.driverId) : null;
-    if (!driver) throw roomError("conflict", "This run has no driver right now, so the answer can't reach it.");
+    if (!driver) throw roomError("conflict", "Nobody is in control of this run right now, so the answer can't reach it.");
     await sendToBridge(ctx, machine._id, {
       v: 1,
       type: "answer_question",

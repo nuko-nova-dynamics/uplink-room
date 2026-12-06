@@ -10,7 +10,7 @@ import type { QueryCtx } from "./_generated/server";
 import { actsFor } from "./lib/actor";
 import { endTerminal } from "./lib/bridgeMessages";
 import { roomError } from "./lib/errors";
-import { requireMachineControl } from "./lib/machines";
+import { requireMachineControl, accessLabel } from "./lib/machines";
 import { audit, inTeam } from "./lib/members";
 import { sendToBridge } from "./lib/outbox";
 import { roomMutation, roomQuery } from "./lib/room";
@@ -96,7 +96,7 @@ export const { person: share, agent: shareAgent } = roomMutation({
       .collect();
     if (sharingTerminal(row, terminals)) throw roomError("conflict", "This Rex tab is already shared.");
     if (accessRank(args.access) > accessRank(machine.mostOpenAccess)) {
-      throw roomError("invalid", `This machine allows at most ${machine.mostOpenAccess}.`);
+      throw roomError("invalid", `This machine allows at most ${accessLabel(machine.mostOpenAccess)}.`);
     }
     const terminalId = await ctx.db.insert("terminals", {
       teamId: actor.teamId,

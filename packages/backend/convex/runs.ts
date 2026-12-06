@@ -21,7 +21,7 @@ import {
   threadRefusal,
 } from "./lib/harnesses";
 import { aboveModeCap, bridgeHandles, modeCapText } from "./lib/threads";
-import { belongsToMember, isOnline, requireMachineControl, requireMayStart } from "./lib/machines";
+import { belongsToMember, isOnline, requireMachineControl, requireMayStart, accessLabel } from "./lib/machines";
 import { audit, inTeam, memberView, viewOf } from "./lib/members";
 import { canSee, canSeeId, channelAccess, memberCanSee, messageAccess, privateTitle, whereLabel } from "./lib/channels";
 import { resolveThreadStop } from "./lib/bridgeMessages";
@@ -244,7 +244,7 @@ export async function startRun(ctx: MutationCtx, actor: Actor, args: StartRunArg
   if (args.via === "thread") {
     const access = args.access ?? "watch";
     if (accessRank(access) > accessRank(machine.mostOpenAccess)) {
-      throw roomError("invalid", `This machine allows at most ${machine.mostOpenAccess}.`);
+      throw roomError("invalid", `This machine allows at most ${accessLabel(machine.mostOpenAccess)}.`);
     }
     await ctx.db.patch(runId, { threadRef: runId, threadAccess: access });
     // Wake-before-start (#10): a stopped cloud machine starts, and the start waits in its bridge's queue.
@@ -305,7 +305,7 @@ export async function openTerminal(
     throw roomError("invalid", "Sharing is stopped on this machine.");
   }
   if (accessRank(opts.access) > accessRank(machine.mostOpenAccess)) {
-    throw roomError("invalid", `This machine allows at most ${machine.mostOpenAccess}.`);
+    throw roomError("invalid", `This machine allows at most ${accessLabel(machine.mostOpenAccess)}.`);
   }
   const usesSlot = !belongsToMember(machine, actor);
   if (usesSlot && (await freeSlots(ctx, machine)) <= 0) {
@@ -737,7 +737,7 @@ export const { person: setHears, agent: setHearsAgent } = roomMutation({
   handler: async (ctx, actor, args) => {
     const run = await inTeam(ctx, actor, args.runId);
     if (run.agentId) throw roomError("invalid", "A run sent to an A2A agent takes work as its agent does: change who the agent takes work from instead.");
-    if (!run.driverId || !actsFor(actor, run.driverId)) throw roomError("forbidden", "Only the run's driver can choose who may message it.");
+    if (!run.driverId || !actsFor(actor, run.driverId)) throw roomError("forbidden", "Only whoever is in control of the run can choose who may message it.");
     if (hearsOf(run) !== args.hears) {
       await ctx.db.patch(run._id, { hears: args.hears });
       await audit(ctx, actor, "run.hears_changed", run._id, { hears: args.hears });
@@ -758,7 +758,7 @@ export const { person: setOpen, agent: setOpenAgent } = roomMutation({
   handler: async (ctx, actor, args) => {
     const run = await inTeam(ctx, actor, args.runId);
     if (!run.driverId || !actsFor(actor, run.driverId))
-      throw roomError("forbidden", "Only the run's driver can open or close it.");
+      throw roomError("forbidden", "Only whoever is in control of the run can open or close it.");
     return { runId: run._id, open: await setRunOpen(ctx, actor, run, args.open) };
   },
 });
@@ -1053,7 +1053,7 @@ export const { person: remind, agent: remindAgent } = roomMutation({
   },
   handler: async (ctx, actor, args) => {
     const run = await inTeam(ctx, actor, args.runId);
-    if (!run.driverId || !actsFor(actor, run.driverId)) throw roomError("forbidden", "Only the run's driver, or an agent of theirs, can set its reminders.");
+    if (!run.driverId || !actsFor(actor, run.driverId)) throw roomError("forbidden", "Only whoever is in control of the run, or an agent of theirs, can set its reminders.");
     if (!(await isLiveRun(ctx, run))) throw roomError("invalid", "This run isn't live, so nothing would reach it.");
     const text = args.text.trim();
     if (!text) throw roomError("invalid", "A reminder needs text.");
@@ -1099,7 +1099,7 @@ export const { person: cancelReminder, agent: cancelReminderAgent } = roomMutati
     if (!reminder || reminder.teamId !== actor.teamId) throw roomError("not_found", "No such reminder.");
     const run = await inTeam(ctx, actor, reminder.runId);
     if (!actsFor(actor, reminder.setBy) && !(run.driverId && actsFor(actor, run.driverId))) {
-      throw roomError("forbidden", "Only whoever set this reminder, or the run's driver, can cancel it.");
+      throw roomError("forbidden", "Only whoever set this reminder, or whoever is in control of the run, can cancel it.");
     }
     if (reminder.status !== "pending") throw roomError("conflict", `This reminder was already ${reminder.status}.`);
     if (reminder.scheduledId) await ctx.scheduler.cancel(reminder.scheduledId);

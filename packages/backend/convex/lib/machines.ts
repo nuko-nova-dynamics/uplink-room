@@ -173,15 +173,20 @@ export async function nextDriverThere(
 }
 
 /** Why the wheel on a machine that takes runs only from its person can't go to someone. */
+/** An access level as the app names it (GLOSSARY.md): watch, suggest, drive and open stay the API's names. */
+export function accessLabel(access: Access): string {
+  return { watch: "View", suggest: "Suggest", drive: "Ask for control", open: "Take control" }[access];
+}
+
 export async function personDrivesText(ctx: QueryCtx, machine: Doc<"machines">, what: string): Promise<string> {
   const person = personOf(machine);
   const name = person ? (await memberView(ctx, person)).name : "whoever it belongs to";
-  return `${machine.name} is set to ${machine.mostOpenAccess}, so only ${name} drives there. Teammates can't ${what} until it's set to drive or open.`;
+  return `${machine.name} is set to ${accessLabel(machine.mostOpenAccess)}, so only ${name} is in control there. Teammates can't ${what} until it's set to Ask for control or Take control.`;
 }
 
 async function privateRunText(ctx: QueryCtx, machine: Doc<"machines">, person: Id<"members">): Promise<string> {
   const { name } = await memberView(ctx, person);
-  return `${machine.name} is set to ${machine.mostOpenAccess}, so nobody drives a run there from a private channel or direct message ${name} isn't in.`;
+  return `${machine.name} is set to ${accessLabel(machine.mostOpenAccess)}, so nobody can be in control of a run there from a private channel or direct message ${name} isn't in.`;
 }
 
 /**
@@ -354,7 +359,7 @@ export function exceedsLimits(
 ): string | null {
   if (!limits) return null;
   if (settings.mostOpenAccess && accessRank(settings.mostOpenAccess) > accessRank(limits.mostOpenAccess)) {
-    return `The machine itself allows at most ${limits.mostOpenAccess}.`;
+    return `The machine itself allows at most ${accessLabel(limits.mostOpenAccess)}.`;
   }
   if (settings.slots !== undefined && settings.slots > limits.slots) {
     return `The machine itself allows at most ${limits.slots} slots.`;

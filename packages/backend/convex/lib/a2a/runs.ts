@@ -330,7 +330,7 @@ export async function replyToRun(
   if (!(await canSteer(ctx, actor, run))) {
     throw roomError(
       "forbidden",
-      "Only the run's driver, whoever started it, the task's owner or an admin can reply.",
+      "Only whoever is in control of the run, whoever started it, the task's owner or an admin can reply.",
     );
   }
   const recipient = run.agentId ? await agentMember(ctx, run.agentId) : null;

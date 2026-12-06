@@ -11,6 +11,7 @@
  * A browser is temporary unless whoever starts it keeps its logins: then it
  * loads and saves back to saved logins (`savedLogins.ts`, ADR 0011).
  */
+import { accessLabel } from "./lib/machines";
 import { canSeeId, channelAccess, hasMemberList, memberCanSee } from "./lib/channels";
 import { v } from "convex/values";
 import { accessRank, vAccess, type Access } from "@uplink-room/protocol";
@@ -255,7 +256,7 @@ export const { person: start, agent: startAgent } = roomMutation({
     const limits = await settingsFor(ctx, actor.teamId);
     const access = args.access ?? "drive";
     if (accessRank(access) > accessRank(limits.mostOpenAccess)) {
-      throw roomError("invalid", `Shared browsers in this team allow at most ${limits.mostOpenAccess}.`);
+      throw roomError("invalid", `Shared browsers in this team allow at most ${accessLabel(limits.mostOpenAccess)}.`);
     }
     const startUrl = args.url?.trim() ? webUrl(args.url) : undefined;
     const running = (await teamBrowsers(ctx, actor.teamId)).filter(holdsSlot);
@@ -311,7 +312,7 @@ export const { person: end, agent: endAgent } = roomMutation({
     const browser = await inTeam(ctx, actor, args.browserId);
     if (!isLive(browser)) return null;
     if (!actsFor(actor, browser.startedBy) && browser.driverId !== actor.member._id && actor.role !== "admin") {
-      throw roomError("forbidden", "Only whoever started this browser, its driver or an admin can end it.");
+      throw roomError("forbidden", "Only whoever started this browser, whoever is in control of it or an admin can end it.");
     }
     await beginStop(ctx, browser, "ended", { endedBy: actor.member._id });
     await audit(ctx, actor, "browser.ended", browser._id);
@@ -1564,13 +1565,13 @@ function isDriver(actor: Actor, browser: Doc<"browsers">) {
 
 function requireDriver(actor: Actor, browser: Doc<"browsers">) {
   if (!isDriver(actor, browser)) {
-    throw roomError("forbidden", "Only the browser's driver can do this. Ask for the wheel first.");
+    throw roomError("forbidden", "Only whoever is in control of this browser can do this. Ask for control first.");
   }
 }
 
 function requireAtLeast(browser: Doc<"browsers">, access: "suggest" | "drive", what: string) {
   if (accessRank(browser.access) < accessRank(access)) {
-    throw roomError("forbidden", `This browser is set to ${browser.access}, so teammates can't ${what}.`);
+    throw roomError("forbidden", `This browser is set to ${accessLabel(browser.access)}, so teammates can't ${what}.`);
   }
 }
 
@@ -1621,7 +1622,7 @@ export const { person: setAccess, agent: setAccessAgent } = roomMutation({
     const browser = await liveBrowser(ctx, actor, args.browserId);
     const limits = await settingsFor(ctx, actor.teamId);
     if (accessRank(args.access) > accessRank(limits.mostOpenAccess)) {
-      throw roomError("invalid", `Shared browsers in this team allow at most ${limits.mostOpenAccess}.`);
+      throw roomError("invalid", `Shared browsers in this team allow at most ${accessLabel(limits.mostOpenAccess)}.`);
     }
     const lowering = accessRank(args.access) <= accessRank(browser.access);
     if (!actsFor(actor, browser.startedBy) && !(lowering && actor.role === "admin")) {
@@ -1726,8 +1727,8 @@ export const { person: requestWheel, agent: requestWheelAgent } = roomMutation({
   args: { browserId: v.id("browsers") },
   handler: async (ctx, actor, args) => {
     const browser = await liveBrowser(ctx, actor, args.browserId);
-    if (isDriver(actor, browser)) throw roomError("conflict", "You already drive this browser.");
-    requireAtLeast(browser, "drive", "ask for the wheel");
+    if (isDriver(actor, browser)) throw roomError("conflict", "You're already in control of this browser.");
+    requireAtLeast(browser, "drive", "ask for control");
     return await ctx.db.insert("browserWheelRequests", { browserId: browser._id, fromId: actor.member._id, status: "pending" });
   },
 });
@@ -1763,7 +1764,7 @@ export const { person: answerWheelRequest, agent: answerWheelRequestAgent } = ro
     requireDriver(actor, browser);
     if (request.status !== "pending") throw roomError("conflict", "This request was already answered.");
     if (args.grant) {
-      requireAtLeast(browser, "drive", "be handed the wheel");
+      requireAtLeast(browser, "drive", "be handed control");
       await setDriver(ctx, actor, browser, request.fromId);
     } else {
       await ctx.db.patch(request._id, { status: "denied", answeredBy: actor.member._id });
@@ -1782,12 +1783,12 @@ export const { person: takeWheel, agent: takeWheelAgent } = roomMutation({
     const browser = await liveBrowser(ctx, actor, args.browserId);
     if (isDriver(actor, browser)) return null;
     if (browser.access === "drive") {
-      throw roomError("forbidden", "This browser is set to drive: ask the driver for the wheel.");
+      throw roomError("forbidden", "This browser is set to Ask for control: ask whoever is in control.");
     }
     if (browser.access !== "open" && actor.member._id !== browser.startedBy) {
       throw roomError(
         "forbidden",
-        `This browser is set to ${browser.access}, so only whoever started it can take the wheel.`,
+        `This browser is set to ${accessLabel(browser.access)}, so only whoever started it can take control.`,
       );
     }
     await setDriver(ctx, actor, browser, actor.member._id);
@@ -1804,9 +1805,9 @@ export const { person: passWheel, agent: passWheelAgent } = roomMutation({
   handler: async (ctx, actor, args) => {
     const browser = await liveBrowser(ctx, actor, args.browserId);
     if (!isDriver(actor, browser) && !actsFor(actor, browser.startedBy)) {
-      throw roomError("forbidden", "Only the driver, or whoever started the browser, can pass the wheel.");
+      throw roomError("forbidden", "Only whoever is in control, or whoever started the browser, can hand it off.");
     }
-    if (args.to !== browser.startedBy) requireAtLeast(browser, "drive", "be handed the wheel");
+    if (args.to !== browser.startedBy) requireAtLeast(browser, "drive", "be handed control");
     await setDriver(ctx, actor, browser, args.to);
     return null;
   },

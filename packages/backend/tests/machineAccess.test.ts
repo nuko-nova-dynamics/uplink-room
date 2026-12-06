@@ -134,13 +134,13 @@ test("lowering a machine to Suggest makes its person the driver of teammates' te
   expect(sent[2]).toMatchObject({ threadRef: threadRun.runId, driver: { memberId: axel.memberId } });
 
   // Julio's keyboard is off, and he can't take the wheel back while the machine stays at Suggest.
-  await expect(julio.as.mutation(api.terminals.input, { teamId, terminalId, data: "ls\r" })).rejects.toThrow(/driver/);
+  await expect(julio.as.mutation(api.terminals.input, { teamId, terminalId, data: "ls\r" })).rejects.toThrow(/in control/);
   await expect(julio.as.mutation(api.terminals.takeWheel, { teamId, terminalId })).rejects.toThrow(
-    "loiko-machine is set to suggest, so only Axel drives there.",
+    "loiko-machine is set to Suggest, so only Axel is in control there.",
   );
-  await expect(julio.as.mutation(api.threads.takeWheel, { teamId, runId: threadRun.runId })).rejects.toThrow(/only Axel drives there/);
+  await expect(julio.as.mutation(api.threads.takeWheel, { teamId, runId: threadRun.runId })).rejects.toThrow(/only Axel is in control there/);
   const julioId = (await julio.as.query(api.teams.mine, {}))[0]!.memberId;
-  await expect(axel.as.mutation(api.terminals.passWheel, { teamId, terminalId, to: julioId })).rejects.toThrow(/only Axel drives there/);
+  await expect(axel.as.mutation(api.terminals.passWheel, { teamId, terminalId, to: julioId })).rejects.toThrow(/only Axel is in control there/);
   await julio.as.mutation(api.terminals.suggest, { teamId, terminalId, command: "pnpm test" });
   await axel.as.mutation(api.terminals.input, { teamId, terminalId, data: "pnpm test\r" });
 
@@ -180,12 +180,12 @@ test("a teammate who still drives on a Suggest machine from before this rule can
   await bridgeSays(t, token, { type: "run_state_changed", source: { kind: "thread", threadRef: threadRun.runId }, state: "waiting", prompt });
   const before = (await bridgeInbox(t, token)).length;
 
-  const refused = /only Axel drives there/;
+  const refused = /only Axel is in control there/;
   await expect(ana.as.mutation(api.terminals.input, { teamId, terminalId, data: "ls\r" })).rejects.toThrow(refused);
   await expect(ana.as.mutation(api.terminals.resize, { teamId, terminalId, cols: 100, rows: 30 })).rejects.toThrow(refused);
   await expect(ana.as.mutation(api.threads.send, { teamId, runId: threadRun.runId, text: "go on" })).rejects.toThrow(refused);
   await expect(ana.as.mutation(api.inbox.answer, { teamId, runId: threadRun.runId, answer: "allow", promptId: "p1" })).rejects.toThrow(
-    "Only the run's driver, the task's owner or an admin can answer this.",
+    "Only whoever is in control of the run, the task's owner or an admin can answer this.",
   );
   // Nothing of hers reached the bridge; Axel still takes the wheel and types.
   expect((await bridgeInbox(t, token)).slice(before)).toEqual([]);
@@ -240,6 +240,6 @@ test("a teammate who still drives on a Watch machine from before this rule can't
     await ctx.db.patch(terminalId, { access: "watch" });
     await ctx.db.patch(threadRun.runId, { threadAccess: "watch" });
   });
-  await expect(ana.as.mutation(api.terminals.suggest, { teamId, terminalId, command: "ls" })).rejects.toThrow(/set to watch/);
-  await expect(ana.as.mutation(api.threads.suggest, { teamId, runId: threadRun.runId, text: "go on" })).rejects.toThrow(/set to watch/);
+  await expect(ana.as.mutation(api.terminals.suggest, { teamId, terminalId, command: "ls" })).rejects.toThrow(/set to View/);
+  await expect(ana.as.mutation(api.threads.suggest, { teamId, runId: threadRun.runId, text: "go on" })).rejects.toThrow(/set to View/);
 });

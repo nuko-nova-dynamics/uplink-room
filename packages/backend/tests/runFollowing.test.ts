@@ -76,7 +76,7 @@ test("only the run's driver, or an agent of theirs, sets its reminders", async (
   const { t, teamId, julio, general, machineId } = await room();
   const { runId } = await julio.as.mutation(api.runs.start, { teamId, harness: "claude-code", machineId });
   const ana = await addTeammate(t, teamId, julio, "Ana");
-  await expect(ana.as.mutation(api.runs.remind, { teamId, runId, channelId: general, text: "hi", inMs: 60_000 })).rejects.toThrow(/driver/);
+  await expect(ana.as.mutation(api.runs.remind, { teamId, runId, channelId: general, text: "hi", inMs: 60_000 })).rejects.toThrow(/in control/);
   const { key } = await addAgent(t, teamId, julio, "Helper", ["room.read", "messages.post"]);
   expect((await callAsAgent(t, key, "runs.remind", { runId, channelId: general, text: "check CI", inMs: 60_000 })).ok).toBe(true);
 });

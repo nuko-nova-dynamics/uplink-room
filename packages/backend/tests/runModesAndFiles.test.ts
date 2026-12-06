@@ -84,7 +84,7 @@ test("only the thread's driver changes its mode, within the machine's cap and th
   await julio.as.mutation(api.machines.updateSettings, { teamId, machineId, mostPermissiveMode: "auto" });
   // Ana drives her own thread on Julio's machine: Julio, an admin and the machine's person, doesn't drive it.
   const { runId, threadRef } = await startThread(t, teamId, ana, machineId, token);
-  await expect(julio.as.mutation(api.threads.setMode, { teamId, runId, runtimeMode: "auto" })).rejects.toThrow(/Only the thread's driver/);
+  await expect(julio.as.mutation(api.threads.setMode, { teamId, runId, runtimeMode: "auto" })).rejects.toThrow(/Only whoever is in control of this thread/);
   await expect(ana.as.mutation(api.threads.setMode, { teamId, runId, runtimeMode: "full-access" })).rejects.toThrow(/allows at most auto/);
   await bridgeSays(t, token, { type: "thread_mode", threadRef, runtimeMode: "approval-required", modes: ["approval-required", "auto-accept-edits"] });
   await expect(ana.as.mutation(api.threads.setMode, { teamId, runId, runtimeMode: "auto" })).rejects.toThrow(/provider takes approval-required, auto-accept-edits/);

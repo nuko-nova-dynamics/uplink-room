@@ -82,7 +82,7 @@ test("a Space can't be set above its machine's limit, and lowering the machine l
 
   expect(await julio.as.query(api.spaces.get, { teamId, spaceId })).toMatchObject({ access: "suggest", loweredFrom: "open" });
   expect(await sent(t, token, "change_space_access")).toEqual([{ v: 1, type: "change_space_access", spaceId, access: "suggest" }]);
-  await expect(julio.as.mutation(api.spaces.setAccess, { teamId, spaceId, access: "drive" })).rejects.toThrow(/at most suggest/);
+  await expect(julio.as.mutation(api.spaces.setAccess, { teamId, spaceId, access: "drive" })).rejects.toThrow(/at most Suggest/);
 
   // The bridge clamps on its own too; a late report never raises it.
   await bridgeSays(t, token, { type: "space_access", spaceId, access: "watch" });
@@ -142,20 +142,20 @@ test("on an Open Space anyone takes the wheel; below Drive it only goes back to 
   await julio.as.mutation(api.spaces.setAccess, { teamId, spaceId, access: "suggest" });
   const members = await julio.as.query(api.teams.members, { teamId });
   const carl = members.find((m) => m.name === "Ana")!.memberId;
-  await expect(julio.as.mutation(api.spaces.passWheel, { teamId, spaceId, to: carl })).rejects.toThrow(/suggest/);
+  await expect(julio.as.mutation(api.spaces.passWheel, { teamId, spaceId, to: carl })).rejects.toThrow(/Suggest/);
   await julio.as.mutation(api.spaces.takeWheel, { teamId, spaceId });
   expect(await julio.as.query(api.spaces.get, { teamId, spaceId })).toMatchObject({ driver: { name: "Julio" } });
 });
 
 test("on Suggest, teammates send suggestions the driver marks done; on Watch they can't", async () => {
   const { teamId, julio, ana, spaceId } = await sharedSpace("watch");
-  await expect(ana.as.mutation(api.spaces.suggest, { teamId, spaceId, text: "Open Settings" })).rejects.toThrow(/watch/i);
+  await expect(ana.as.mutation(api.spaces.suggest, { teamId, spaceId, text: "Open Settings" })).rejects.toThrow(/View/);
 
   await julio.as.mutation(api.spaces.setAccess, { teamId, spaceId, access: "suggest" });
   const suggestionId = await ana.as.mutation(api.spaces.suggest, { teamId, spaceId, text: "Open Settings, then Deploy" });
   expect(await julio.as.query(api.spaces.suggestions, { teamId, spaceId })).toMatchObject([{ text: "Open Settings, then Deploy", from: { name: "Ana" } }]);
 
-  await expect(ana.as.mutation(api.spaces.answerSuggestion, { teamId, suggestionId, done: true })).rejects.toThrow(/driver/i);
+  await expect(ana.as.mutation(api.spaces.answerSuggestion, { teamId, suggestionId, done: true })).rejects.toThrow(/in control/);
   await julio.as.mutation(api.spaces.answerSuggestion, { teamId, suggestionId, done: true });
   expect(await julio.as.query(api.spaces.suggestions, { teamId, spaceId })).toEqual([]);
 });
@@ -168,7 +168,7 @@ test("an agent drives a Space with Space actions only as its driver, with the sc
   const codex = members.find((m) => m.name === "Codex")!;
 
   expect(await callAsAgent(t, unscoped.key, "spaces.act", { spaceId, action: { kind: "screenshot" } })).toMatchObject({ ok: false, error: { code: "forbidden" } });
-  expect(await callAsAgent(t, key, "spaces.act", { spaceId, action: { kind: "screenshot" } })).toMatchObject({ ok: false, error: { message: expect.stringMatching(/driver/i) } });
+  expect(await callAsAgent(t, key, "spaces.act", { spaceId, action: { kind: "screenshot" } })).toMatchObject({ ok: false, error: { message: expect.stringMatching(/in control/) } });
 
   await julio.as.mutation(api.spaces.passWheel, { teamId, spaceId, to: codex.memberId });
   const shot = await callAsAgent(t, key, "spaces.act", { spaceId, action: { kind: "screenshot" } });
