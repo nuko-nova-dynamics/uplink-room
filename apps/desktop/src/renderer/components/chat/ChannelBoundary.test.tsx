@@ -30,7 +30,7 @@ test("not_found from the channel's queries shows that you aren't in it any more,
       </ChannelBoundary>,
     ),
   );
-  expect(host.textContent).toContain("You aren't in this channel any more.");
+  expect(host.textContent).toContain("You're no longer in this channel.");
   act(() => host.querySelector("button")!.click());
   expect(leave).toHaveBeenCalledTimes(1);
   act(() => root.unmount());
@@ -52,7 +52,7 @@ test("any other error is left to the app", () => {
     ),
   );
   expect(caught).toMatchObject([{ message: "boom" }]);
-  expect(host.textContent).not.toContain("You aren't in this channel");
+  expect(host.textContent).not.toContain("You're no longer in this channel");
   act(() => root.unmount());
 });
 
@@ -83,7 +83,7 @@ test("added back, the channel shows again instead of staying on the note (M4)", 
       </ChannelBoundary>,
     ),
   );
-  expect(host.textContent).toContain("You aren't in this channel any more.");
+  expect(host.textContent).toContain("You're no longer in this channel.");
   act(() =>
     root.render(
       <ChannelBoundary onLeave={() => {}} inChannel={true}>

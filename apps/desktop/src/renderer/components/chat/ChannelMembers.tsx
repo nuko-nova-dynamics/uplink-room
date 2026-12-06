@@ -108,7 +108,7 @@ export function ChannelMembers({
               autoFocus
             />
             <div className="new-dm-foot">
-              <span className="hint grow">They'll see its history too.</span>
+              <span className="hint grow">New members see past messages.</span>
               <button className="btn ghost" type="button" onClick={() => setMode("list")}>
                 Back
               </button>
@@ -164,7 +164,7 @@ export function ChannelMembers({
             <div className="sep" />
             {mode === "leave" ? (
               <div className="leave-confirm">
-                <p>Leave {name}? Someone in it has to add you back.</p>
+                <p>Leave {name}? A member must add you back.</p>
                 <div className="row-flex">
                   <button
                     className="btn"

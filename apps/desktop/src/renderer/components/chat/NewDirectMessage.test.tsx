@@ -115,10 +115,10 @@ test("picking a team run says, before the direct message opens, that the whole t
   roots.push(root);
   act(() => root.render(<NewDirectMessage anchor={plus} onClose={() => {}} onOpened={() => {}} />));
   const foot = () => document.querySelector(".new-dm-foot")!.textContent;
-  expect(foot()).toContain("Only the people in it can see it.");
+  expect(foot()).toContain("Private to selected members.");
   act(() => document.querySelector<HTMLButtonElement>('[aria-label="Live runs"] button')!.click());
-  expect(document.querySelector(".new-dm-warn")!.textContent).toBe("Claude Code (Ana)'s output is visible to the whole team, so what you send it won't stay private.");
-  expect(foot()).not.toContain("Only the people in it can see it.");
+  expect(document.querySelector(".new-dm-warn")!.textContent).toBe("Claude Code (Ana)'s output is visible to the whole team, so messages to it aren't private.");
+  expect(foot()).not.toContain("Private to selected members.");
 });
 
 // Mirrors the Shell: dismissing unmounts the picker; a successful open closes it and navigates.

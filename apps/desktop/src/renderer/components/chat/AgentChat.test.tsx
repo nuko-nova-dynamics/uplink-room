@@ -41,10 +41,10 @@ const base = { title: "Q3 station migration", triggerMessageId: "mtrigger", expi
 test("a pending proposal offers Yes and No to whoever may answer, with the seconds left; others see only the countdown", () => {
   const mine = render(<ThreadProposal messageId={"mp" as never} agent="Icarus" proposal={{ ...base, status: "pending", canDecide: true } as never} />);
   expect([...mine.querySelectorAll("button")].map((b) => b.textContent)).toEqual(["Yes", "No"]);
-  expect(mine.textContent).toMatch(/Opens a thread for “Q3 station migration” in 2[45] s unless you say no\./);
+  expect(mine.textContent).toMatch(/Opens a thread for “Q3 station migration” in 2[45]s\./);
   const theirs = render(<ThreadProposal messageId={"mp" as never} agent="Icarus" proposal={{ ...base, status: "pending", canDecide: false } as never} />);
   expect(theirs.querySelectorAll("button")).toHaveLength(0);
-  expect(theirs.textContent).toMatch(/in 2[45] s\.$/);
+  expect(theirs.textContent).toMatch(/in 2[45]s\.$/);
 });
 
 test("an answered proposal folds into one line: who opened the thread, or that nobody answered, or that it stays here", () => {
@@ -56,9 +56,9 @@ test("an answered proposal folds into one line: who opened the thread, or that n
   act(() => (yes.querySelector("button") as HTMLButtonElement).click());
   expect(open).toHaveBeenCalledWith("mtrigger");
   const timedOut = render(<ThreadProposal messageId={"mp" as never} agent="Icarus" proposal={{ ...base, status: "accepted" } as never} />);
-  expect(timedOut.textContent).toBe("Nobody answered within 30 seconds, so the thread opened.");
+  expect(timedOut.textContent).toBe("No reply in 30s; opened thread.");
   const no = render(<ThreadProposal messageId={"mp" as never} agent="Icarus" proposal={{ ...base, status: "declined", decidedBy: { name: "Rosa" } } as never} />);
-  expect(no.textContent).toBe("Rosa said no, so Icarus answers here.");
+  expect(no.textContent).toBe("Rosa declined; Icarus replies here.");
 });
 
 function run(a2a: Record<string, unknown>): RunView {

@@ -373,8 +373,8 @@ test("a failed send to the Link's webhook says why under each message it failed 
   });
   // A later reply doesn't mean the earlier message arrived.
   expect(status(host)).toEqual([
-    "Sending to Grok Bot failed. The webhook answered HTTP 502.",
-    "Sending to Grok Bot failed. The webhook answered HTTP 502.",
+    "Failed to send to Grok Bot: The webhook answered HTTP 502.",
+    "Failed to send to Grok Bot: The webhook answered HTTP 502.",
   ]);
   const under = [...host.querySelectorAll(".link-status")].map(
     (line) => line.closest(".link-msg")!.textContent,
@@ -395,7 +395,7 @@ test("a message waiting for a Link that checks in says it sees it when it next c
     },
   );
   expect(status(host)).toEqual([
-    "Grok Bot checks in on its own schedule and sees this when it next checks.",
+    "Grok Bot checks in on its own schedule.",
   ]);
 });
 
