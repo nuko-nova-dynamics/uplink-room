@@ -9,51 +9,51 @@ export const SCOPES: { id: string; label: string; detail: string }[] = [
   {
     id: "messages.post",
     label: "Post messages",
-    detail: "In the channels it can see, and as replies",
+    detail: "Post and reply in visible channels",
   },
-  { id: "room.read", label: "Read projects", detail: "Tasks, runs, files, channels and machines" },
+  { id: "room.read", label: "Read projects", detail: "Read tasks, runs, files, channels, and machines" },
   {
     id: "work.manage",
     label: "Manage work",
-    detail: "Create projects, channels and tasks, and file runs",
+    detail: "Create projects, channels, and tasks; file runs",
   },
   {
     id: "runs.start",
     label: "Start runs",
-    detail: "Start and stop agents on tasks, and make profiles",
+    detail: "Start and stop runs; create profiles",
   },
   {
     id: "terminals.drive",
     label: "Control terminals",
-    detail: "Type, send suggestions, take control or hand off",
+    detail: "Type, suggest, and control terminals",
   },
   {
     id: "browsers.use",
     label: "Use shared browsers",
-    detail: "Start, join and control them, which costs minutes",
+    detail: "Start and control browsers (bills minutes)",
   },
   {
     id: "spaces.drive",
     label: "Control Spaces",
-    detail: "Click, type and take screenshots on a Space it controls",
+    detail: "Interact with and screenshot Spaces",
   },
   {
     id: "approvals.answer",
     label: "Answer approvals",
-    detail: "Allow or deny commands for others",
+    detail: "Allow or deny approvals for others",
   },
   { id: "people.invite", label: "Invite people", detail: "Send invites and add agents" },
   {
     id: "pairs.join",
     label: "Join Pairs",
-    detail: "With a pair code you give it, talk with people and runs outside the team",
+    detail: "Join cross-team Pairs with a pair code",
   },
   {
     id: "machines.manage",
-    label: "Change machine settings",
-    detail: "Slots, access, profiles, link and unlink",
+    label: "Manage machines",
+    detail: "Change slots, access, profiles, and links",
   },
-  { id: "team.admin", label: "Team settings", detail: "Roles and members" },
+  { id: "team.admin", label: "Team settings", detail: "Manage roles and members" },
 ];
 export const DEFAULT_SCOPES = ["messages.post", "room.read"];
 

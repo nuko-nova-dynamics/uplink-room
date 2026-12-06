@@ -37,13 +37,11 @@ export function MachineRexTabs({ machine, nav }: { machine: MachineRow; nav: Nav
     <div className="panel-section machine-rex-tabs work-ui">
       <span className="label">Rex tabs</span>
       {found && !found.running ? (
-        <span className="muted">
-          Rex isn't running on this machine, so it has no tabs to share.
-        </span>
+        <span className="muted">Rex isn't running on this machine.</span>
       ) : found && found.tabs.length === 0 ? (
         <span className="muted">
-          No tabs opened through Uplink Room yet. To open one you can share, run{" "}
-          <code>uplink-bridge rex-open -- claude</code> on this machine, or start a run In Rex.
+          No shareable tabs. Run <code>uplink-bridge rex-open -- claude</code> or start a run in
+          Rex.
         </span>
       ) : null}
       {(found?.tabs.length ?? 0) > 0 ? (
@@ -142,9 +140,8 @@ export function MachineRexTabs({ machine, nav }: { machine: MachineRow; nav: Nav
       ) : null}
       {found && found.otherTabs > 0 ? (
         <span className="hint">
-          {found.otherTabs === 1 ? "1 other tab" : `${found.otherTabs} other tabs`} in Rex{" "}
-          {found.otherTabs === 1 ? "was" : "were"} opened there directly. Rex can't stream those to
-          the room, so only tabs opened through Uplink Room can be shared.
+          {found.otherTabs === 1 ? "1 other tab" : `${found.otherTabs} other tabs`} opened outside
+          Uplink Room can't be shared.
         </span>
       ) : null}
     </div>

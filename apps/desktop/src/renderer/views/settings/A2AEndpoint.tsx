@@ -48,7 +48,7 @@ export function CredentialFields({
 }) {
   return (
     <div className="field credential-fields work-ui">
-      <span className="label">Token the room sends it</span>
+      <span className="label">Endpoint token</span>
       <SegmentedControl
         className="seg"
         aria-label="Token kind"
@@ -80,14 +80,13 @@ export function CredentialFields({
           type="password"
           autoComplete="off"
           aria-label="Token"
-          placeholder="The token its gateway gave you for the room"
+          placeholder="Gateway token"
           value={value.secret}
           onValueChange={(secret) => onChange({ ...value, secret })}
         />
       ) : null}
       <span className="hint">
-        Not an agent key: this is what the agent's gateway expects from the room, such as a Hermes
-        per-peer token. It is kept sealed and never shown again.
+        Sent to the agent's gateway, not an agent key. Stored encrypted and never shown again.
       </span>
     </div>
   );
@@ -144,8 +143,8 @@ export function A2AEndpoint({ agent, canManage }: { agent: MemberRow; canManage:
       </div>
       {!peer ? (
         <span className="muted">
-          Not connected. Connect its A2A gateway (Hermes, OpenClaw or any A2A 1.0 or 0.3 agent) so
-          the room can send it work from tasks and mentions.
+          Connect an A2A gateway (Hermes, OpenClaw, or any A2A 1.0/0.3 agent) to send work from
+          tasks and mentions.
         </span>
       ) : (
         <>
@@ -160,25 +159,25 @@ export function A2AEndpoint({ agent, canManage }: { agent: MemberRow; canManage:
               ) : null}
               <div className="run-chips">
                 <span className="tag">
-                  {peer.card.streaming ? "Streams updates" : "Polled for updates"}
+                  {peer.card.streaming ? "Streaming" : "Polled"}
                 </span>
                 <span className="tag">
                   {peer.cancel === "supported"
-                    ? "Can be asked to stop"
+                    ? "Supports stop"
                     : peer.cancel === "unsupported"
-                      ? "Can't be asked to stop"
-                      : "Stop not tried yet"}
+                      ? "Can't stop"
+                      : "Stop untested"}
                 </span>
                 {peer.protocol.speaks === "0.3" ? (
                   <span
                     className="tag"
                     title={
                       peer.protocol.declared === "0.3"
-                        ? "Its Agent Card names A2A 0.3, so the room speaks 0.3 to it."
-                        : "Its Agent Card says A2A 1.0, but it answers only A2A 0.3, so the room speaks 0.3 to it."
+                        ? "Agent Card declares A2A 0.3."
+                        : "Agent Card declares A2A 1.0, but endpoint responds with A2A 0.3."
                     }
                   >
-                    Speaks A2A 0.3
+                    A2A 0.3
                   </span>
                 ) : null}
                 {peer.card.skills.map((s) => (
@@ -189,11 +188,11 @@ export function A2AEndpoint({ agent, canManage }: { agent: MemberRow; canManage:
               </div>
               {peer.card.needsCredential && !peer.credential ? (
                 <div className="note warn">
-                  Its card asks for{" "}
+                  Requires{" "}
                   {peer.card.security
                     .map((s) => (s.detail ? `${s.kind} (${s.detail})` : s.kind))
                     .join(" or ") || "a credential"}
-                  , and the room has no token for it.
+                  , but no token is set.
                 </div>
               ) : null}
             </>
@@ -212,8 +211,8 @@ export function A2AEndpoint({ agent, canManage }: { agent: MemberRow; canManage:
               <Tip
                 label={
                   peer.endpointUrl
-                    ? "Makes one harmless call with the room's token, to see whether it works and which A2A version answers"
-                    : "Its Agent Card has to be read first"
+                    ? "Tests the endpoint token and A2A version."
+                    : "Read the Agent Card first."
                 }
               >
                 <Button
@@ -228,14 +227,14 @@ export function A2AEndpoint({ agent, canManage }: { agent: MemberRow; canManage:
                 </Button>
               </Tip>
               <button className="btn" type="button" onClick={() => void recheck({ agentId })}>
-                <span className="control-label">Read the card again</span>
+                <span className="control-label">Refresh card</span>
               </button>
               <button className="btn" type="button" onClick={() => setEditing("address")}>
                 <span className="control-label">Change address</span>
               </button>
               <button className="btn" type="button" onClick={() => setEditing("token")}>
                 <span className="control-label">
-                  {peer.credential ? "Replace token" : "Add a token"}
+                  {peer.credential ? "Replace token" : "Add token"}
                 </span>
               </button>
               {peer.credential ? (
@@ -255,8 +254,8 @@ export function A2AEndpoint({ agent, canManage }: { agent: MemberRow; canManage:
               >
                 <span className="control-label truncate">
                   {peer.sendWork === "team"
-                    ? `Only ${agent.addedBy?.name ?? "its person"} sends work`
-                    : "Anyone sends work"}
+                    ? `Restrict to ${agent.addedBy?.name ?? "owner"}`
+                    : "Allow whole team"}
                 </span>
               </button>
               <button
@@ -336,7 +335,7 @@ function EndpointDialog({
     >
       {mode !== "token" ? (
         <Field className="field credential-fields work-ui">
-          <FieldLabel className="label">Its address</FieldLabel>
+          <FieldLabel className="label">Address</FieldLabel>
           <Input
             id="a2a-url"
             className="input"
@@ -345,9 +344,8 @@ function EndpointDialog({
             onValueChange={setUrl}
           />
           <FieldDescription className="hint">
-            The room reads its Agent Card from /.well-known/agent-card.json there, and sends
-            requests only to that address over https. It needs A2A 1.0 or 0.3 over JSON-RPC, and an
-            address the room's server can reach.
+            Reads /.well-known/agent-card.json over HTTPS. Must be reachable by the server (A2A 1.0
+            or 0.3 JSON-RPC).
           </FieldDescription>
         </Field>
       ) : null}

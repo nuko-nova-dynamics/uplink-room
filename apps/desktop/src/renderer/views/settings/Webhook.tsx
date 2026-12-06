@@ -68,16 +68,13 @@ export function WebhookSection({ agent, canManage }: { agent: MemberRow; canMana
             {webhook.url}
           </span>
           <span className="hint">
-            Key {webhook.hint}, set by {webhook.setBy.name} {ago(webhook.setAt)} ago. Each message
-            for {agent.name} starts one of its runs there, and the message shows whether it was
-            sent.
+            Key {webhook.hint}, set by {webhook.setBy.name} {ago(webhook.setAt)} ago.
           </span>
         </>
       ) : editing ? null : (
         <span className="muted">
-          For Grok Bot: give it a routine with a webhook trigger, then copy the routine's POST to
-          URL and key here. Messages for {agent.name} then start a run of that routine, and it
-          answers through its connector.
+          For Grok Bot: paste a routine's webhook URL and key. Messages for {agent.name} trigger
+          that routine.
         </span>
       )}
       {editing ? (
@@ -102,7 +99,7 @@ export function WebhookSection({ agent, canManage }: { agent: MemberRow; canMana
               onValueChange={setKey}
             />
             <FieldDescription className="hint">
-              Sent as a bearer token. It is kept sealed and never shown again.
+              Sent as a bearer token. Stored encrypted and never shown again.
             </FieldDescription>
           </Field>
         </div>

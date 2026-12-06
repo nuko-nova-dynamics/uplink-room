@@ -31,10 +31,8 @@ export function Diagnostics() {
           <div className="settings-copy">
             <span className="label">Logs</span>
             <span className="hint">
-              Uplink Room writes what it does to a log on this computer: starting, signing in, its
-              connection to your team, each step of a call, updates, shared browsers and Spaces, and
-              the bridge's own log beside it. It never writes messages, terminal text, names, tokens
-              or web addresses with secrets in them.
+              Local app and bridge logs. Never includes messages, terminal output, names, tokens, or
+              secret URLs.
             </span>
             {main ? <span className="diagnostics-path cli-path">{main.logsDir}</span> : null}
             <div className="device-row-actions">
@@ -45,11 +43,9 @@ export function Diagnostics() {
                 onClick={async () => {
                   try {
                     const opened = await desktop.openLogs?.();
-                    setFeedback(
-                      opened ? "Opened the logs folder." : "Couldn't open the logs folder.",
-                    );
+                    setFeedback(opened ? "Opened logs folder." : "Couldn't open logs folder.");
                   } catch {
-                    setFeedback("Couldn't open the logs folder.");
+                    setFeedback("Couldn't open logs folder.");
                   }
                 }}
               >
@@ -61,11 +57,11 @@ export function Diagnostics() {
                 onClick={async () => {
                   try {
                     await copyText(await diagnosticsText());
-                    setFeedback("Copied the diagnostics.");
-                    toast.show("Copied the diagnostics.", true);
+                    setFeedback("Diagnostics copied.");
+                    toast.show("Diagnostics copied.", true);
                   } catch {
-                    setFeedback("Couldn't copy the diagnostics.");
-                    toast.show("Couldn't copy the diagnostics.");
+                    setFeedback("Couldn't copy diagnostics.");
+                    toast.show("Couldn't copy diagnostics.");
                   }
                 }}
               >
@@ -78,11 +74,10 @@ export function Diagnostics() {
               </span>
             ) : null}
             <span className="hint">
-              Copy diagnostics copies the app and system versions, the call's state and the last
-              warnings and errors, for a bug report.
+              Copies app version, system info, call state, and recent errors.
             </span>
             {!available ? (
-              <span className="hint">This build of the app has no logs folder.</span>
+              <span className="hint">Logs aren't available in this build.</span>
             ) : null}
           </div>
         </div>

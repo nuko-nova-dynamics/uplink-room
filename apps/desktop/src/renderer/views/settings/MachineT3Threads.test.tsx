@@ -89,7 +89,7 @@ test("the list says what's shared; a room launch is locked on; search narrows by
   // Shared first, then waiting, then the rest.
   expect(rows()).toEqual(["Fix invoice rounding", "Totals per station", "Tax export for Ana", "Draft the Q4 roadmap", "Old migration"]);
   expect(boxState("Totals per station")).toEqual({ checked: true, disabled: true });
-  expect(host.textContent).toContain("started from the room, so it stays shared until it ends");
+  expect(host.textContent).toContain("started from Uplink Room");
   expect(boxState("Tax export")).toEqual({ checked: false, disabled: false });
   // Each box is named by its title and described by its project and state.
   const described = host.querySelector(`#${CSS.escape(box("Tax export").getAttribute("aria-describedby")!)}`);
@@ -114,7 +114,7 @@ test("Save sends exactly the threads picked, room launches left out, and Discard
   await act(async () => box("Tax export").click());
   await act(async () => box("Fix invoice").click());
   expect(host.querySelector(".t3-threads-foot")?.textContent).toContain(
-    "Share 1 thread and stop sharing 1 thread when you save. A thread you stop sharing keeps running in T3 Code",
+    "Share 1 thread and stop sharing 1 thread on save. Stopped threads keep running in T3 Code",
   );
   await act(async () => button("Discard")!.click());
   expect(boxState("Tax export").checked).toBe(false);
@@ -148,12 +148,12 @@ test("a refused save says why, keeps the picks, and saving again sends them agai
 
 test("with no threads, no bridge, or a bridge that can't list them, it says so and offers what helps", async () => {
   await show(fake({ ...LIST, threads: [], missing: [] }));
-  expect(host.textContent).toContain("T3 Code has no threads on this computer yet. New threads show up here, private until you share them.");
+  expect(host.textContent).toContain("No T3 Code threads on this computer yet.");
   expect(host.querySelector('input[type="search"]')).toBeNull();
   expect(host.textContent).not.toContain("of 0 shared");
   // The bridge is off: this computer is known from its pairing.
   await show(fake({ state: "bridge_off" }));
-  expect(host.textContent).toContain("The bridge isn't running on this computer");
+  expect(host.textContent).toContain("Bridge isn't running on this computer");
   let calls = 0;
   await show({ ...fake({ state: "unavailable", error: "The bridge running on this computer can't list T3 Code threads." }), read: async () => (calls++, { state: "unavailable", error: "The bridge running on this computer can't list T3 Code threads." }) });
   expect(host.querySelector('[role="alert"]')?.textContent).toContain("can't list T3 Code threads");
@@ -161,5 +161,5 @@ test("with no threads, no bridge, or a bridge that can't list them, it says so a
   await act(async () => button("Try again")!.click());
   expect(calls).toBe(before + 1);
   await show(fake({ ...LIST, threads: [], missing: [], otherEnvironment: 2 }));
-  expect(host.textContent).toContain("2 threads were shared while T3 Code here was another environment, so none of them is shared now.");
+  expect(host.textContent).toContain("2 previously shared threads belonged to another T3 Code environment.");
 });

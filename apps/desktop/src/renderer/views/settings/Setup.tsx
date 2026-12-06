@@ -27,12 +27,12 @@ export function SetupSettings({ permissions, onRunSetup }: { permissions: Permis
           {mac || perms.state === null ? (
             <PermissionList api={permissions} state={perms.state} onState={perms.setState} />
           ) : (
-            <p className="hint">This computer doesn't ask for permissions. Calls use the devices you pick in a call.</p>
+            <p className="hint">No system permissions required.</p>
           )}
         </div>
         {cli.status !== null || cli.error ? (
           <div className="panel-section">
-            <span className="label">The bridge on this {mac ? "Mac" : "computer"}</span>
+            <span className="label">Bridge on this {mac ? "Mac" : "computer"}</span>
             <BridgeCliRow cli={cli} />
           </div>
         ) : null}

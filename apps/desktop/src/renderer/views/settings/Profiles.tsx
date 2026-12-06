@@ -28,26 +28,25 @@ const KEEP_CHOICES = [
 export function Profiles() {
   const profiles = useRoomQuery(api.profiles.mine, {});
   const remove = useAct(api.profiles.remove, {
-    success: "Profile deleted. The bridge removes it from the machine.",
+    success: "Profile deleted.",
   });
   const [creating, setCreating] = useState(false);
 
   return (
     <>
       <div className="pane-title">
-        <h2>Your profiles</h2>
+        <h2>Profiles</h2>
         <button className="btn primary" type="button" onClick={() => setCreating(true)}>
           <Icon name="plus" /> New profile
         </button>
       </div>
       <p className="muted" style={{ maxWidth: 640 }}>
-        A profile is your own logins, settings and skills on one machine, kept apart from the
-        machine setup. It exists only on the machine where you made it, and the bridge deletes it
-        when it expires.
+        Your personal logins, settings, and skills on a machine, deleted automatically when they
+        expire.
       </p>
       <div className="panel">
         {profiles && profiles.length === 0 ? (
-          <Empty>You have no profiles, so terminals use each machine's setup.</Empty>
+          <Empty>No profiles yet.</Empty>
         ) : null}
         {(profiles?.length ?? 0) > 0 ? (
           <table className="table profiles-table">
@@ -65,7 +64,7 @@ export function Profiles() {
                 <tr key={p.profileId}>
                   <td>{p.name}</td>
                   <td className="mono">{p.machine?.name ?? "Gone"}</td>
-                  <td>{p.status === "creating" ? "Being made" : "Ready"}</td>
+                  <td>{p.status === "creating" ? "Creating" : "Ready"}</td>
                   <td className="muted">{timeLeft(p.expiresAt)}</td>
                   <td style={{ textAlign: "right" }}>
                     <button
@@ -90,7 +89,7 @@ export function Profiles() {
 function CreateProfile({ onClose }: { onClose: () => void }) {
   const session = useSession();
   const machines = useRoomQuery(api.machines.list, {});
-  const create = useAct(api.profiles.create, { success: "Profile is being made" });
+  const create = useAct(api.profiles.create, { success: "Creating profile…" });
   const [machineId, setMachineId] = useState("");
   const [name, setName] = useState("");
   const [keepMs, setKeepMs] = useState(7 * DAY);
@@ -146,7 +145,7 @@ function CreateProfile({ onClose }: { onClose: () => void }) {
             disabled={!machine || !name.trim() || Boolean(blocked) || (readable && !accepted)}
             onClick={submit}
           >
-            Make profile
+            Create profile
           </Button>
         </>
       }
@@ -180,9 +179,6 @@ function CreateProfile({ onClose }: { onClose: () => void }) {
         {blocked ? (
           <FieldDescription className="hint amber-text">{blocked}</FieldDescription>
         ) : null}
-        {!machineId ? (
-          <FieldDescription className="hint">Choose a machine to make a profile.</FieldDescription>
-        ) : null}
       </Field>
       <Field className="field">
         <FieldLabel className="label">Name</FieldLabel>
@@ -212,15 +208,14 @@ function CreateProfile({ onClose }: { onClose: () => void }) {
           ))}
         </SegmentedControl>
         <span className="hint">
-          {machine ? `${machine.name} keeps profiles for at most ${span(longest)}. ` : ""}
-          The bridge deletes the profile when time is up, with your logins in it.
+          {machine ? `Max ${span(longest)} on ${machine.name}. ` : ""}
+          Deleted with its logins when it expires.
         </span>
       </div>
       {readable && owner ? (
         <div className="note warn" role="alert">
-          <b>{owner.name} can read everything in this profile, including your logins.</b> The
-          machine belongs to {owner.name}, so anything you sign in to or store on it is readable by
-          them. Make a profile here only if you are fine with that.
+          <b>{owner.name} can read everything in this profile, including your logins.</b> This
+          machine belongs to {owner.name}.
           <label
             className="row-flex"
             style={{ marginTop: 8, cursor: "pointer", alignItems: "flex-start" }}
@@ -229,7 +224,7 @@ function CreateProfile({ onClose }: { onClose: () => void }) {
               checked={accepted}
               onCheckedChange={(checked) => setAccepted(checked === true)}
             />
-            <span>I understand that {owner.name} can read my logins in this profile.</span>
+            <span>I understand {owner.name} can read my logins here.</span>
           </label>
         </div>
       ) : null}
