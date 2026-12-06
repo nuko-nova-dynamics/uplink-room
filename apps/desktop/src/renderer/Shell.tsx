@@ -13,6 +13,7 @@ import {
 } from "@ui-sdk/react/menu";
 import { Toggle } from "@ui-sdk/react/toggle";
 import { Tip } from "./components/Tip";
+import { DirectMessageMenu, showsConversation } from "./components/chat/CloseConversation";
 import { api, type Id, type MyTeam } from "./lib/api";
 import { useAct, useRoomQuery, useSession, useSoftRoomQuery, useToast } from "./lib/session";
 import { markOnboarded, onboarded, type Preferences } from "./lib/theme";
@@ -285,7 +286,8 @@ export function ShellView({
   for (const c of channels ?? []) seen.current.set(c.channelId, { name: c.name, kind: c.kind });
   const is = (target: Route) => (sameRoute(route, target) ? ("page" as const) : undefined);
   // Conversations fold to what's live, so chat doesn't compete with the work: the one open, a
-  // mention of you, or something unread in a conversation you hear from. Calls are in Voice.
+  // mention of you, or something unread in a conversation you hear from. Calls are in Voice. A
+  // direct message you closed stays out, even under "All conversations" (showsConversation).
   const [allConversations, setAllConversations] = useStoredFlag(
     "uplink.sidebar.allConversations",
     false,
@@ -293,15 +295,18 @@ export function ShellView({
   const [projectsOpen, setProjectsOpen] = useStoredFlag("uplink.sidebar.projectsOpen", false);
   const showConversation = (c: {
     channelId: Id<"channels">;
+    closed?: boolean;
     unread: number;
     mentions: number;
     notify?: string;
   }) =>
-    allConversations ||
-    is({ name: "channel", channelId: c.channelId }) !== undefined ||
-    c.mentions > 0 ||
-    (c.unread > 0 && c.notify !== "none");
-  const conversationCount = (channels ?? []).length + (pairs ?? []).length;
+    showsConversation(c, {
+      open: is({ name: "channel", channelId: c.channelId }) !== undefined,
+      all: allConversations,
+    });
+  // Closed direct messages aren't counted as hidden: "All conversations" doesn't bring them back.
+  const conversationCount =
+    (channels ?? []).filter((c) => !c.closed).length + (pairs ?? []).length;
   const shownConversations =
     (channels ?? []).filter(showConversation).length +
     (pairs ?? []).filter(
@@ -683,7 +688,12 @@ export function ShellView({
               {directMessages.filter(showConversation).map((dm) => {
                 const other = (dm.members ?? []).find((m) => m.memberId !== session.me.memberId);
                 return (
-                  <div key={dm.channelId}>
+                  <DirectMessageMenu
+                    key={dm.channelId}
+                    channelId={dm.channelId}
+                    open={is({ name: "channel", channelId: dm.channelId }) !== undefined}
+                    onLeave={openInbox}
+                  >
                     <button
                       type="button"
                       className={`nav-item dm-item ${dm.unread > 0 && dm.notify !== "none" ? "unread" : ""}`}
@@ -715,7 +725,7 @@ export function ShellView({
                         mentions={dm.mentions}
                       />
                     </button>
-                  </div>
+                  </DirectMessageMenu>
                 );
               })}
 

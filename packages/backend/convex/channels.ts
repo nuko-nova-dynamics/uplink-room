@@ -43,6 +43,7 @@ async function channelRow(
   c: Doc<"channels">,
   sweeps: Map<string, Doc<"messageSweeps">[]>,
   limit: CallQualityLimit,
+  closedThrough?: number,
 ) {
   const counts = await readSummary(ctx, c, actor.member._id, { sweeps, joined: actor.member._creationTime });
   const chosen = c.callQuality ?? "standard";
@@ -60,6 +61,11 @@ async function channelRow(
     callQuality: effectiveVoice(chosen, limit),
     /** The one chosen with channels.setCallQuality. Above `callQuality` only while the team's limit is lower. */
     callQualityChosen: chosen,
+    /**
+     * A direct message you closed (channels.close) with nothing new since: the app leaves it out of
+     * the sidebar. Always false for channels.
+     */
+    closed: isDirect(c) && isClosed(c, closedThrough),
   };
   if (isPrivate(c)) {
     const members = await Promise.all((await memberIdsOf(ctx, c)).map((id) => memberView(ctx, id)));
@@ -97,7 +103,7 @@ async function channelRow(
 export const { person: list, agent: listAgent } = roomQuery({
   name: "channels.list",
   description:
-    "List the team's channels that aren't archived, with the project each belongs to, and the private channels you are in (kind: 'private', with their members and createdBy), oldest first; then the direct messages you are in (kind: 'direct', with their members and the live runs in them, each named such as Claude Code (Julio) and, when people outside the direct message can see its output, with a warning to show whoever writes there and seenBy (team, or outside for a run from another private place), newest activity first; a direct message's name is its runs' names, then its other members'). Private channels you aren't in are never listed, for admins either. Each has your unread count, how many unread messages mention you or reply to you, your notification level, readSeq and lastSeq (the \"new\" divider goes after readSeq), and the voice quality of its calls: callQuality is what calls use (standard: Opus mono 48 kbps; high: mono 96 kbps; music: stereo 128 kbps with noise suppression and auto gain off), callQualityChosen what channels.setCallQuality set, which the team's limit (teams.settings) can cap.",
+    "List the team's channels that aren't archived, with the project each belongs to, and the private channels you are in (kind: 'private', with their members and createdBy), oldest first; then the direct messages you are in (kind: 'direct', with their members and the live runs in them, each named such as Claude Code (Julio) and, when people outside the direct message can see its output, with a warning to show whoever writes there and seenBy (team, or outside for a run from another private place), newest activity first; a direct message's name is its runs' names, then its other members'). Private channels you aren't in are never listed, for admins either. A direct message you closed (channels.close) with nothing posted since has closed: true; the app leaves it out of the sidebar. Each has your unread count, how many unread messages mention you or reply to you, your notification level, readSeq and lastSeq (the \"new\" divider goes after readSeq), and the voice quality of its calls: callQuality is what calls use (standard: Opus mono 48 kbps; high: mono 96 kbps; music: stereo 128 kbps with noise suppression and auto gain off), callQualityChosen what channels.setCallQuality set, which the team's limit (teams.settings) can cap.",
   scope: "room.read",
   args: {},
   handler: async (ctx, actor) => {
@@ -113,7 +119,9 @@ export const { person: list, agent: listAgent } = roomQuery({
       .withIndex("by_member", (q) => q.eq("memberId", actor.member._id))
       .collect();
     const direct: Doc<"channels">[] = [];
+    const closedThrough = new Map<Id<"channels">, number | undefined>();
     for (const row of memberships) {
+      closedThrough.set(row.channelId, row.closedThrough);
       const channel = await ctx.db.get(row.channelId);
       if (!channel || channel.teamId !== actor.teamId || channel.archivedAt !== undefined) continue;
       if (isPrivate(channel)) team.push(channel);
@@ -127,7 +135,7 @@ export const { person: list, agent: listAgent } = roomQuery({
     direct.sort((a, b) => (b.lastMessageAt ?? b._creationTime) - (a.lastMessageAt ?? a._creationTime));
     const sweeps = await teamSweeps(ctx, actor.teamId);
     const limit = limitOf(await ctx.db.get(actor.teamId));
-    return Promise.all([...team, ...direct].map((c) => channelRow(ctx, actor, c, sweeps, limit)));
+    return Promise.all([...team, ...direct].map((c) => channelRow(ctx, actor, c, sweeps, limit, closedThrough.get(c._id))));
   },
 });
 
@@ -218,8 +226,12 @@ export async function openDirectChannel(
     .query("channels")
     .withIndex("by_team_member_key", (q) => q.eq("teamId", actor.teamId).eq("memberKey", memberKey))
     .first();
-  // One from before the warning gets its line now, once (ADR 0039, amended 2026-11-05).
-  if (existing && existing.archivedAt === undefined) return { channelId: existing._id, warnings: await directWarnings(ctx, existing) };
+  if (existing && existing.archivedAt === undefined) {
+    // Opening one you closed (channels.close) brings it back to your sidebar.
+    await reopenFor(ctx, existing._id, actor.member._id);
+    // One from before the warning gets its line now, once (ADR 0039, amended 2026-11-05).
+    return { channelId: existing._id, warnings: await directWarnings(ctx, existing) };
+  }
   const now = Date.now();
   const channelId = await ctx.db.insert("channels", {
     teamId: actor.teamId,
@@ -407,6 +419,65 @@ export const { person: leave, agent: leaveAgent } = roomMutation({
     const channel = await privateChannel(ctx, actor, args.channelId);
     await removeFromChannel(ctx, actor, channel, actor.member._id);
     await audit(ctx, actor, "channel.left", channel._id, { channelId: channel._id });
+    return null;
+  },
+});
+
+// ---------- closing a direct message ----------
+
+/** Whether a direct message closed through `closedThrough` is still closed: nothing was posted since. */
+function isClosed(channel: Doc<"channels">, closedThrough: number | undefined): boolean {
+  return closedThrough !== undefined && (channel.lastSeq ?? 0) <= closedThrough;
+}
+
+/** The actor's own row in a direct message they can see. Anything else is refused. */
+async function ownDirectRow(ctx: QueryCtx, actor: Actor, channelId: Id<"channels">) {
+  const channel = await channelAccess(ctx, actor, channelId);
+  if (!isDirect(channel)) throw roomError("invalid", "Only a direct message can be closed. Leave a private channel instead (channels.leave).");
+  const row = await ctx.db
+    .query("channelMembers")
+    .withIndex("by_channel_member", (q) => q.eq("channelId", channel._id).eq("memberId", actor.member._id))
+    .unique();
+  if (!row) throw roomError("not_found", "Not found in this team.");
+  return { channel, row };
+}
+
+/** Clears a member's close on a direct message, if they had one. */
+async function reopenFor(ctx: MutationCtx, channelId: Id<"channels">, memberId: Id<"members">) {
+  const row = await ctx.db
+    .query("channelMembers")
+    .withIndex("by_channel_member", (q) => q.eq("channelId", channelId).eq("memberId", memberId))
+    .unique();
+  if (row && row.closedThrough !== undefined) await ctx.db.patch(row._id, { closedThrough: undefined, closedAt: undefined });
+}
+
+export const { person: close, agent: closeAgent } = roomMutation({
+  name: "channels.close",
+  description:
+    "Close a direct message you're in, as in Slack: it leaves your sidebar (channels.list gives it closed: true) and is marked read. It comes back by itself when anyone posts in it, and when you open it again (channels.openDirect or channels.reopen). Only for you: the others still see it. Nothing is deleted and you stay in it, so its history stays. Team and private channels can't be closed.",
+  scope: "room.read",
+  agentAudit: false,
+  args: { channelId: v.id("channels") },
+  handler: async (ctx, actor, args) => {
+    const { channel, row } = await ownDirectRow(ctx, actor, args.channelId);
+    const seq = channel.lastSeq ?? 0;
+    await ctx.db.patch(row._id, { closedThrough: seq, closedAt: Date.now() });
+    // A closed conversation has nothing waiting in it, so its unread count doesn't linger out of sight.
+    await markReadUpTo(ctx, channel, actor.member._id, seq);
+    return null;
+  },
+});
+
+export const { person: reopen, agent: reopenAgent } = roomMutation({
+  name: "channels.reopen",
+  description:
+    "Bring a direct message you closed (channels.close) back to your sidebar. The app calls it when you open one, from a link or a mention. Does nothing for one that isn't closed.",
+  scope: "room.read",
+  agentAudit: false,
+  args: { channelId: v.id("channels") },
+  handler: async (ctx, actor, args) => {
+    const { channel } = await ownDirectRow(ctx, actor, args.channelId);
+    await reopenFor(ctx, channel._id, actor.member._id);
     return null;
   },
 });

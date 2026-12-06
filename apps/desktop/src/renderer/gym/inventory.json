@@ -4602,6 +4602,34 @@
       "role": "dialog"
     },
     {
+      "id": "close-conversation-direct-message-menu",
+      "name": "DirectMessageMenu",
+      "kind": "component",
+      "sources": ["apps/desktop/src/renderer/components/chat/CloseConversation.tsx"],
+      "selector": ".dm-item[aria-current=\"page\"]",
+      "zoom": false,
+      "states": [
+        {
+          "id": "default",
+          "gymState": "chat-dm"
+        }
+      ],
+      "notApplicable": {
+        "hover": "The row is the sidebar's direct-message button, inventoried with the shell; it has no hover presentation of its own.",
+        "focus-visible": "The row is the sidebar's direct-message button, inventoried with the shell; it has no focus-visible presentation of its own.",
+        "pressed": "The row is the sidebar's direct-message button, inventoried with the shell; it has no pressed presentation of its own.",
+        "open": "Its menu opens on a right-click or the context-menu key, and Step has no right-click; CloseConversation.test.tsx opens it.",
+        "selected": "The row is the sidebar's direct-message button, inventoried with the shell; it has no selected presentation of its own.",
+        "disabled": "Close conversation is always available on a direct message.",
+        "loading": "Closing has no pending state: the row leaves the sidebar when the room answers.",
+        "error": "A failed close shows the app's toast, inventoried with Toast.",
+        "empty": "With no direct messages there is no row.",
+        "overflow": "Its one item has a fixed label.",
+        "many": "It has one item."
+      },
+      "role": "menu"
+    },
+    {
       "id": "composer-composer",
       "name": "Composer",
       "kind": "component",
