@@ -37,8 +37,8 @@ A pull request from a first-time contributor waits for a maintainer to approve i
 ## Conventions
 
 - **Words.** `GLOSSARY.md` says which word to use for each concept and which to avoid. Use it in code, UI copy and docs.
-- **Decisions.** A choice that's hard to reverse gets an ADR in `docs/adr/`. Read the ones near your change before you start.
-- **The look.** UI follows `DESIGN.md`. The desktop app's controls are built on [UI SDK](https://ui-sdk.dev), enforced by `pnpm lint`.
+- **Decisions.** A choice that's hard to reverse gets an ADR in `docs/adr/`. Read the ones near your change before you start; `docs/agents/domain.md` explains the format.
+- **The look.** UI follows `DESIGN.md`. The desktop app's controls are built on [UI SDK](https://ui-sdk.dev); `AGENTS.md` lists which component to use for each kind of control.
 - **Every action goes through the Room API.** The desktop app has no endpoints of its own (ADR 0003). New behavior belongs in `packages/backend`, with the app calling it.
 - **Tests.** Add about one test per behavior you add or fix, next to the existing tests for that area. A test for a bug should fail without your fix.
 - **Errors found in the wild.** When a Sentry report shows a new kind of error, add a lint rule or a TLA+ model that keeps it out (`docs/error-reports.md`).
