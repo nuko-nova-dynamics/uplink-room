@@ -1,7 +1,7 @@
 {
   "name": "@uplink-room/notetaker",
   "license": "MIT",
-  "version": "0.2.30",
+  "version": "0.2.31",
   "private": true,
   "description": "The Notetaker: an Uplink Room agent that transcribes calls and proposes tasks (ADR 0008).",
   "type": "module",
