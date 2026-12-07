@@ -256,3 +256,131 @@ async fn follow_fetch_redirects_without_disclosing_the_key_or_referrer_to_anothe
     redirects.join().unwrap();
     last.join().unwrap();
 }
+
+#[tokio::test]
+async fn upload_uses_the_correct_grant_and_sends_only_file_bytes_to_storage() {
+    for (as_run, key, declared_type, expected_type, fn_name, args) in [
+        (
+            false,
+            "urs_fixture",
+            None,
+            "image/png",
+            "messages.attachUrl",
+            json!({"teamId": "t_fixture"}),
+        ),
+        (
+            true,
+            "urr_fixture",
+            Some("image/fixture"),
+            "image/fixture",
+            "joined.attachUrl",
+            json!({}),
+        ),
+    ] {
+        let payload = b"\x89PNG\r\n\x1a\n\x00\xff";
+        let storage = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let grant = format!(
+            "http://{}/attachment?signature=fixture",
+            storage.local_addr().unwrap()
+        );
+        let (url, room_server) = serve(move |line, headers, body| {
+            assert_eq!(line, "POST /api/v1/call HTTP/1.1");
+            assert!(headers.contains(&format!("authorization: Bearer {key}\r\n")));
+            assert_eq!(
+                serde_json::from_str::<Value>(body).unwrap(),
+                json!({"fn": fn_name, "args": args})
+            );
+            (
+                200,
+                json!({"ok": true, "result": {"uploadUrl": grant, "uploadId": "u_fixture"}})
+                    .to_string(),
+            )
+        });
+        let storage_server = thread::spawn(move || {
+            let (mut stream, _) = storage.accept().unwrap();
+            let (line, headers, bytes) = read_request(&mut stream);
+            assert_eq!(
+                line.trim_end(),
+                "POST /attachment?signature=fixture HTTP/1.1"
+            );
+            assert_eq!(bytes, payload);
+            assert!(headers.contains(&format!("content-type: {expected_type}\r\n")));
+            assert!(!headers.contains("authorization:"));
+            assert!(!headers.contains("referer:"));
+            let body = b"\xef\xbb\xbf{\"storageId\":\"s_fixture\"}";
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            )
+            .unwrap();
+            stream.write_all(body).unwrap();
+        });
+        let room = RoomClient::new(&url, key).unwrap();
+        let attachment = room
+            .upload(
+                payload.to_vec(),
+                "café.PNG",
+                declared_type,
+                Some("t_fixture"),
+                as_run,
+            )
+            .await
+            .unwrap();
+        room_server.join().unwrap();
+        storage_server.join().unwrap();
+        assert_eq!(
+            serde_json::to_value(attachment).unwrap(),
+            json!({"uploadId":"u_fixture","storageId":"s_fixture","name":"café.PNG"})
+        );
+    }
+}
+
+#[tokio::test]
+async fn upload_distinguishes_a_bad_grant_from_a_storage_http_failure() {
+    let (bad_room, bad_grant) = serve(|_, _, _| {
+        (
+            200,
+            r#"{"ok":true,"result":{"uploadId":"u_fixture"}}"#.into(),
+        )
+    });
+    let e = RoomClient::new(&bad_room, "urk_fixture")
+        .unwrap()
+        .upload(b"samples".to_vec(), "a.txt", None, None, false)
+        .await
+        .unwrap_err();
+    bad_grant.join().unwrap();
+    assert_eq!(
+        (e.code.as_str(), e.status, e.message.as_str()),
+        (
+            "bad_response",
+            200,
+            "messages.attachUrl returned no upload URL."
+        )
+    );
+
+    let (storage_url, store) = serve(|line, headers, body| {
+        assert_eq!(line, "POST /storage HTTP/1.1");
+        assert!(!headers.contains("authorization:"));
+        assert_eq!(body, "samples");
+        (413, r#"{"storageId":"not-a-success"}"#.into())
+    });
+    let (room_url, grant) = serve(move |_, _, _| {
+        (200, json!({"ok":true,"result":{"uploadId":"u_fixture","uploadUrl":format!("{storage_url}/storage")}}).to_string())
+    });
+    let e = RoomClient::new(&room_url, "urk_fixture")
+        .unwrap()
+        .upload(b"samples".to_vec(), "a.txt", None, None, false)
+        .await
+        .unwrap_err();
+    grant.join().unwrap();
+    store.join().unwrap();
+    assert_eq!(
+        (e.code.as_str(), e.status, e.message.as_str()),
+        (
+            "bad_response",
+            413,
+            "The upload of a.txt failed (HTTP 413)."
+        )
+    );
+}

@@ -1,4 +1,5 @@
 use reqwest::{Client, Url, header::CONTENT_TYPE};
+use serde::Serialize;
 use serde_json::{Map, Value, json};
 use std::fmt;
 
@@ -42,6 +43,36 @@ pub(crate) fn secure_url(raw: &str) -> Result<Url, RoomApiError> {
             ),
             0,
         )),
+    }
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UploadedAttachment {
+    pub upload_id: String,
+    pub storage_id: String,
+    pub name: String,
+}
+
+fn content_type_for(name: &str) -> &'static str {
+    match name
+        .rsplit_once('.')
+        .map(|(_, ext)| ext.to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("png") => "image/png",
+        Some("jpg" | "jpeg") => "image/jpeg",
+        Some("gif") => "image/gif",
+        Some("webp") => "image/webp",
+        Some("svg") => "image/svg+xml",
+        Some("pdf") => "application/pdf",
+        Some("txt" | "log") => "text/plain",
+        Some("md") => "text/markdown",
+        Some("csv") => "text/csv",
+        Some("json") => "application/json",
+        Some("html") => "text/html",
+        Some("zip") => "application/zip",
+        _ => "application/octet-stream",
     }
 }
 
@@ -95,6 +126,75 @@ impl RoomClient {
             ));
         }
         Ok(body.get_mut("result").map_or(Value::Null, Value::take))
+    }
+
+    pub async fn upload(
+        &self,
+        bytes: Vec<u8>,
+        name: &str,
+        content_type: Option<&str>,
+        team_id: Option<&str>,
+        as_run: bool,
+    ) -> Result<UploadedAttachment, RoomApiError> {
+        let (function, args) = if as_run {
+            ("joined.attachUrl", Map::new())
+        } else {
+            (
+                "messages.attachUrl",
+                team_id
+                    .map(|id| Map::from_iter([("teamId".into(), json!(id))]))
+                    .unwrap_or_default(),
+            )
+        };
+        let target = self.call(function, args).await?;
+        let (Some(url), Some(upload_id)) =
+            (target["uploadUrl"].as_str(), target["uploadId"].as_str())
+        else {
+            return Err(RoomApiError::new(
+                "bad_response",
+                format!("{function} returned no upload URL."),
+                200,
+            ));
+        };
+        // The signed storage URL is the upload authorization. The Room bearer stays on Room.
+        let response = self
+            .http
+            .post(url)
+            .header(
+                CONTENT_TYPE,
+                content_type.unwrap_or_else(|| content_type_for(name)),
+            )
+            .body(bytes)
+            .send()
+            .await
+            .map_err(|_| {
+                RoomApiError::new(
+                    "network_error",
+                    format!("Could not upload {name}: fetch failed"),
+                    0,
+                )
+            })?;
+        let status = response.status();
+        if status.is_success()
+            && let Ok(bytes) = response.bytes().await
+        {
+            let text =
+                String::from_utf8_lossy(bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&bytes));
+            if let Ok(body) = serde_json::from_str::<Value>(&text)
+                && let Some(storage_id) = body["storageId"].as_str()
+            {
+                return Ok(UploadedAttachment {
+                    upload_id: upload_id.into(),
+                    storage_id: storage_id.into(),
+                    name: name.into(),
+                });
+            }
+        }
+        Err(RoomApiError::new(
+            "bad_response",
+            format!("The upload of {name} failed (HTTP {}).", status.as_u16()),
+            status.as_u16(),
+        ))
     }
 
     async fn request(&self, path: &str, payload: Option<Value>) -> Result<Value, RoomApiError> {
