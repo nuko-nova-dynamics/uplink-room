@@ -369,9 +369,34 @@ jobs:
           fi
           run_suite
 
+  rust:
+    name: Rust (${{ matrix.os }})
+    if: ${{ !inputs.job || inputs.job == 'all' }}
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    env:
+      RUSTUP_TOOLCHAIN: 1.99.1
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install Rune's Linux dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends mesa-vulkan-drivers libvulkan1 libxkbcommon-dev libwayland-dev
+      - name: Install Rust and Clippy
+        run: rustup toolchain install ${{ env.RUSTUP_TOOLCHAIN }} --profile minimal --component clippy --no-self-update
+      - run: cargo build --workspace --locked
+      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - run: cargo test --workspace --locked
+
   check-linux:
     name: "${{ inputs.job && inputs.job != 'all' && 'manual: check (linux)' || 'check (linux)' }}"
-    needs: [changes, linux-test]
+    needs: [changes, linux-test, rust]
     if: always()
     runs-on: ubuntu-latest
     steps:
@@ -386,6 +411,12 @@ jobs:
             echo "::error::Linux tests finished with status: ${{ needs.linux-test.result }}."
             exit 1
           fi
+
+      - name: Verify Rust workspace results
+        if: ${{ (!inputs.job || inputs.job == 'all') && needs.rust.result != 'success' }}
+        run: |
+          echo "::error::Rust workspace checks finished with status: ${{ needs.rust.result }}."
+          exit 1
 
   windows-test:
     name: windows (${{ matrix.suite }})
