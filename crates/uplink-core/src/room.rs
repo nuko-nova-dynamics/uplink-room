@@ -220,7 +220,12 @@ impl RoomClient {
             .await
             .map_err(network_error)?;
         let status = response.status();
-        let bytes = response.bytes().await.map_err(network_error)?;
+        // Fetch returned headers, but a failed body read is neither a retryable
+        // connection failure nor a verified Room refusal.
+        let bytes = response
+            .bytes()
+            .await
+            .map_err(|_| RoomApiError::new("error", "terminated", 0))?;
         let text = String::from_utf8_lossy(bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&bytes));
         let body = serde_json::from_str::<Value>(&text).ok();
         if !status.is_success() {
