@@ -390,6 +390,8 @@ fn exercise_inflight_take(close_stdio: bool) {
         fs::rename(tmp, &receipt).unwrap();
     };
     save("old");
+    let (registered, registration) = mpsc::channel();
+    let (start_delivery, delivery) = mpsc::channel();
     let ws = thread::spawn(move || {
         for &token in if close_stdio {
             &["old"][..]
@@ -414,6 +416,12 @@ fn exercise_inflight_take(close_stdio: bool) {
                 );
                 let version = |set: Value, n: u64| json!({"querySet":set,"identity":0,"ts":STANDARD.encode(n.to_le_bytes())});
                 let frame = json!({"type":"Transition","startVersion":version(json!(0),0),"endVersion":version(msg["newVersion"].clone(),1),"modifications":[{"type":"QueryUpdated","queryId":add["queryId"],"logLines":[],"journal":null,"value":{"waiting":1.0}}]});
+                if token == "old" {
+                    registered.send(()).unwrap();
+                    delivery
+                        .recv_timeout(Duration::from_secs(8))
+                        .expect("test released the waiting update");
+                }
                 peer.send(Message::Text(frame.to_string().into())).unwrap();
                 break;
             }
@@ -461,6 +469,16 @@ fn exercise_inflight_take(close_stdio: bool) {
     let response=s.request(1,"initialize",json!({"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"probe","version":"1"}}));
     assert!(response["capabilities"]["experimental"]["claude/channel"].is_object());
     s.send(json!({"jsonrpc":"2.0","method":"notifications/initialized"}));
+    // On Windows, the harness lineage check can take up to 15 seconds before starting the watch.
+    let startup = if cfg!(windows) {
+        Duration::from_secs(15)
+    } else {
+        Duration::ZERO
+    };
+    registration
+        .recv_timeout(startup + Duration::from_secs(8))
+        .expect("original run registered its authenticated waiting watch");
+    start_delivery.send(()).unwrap();
     taking
         .recv_timeout(Duration::from_secs(8))
         .expect("original run took a claim");
