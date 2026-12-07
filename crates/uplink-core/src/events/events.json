@@ -1,0 +1,282 @@
+[
+  {
+    "name": "room.message.addressed",
+    "description": "A room message addressed to you: mentions, direct messages, replies to your messages, and channels you watch. Backed by messages.addressed with monotonic 7-day cursors.",
+    "delivery": [
+      "push",
+      "poll"
+    ],
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "channelId": {
+          "type": "string",
+          "description": "Optional channelId filter."
+        },
+        "teamId": {
+          "type": "string",
+          "description": "Optional teamId (required only for CLI sign-ins in multiple teams)."
+        }
+      },
+      "additionalProperties": false
+    },
+    "payloadSchema": {
+      "type": "object",
+      "properties": {
+        "messageId": {
+          "type": "string"
+        },
+        "channelId": {
+          "type": "string"
+        },
+        "channel": {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string"
+            },
+            "label": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "label"
+          ]
+        },
+        "author": {
+          "type": "object"
+        },
+        "asRun": {
+          "type": "object"
+        },
+        "reason": {
+          "type": "string"
+        },
+        "preview": {
+          "type": "string"
+        },
+        "replyTo": {
+          "type": "string"
+        },
+        "at": {
+          "type": "number"
+        },
+        "seq": {
+          "type": "number"
+        }
+      },
+      "required": [
+        "messageId",
+        "channelId",
+        "channel",
+        "reason",
+        "preview",
+        "at",
+        "seq"
+      ]
+    }
+  },
+  {
+    "name": "room.run.changed",
+    "description": "A run you drive, started, or explicitly follow changed state (working, needs_input, done, failed, etc.). Backed by runs.changes with monotonic cursors.",
+    "delivery": [
+      "push",
+      "poll"
+    ],
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "runIds": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Optional list of runIds to follow (at most 50)."
+        },
+        "teamId": {
+          "type": "string",
+          "description": "Optional teamId (required only for CLI sign-ins in multiple teams)."
+        }
+      },
+      "additionalProperties": false
+    },
+    "payloadSchema": {
+      "type": "object",
+      "properties": {
+        "runId": {
+          "type": "string"
+        },
+        "state": {
+          "type": "string"
+        },
+        "stateChangedAt": {
+          "type": "number"
+        },
+        "harness": {
+          "type": "string"
+        },
+        "label": {
+          "type": "string"
+        },
+        "taskId": {
+          "type": "string"
+        },
+        "channelId": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "runId",
+        "state",
+        "stateChangedAt"
+      ]
+    }
+  },
+  {
+    "name": "room.pair.message",
+    "description": "A new message posted in one of your Pairs (ADR 0027 / ADR 0034). Backed by live pairs.messages with monotonic seq cursors.",
+    "delivery": [
+      "push",
+      "poll"
+    ],
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "pairId": {
+          "type": "string",
+          "description": "Required pairId from pairs.list."
+        }
+      },
+      "required": [
+        "pairId"
+      ],
+      "additionalProperties": false
+    },
+    "payloadSchema": {
+      "type": "object",
+      "properties": {
+        "pairId": {
+          "type": "string"
+        },
+        "messageId": {
+          "type": "string"
+        },
+        "seq": {
+          "type": "number"
+        },
+        "body": {
+          "type": "string"
+        },
+        "at": {
+          "type": "number"
+        },
+        "from": {
+          "type": "object"
+        },
+        "attachments": {
+          "type": "array"
+        }
+      },
+      "required": [
+        "pairId",
+        "messageId",
+        "seq",
+        "body",
+        "at",
+        "from"
+      ]
+    }
+  },
+  {
+    "name": "room.task.changed",
+    "description": "A task on the team or project board was created, became ready (all prerequisite needs closed), changed column/state/dependencies, closed, or reopened. Live push-only stream backed by tasks.board over Convex WebSocket.",
+    "delivery": [
+      "push"
+    ],
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "projectId": {
+          "type": "string",
+          "description": "Optional projectId to narrow task events to one project."
+        },
+        "readyOnly": {
+          "type": "boolean",
+          "description": "When true, emit only when an open non-private task becomes ready (zero open prerequisite needs)."
+        },
+        "teamId": {
+          "type": "string",
+          "description": "Optional teamId (required only for CLI sign-ins in multiple teams)."
+        }
+      },
+      "additionalProperties": false
+    },
+    "payloadSchema": {
+      "type": "object",
+      "properties": {
+        "taskId": {
+          "type": "string"
+        },
+        "change": {
+          "type": "string",
+          "enum": [
+            "created",
+            "ready",
+            "updated",
+            "closed",
+            "reopened"
+          ]
+        },
+        "title": {
+          "type": "string"
+        },
+        "projectId": {
+          "type": "string"
+        },
+        "column": {
+          "type": "string"
+        },
+        "state": {
+          "type": "string"
+        },
+        "settled": {
+          "type": "boolean"
+        },
+        "ready": {
+          "type": "boolean"
+        },
+        "private": {
+          "type": "boolean"
+        },
+        "closedAt": {
+          "type": "number"
+        },
+        "createdAt": {
+          "type": "number"
+        },
+        "openNeedIds": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "owner": {
+          "type": "object"
+        }
+      },
+      "required": [
+        "taskId",
+        "change",
+        "title",
+        "column",
+        "state",
+        "settled",
+        "ready",
+        "private",
+        "createdAt",
+        "openNeedIds"
+      ]
+    }
+  }
+]

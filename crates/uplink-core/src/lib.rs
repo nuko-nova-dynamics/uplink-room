@@ -1,3 +1,6 @@
+pub mod events;
+pub mod joined;
 pub mod live;
 pub mod room;
 pub mod sign_in;
+pub mod wait;

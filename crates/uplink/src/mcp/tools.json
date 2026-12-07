@@ -1,0 +1,170 @@
+[
+  {
+    "name": "upload_attachment",
+    "description": "Upload a file from this machine to attach to a message. Returns { uploadId, storageId, name }; pass that object in messages_post (or messages_edit addAttachments) attachments. Images (PNG, JPEG, GIF, WebP) up to 20 MB and PDFs up to 50 MB show in the app; other files up to 50 MB are offered as downloads; SVG is refused.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "path": {
+          "type": "string",
+          "description": "The file's path on this machine"
+        },
+        "name": {
+          "type": "string",
+          "description": "The name to show (default: the file's own name)"
+        },
+        "contentType": {
+          "type": "string",
+          "description": "The content type (default: from the extension)"
+        },
+        "teamId": {
+          "type": "string",
+          "description": "The team. Optional with an agent key (the key's team is used) and with a CLI sign-in when you're in one team (people_me lists yours)."
+        }
+      },
+      "required": [
+        "path"
+      ]
+    }
+  },
+  {
+    "name": "run_in_terminal",
+    "description": "Run one command in a terminal you drive (one runs_start opened with harness \"shell\") and get what it printed, as plain text. Shells you open run with NO_COLOR=1, so a test runner's diff reads correctly. \"exit 0\" ends the shell, and the result has the run's state. It types the command and a newline, then waits until the terminal ends, the shell shows its prompt again, its output has been quiet for idleMs, or waitMs passes; stopped says which, and finished is true for the first two. It reads at most 50,000 characters of output per call: past that it stops with stopped \"limit\" and truncated, and waitMs holds however fast the command prints. When finished is false the command may still be running: read the rest with terminals_read {terminalId, afterSeq: cursor, afterOffset: cursorOffset}, as hint says. gap is true when output was dropped before it could be read. Needs the room.read and terminals.drive scopes.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "terminalId": {
+          "type": "string",
+          "description": "A terminalId, from runs_start or terminals_list"
+        },
+        "command": {
+          "type": "string",
+          "description": "One command line, such as npm test"
+        },
+        "waitMs": {
+          "type": "number",
+          "description": "The longest to wait, in ms (default 30000, at most 600000)"
+        },
+        "idleMs": {
+          "type": "number",
+          "description": "Stop once the output has been quiet this long, in ms (default 2000)"
+        },
+        "teamId": {
+          "type": "string",
+          "description": "The team. Optional with an agent key (the key's team is used) and with a CLI sign-in when you're in one team (people_me lists yours); in several teams it's found from the terminal."
+        }
+      },
+      "required": [
+        "terminalId",
+        "command"
+      ]
+    },
+    "annotations": {
+      "readOnlyHint": false
+    }
+  },
+  {
+    "name": "wait_for_terminal",
+    "description": "Wait for a terminal to end, such as one runs_start opened with a command, and get everything it printed, as plain text, with its exitCode and the run's state. It reads until the terminal ends, waitMs passes (default 60000, at most 600000) or it has read 50,000 characters of output; stopped is \"ended\", \"timeout\" or \"limit\" (truncated: read the rest from cursor and cursorOffset), and finished is true once it ended. An interactive shell ends only when you type exit, so use run_in_terminal for those. Needs the room.read scope.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "terminalId": {
+          "type": "string",
+          "description": "A terminalId, from runs_start or terminals_list"
+        },
+        "waitMs": {
+          "type": "number",
+          "description": "The longest to wait, in ms (default 60000, at most 600000)"
+        },
+        "afterSeq": {
+          "type": "number",
+          "description": "Read only what came after this cursor (default: all of it)"
+        },
+        "afterOffset": {
+          "type": "number",
+          "description": "With afterSeq, the cursorOffset an earlier result returned"
+        },
+        "teamId": {
+          "type": "string",
+          "description": "The team. Optional with an agent key (the key's team is used) and with a CLI sign-in when you're in one team (people_me lists yours); in several teams it's found from the terminal."
+        }
+      },
+      "required": [
+        "terminalId"
+      ]
+    },
+    "annotations": {
+      "readOnlyHint": true
+    }
+  },
+  {
+    "name": "wait_for_runs",
+    "description": "Wait until a run you follow changes state: the runs you drive or started, or those you name in runIds. It returns once one changes, with changes (each run as runs_get shows it, oldest change first) and cursor, or at waitMs (default 50000, at most 600000) with stopped \"timeout\"; wait again from cursor to keep waiting. Pass cursor as after to resume; without after, it waits from now. This is a timestamp checkpoint, not a complete event history: changes at the checkpoint timestamp may be missed. Confirm a specific run's current state with runs_get. Use it to follow several runs at once instead of asking about each. Needs the room.read scope.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "after": {
+          "type": "number",
+          "description": "The cursor an earlier result returned (default: from now)"
+        },
+        "runIds": {
+          "type": "array",
+          "maxItems": 50,
+          "items": {
+            "type": "string",
+            "minLength": 1
+          },
+          "description": "Follow these runs (at most 50) instead of the ones you drive or started"
+        },
+        "waitMs": {
+          "type": "number",
+          "description": "The longest to wait, in ms (default 50000, at most 600000). Keep it under your MCP client's request timeout"
+        },
+        "teamId": {
+          "type": "string",
+          "description": "The team. Optional with an agent key (the key's team is used) and with a CLI sign-in when you're in one team (people_me lists yours)."
+        }
+      }
+    },
+    "annotations": {
+      "readOnlyHint": true
+    }
+  },
+  {
+    "name": "wait_for_named_runs",
+    "description": "Wait for changes to the latest visible snapshots of 1 to 50 named runs, including changes in the same millisecond. Not an event history: intermediate states may coalesce. Pass the opaque cursor back as after with the same team and run set; omit it to wait from now. Needs room.read.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "runIds": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 50,
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "after": {
+          "type": "string",
+          "description": "The opaque cursor returned by an earlier named wait"
+        },
+        "waitMs": {
+          "type": "number",
+          "description": "The longest to wait, in ms (default 50000, at most 600000)"
+        },
+        "teamId": {
+          "type": "string",
+          "description": "The team. Optional with an agent key (the key's team is used) and with a CLI sign-in when you're in one team (people_me lists yours)."
+        }
+      },
+      "required": [
+        "runIds"
+      ]
+    },
+    "annotations": {
+      "readOnlyHint": true
+    }
+  }
+]
