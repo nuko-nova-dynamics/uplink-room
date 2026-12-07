@@ -426,3 +426,31 @@ async fn run_event_poll_uses_legacy_whitespace_without_changing_the_scoped_ids()
     assert_eq!(result["events"], json!([]));
     server.join().unwrap();
 }
+
+#[tokio::test]
+async fn incomplete_bodies_are_neither_retryable_nor_room_refusals() {
+    for status in ["200 OK", "401 Unauthorized"] {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let _ = read_request(&mut stream);
+            write!(
+                stream,
+                "HTTP/1.1 {status}\r\nContent-Length: 16\r\nConnection: close\r\n\r\n{{"
+            )
+            .unwrap();
+        });
+        let e = RoomClient::new(&url, "urk_fixture")
+            .unwrap()
+            .call("runs.changesNamed", Map::new())
+            .await
+            .unwrap_err();
+        server.join().unwrap();
+        assert_eq!(
+            (e.code.as_str(), e.status, e.message.as_str()),
+            ("error", 0, "terminated"),
+            "{status}"
+        );
+    }
+}
