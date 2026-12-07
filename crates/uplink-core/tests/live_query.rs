@@ -1,13 +1,16 @@
 use std::{future::Future, time::Duration};
 
 use base64::{Engine, engine::general_purpose::STANDARD};
-use futures_util::{SinkExt, StreamExt};
+use futures_util::{FutureExt, SinkExt, StreamExt};
 use serde_json::{Value, json};
 use tokio::{
     net::{TcpListener, TcpStream},
     time::timeout,
 };
-use tokio_tungstenite::{WebSocketStream, accept_async, tungstenite::Message};
+use tokio_tungstenite::{
+    WebSocketStream, accept_async,
+    tungstenite::{Error, Message, error::ProtocolError},
+};
 use uplink_core::{live::LiveWatch, room::RoomClient};
 
 async fn within<T>(future: impl Future<Output = T>) -> T {
@@ -189,4 +192,50 @@ async fn preserve_business_values_and_deliver_tagged_and_legacy_refusals() {
     );
     peer.value(json!("recovered")).await;
     assert_eq!(within(watch.next()).await.unwrap().unwrap(), "recovered");
+}
+
+#[tokio::test]
+async fn revoked_watch_returns_one_refusal_then_ends_and_disconnects() {
+    let refusal = json!({"code":"unauthenticated", "message":"Key revoked."});
+    for modification in [
+        json!({"type":"QueryUpdated","value":{"thrown":true,"refused":refusal}}),
+        json!({"type":"QueryFailed","errorMessage":"wrapper","errorData":refusal}),
+    ] {
+        let (mut peer, mut watch) = Peer::open("urk_fixture").await;
+        // A normal business result containing the same code is not revocation.
+        let authorized = json!({"refused":refusal});
+        peer.value(authorized.clone()).await;
+        assert_eq!(within(watch.next()).await.unwrap().unwrap(), authorized);
+        peer.change(modification).await;
+        let error = within(watch.next()).await.unwrap().unwrap_err();
+        assert_eq!(
+            (error.code.as_str(), error.message.as_str()),
+            ("unauthenticated", "Key revoked.")
+        );
+        assert!(
+            matches!(watch.next().now_or_never(), Some(None)),
+            "revoked watch should end without waiting for another frame"
+        );
+        within(async {
+            while let Some(frame) = peer.ws.next().await {
+                match frame {
+                    Ok(Message::Close(_))
+                    | Err(Error::Protocol(ProtocolError::ResetWithoutClosingHandshake)) => break,
+                    Err(Error::Io(e))
+                        if matches!(
+                            e.kind(),
+                            std::io::ErrorKind::ConnectionReset
+                                | std::io::ErrorKind::ConnectionAborted
+                        ) =>
+                    {
+                        break;
+                    }
+                    Ok(_) => continue,
+                    Err(e) => panic!("unexpected WebSocket error: {e}"),
+                }
+            }
+        })
+        .await;
+        assert!(matches!(watch.next().now_or_never(), Some(None)));
+    }
 }

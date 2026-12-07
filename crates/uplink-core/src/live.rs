@@ -49,9 +49,11 @@ impl RoomClient {
             .await
             .map_err(|e| RoomApiError::new("watch_failed", e.to_string(), 0))?;
         Ok(LiveWatch {
-            subscription,
-            _client: client,
-            last: None,
+            active: Some(ActiveWatch {
+                subscription,
+                _client: client,
+                last: None,
+            }),
         })
     }
 }
@@ -59,6 +61,10 @@ impl RoomClient {
 /// A stream of current query results, not an event log. The SDK may coalesce
 /// intermediate snapshots when the consumer is slower than the server.
 pub struct LiveWatch {
+    active: Option<ActiveWatch>,
+}
+
+struct ActiveWatch {
     subscription: QuerySubscription,
     _client: ConvexClient,
     last: Option<FunctionResult>,
@@ -66,14 +72,20 @@ pub struct LiveWatch {
 
 impl LiveWatch {
     /// Wait for the first result or the next change, including refusals and recoveries.
+    /// An unauthenticated refusal is delivered once and closes this watch.
     pub async fn next(&mut self) -> Option<Result<Json, RoomApiError>> {
+        let active = self.active.as_mut()?;
         loop {
-            let next = self.subscription.next().await?;
+            let next = active.subscription.next().await?;
             // Unrelated server transitions can repeat this query's value. Compare
             // raw values first: e.g. +0 and -0 differ but both print as 0.
-            if Some(&next) != self.last.as_ref() {
+            if Some(&next) != active.last.as_ref() {
                 let update = render(&next);
-                self.last = Some(next);
+                if matches!(&update, Err(e) if e.code == "unauthenticated") {
+                    self.active = None;
+                } else {
+                    active.last = Some(next);
+                }
                 return Some(update);
             }
         }
