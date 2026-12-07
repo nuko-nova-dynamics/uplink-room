@@ -7,3 +7,21 @@ publish.workspace = true
 
 [dependencies]
 uplink-core.workspace = true
+convex = { version = "=0.11.1", default-features = false, features = ["rustls-tls-webpki-roots"] }
+gethostname = "1.1.0"
+ring = "0.17.14"
+serde_json = "1.0.157"
+tempfile = "3.27.0"
+tokio = { version = "1.54.1", features = ["macros", "rt", "net", "io-util", "time"] }
+uuid = { version = "1.29.3", features = ["v4"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2.191"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.101.0", features = ["Win32_Foundation", "Win32_System_Threading"] }
+
+[dev-dependencies]
+tokio = { version = "1.54.1", features = ["process"] }
+futures-util = "0.3.34"
+tokio-tungstenite = "0.28.0"
