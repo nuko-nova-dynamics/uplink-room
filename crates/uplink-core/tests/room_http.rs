@@ -384,3 +384,45 @@ async fn upload_distinguishes_a_bad_grant_from_a_storage_http_failure() {
         )
     );
 }
+
+#[tokio::test]
+async fn run_event_poll_uses_legacy_whitespace_without_changing_the_scoped_ids() {
+    use uplink_core::events::{EventSink, poll, stream};
+
+    let run_ids = json!(["\u{85}", " \u{feff}run-a\u{85} "]);
+    let on_wire = run_ids.clone();
+    let (url, server) = serve(move |line, headers, body| {
+        assert_eq!(line, "POST /api/v1/call HTTP/1.1");
+        assert!(headers.contains("authorization: Bearer urk_fixture\r\n"));
+        assert_eq!(
+            serde_json::from_str::<Value>(body).unwrap(),
+            json!({"fn":"runs.changes","args":{"teamId":"team-fixture","runIds":on_wire,"after":2}})
+        );
+        (
+            200,
+            r#"{"ok":true,"result":{"changes":[],"cursor":3}}"#.into(),
+        )
+    });
+    let room = RoomClient::new(&url, "urk_fixture").unwrap();
+    let params = |ids: Value| {
+        json!({"name":"room.run.changed","cursor":"run:2",
+            "arguments":{"teamId":"team-fixture","runIds":ids}})
+    };
+    let invalid = params(json!(["run-a", " \u{feff}\u{2028}\t"]));
+    // The listener must only see the valid request. The shared parser rejects
+    // a blank member before a poll or stream can open a connection or emit.
+    let invalid_poll = poll(&room, &invalid).await.unwrap_err();
+    let fail_if_emitted: &EventSink<'_> = &|_, _| panic!("invalid run selector emitted an event");
+    let invalid_stream = stream(&room, &invalid, fail_if_emitted).await.unwrap_err();
+    for error in [invalid_poll, invalid_stream] {
+        assert_eq!(error.code, -32602);
+        assert_eq!(
+            error.message,
+            "arguments.runIds must be an array of non-empty strings."
+        );
+    }
+    let result = poll(&room, &params(run_ids)).await.unwrap();
+    assert_eq!(result["cursor"], "run:3");
+    assert_eq!(result["events"], json!([]));
+    server.join().unwrap();
+}
