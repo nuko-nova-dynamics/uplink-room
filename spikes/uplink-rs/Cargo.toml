@@ -1,0 +1,23 @@
+[package]
+name = "uplink-rs"
+version = "0.0.0"
+edition = "2024"
+publish = false
+description = "Throwaway spike: can the uplink CLI be written in Rust on the convex crate?"
+
+# Standalone: not part of any workspace, pnpm or CI.
+[workspace]
+
+[dependencies]
+anyhow = "1.0.105"
+clap = { version = "4.6.10", features = ["string", "wrap_help"] }
+convex = { version = "0.11.1", default-features = false, features = ["rustls-tls-webpki-roots"] }
+futures = "0.3.34"
+reqwest = { version = "0.13.5" }
+serde_json = { version = "1.0.156", features = ["preserve_order"] }
+tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "fs", "signal"] }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true
