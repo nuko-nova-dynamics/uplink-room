@@ -174,8 +174,16 @@ impl<'a> Filter<'a> {
                 && let Some(ids) = args.get("runIds")
             {
                 if !ids.as_array().is_some_and(|a| {
-                    a.iter()
-                        .all(|v| v.as_str().is_some_and(|s| !s.trim().is_empty()))
+                    a.iter().all(|v| {
+                        v.as_str().is_some_and(|s| {
+                            // JavaScript trim includes BOM but not NEXT LINE. Validate here
+                            // without changing the exact IDs sent to the scoped feed.
+                            !s.trim_matches(|c: char| {
+                                c == '\u{feff}' || (c.is_whitespace() && c != '\u{85}')
+                            })
+                            .is_empty()
+                        })
+                    })
                 }) {
                     return Err(invalid(
                         "arguments.runIds must be an array of non-empty strings.",
