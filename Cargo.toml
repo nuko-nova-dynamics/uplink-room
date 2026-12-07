@@ -1,0 +1,30 @@
+[workspace]
+members = [
+    "crates/uplink-core",
+    "crates/uplink",
+    "crates/uplink-bridge",
+    "crates/uplink-notetaker",
+    "crates/uplink-app",
+]
+resolver = "3"
+
+[workspace.package]
+version = "0.0.0"
+edition = "2024"
+license = "MIT"
+publish = false
+
+[workspace.dependencies]
+uplink-core = { path = "crates/uplink-core" }
+rune = { git = "https://github.com/anomalyco/rune", rev = "87fd3cb1add983ce20ad984b27994f9ac1a8ee38" }
+
+[patch.crates-io]
+winit = { git = "https://github.com/anomalyco/rune", rev = "87fd3cb1add983ce20ad984b27994f9ac1a8ee38" }
+sctk-adwaita = { git = "https://github.com/anomalyco/rune", rev = "87fd3cb1add983ce20ad984b27994f9ac1a8ee38" }
+parley_engine = { git = "https://github.com/anomalyco/rune", rev = "87fd3cb1add983ce20ad984b27994f9ac1a8ee38" }
+wgpu-hal = { git = "https://github.com/anomalyco/rune", rev = "87fd3cb1add983ce20ad984b27994f9ac1a8ee38" }
+naga = { git = "https://github.com/anomalyco/rune", rev = "87fd3cb1add983ce20ad984b27994f9ac1a8ee38" }
+accesskit_windows = { git = "https://github.com/anomalyco/rune", rev = "87fd3cb1add983ce20ad984b27994f9ac1a8ee38" }
+accesskit_macos = { git = "https://github.com/anomalyco/rune", rev = "87fd3cb1add983ce20ad984b27994f9ac1a8ee38" }
+accesskit_atspi_common = { git = "https://github.com/anomalyco/rune", rev = "87fd3cb1add983ce20ad984b27994f9ac1a8ee38" }
+accesskit_unix = { git = "https://github.com/anomalyco/rune", rev = "87fd3cb1add983ce20ad984b27994f9ac1a8ee38" }
