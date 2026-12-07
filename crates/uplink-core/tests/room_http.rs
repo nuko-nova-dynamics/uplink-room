@@ -1,0 +1,258 @@
+use serde_json::{Map, Value, json};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::TcpListener;
+use std::thread;
+use uplink_core::room::RoomClient;
+
+fn read_request(stream: &mut std::net::TcpStream) -> (String, String, Vec<u8>) {
+    let mut read = BufReader::new(stream);
+    let mut line = String::new();
+    read.read_line(&mut line).unwrap();
+    let mut headers = String::new();
+    let mut size = 0;
+    loop {
+        let mut header = String::new();
+        read.read_line(&mut header).unwrap();
+        if header == "\r\n" || header.is_empty() {
+            break;
+        }
+        if let Some((_, len)) = header.to_ascii_lowercase().split_once("content-length: ") {
+            size = len.trim().parse().unwrap();
+        }
+        headers.push_str(&header);
+    }
+    let mut bytes = vec![0; size];
+    read.read_exact(&mut bytes).unwrap();
+    (line, headers, bytes)
+}
+
+fn serve(
+    respond: impl FnOnce(&str, &str, &str) -> (u16, String) + Send + 'static,
+) -> (String, thread::JoinHandle<()>) {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let server = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let (line, headers, bytes) = read_request(&mut stream);
+        let (status, body) = respond(
+            line.trim_end(),
+            &headers,
+            std::str::from_utf8(&bytes).unwrap(),
+        );
+        write!(stream,"HTTP/1.1 {status} Test\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+    });
+    (url, server)
+}
+
+#[tokio::test]
+async fn read_the_catalog_with_a_sign_in_and_call_with_an_agent_key() {
+    let catalog = r#"{"version":"v1","scopes":{"room.read":"Read the room"},"functions":[{"name":"messages.search","kind":"query","scope":"room.read","description":"Search","inputSchema":{"properties":{"z":{"type":"number"},"a":{"type":"string"}}}},{"name":"people.me","kind":"query","realm":"account"}]}"#;
+    let (url, server) = serve(move |line, headers, _| {
+        assert_eq!(line, "GET /room/api/v1/functions HTTP/1.1");
+        assert!(headers.contains("authorization: Bearer urs_fixture\r\n"));
+        (200, catalog.to_owned())
+    });
+    let room = RoomClient::new(&format!("{url}/room///"), "urs_fixture").unwrap();
+    let got = room.functions().await.unwrap();
+    server.join().unwrap();
+    assert_eq!(got.to_string(), catalog);
+
+    let (url, server) = serve(|line, headers, body| {
+        assert_eq!(line, "POST /room/api/v1/call HTTP/1.1");
+        assert!(headers.contains("authorization: Bearer urk_fixture\r\n"));
+        assert!(headers.contains("content-type: application/json\r\n"));
+        let body: Value = serde_json::from_str(body).unwrap();
+        assert_eq!(
+            body,
+            json!({"fn":"messages.search","args":{"query":"café 🚀","teamId":"t"}})
+        );
+        (
+            200,
+            r#"{"ok":true,"result":[{"z":"found","a":1}]}"#.to_owned(),
+        )
+    });
+    let room = RoomClient::new(&format!("{url}/room"), "urk_fixture").unwrap();
+    let args = Map::from_iter([
+        ("query".into(), json!("café 🚀")),
+        ("teamId".into(), json!("t")),
+    ]);
+    let result = room.call("messages.search", args).await.unwrap();
+    server.join().unwrap();
+    assert_eq!(result.to_string(), r#"[{"z":"found","a":1}]"#);
+}
+
+#[tokio::test]
+async fn preserve_falsey_results_and_treat_an_absent_result_as_null() {
+    for (body, expected) in [
+        (r#"{"ok":true,"result":false}"#, Value::Bool(false)),
+        (r#"{"ok":true,"result":0}"#, json!(0)),
+        (r#"{"ok":true,"result":""}"#, json!("")),
+        (r#"{"ok":true}"#, Value::Null),
+    ] {
+        let (url, server) = serve(move |_, _, _| (200, body.into()));
+        assert_eq!(
+            RoomClient::new(&url, "urk_fixture")
+                .unwrap()
+                .call("tasks.get", Map::new())
+                .await
+                .unwrap(),
+            expected
+        );
+        server.join().unwrap();
+    }
+}
+
+#[tokio::test]
+async fn surface_room_refusals_and_distinguish_malformed_server_responses() {
+    for (status, body, expected_code, expected_status, expected_text) in [
+        (
+            401,
+            r#"{"error":{"code":"unauthenticated","message":"Sign in again."}}"#,
+            "unauthenticated",
+            401,
+            "Sign in again.",
+        ),
+        (
+            404,
+            r#"{"error":{"code":"not_found"}}"#,
+            "not_found",
+            404,
+            "not_found",
+        ),
+        (
+            403,
+            r#"{"error":{"code":"forbidden","message":false}}"#,
+            "forbidden",
+            403,
+            "false",
+        ),
+        (
+            422,
+            r#"{"error":{"code":"invalid","message":[3.0,null,{}]}}"#,
+            "invalid",
+            422,
+            "3,,[object Object]",
+        ),
+        (
+            502,
+            "not JSON",
+            "bad_response",
+            502,
+            "/api/v1/call: not JSON",
+        ),
+        (
+            200,
+            "<html>",
+            "bad_response",
+            200,
+            "/api/v1/call did not return JSON.",
+        ),
+        (
+            200,
+            r#"{"ok":"true","result":7}"#,
+            "bad_response",
+            200,
+            "The response was not a Room API result.",
+        ),
+    ] {
+        let (url, server) = serve(move |_, _, _| (status, body.into()));
+        let e = RoomClient::new(&url, "urk_fixture")
+            .unwrap()
+            .call("tasks.get", Map::new())
+            .await
+            .unwrap_err();
+        server.join().unwrap();
+        assert_eq!(
+            (e.code.as_str(), e.status),
+            (expected_code, expected_status)
+        );
+        assert!(e.message.ends_with(expected_text), "{}", e.message);
+    }
+    let (url, server) = serve(|_, _, _| (200, r#"{"functions":{}}"#.into()));
+    let e = RoomClient::new(&url, "urk_fixture")
+        .unwrap()
+        .functions()
+        .await
+        .unwrap_err();
+    server.join().unwrap();
+    assert_eq!((e.code.as_str(), e.status), ("bad_response", 200));
+}
+
+#[test]
+fn a_plaintext_remote_room_must_not_receive_the_bearer() {
+    for url in [
+        "http://room.example.com",
+        "http://10.0.0.5:3211",
+        "ws://room.example.com",
+    ] {
+        let e = RoomClient::new(url, "urs_fixture")
+            .err()
+            .expect("insecure address accepted");
+        assert_eq!((e.code.as_str(), e.status), ("insecure_url", 0));
+    }
+}
+
+#[tokio::test]
+async fn offline_room_errors_are_distinct_from_http_error_statuses() {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let server = thread::spawn(move || drop(listener.accept().unwrap()));
+    let err = RoomClient::new(&url, "urs_fixture")
+        .unwrap()
+        .functions()
+        .await
+        .unwrap_err();
+    server.join().unwrap();
+    assert_eq!((err.code.as_str(), err.status), ("network_error", 0));
+    assert!(err.message.starts_with(&format!("Could not reach {url}: ")));
+}
+
+#[tokio::test]
+async fn a_non_room_error_page_includes_only_the_short_unicode_preview() {
+    let prefix = "🚀".repeat(100);
+    let expected = prefix.clone();
+    let (url, server) = serve(move |_, _, _| (503, format!("{prefix}cut here")));
+    let e = RoomClient::new(&url, "urk_fixture")
+        .unwrap()
+        .functions()
+        .await
+        .unwrap_err();
+    server.join().unwrap();
+    assert_eq!((e.code.as_str(), e.status), ("bad_response", 503));
+    assert_eq!(
+        e.message,
+        format!("HTTP 503 from {url}/api/v1/functions: {expected}")
+    );
+}
+
+#[tokio::test]
+async fn follow_fetch_redirects_without_disclosing_the_key_or_referrer_to_another_origin() {
+    let (destination, last) = serve(|_, headers, _| {
+        assert!(!headers.contains("authorization:"));
+        assert!(!headers.contains("referer:"));
+        (200, r#"{"version":"v1","functions":[]}"#.into())
+    });
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let redirects = thread::spawn(move || {
+        for hop in 1..=20 {
+            let (mut stream, _) = listener.accept().unwrap();
+            let (_, headers, _) = read_request(&mut stream);
+            assert!(headers.contains("authorization: Bearer urk_fixture"));
+            let target = if hop < 20 {
+                format!("/next/{hop}")
+            } else {
+                format!("{destination}/catalog")
+            };
+            write!(stream, "HTTP/1.1 302 Found\r\nLocation: {target}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
+        }
+    });
+    let catalog = RoomClient::new(&url, "urk_fixture")
+        .unwrap()
+        .functions()
+        .await
+        .unwrap();
+    assert_eq!(catalog["version"], "v1");
+    redirects.join().unwrap();
+    last.join().unwrap();
+}
