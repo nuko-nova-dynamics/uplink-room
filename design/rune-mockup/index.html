@@ -1,0 +1,710 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Uplink 1080p Mockup</title>
+<script src="icons.js"></script>
+<script>
+/* MingCute icons (Apache-2.0), inlined as SVG. Line icons by default, fill for a control that is on. */
+const lucide = { createIcons(){
+  document.querySelectorAll("i[data-lucide]").forEach(i => {
+    const body = ICONS[i.dataset.lucide];
+    if (!body) return;
+    const span = document.createElement("span");
+    span.className = "ic";
+    span.setAttribute("aria-hidden", "true");
+    if (i.getAttribute("style")) span.setAttribute("style", i.getAttribute("style"));
+    if (i.getAttribute("class")) span.className += " " + i.getAttribute("class");
+    if (i.id) span.id = i.id;
+    span.innerHTML = `<svg viewBox="0 0 24 24">${body}</svg>`;
+    i.replaceWith(span);
+  });
+}};
+</script>
+<style>
+:root{
+  --page:#0a0a0b;
+  --rail:#0d0d0f;
+  --sidebar:#121214;
+  --ground:#17171a;
+  --raised:#202024;
+  --hover:#26262b;
+  --current:#2c2c32;
+  --line:#2a2a30;
+  --text:#ececef;
+  --muted:#a3a3ab;
+  --faint:#8b8b94;
+  --primary:#ececef;
+  --on-primary:#121214;
+  --link:#7fb2ff;
+  --wait:#f2994a;
+  --speak:#3ecf8e;
+  --live:#c8323a;
+  --codex:#8c6cf2;
+  --claude:#f08a3c;
+  --hermes:#4f86f7;
+  --note:#59b87b;
+  --visor:#17151f;
+  --mono:ui-monospace,"SF Mono",SFMono-Regular,Menlo,Consolas,monospace;
+  --sans:-apple-system,BlinkMacSystemFont,"SF Pro Text","Segoe UI",system-ui,sans-serif;
+}
+*{box-sizing:border-box}
+html,body{margin:0}
+body{background:var(--page);color:var(--text);font:13px/1.45 var(--sans);-webkit-font-smoothing:antialiased}
+::selection{background:#3a4a6b}
+button{font:inherit;color:inherit;background:none;border:0;padding:0;cursor:pointer}
+button:focus-visible,input:focus-visible,[tabindex]:focus-visible{outline:2px solid var(--text);outline-offset:2px;border-radius:8px}
+.ic{display:inline-flex;width:18px;height:18px;flex:none}
+.ic svg{width:100%;height:100%;display:block}
+
+/* Viewer chrome around the 1080p frame */
+.viewer{display:flex;gap:10px;align-items:center;justify-content:space-between;padding:10px 16px;color:var(--muted);font-size:12px}
+.viewer .seg{display:inline-flex;background:var(--raised);border-radius:99px;padding:3px}
+.viewer .seg button{padding:4px 12px;border-radius:99px;color:var(--muted)}
+.viewer .seg button[aria-pressed=true]{background:var(--current);color:var(--text)}
+.stagewrap{overflow:auto;padding:0 16px 24px}
+.stage{width:1920px;height:1080px;transform-origin:0 0;display:grid;grid-template-columns:72px 288px 1fr 408px;background:var(--ground);border-radius:10px;overflow:hidden;box-shadow:0 18px 50px rgba(0,0,0,.5)}
+
+/* Team rail (Discord) */
+/* People and presence */
+.pview{display:flex;flex-direction:column;min-height:0;flex:1}
+.pview[hidden]{display:none}
+.pav{width:32px;height:32px;flex:none;position:relative;display:block}
+.pav img,.pav .ini,.pav svg.cat{width:32px;height:32px;border-radius:50%;display:grid;place-items:center}
+.pav.sm,.pav.sm img,.pav.sm .ini{width:24px;height:24px}
+.ini{font-size:11px;font-weight:600;color:var(--text)}
+.pres{position:absolute;right:-2px;bottom:-2px;width:12px;height:12px;border-radius:50%;border:3px solid var(--sidebar);box-sizing:border-box}
+.pav.sm .pres{width:11px;height:11px;right:-3px;bottom:-3px}
+.pres.on{background:var(--speak)}
+.pres.away{background:var(--sidebar);box-shadow:inset 0 0 0 2px var(--muted)}
+.person-row{display:flex;align-items:center;gap:10px;width:100%;padding:5px 8px;border-radius:8px;color:var(--text);text-align:left;min-height:32px}
+.person-row:hover{background:var(--hover)}
+.hint{font-size:12px;color:var(--faint)}
+.mlist{padding-top:4px}
+.mgroup{font-size:12px;font-weight:600;color:var(--faint);margin:16px 2px 6px}
+.mgroup:first-child{margin-top:4px}
+.person{display:flex;align-items:center;gap:12px;padding:6px 8px;margin:0 -8px;border-radius:10px}
+.person:hover{background:var(--hover)}
+.person .grow{flex:1;min-width:0;line-height:1.3}
+.person b{font-size:13px;font-weight:600}
+.person .you{font-size:11px;color:var(--faint)}
+.person .grow > span:last-child{display:block;font-size:12px;color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.person .grow > span.wait{color:var(--wait)}
+.person.off{opacity:.55}
+.iconbtn[aria-pressed=true]{background:var(--current);color:var(--text)}
+.stage.solo{grid-template-columns:288px 1fr 408px}
+.stage.solo .rail{display:none}
+.rail{background:var(--rail);display:flex;flex-direction:column;align-items:center;gap:8px;padding:12px 0}
+.rail .team{width:48px;height:48px;border-radius:16px;display:grid;place-items:center;background:var(--raised);color:var(--text);font-weight:600;font-size:15px;position:relative;transition:border-radius .16s ease-out,background .16s ease-out}
+.rail .team:hover{border-radius:14px;background:var(--hover)}
+.rail .team.on{background:#2f5fd0;border-radius:14px}
+.rail .team.on::before{content:"";position:absolute;left:-12px;top:10px;width:4px;height:28px;border-radius:0 4px 4px 0;background:var(--text)}
+.rail .sep{width:32px;height:2px;border-radius:2px;background:var(--line)}
+.rail .team .badge{position:absolute;right:-3px;bottom:-3px;min-width:18px;height:18px;padding:0 5px;border-radius:9px;background:var(--live);color:#fff;font-size:11px;font-weight:600;display:grid;place-items:center;border:3px solid var(--rail)}
+
+/* Sidebar */
+.side{background:var(--sidebar);display:flex;flex-direction:column;min-height:0}
+.side .head{height:56px;display:flex;align-items:center;gap:8px;padding:0 12px 0 16px;border-bottom:1px solid var(--line)}
+.side .head .name{font-weight:600;font-size:15px;flex:1;display:flex;align-items:center;gap:6px}
+.side .scroll{flex:1;overflow:auto;padding:12px 8px 12px}
+.iconbtn{width:28px;height:28px;border-radius:99px;display:grid;place-items:center;color:var(--muted)}
+.iconbtn:hover{background:var(--hover);color:var(--text)}
+.room{display:block;position:relative;border-radius:12px;overflow:hidden;margin:0 4px 12px;height:132px;background:#2a2622}
+.room img{width:100%;height:100%;object-fit:cover;display:block}
+.room .label{position:absolute;left:8px;top:8px;display:flex;align-items:center;gap:6px;background:rgba(18,18,20,.86);color:var(--text);padding:4px 10px 4px 8px;border-radius:99px;font-size:12px;font-weight:600}
+.room .label .ic{color:var(--speak);width:14px;height:14px}
+.room .label span{color:var(--muted);font-weight:400}
+.row{display:flex;align-items:center;gap:10px;width:100%;padding:6px 8px;border-radius:8px;color:var(--muted);text-align:left;min-height:32px}
+.row:hover{background:var(--hover);color:var(--text)}
+.row.on{background:var(--current);color:var(--text)}
+.row .grow{flex:1;min-width:0}
+.row .count{font-size:11px;font-weight:600;color:var(--on-primary);background:var(--text);border-radius:99px;padding:1px 7px}
+.sec{display:flex;align-items:center;justify-content:space-between;padding:14px 8px 4px;color:var(--faint);font-size:12px;font-weight:600}
+.sec .iconbtn{width:22px;height:22px}
+.unread{color:var(--text);font-weight:600}
+.bot{display:flex;align-items:center;gap:10px;width:100%;padding:6px 8px;border-radius:10px;text-align:left}
+.bot:hover{background:var(--hover)}
+.bot.on{background:var(--current)}
+.bot .who{font-size:13px;font-weight:600;color:var(--text)}
+.bot .pre{font-size:12px;color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.bot .pre.wait{color:var(--wait)}
+.av{width:36px;height:36px;flex:none;position:relative}
+.av svg.cat{width:36px;height:36px;display:block}
+.av img{width:36px;height:36px;border-radius:50%;display:block}
+.av .dot{position:absolute;right:-1px;bottom:-1px;width:12px;height:12px;border-radius:50%;background:var(--speak);border:3px solid var(--sidebar)}
+.voice .row{min-height:30px}
+.vp{display:flex;align-items:center;gap:8px;padding:3px 8px 3px 34px;border-radius:8px;color:var(--muted);font-size:13px}
+.vp:hover{background:var(--hover)}
+.vp img,.vp .mini{width:24px;height:24px;border-radius:50%;flex:none}
+.vp .mini svg{width:24px;height:24px}
+.vp.speaking img{box-shadow:0 0 0 2px var(--sidebar),0 0 0 4px var(--speak)}
+.vp .flags{margin-left:auto;display:flex;gap:6px;align-items:center;color:var(--faint)}
+.vp .flags .ic{width:14px;height:14px}
+.live{font-size:11px;font-weight:700;color:#fff;background:var(--live);border-radius:4px;padding:1px 5px;letter-spacing:.02em}
+
+/* Discord voice + user panels */
+.vc{border-top:1px solid var(--line);padding:10px 10px 8px;background:#0f0f11}
+.vc .top{display:flex;align-items:center;gap:8px}
+.vc .status{flex:1;min-width:0}
+.vc .status b{display:flex;align-items:center;gap:6px;color:var(--speak);font-size:13px}
+.vc .status b .ic{width:14px;height:14px}
+.vc .status span{color:var(--muted);font-size:12px}
+.vc .acts{display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-top:8px}
+.vc .act{height:32px;border-radius:8px;background:var(--raised);display:flex;align-items:center;justify-content:center;gap:8px;color:var(--text);font-size:12.5px;font-weight:500}
+.vc .act:hover{background:var(--hover)}
+.vc .act[aria-pressed=true]{background:var(--text);color:var(--on-primary)}
+.me{display:flex;align-items:center;gap:8px;padding:8px 10px;background:#0f0f11;border-top:1px solid var(--line)}
+.me .grow{flex:1;min-width:0;line-height:1.25}
+.me .grow b{display:block;font-size:13px}
+.me .grow span{font-size:12px;color:var(--muted)}
+.me .iconbtn{width:32px;height:32px;border-radius:8px}
+.me .iconbtn[aria-pressed=true]{color:var(--live)}
+.iconbtn.danger:hover{background:var(--live);color:#fff}
+
+/* Main */
+.main{display:flex;flex-direction:column;min-width:0;border-left:1px solid var(--line)}
+.mhead{height:56px;display:grid;grid-template-columns:1fr auto 1fr;align-items:center;padding:0 16px}
+.mhead .l{display:flex;align-items:center;gap:6px;color:var(--muted);font-size:13px}
+.mhead .r{display:flex;justify-content:flex-end;gap:4px}
+.pill{display:flex;align-items:center;gap:8px;background:var(--raised);border:1px solid var(--line);border-radius:99px;padding:4px 14px 4px 6px;font-weight:600;font-size:14px}
+.pill .av,.pill .av svg.cat{width:28px;height:28px}
+.pill .cdot{width:8px;height:8px;border-radius:50%;background:var(--codex)}
+.feed{flex:1;overflow:auto;padding:20px 24px 8px}
+.col{max-width:780px;margin:0 auto}
+.day{display:flex;align-items:center;gap:12px;color:var(--faint);font-size:12px;margin:8px 0 18px}
+.day::before,.day::after{content:"";flex:1;height:1px;background:var(--line)}
+.msg{display:grid;grid-template-columns:40px 1fr;gap:12px;padding:6px 8px;border-radius:10px;margin:0 -8px}
+.msg:hover{background:#1b1b1f}
+.msg .av,.msg .av img,.msg .av svg.cat{width:40px;height:40px}
+.msg .meta{display:flex;align-items:baseline;gap:8px}
+.msg .meta b{font-size:15px;font-weight:600}
+.msg .meta time{color:var(--faint);font-size:12px}
+.msg .tag{font-size:11px;font-weight:600;color:var(--muted);background:var(--raised);border-radius:4px;padding:1px 6px}
+.msg p{margin:2px 0 0;font-size:15px;line-height:1.5}
+.share{margin-top:8px;border-radius:10px;background:var(--raised);padding:10px 14px}
+.share .from{display:flex;align-items:center;gap:8px;color:var(--muted);font-size:12px}
+.share .from img{width:20px;height:20px;border-radius:50%}
+.share .from b{color:var(--text);font-weight:600}
+.share p{font-size:14px;margin:6px 0 4px}
+.share a,.linkish{color:var(--link);font-size:12.5px;text-decoration:none}
+.share a:hover,.linkish:hover{text-decoration:underline}
+.reacts{display:flex;gap:6px;margin-top:6px}
+.react{display:inline-flex;align-items:center;gap:6px;border-radius:99px;background:var(--raised);padding:2px 10px;font-size:12.5px;color:var(--muted)}
+.react[aria-pressed=true]{background:#24314a;color:var(--text)}
+.event{display:flex;justify-content:center;margin:14px 0}
+.working[hidden]{display:none}
+.working .av svg.cat{width:20px;height:20px}
+.event > button,.event > span{display:inline-flex;align-items:center;gap:8px;color:var(--muted);font-size:12.5px;padding:4px 12px;border-radius:99px}
+.event button:hover{background:var(--raised);color:var(--text)}
+.event .ic{width:14px;height:14px}
+.fold{max-width:520px;margin:-6px auto 12px;background:var(--raised);border-radius:12px;padding:8px 14px;font:12.5px/1.7 var(--mono);color:var(--muted);display:none}
+.fold.open{display:block}
+.fold b{color:var(--text);font-weight:500}
+.decide{margin-top:10px;background:var(--raised);border:1px solid var(--line);border-radius:14px;padding:14px 16px;max-width:620px}
+.decide .q{display:flex;align-items:center;gap:12px;font-size:14px}
+.decide .q .qic{width:32px;height:32px;border-radius:8px;background:var(--hover);display:grid;place-items:center;color:var(--text)}
+.decide .q code{font:600 13px var(--mono);color:var(--text)}
+.decide .need{color:var(--wait);font-size:12px;font-weight:600;margin-bottom:8px;display:flex;align-items:center;gap:6px}
+.decide .need .ic{width:14px;height:14px}
+.decide .why{margin:10px 0 0 44px;color:var(--muted);font-size:12.5px}
+.decide .why a{color:var(--link);text-decoration:none}
+.decide .btns{display:flex;gap:8px;justify-content:flex-end;margin-top:12px}
+.btn{height:32px;padding:0 16px;border-radius:99px;font-weight:600;font-size:13px;display:inline-flex;align-items:center;gap:6px}
+.btn.sec2{background:var(--hover);color:var(--text)}
+.btn.sec2:hover{background:#303036}
+.btn.pri{background:var(--primary);color:var(--on-primary)}
+.btn.pri:hover{background:#d9d9de}
+.btn.pri .chev{margin-left:4px;padding-left:8px;border-left:1px solid #b8b8bf;display:inline-flex}
+.receipt{margin-top:10px;display:inline-flex;align-items:center;gap:8px;background:var(--raised);border-radius:99px;padding:6px 14px;font-size:13px;color:var(--muted)}
+.receipt b{color:var(--text);font-weight:600}
+.receipt code{font:12.5px var(--mono);color:var(--text)}
+.receipt .ic{width:14px;height:14px;color:var(--speak)}
+.working{max-width:780px;margin:0 auto;padding:0 24px 6px;display:flex;align-items:center;gap:10px;color:var(--muted);font-size:13px;min-height:28px}
+.working .phrase{color:var(--text);animation:breathe 1.6s ease-in-out infinite}
+.working .stop{margin-left:auto;font-size:12.5px;color:var(--muted);padding:2px 10px;border-radius:99px}
+.working .stop:hover{background:var(--raised);color:var(--text)}
+@keyframes breathe{0%,100%{opacity:1}50%{opacity:.55}}
+/* Composer: Grok Bot's pill with iMessage's behavior. + sits outside, the field grows with the text, and the voice button becomes a filled send button in the agent's color once there is something to send. */
+.composer{max-width:780px;width:calc(100% - 48px);margin:0 auto 20px;display:flex;align-items:flex-end;gap:10px}
+.composer .plus{width:40px;height:40px;border-radius:50%;background:var(--raised);display:grid;place-items:center;color:var(--muted);flex:none;transition:background .12s ease-out,color .12s ease-out}
+.composer .plus:hover{background:var(--hover);color:var(--text)}
+.composer .plus .ic{width:20px;height:20px}
+.field{flex:1;min-width:0;display:flex;align-items:flex-end;gap:2px;background:var(--raised);border:1px solid var(--line);border-radius:20px;padding:4px 5px 4px 16px;min-height:40px;transition:border-color .12s ease-out}
+.field:focus-within{border-color:#3d3d45}
+.field textarea{flex:1;min-width:0;resize:none;background:none;border:0;color:var(--text);font:15px/22px var(--sans);padding:5px 0;height:32px;max-height:176px;outline:none;overflow-y:auto}
+.field textarea::placeholder{color:var(--faint)}
+.field .iconbtn{width:30px;height:30px}
+.field .iconbtn .ic{width:20px;height:20px}
+.send{width:30px;height:30px;border-radius:50%;display:grid;place-items:center;color:var(--muted);flex:none;position:relative;transition:background .14s ease-out,color .14s ease-out}
+.send:hover{background:var(--hover);color:var(--text)}
+.send .ic{position:absolute;inset:5px;width:20px;height:20px;transition:opacity .12s ease-out,transform .14s ease-out}
+.send .s-send{opacity:0;transform:scale(.6)}
+.send.ready{background:var(--codex);color:#fff}
+.send.ready:hover{background:#7d5ce6;color:#fff}
+.send.ready .s-mic{opacity:0;transform:scale(.6)}
+.send.ready .s-send{opacity:1;transform:none}
+.typing{display:inline-flex;gap:4px;align-items:center;background:var(--raised);border-radius:18px;padding:10px 14px;margin-top:4px}
+.typing i{width:7px;height:7px;border-radius:50%;background:var(--faint);display:block;animation:dots 1.2s ease-in-out infinite}
+.typing i:nth-child(2){animation-delay:.15s}.typing i:nth-child(3){animation-delay:.3s}
+@keyframes dots{0%,60%,100%{opacity:.35}30%{opacity:1}}
+.sent-note{font-size:12px;color:var(--faint);margin:2px 0 0 60px}
+
+/* Computer panel (Grok) */
+.panel{border-left:1px solid var(--line);background:var(--sidebar);display:flex;flex-direction:column;min-height:0}
+.panel .phead{height:56px;display:flex;align-items:center;gap:8px;padding:0 12px 0 20px}
+.panel .phead h2{font-size:15px;font-weight:600;margin:0;flex:1;display:flex;align-items:center;gap:8px}
+.tabs{display:flex;gap:4px;background:var(--raised);border-radius:99px;padding:3px;margin:4px 20px 16px;width:max-content}
+.tabs button{padding:5px 14px;border-radius:99px;color:var(--muted);font-size:12.5px;font-weight:500}
+.tabs button[aria-selected=true]{background:var(--current);color:var(--text)}
+.pbody{padding:0 20px 20px;overflow:auto}
+.screen{border-radius:12px;overflow:hidden;background:linear-gradient(160deg,#26262e 0%,#141418 55%,#1d1d24 100%);aspect-ratio:16/10;display:grid;place-items:center;position:relative}
+.term{width:84%;background:#0c0c0e;border-radius:8px;box-shadow:0 8px 24px rgba(0,0,0,.45)}
+.term .bar{height:22px;display:flex;align-items:center;gap:6px;padding:0 10px;border-bottom:1px solid #1d1d22}
+.term .bar i{width:8px;height:8px;border-radius:50%;background:#3a3a40;display:block}
+.term pre{margin:0;padding:10px 12px;font:12px/1.6 var(--mono);color:#cfcfd6;min-height:132px;white-space:pre-wrap}
+.term .ok{color:var(--speak)}
+.term .ask{color:var(--wait)}
+.scap{display:flex;align-items:center;justify-content:space-between;margin:10px 2px 14px;font-size:12.5px;color:var(--muted)}
+.scap .st{display:flex;align-items:center;gap:6px;color:var(--text)}
+.scap .st i{width:8px;height:8px;border-radius:50%;background:var(--codex);display:block}
+.wide{width:100%;justify-content:center}
+.ptitle{font-size:13px;font-weight:600;margin:22px 2px 8px;color:var(--text)}
+.kv{display:flex;align-items:center;gap:10px;padding:8px 2px;border-bottom:1px solid var(--line);font-size:13px}
+.kv:last-child{border-bottom:0}
+.kv .k{color:var(--muted);flex:1}
+.kv code{font:12.5px var(--mono)}
+.routine{display:flex;align-items:center;gap:10px;padding:8px 2px;font-size:13px}
+.routine .ic{color:var(--muted)}
+.routine .grow{flex:1}
+.routine .grow span{display:block;color:var(--muted);font-size:12px}
+.switch{width:34px;height:20px;border-radius:99px;background:var(--hover);position:relative;flex:none}
+.switch::after{content:"";position:absolute;top:3px;left:3px;width:14px;height:14px;border-radius:50%;background:var(--faint);transition:transform .15s ease-out,background .15s ease-out}
+.switch[aria-checked=true]{background:#2f5fd0}
+.switch[aria-checked=true]::after{transform:translateX(14px);background:#fff}
+
+/* Cat bot eyes */
+.cat .eye-work{animation:look 2.4s ease-in-out infinite}
+@keyframes look{0%,100%{transform:translateX(0)}30%{transform:translateX(-1px)}60%{transform:translateX(1px)}}
+@media (prefers-reduced-motion:reduce){
+  .cat .eye-work,.working .phrase{animation:none}
+}
+</style>
+</head>
+<body>
+<div class="viewer">
+  <span>Uplink, drawn at 1920 × 1080. Sample data.</span>
+  <span class="seg" role="group" aria-label="Teams">
+    <button type="button" id="oneTeam" aria-pressed="false">In one team</button>
+    <button type="button" id="twoTeams" aria-pressed="true">In two teams</button>
+  </span>
+  <span class="seg" role="group" aria-label="Zoom">
+    <button type="button" id="fit" aria-pressed="true">Fit to window</button>
+    <button type="button" id="full" aria-pressed="false">Actual size</button>
+  </span>
+</div>
+<div class="stagewrap" id="wrap">
+<div class="stage" id="stage">
+
+  <!-- Team rail -->
+  <nav class="rail" aria-label="Teams">
+    <button class="team" type="button" aria-label="Direct messages"><i data-lucide="message-circle"></i></button>
+    <div class="sep"></div>
+    <button class="team on" type="button" aria-label="Nuko Nova" aria-current="true">NN<span class="badge">2</span></button>
+    <button class="team" type="button" aria-label="Miami Web">MW</button>
+    <button class="team" type="button" aria-label="Add a team"><i data-lucide="plus"></i></button>
+  </nav>
+
+  <!-- Sidebar -->
+  <aside class="side" aria-label="Nuko Nova">
+    <div class="head">
+      <div class="name">Nuko Nova <i data-lucide="chevron-down"></i></div>
+      <button class="iconbtn" type="button" aria-label="Search"><i data-lucide="search"></i></button>
+      <button class="iconbtn" type="button" aria-label="New message"><i data-lucide="square-pen"></i></button>
+    </div>
+    <div class="scroll">
+      <button class="room" type="button" aria-label="Build voice room, 2 people and 3 agents. You are connected.">
+        <img src="img/room.png" alt="">
+        <span class="label"><i data-lucide="audio-lines"></i>Build <span id="roomCount">2 in room</span></span>
+      </button>
+
+      <button class="row" type="button"><i data-lucide="messages-square"></i><span class="grow">Threads</span></button>
+      <button class="row" type="button"><i data-lucide="at-sign"></i><span class="grow">Mentions</span><span class="count">2</span></button>
+      <button class="row" type="button"><i data-lucide="inbox"></i><span class="grow">Direct messages</span></button>
+
+      <div class="sec">Agents <button class="iconbtn" type="button" aria-label="Add an agent"><i data-lucide="plus"></i></button></div>
+      <button class="bot on" type="button" aria-current="true">
+        <span class="av" data-cat="codex" data-state="blocked"></span>
+        <span class="grow" style="min-width:0"><span class="who">Codex</span><br><span class="pre wait" id="codexPre">Waiting for you: approve a deploy</span></span>
+      </button>
+      <button class="bot" type="button" title="Writing tests for the level loader in reef-runner">
+        <span class="av" data-cat="claude" data-state="working"><span class="dot"></span></span>
+        <span class="grow" style="min-width:0"><span class="who">Claude Code</span><br><span class="pre">Writing level tests</span></span>
+      </button>
+      <button class="bot" type="button">
+        <span class="av" data-cat="hermes" data-state="waiting"></span>
+        <span class="grow" style="min-width:0"><span class="who">Hermes</span><br><span class="pre wait">Waiting for you: pick a release date</span></span>
+      </button>
+      <button class="bot" type="button">
+        <span class="av" data-cat="note" data-state="idle"></span>
+        <span class="grow" style="min-width:0"><span class="who">Notetaker</span><br><span class="pre">Listening in Build</span></span>
+      </button>
+
+      <div class="sec">People <button class="iconbtn" type="button" aria-label="Invite someone"><i data-lucide="plus"></i></button></div>
+      <button class="person-row" type="button"><span class="pav sm"><img src="img/maria.png" alt=""><span class="pres on"></span></span><span class="grow">Maria</span><span class="hint">In Build</span></button>
+      <button class="person-row" type="button"><span class="pav sm"><span class="ini" style="background:#3b4a3a">SK</span><span class="pres away"></span></span><span class="grow">Sam</span><span class="hint">Away</span></button>
+      <button class="row" type="button" id="allMembers"><i data-lucide="users"></i><span class="grow">All members</span><span class="hint">2 online</span></button>
+
+      <div class="sec">Channels <button class="iconbtn" type="button" aria-label="Add a channel"><i data-lucide="plus"></i></button></div>
+      <button class="row unread" type="button"><i data-lucide="hash"></i><span class="grow">reef-runner</span></button>
+      <button class="row" type="button"><i data-lucide="hash"></i><span class="grow">general</span></button>
+      <button class="row" type="button"><i data-lucide="hash"></i><span class="grow">website</span></button>
+
+      <div class="sec">Voice <button class="iconbtn" type="button" aria-label="Add a voice room"><i data-lucide="plus"></i></button></div>
+      <div class="voice">
+        <button class="row on" type="button"><i data-lucide="volume-2"></i><span class="grow">Build</span></button>
+        <div id="voiceList">
+          <div class="vp speaking" id="vpJulio"><img src="img/julio.png" alt=""><span>Julio</span><span class="flags" id="julioFlags"></span></div>
+          <div class="vp"><img src="img/maria.png" alt=""><span>Maria</span><span class="flags"><i data-lucide="video"></i><span class="live">LIVE</span></span></div>
+          <div class="vp"><span class="mini" data-cat="note" data-state="idle"></span><span>Notetaker</span><span class="flags"><i data-lucide="mic-off" aria-label="Muted"></i></span></div>
+        </div>
+        <button class="row" type="button"><i data-lucide="volume-2"></i><span class="grow">Lounge</span></button>
+      </div>
+    </div>
+
+    <div class="vc" id="vc">
+      <div class="top">
+        <div class="status"><b><i data-lucide="signal"></i>Voice connected</b><span>Build in Nuko Nova</span></div>
+        <button class="iconbtn" type="button" aria-label="Noise suppression"><i data-lucide="audio-waveform"></i></button>
+        <button class="iconbtn danger" type="button" aria-label="Disconnect" id="hang"><i data-lucide="phone-off"></i></button>
+      </div>
+      <div class="acts">
+        <button class="act" type="button" id="cam" aria-pressed="false"><i data-lucide="video"></i>Camera</button>
+        <button class="act" type="button" id="screenBtn" aria-pressed="false"><i data-lucide="screen-share"></i>Share screen</button>
+      </div>
+    </div>
+    <div class="me">
+      <span class="av"><img src="img/julio.png" alt=""><span class="dot" style="border-color:#0f0f11"></span></span>
+      <span class="grow"><b>Julio</b><span id="meStatus">Online</span></span>
+      <button class="iconbtn" type="button" id="mic" aria-pressed="false" aria-label="Mute"><i data-lucide="mic"></i></button>
+      <button class="iconbtn" type="button" id="deaf" aria-pressed="false" aria-label="Deafen"><i data-lucide="headphones"></i></button>
+      <button class="iconbtn" type="button" aria-label="User settings"><i data-lucide="settings"></i></button>
+    </div>
+  </aside>
+
+  <!-- Conversation -->
+  <main class="main">
+    <div class="mhead">
+      <div class="l"><button class="iconbtn" type="button" aria-label="Back to reef-runner"><i data-lucide="chevron-left"></i></button>From <span style="color:var(--text)">#reef-runner</span></div>
+      <div class="pill"><span class="av" data-cat="codex" data-state="blocked"></span>Codex<span class="cdot" title="Codex's computer is on"></span></div>
+      <div class="r">
+        <button class="iconbtn" type="button" aria-label="Start a call with Codex"><i data-lucide="phone"></i></button>
+        <button class="iconbtn" type="button" id="membersBtn" aria-pressed="false" aria-label="Show members"><i data-lucide="users"></i></button>
+        <button class="iconbtn" type="button" aria-label="Pinned messages"><i data-lucide="pin"></i></button>
+        <button class="iconbtn" type="button" aria-label="Details"><i data-lucide="info"></i></button>
+      </div>
+    </div>
+
+    <div class="feed" id="feed"><div class="col">
+      <div class="day">Today</div>
+
+      <div class="msg">
+        <span class="av"><img src="img/julio.png" alt=""></span>
+        <div>
+          <div class="meta"><b>Julio</b><time>10:23</time></div>
+          <p>Can you take this one? Ship it after the test run.</p>
+          <div class="share">
+            <div class="from"><img src="img/maria.png" alt=""><b>Maria</b> in #reef-runner, 10:21</div>
+            <p>Can someone ship the new level loader?</p>
+            <a href="#" onclick="return false">2 replies</a>
+          </div>
+        </div>
+      </div>
+
+      <div class="event"><span><i data-lucide="play"></i>Codex started a run in #reef-runner on build-linux</span></div>
+
+      <div class="event"><button type="button" id="foldBtn" aria-expanded="false"><i data-lucide="chevron-right" id="foldIcon"></i>Worked 3m: ran 4 commands, edited 3 files</button></div>
+      <div class="fold" id="fold">
+        <div><b>edited</b> src/levels/loader.ts</div>
+        <div><b>edited</b> src/levels/loader.test.ts</div>
+        <div><b>edited</b> CHANGELOG.md</div>
+        <div><b>ran</b> pnpm install</div>
+        <div><b>ran</b> pnpm build</div>
+        <div><b>ran</b> pnpm test --filter levels</div>
+        <div><b>ran</b> git push origin level-loader</div>
+      </div>
+
+      <div class="msg" id="codexMsg">
+        <span class="av" data-cat="codex" data-state="blocked"></span>
+        <div>
+          <div class="meta"><b>Codex</b><span class="tag">Agent</span><time>10:26</time></div>
+          <p>Tests pass: 214 of 214. The build is ready to deploy.</p>
+          <div class="reacts"><button class="react" type="button" aria-pressed="false" id="react">👍 <span>1</span></button></div>
+          <div class="decide" id="decide">
+            <div class="need"><i data-lucide="hand"></i>Needs you</div>
+            <div class="q"><span class="qic"><i data-lucide="terminal"></i></span><span>Allow Codex to run <code>deploy website --prod</code>?</span></div>
+            <div class="why">Paused by your rule "Ask before deploys". <a href="#" onclick="return false">Edit rule</a></div>
+            <div class="btns">
+              <button class="btn sec2" type="button" id="deny">Deny</button>
+              <button class="btn pri" type="button" id="allow">Allow once<span class="chev"><i data-lucide="chevron-down"></i></span></button>
+            </div>
+          </div>
+        </div>
+      </div>
+      <div id="after"></div>
+    </div></div>
+
+    <div class="working" id="working" hidden><span class="av" data-cat="codex" data-state="working" style="width:20px;height:20px"></span><span class="phrase">Deploying the website</span><button class="stop" type="button">Stop</button></div>
+    <div class="composer">
+      <button class="plus" type="button" aria-label="Add a file, photo or task"><i data-lucide="plus"></i></button>
+      <div class="field">
+        <textarea id="box" rows="1" placeholder="Message Codex" aria-label="Message Codex"></textarea>
+        <button class="iconbtn" type="button" aria-label="Emoji"><i data-lucide="smile"></i></button>
+        <button class="send" type="button" id="send" aria-label="Record a voice message"><i data-lucide="mic" class="s-mic"></i><i data-lucide="arrow-up" class="s-send"></i></button>
+      </div>
+    </div>
+  </main>
+
+  <!-- Computer panel -->
+  <aside class="panel" aria-label="Side panel">
+    <div class="pview" id="membersView" hidden>
+      <div class="phead">
+        <h2><i data-lucide="users"></i>Members</h2>
+        <button class="iconbtn" type="button" aria-label="Close members" id="membersClose"><i data-lucide="x"></i></button>
+      </div>
+      <div class="pbody mlist">
+        <div class="mgroup">Online, 2</div>
+        <div class="person"><span class="pav"><img src="img/julio.png" alt=""><span class="pres on"></span></span><span class="grow"><b>Julio</b> <span class="you">you</span><span>In Build</span></span></div>
+        <div class="person"><span class="pav"><img src="img/maria.png" alt=""><span class="pres on"></span></span><span class="grow"><b>Maria</b><span>In Build, sharing her screen</span></span><span class="live">LIVE</span></div>
+        <div class="mgroup">Away, 1</div>
+        <div class="person"><span class="pav"><span class="ini" style="background:#3b4a3a">SK</span><span class="pres away"></span></span><span class="grow"><b>Sam</b><span>Away for 12 minutes</span></span></div>
+        <div class="mgroup">Agents, 4</div>
+        <div class="person"><span class="pav" data-cat="codex" data-state="blocked"></span><span class="grow"><b>Codex</b><span class="wait">Waiting for you: approve a deploy</span></span></div>
+        <div class="person"><span class="pav" data-cat="claude" data-state="working"></span><span class="grow"><b>Claude Code</b><span>Writing level tests on build-linux</span></span></div>
+        <div class="person"><span class="pav" data-cat="hermes" data-state="waiting"></span><span class="grow"><b>Hermes</b><span class="wait">Waiting for you: pick a release date</span></span></div>
+        <div class="person"><span class="pav" data-cat="note" data-state="idle"></span><span class="grow"><b>Notetaker</b><span>Listening in Build</span></span></div>
+        <div class="mgroup">Offline, 2</div>
+        <div class="person off"><span class="pav"><span class="ini" style="background:#4a3b46">PR</span></span><span class="grow"><b>Priya</b><span>Last seen yesterday</span></span></div>
+        <div class="person off"><span class="pav"><span class="ini" style="background:#3a4352">LT</span></span><span class="grow"><b>Leo</b><span>Last seen Monday</span></span></div>
+      </div>
+    </div>
+    <div class="pview" id="computerView">
+    <div class="phead">
+      <h2><i data-lucide="monitor"></i>Codex's computer</h2>
+      <button class="iconbtn" type="button" aria-label="Pin panel"><i data-lucide="pin"></i></button>
+      <button class="iconbtn" type="button" aria-label="Close panel"><i data-lucide="x"></i></button>
+    </div>
+    <div class="tabs" role="tablist">
+      <button type="button" role="tab" aria-selected="true">Computer</button>
+      <button type="button" role="tab" aria-selected="false">Details</button>
+      <button type="button" role="tab" aria-selected="false">Library</button>
+    </div>
+    <div class="pbody">
+      <div class="screen">
+        <div class="term"><div class="bar"><i></i><i></i><i></i></div><pre id="term">$ pnpm test --filter levels
+<span class="ok">✓ 214 passed</span> (7.6s)
+$ pnpm build
+<span class="ok">✓ built</span> in 3.2s
+$ deploy website --prod
+<span class="ask">paused: waiting for approval</span></pre></div>
+      </div>
+      <div class="scap"><span class="st" id="cstate"><i></i>Waiting for approval</span><span>build-linux</span></div>
+      <button class="btn sec2 wide" type="button" id="take"><i data-lucide="mouse-pointer-2"></i>Take over</button>
+
+      <div class="ptitle">This run</div>
+      <div class="kv"><span class="k">Task</span><span>Ship the level loader</span></div>
+      <div class="kv"><span class="k">Branch</span><code>level-loader</code></div>
+      <div class="kv"><span class="k">Started</span><span>10:23 by Julio</span></div>
+      <div class="kv"><span class="k">Changes</span><code><span style="color:var(--speak)">+184</span> <span style="color:#f2868b">−37</span></code></div>
+
+      <div class="ptitle">Routines</div>
+      <div class="routine"><i data-lucide="calendar-clock"></i><span class="grow">Nightly build<span>Every day at 2:00 AM</span></span><button class="switch" type="button" role="switch" aria-checked="true" aria-label="Nightly build"></button></div>
+      <div class="routine"><i data-lucide="git-pull-request"></i><span class="grow">Review new pull requests<span>When a pull request opens in reef-runner</span></span><button class="switch" type="button" role="switch" aria-checked="false" aria-label="Review new pull requests"></button></div>
+    </div>
+    </div>
+  </aside>
+</div>
+</div>
+
+<script>
+/* Cat bots: one construction (body, two ears, a visor, two eye marks), varied by shape, color and one accessory. The eyes carry the state. */
+const COLORS = {codex:"var(--codex)", claude:"var(--claude)", hermes:"var(--hermes)", note:"var(--note)"};
+function eyes(state){
+  const w = "#fff";
+  switch(state){
+    case "working": return `<g class="eye-work"><rect x="12" y="15" width="2.4" height="5" rx="1.2" fill="${w}"/><rect x="17.6" y="15" width="2.4" height="5" rx="1.2" fill="${w}"/></g>`;
+    case "waiting": return `<rect x="10.8" y="16.8" width="4.2" height="1.8" rx=".9" fill="${w}"/><rect x="17" y="16.8" width="4.2" height="1.8" rx=".9" fill="${w}"/>`;
+    case "blocked": return `<rect x="14.9" y="14" width="2.2" height="4.6" rx="1.1" fill="${w}"/><circle cx="16" cy="20.6" r="1.2" fill="${w}"/>`;
+    case "thinking": return `<circle cx="12.6" cy="17.6" r="1.1" fill="${w}"/><circle cx="16" cy="17.6" r="1.1" fill="${w}" opacity=".7"/><circle cx="19.4" cy="17.6" r="1.1" fill="${w}" opacity=".45"/>`;
+    case "done": return `<path d="M11.6 16.4l2 1.6M20.4 16.4l-2 1.6" stroke="${w}" stroke-width="1.8" stroke-linecap="round"/><path d="M13.4 20.2q2.6 1.8 5.2 0" stroke="${w}" stroke-width="1.6" fill="none" stroke-linecap="round"/>`;
+    default: return `<path d="M11.8 18.4l2.2-2.4M18 18.4l2.2-2.4" stroke="${w}" stroke-width="1.9" stroke-linecap="round"/>`;
+  }
+}
+function cat(kind, state){
+  const c = COLORS[kind];
+  const ears = `<path d="M7.5 11 9 3.8 13.6 8.4Z M24.5 11 23 3.8 18.4 8.4Z" fill="${c}" stroke="${c}" stroke-width="1.6" stroke-linejoin="round"/>`;
+  let body, extra = "";
+  if (kind === "codex") body = `<rect x="4.5" y="7" width="23" height="21" rx="6.5" fill="${c}"/>`;
+  else if (kind === "claude") body = `<path d="M16 6.5c7.4 0 11.8 9.6 11.6 16.6-.1 2.8-1.8 4.6-4.6 4.6H9c-2.8 0-4.5-1.8-4.6-4.6C4.2 16.1 8.6 6.5 16 6.5Z" fill="${c}"/>`;
+  else if (kind === "hermes") { body = `<circle cx="16" cy="18" r="11" fill="${c}"/>`; extra = `<path d="M5.4 16.5 1.2 13.6l1.4 5.4 3 1.2Z M26.6 16.5l4.2-2.9-1.4 5.4-3 1.2Z" fill="#a9c4ff"/>`; }
+  else { body = `<path d="M16 6.8c5.6 0 11 5.6 11 11.6 0 5.6-4.6 9.6-11 9.6S5 24 5 18.4C5 12.4 10.4 6.8 16 6.8Z" fill="${c}"/>`; extra = `<path d="M5.6 17.5a10.4 10.4 0 0 1 20.8 0" stroke="#24342a" stroke-width="2.2" fill="none"/><rect x="3" y="15.6" width="4.4" height="7" rx="2" fill="#24342a"/><rect x="24.6" y="15.6" width="4.4" height="7" rx="2" fill="#24342a"/>`; }
+  return `<svg class="cat" viewBox="0 0 32 32" role="img" aria-label="${kind} ${state}">${ears}${body}${extra}<rect x="8.6" y="12.6" width="14.8" height="10" rx="4.4" fill="var(--visor)"/>${eyes(state)}</svg>`;
+}
+function paintCats(root=document){
+  root.querySelectorAll("[data-cat]").forEach(el => {
+    const dot = el.querySelector(".dot");
+    el.innerHTML = cat(el.dataset.cat, el.dataset.state);
+    if (dot) el.appendChild(dot);
+  });
+}
+function setCodex(state){
+  document.querySelectorAll('[data-cat="codex"]').forEach(el => el.dataset.state = state);
+  paintCats();
+}
+paintCats();
+lucide.createIcons();
+
+/* Fit the 1920x1080 frame into the window */
+const stage = document.getElementById("stage"), wrap = document.getElementById("wrap");
+let fit = true;
+function layout(){
+  if (!fit){ stage.style.transform = "none"; wrap.style.height = "auto"; stage.style.marginBottom = "0"; return; }
+  const s = Math.min((window.innerWidth - 32) / 1920, (window.innerHeight - 70) / 1080, 1);
+  stage.style.transform = `scale(${s})`;
+  wrap.style.height = (1080 * s + 24) + "px";
+  wrap.style.overflow = "hidden";
+}
+document.getElementById("fit").onclick = () => { fit = true; wrap.style.overflow = "hidden"; sync(); layout(); };
+document.getElementById("full").onclick = () => { fit = false; wrap.style.overflow = "auto"; sync(); layout(); };
+function sync(){ document.getElementById("fit").setAttribute("aria-pressed", fit); document.getElementById("full").setAttribute("aria-pressed", !fit); }
+window.addEventListener("resize", layout); layout();
+
+/* Work folded into one line */
+document.getElementById("foldBtn").onclick = e => {
+  const f = document.getElementById("fold"), open = !f.classList.contains("open");
+  f.classList.toggle("open", open); e.currentTarget.setAttribute("aria-expanded", open);
+  document.getElementById("foldBtn").querySelector(".ic").style.transform = open ? "rotate(90deg)" : "none";
+};
+
+/* The decision, answered in place */
+const term = document.getElementById("term"), cstate = document.getElementById("cstate");
+function receipt(html){ const d = document.getElementById("decide"); const r = document.createElement("div"); r.className = "receipt"; r.innerHTML = html; d.replaceWith(r); lucide.createIcons(); }
+document.getElementById("allow").onclick = () => {
+  receipt(`<i data-lucide="check"></i><b>Allowed once</b> <code>deploy website --prod</code>`);
+  setCodex("working");
+  document.getElementById("codexPre").className = "pre"; document.getElementById("codexPre").textContent = "Deploying the website";
+  term.innerHTML = term.innerHTML.replace('<span class="ask">paused: waiting for approval</span>', 'uploading 48 files...');
+  cstate.innerHTML = "<i></i>Deploying";
+  const w = document.getElementById("working"); w.hidden = false; paintCats(w);
+  box.placeholder = "Queue a message for Codex";
+  setTimeout(() => {
+    term.innerHTML += '\n<span class="ok">✓ live</span> at reef-runner.app (41s)';
+    w.hidden = true; setCodex("done"); box.placeholder = "Message Codex";
+    cstate.innerHTML = '<i style="background:var(--speak)"></i>Finished';
+    document.getElementById("codexPre").textContent = "Deployed the level loader";
+    document.getElementById("after").innerHTML = `
+      <div class="event"><span><i data-lucide="rocket"></i>Codex deployed website to production</span></div>
+      <div class="msg"><span class="av" data-cat="codex" data-state="done"></span><div><div class="meta"><b>Codex</b><span class="tag">Agent</span><time>10:28</time></div><p>Done. The level loader is live at <a class="linkish" href="#" onclick="return false">reef-runner.app</a>. I posted a summary in #reef-runner.</p></div></div>`;
+    paintCats(document.getElementById("after")); lucide.createIcons();
+    const f = document.getElementById("feed"); f.scrollTop = f.scrollHeight;
+  }, 3600);
+};
+document.getElementById("deny").onclick = () => {
+  receipt(`<i data-lucide="x" style="color:var(--muted)"></i><b>Denied</b> <code>deploy website --prod</code>`);
+  setCodex("idle");
+  document.getElementById("codexPre").className = "pre"; document.getElementById("codexPre").textContent = "Deploy denied, waiting for direction";
+  term.innerHTML = term.innerHTML.replace('<span class="ask">paused: waiting for approval</span>', 'stopped: denied by Julio');
+  cstate.innerHTML = '<i style="background:var(--faint)"></i>Idle';
+};
+
+/* Discord voice controls */
+function toggle(id, onLabel, offLabel, icons){
+  const b = document.getElementById(id);
+  b.onclick = () => {
+    const on = b.getAttribute("aria-pressed") !== "true";
+    b.setAttribute("aria-pressed", on);
+    if (b.classList.contains("act")) b.innerHTML = `<i data-lucide="${on ? icons[1] : icons[0]}"></i>${on ? onLabel : offLabel}`;
+    else { b.innerHTML = `<i data-lucide="${on ? icons[1] : icons[0]}"></i>`; b.setAttribute("aria-label", on ? onLabel : offLabel); }
+    lucide.createIcons(); flags();
+  };
+}
+function flags(){
+  const f = document.getElementById("julioFlags"); let h = "";
+  const pressed = id => document.getElementById(id).getAttribute("aria-pressed") === "true";
+  if (pressed("cam")) h += '<i data-lucide="video"></i>';
+  if (pressed("mic")) h += '<i data-lucide="mic-off"></i>';
+  if (pressed("deaf")) h += '<i data-lucide="headphone-off"></i>';
+  if (pressed("screenBtn")) h += '<span class="live">LIVE</span>';
+  f.innerHTML = h;
+  document.getElementById("vpJulio").classList.toggle("speaking", !pressed("mic") && !pressed("deaf"));
+  lucide.createIcons();
+}
+toggle("cam", "Camera on", "Camera", ["video", "video-off"]);
+toggle("screenBtn", "Stop sharing", "Share screen", ["screen-share", "screen-share-off"]);
+toggle("mic", "Unmute", "Mute", ["mic", "mic-off"]);
+toggle("deaf", "Undeafen", "Deafen", ["headphones", "headphone-off"]);
+document.getElementById("hang").onclick = () => {
+  document.getElementById("vc").hidden = true;
+  document.getElementById("vpJulio").remove();
+  document.getElementById("roomCount").textContent = "1 in room";
+  document.getElementById("meStatus").textContent = "Online";
+};
+document.getElementById("take").onclick = e => {
+  const on = e.currentTarget.dataset.on !== "1"; e.currentTarget.dataset.on = on ? "1" : "0";
+  e.currentTarget.innerHTML = on ? '<i data-lucide="undo-2"></i>Hand back to Codex' : '<i data-lucide="mouse-pointer-2"></i>Take over';
+  lucide.createIcons();
+};
+document.querySelectorAll(".switch").forEach(s => s.onclick = () => s.setAttribute("aria-checked", s.getAttribute("aria-checked") !== "true"));
+document.querySelectorAll(".tabs button").forEach(t => t.onclick = () => document.querySelectorAll(".tabs button").forEach(x => x.setAttribute("aria-selected", x === t)));
+const react = document.getElementById("react");
+react.onclick = () => { const on = react.getAttribute("aria-pressed") !== "true"; react.setAttribute("aria-pressed", on); react.querySelector("span").textContent = on ? 2 : 1; };
+/* Composer */
+function grow(){
+  box.style.height = "32px";
+  box.style.height = Math.min(box.scrollHeight, 176) + "px";
+  const ready = box.value.trim().length > 0;
+  send.classList.toggle("ready", ready);
+  send.setAttribute("aria-label", ready ? "Send" : "Record a voice message");
+}
+box.addEventListener("input", grow);
+box.addEventListener("keydown", e => { if (e.key === "Enter" && !e.shiftKey && !e.isComposing){ e.preventDefault(); submit(); } });
+send.addEventListener("click", () => { if (send.classList.contains("ready")) submit(); });
+const esc = s => s.replace(/[&<>"]/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));
+function now(){ const d = new Date(); return d.getHours() + ":" + String(d.getMinutes()).padStart(2, "0"); }
+function submit(){
+  const text = box.value.trim(); if (!text) return;
+  const after = document.getElementById("after"), feed = document.getElementById("feed");
+  after.querySelectorAll(".sent-note").forEach(n => n.remove());
+  after.insertAdjacentHTML("beforeend", `<div class="msg"><span class="av"><img src="img/julio.png" alt=""></span><div><div class="meta"><b>Julio</b><time>${now()}</time></div><p>${esc(text).replace(/\n/g, "<br>")}</p></div></div><div class="sent-note">Delivered</div>`);
+  box.value = ""; grow(); feed.scrollTop = feed.scrollHeight;
+  const t = document.createElement("div"); t.className = "msg";
+  t.innerHTML = `<span class="av" data-cat="codex" data-state="thinking"></span><div><div class="meta"><b>Codex</b><span class="tag">Agent</span></div><div class="typing" aria-label="Codex is typing"><i></i><i></i><i></i></div></div>`;
+  setTimeout(() => { after.appendChild(t); paintCats(t); feed.scrollTop = feed.scrollHeight; }, 500);
+  setTimeout(() => {
+    t.innerHTML = `<span class="av" data-cat="codex" data-state="idle"></span><div><div class="meta"><b>Codex</b><span class="tag">Agent</span><time>${now()}</time></div><p>Got it. I'll take that into account.</p></div>`;
+    paintCats(t); feed.scrollTop = feed.scrollHeight;
+  }, 2200);
+}
+
+/* Members: the header button and the sidebar's All members row swap the side panel, as Discord's member list does */
+function members(open){
+  document.getElementById("membersView").hidden = !open;
+  document.getElementById("computerView").hidden = open;
+  document.getElementById("membersBtn").setAttribute("aria-pressed", open);
+  document.getElementById("membersBtn").setAttribute("aria-label", open ? "Hide members" : "Show members");
+}
+document.getElementById("membersBtn").onclick = e => members(e.currentTarget.getAttribute("aria-pressed") !== "true");
+document.getElementById("allMembers").onclick = () => members(true);
+document.getElementById("membersClose").onclick = () => members(false);
+
+/* The team rail shows only when you belong to more than one team */
+function teams(two){
+  stage.classList.toggle("solo", !two);
+  document.getElementById("oneTeam").setAttribute("aria-pressed", !two);
+  document.getElementById("twoTeams").setAttribute("aria-pressed", two);
+}
+document.getElementById("oneTeam").onclick = () => teams(false);
+document.getElementById("twoTeams").onclick = () => teams(true);
+</script>
+</body>
+</html>
