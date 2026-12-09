@@ -23,6 +23,9 @@ hyper = { version = "1.13.0", features = ["server", "http1"] }
 hyper-util = { version = "0.1.21", features = ["tokio", "server-graceful", "http1"] }
 http-body-util = "0.1.5"
 
+[target.'cfg(unix)'.dependencies]
+libc = "0.2.191"
+
 [dev-dependencies]
 base64 = "0.22.1"
 sha2 = "0.11.3"

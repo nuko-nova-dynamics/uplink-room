@@ -43,7 +43,8 @@ async fn parent(pid: u32) -> Option<u32> {
         .parse()
         .ok()
 }
-async fn ancestors() -> Vec<u32> {
+/// This process's parents, nearest first.
+pub async fn ancestors() -> Vec<u32> {
     let mut p = std::process::id();
     let mut parents = Vec::new();
     #[cfg(windows)]
