@@ -1,3 +1,4 @@
+pub mod bridge;
 pub mod events;
 pub mod joined;
 pub mod live;
