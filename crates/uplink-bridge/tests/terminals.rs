@@ -1,10 +1,12 @@
 //! `uplink-bridge run` against a fixture room: terminals the room starts and the ones shared from
-//! this machine, what reaches the room from them, and what the room's members can do to them.
+//! this machine, what reaches the room from them, what the room's members can do to them, the
+//! machine's own limits on them, and the run states tmux and herdr report for them.
 //! The terminals run `/bin/sh`, so these run on Unix; Windows builds them but has no pty here.
 #![cfg(unix)]
 
 use std::fs;
 use std::io::ErrorKind;
+use std::os::unix::fs::PermissionsExt;
 use std::net::TcpListener;
 use std::process::{Child, Command, Output, Stdio};
 use std::sync::{Arc, Mutex};
@@ -241,6 +243,10 @@ struct Running {
 
 impl Running {
     fn start(room: &Room, belongs_to: Option<&str>, most_open: &str) -> Self {
+        Self::start_with_path(room, belongs_to, most_open, &std::env::var("PATH").unwrap())
+    }
+
+    fn start_with_path(room: &Room, belongs_to: Option<&str>, most_open: &str, path: &str) -> Self {
         let home = tempfile::tempdir().unwrap();
         let config = json!({
             "url": room.url, "token": "ubt_test", "machineId": "m_1", "teamId": "t_1",
@@ -256,6 +262,9 @@ impl Running {
             .env("SHELL", "/bin/sh")
             .env("HOME", home.path())
             .env("ENV", "")
+            .env("PATH", path)
+            // Tests run inside tmux would otherwise have tmux refuse to attach.
+            .env_remove("TMUX")
             .stdout(Stdio::null())
             .spawn()
             .unwrap();
@@ -425,4 +434,206 @@ fn stopping_the_bridge_tells_the_room_its_terminals_ended() {
     let ended = room.sent().into_iter().find(of("terminal_ended", "term_1"));
     assert_eq!(ended.unwrap()["reason"], "bridge_stopped");
     assert!(!bridge.home.path().join("bridge.sock").exists());
+}
+
+#[test]
+fn limits_set_on_the_machine_lower_its_live_terminals_at_once_and_keep_them_live() {
+    let room = Room::start();
+    let bridge = Running::start(&room, None, "open");
+    room.push(start_terminal(
+        "term_1",
+        "mem_a",
+        json!({ "access": "open" }),
+    ));
+    let started = room.wait_for("the terminal starting", of("terminal_started", "term_1"));
+    assert_eq!(started["access"], "open");
+
+    let out = bridge.command(&["limits", "--most-open-access", "watch", "--slots", "0"]);
+
+    assert!(out.status.success(), "{out:?}");
+    let limits = json!({ "mostOpenAccess": "watch", "slots": 0, "longestProfileMs": 3_600_000 });
+    assert_eq!(
+        std::str::from_utf8(&out.stdout).unwrap(),
+        format!("{}\n", serde_json::to_string_pretty(&limits).unwrap())
+    );
+    let sent = room.sent();
+    let lowered = sent
+        .iter()
+        .position(of("terminal_access", "term_1"))
+        .unwrap();
+    assert_eq!(sent[lowered]["access"], "watch");
+    let changed = sent
+        .iter()
+        .position(|m| m["type"] == "limits_changed")
+        .unwrap();
+    assert!(lowered < changed);
+    // Convex sends every number as a float.
+    let room_limits = &sent[changed]["limits"];
+    assert_eq!(room_limits["mostOpenAccess"], "watch");
+    assert_eq!(room_limits["slots"].as_f64(), Some(0.0));
+    assert_eq!(room_limits["longestProfileMs"].as_f64(), Some(3_600_000.0));
+    assert!(!sent.iter().any(of("terminal_ended", "term_1")));
+    let saved: Value =
+        serde_json::from_slice(&fs::read(bridge.home.path().join("bridge.json")).unwrap()).unwrap();
+    assert_eq!(saved["limits"], limits);
+    assert_eq!(saved["token"], "ubt_test");
+    room.push(start_terminal("term_2", "mem_a", json!({})));
+    let refused = room.wait_for(
+        "a terminal past the slots refused",
+        of("terminal_start_failed", "term_2"),
+    );
+    assert_eq!(refused["reason"], "no_free_slot");
+}
+
+/// The run states the bridge reported for a terminal, in order.
+fn states(room: &Room, terminal: &str) -> Vec<Value> {
+    room.sent()
+        .into_iter()
+        .filter(|m| m["type"] == "run_state_changed" && m["source"]["terminalId"] == terminal)
+        .collect()
+}
+
+fn wait_for_state(room: &Room, terminal: &str, state: &str) -> Value {
+    room.wait_for(&format!("{terminal} reporting {state}"), |m| {
+        m["type"] == "run_state_changed"
+            && m["source"]["terminalId"] == terminal
+            && m["state"] == state
+    })
+}
+
+/// A tmux server on a socket of its own, ended with the test.
+struct Tmux {
+    socket: String,
+    _dir: tempfile::TempDir,
+}
+
+impl Tmux {
+    fn start() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("tmux.sock").to_string_lossy().into_owned();
+        let tmux = Self { socket, _dir: dir };
+        tmux.run(&["-f", "/dev/null", "new-session", "-d", "-s", "work"]);
+        tmux
+    }
+
+    fn run(&self, args: &[&str]) {
+        let status = Command::new("tmux")
+            .args(["-S", &self.socket])
+            .args(args)
+            .env_remove("TMUX")
+            .status()
+            .unwrap();
+        assert!(status.success(), "tmux {args:?} failed");
+    }
+}
+
+impl Drop for Tmux {
+    fn drop(&mut self) {
+        let _ = Command::new("tmux")
+            .args(["-S", &self.socket, "kill-server"])
+            .status();
+    }
+}
+
+#[test]
+fn a_tmux_terminal_reports_the_run_state_its_options_set() {
+    let installed = Command::new("sh")
+        .args(["-c", "command -v tmux"])
+        .output()
+        .is_ok_and(|out| out.status.success());
+    if !installed {
+        eprintln!("skipped: tmux isn't installed");
+        return;
+    }
+    let tmux = Tmux::start();
+    let room = Room::start();
+    let _bridge = Running::start(&room, None, "drive");
+
+    let command = format!("tmux -S '{}' attach -t work", tmux.socket);
+    room.push(start_terminal(
+        "term_1",
+        "mem_a",
+        json!({ "command": command }),
+    ));
+    let started = room.wait_for("the terminal starting", of("terminal_started", "term_1"));
+    assert_eq!(started["tool"], "tmux");
+    tmux.run(&[
+        "set-option",
+        "-t",
+        "work",
+        "@uplink_prompt",
+        "Approve build?",
+    ]);
+    tmux.run(&[
+        "set-option",
+        "-t",
+        "work",
+        "@uplink_prompt_kind",
+        "approval",
+    ]);
+    tmux.run(&["set-option", "-t", "work", "@uplink_state", "waiting"]);
+
+    let waiting = wait_for_state(&room, "term_1", "waiting");
+    assert_eq!(waiting["prompt"]["kind"], "approval");
+    assert_eq!(waiting["prompt"]["text"], "Approve build?");
+    assert!(waiting["prompt"]["promptId"].is_string());
+    tmux.run(&["set-option", "-t", "work", "@uplink_state", "done"]);
+    wait_for_state(&room, "term_1", "done");
+}
+
+#[test]
+fn a_herdr_terminal_reports_the_run_state_herdr_keeps() {
+    // herdr's CLI, as far as the bridge uses it: `hc events` prints the terminal's status changes
+    // and its exit, and `hc attach` holds the terminal.
+    let tools = tempfile::tempdir().unwrap();
+    let hc = tools.path().join("hc");
+    let event = |params: Value| {
+        json!({ "jsonrpc": "2.0", "method": "event", "params": params }).to_string()
+    };
+    let script = format!(
+        "#!/bin/sh\nif [ \"$1\" = events ]; then\n  echo '{}'\n  echo '{}'\n  echo '{}'\nfi\nexec sleep 10\n",
+        event(
+            json!({ "terminal": "t7", "type": "status", "data": { "status": { "state": "working" } } })
+        ),
+        event(json!({ "terminal": "t7", "type": "status",
+            "data": { "status": { "state": "blocked", "kind": "permission", "msg": "Approve build?" } } })),
+        event(json!({ "terminal": "t7", "type": "finished", "data": { "exit_code": 0 } })),
+    );
+    fs::write(&hc, script).unwrap();
+    fs::set_permissions(&hc, fs::Permissions::from_mode(0o755)).unwrap();
+    let path = format!(
+        "{}:{}",
+        tools.path().display(),
+        std::env::var("PATH").unwrap()
+    );
+    let room = Room::start();
+    let _bridge = Running::start_with_path(&room, None, "drive", &path);
+
+    let registered = room.wait_for("the machine registering", |m| {
+        m["type"] == "register_machine"
+    });
+    assert!(
+        registered["tools"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("herdr"))
+    );
+    room.push(start_terminal(
+        "term_1",
+        "mem_a",
+        json!({ "command": "hc attach t7" }),
+    ));
+    let started = room.wait_for("the terminal starting", of("terminal_started", "term_1"));
+    assert_eq!(started["tool"], "herdr");
+
+    wait_for_state(&room, "term_1", "done");
+    let reported: Vec<Value> = states(&room, "term_1")
+        .into_iter()
+        .map(|m| m["state"].clone())
+        .collect();
+    assert_eq!(reported, ["unknown", "working", "waiting", "done"]);
+    let waiting = wait_for_state(&room, "term_1", "waiting");
+    assert_eq!(waiting["prompt"]["kind"], "approval");
+    assert_eq!(waiting["prompt"]["text"], "Approve build?");
+    assert!(waiting["prompt"]["promptId"].is_string());
 }

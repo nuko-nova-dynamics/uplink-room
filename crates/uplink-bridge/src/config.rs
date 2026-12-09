@@ -10,6 +10,7 @@ use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 use uplink_core::bridge::Pairing;
 
+use crate::limits::Limits;
 use crate::lock::with_lock;
 
 /// The fields one pairing writes. A new pairing replaces all of them, so a machine never keeps a
@@ -137,11 +138,9 @@ pub fn load(home: &Path) -> Result<Map<String, Value>, String> {
         Err(e) if e.kind() == io::ErrorKind::NotFound => Map::new(),
         Err(e) => return Err(format!("Could not read {}: {e}", path.display())),
     };
-    // A machine's limits are always written, so the TypeScript bridge can load the file
-    // (DEFAULT_LIMITS in packages/bridge/src/config.ts).
-    config.entry("limits").or_insert_with(|| {
-        json!({ "mostOpenAccess": "suggest", "slots": 2, "longestProfileMs": 7 * 24 * 60 * 60 * 1000 })
-    });
+    // A machine's limits are always written, so the TypeScript bridge can load the file.
+    let limits = config.entry("limits").or_insert_with(Limits::default_json);
+    Limits::read(limits).map_err(|e| format!("{}: {e}", path.display()))?;
     Ok(config)
 }
 
