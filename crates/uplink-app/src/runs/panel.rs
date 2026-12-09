@@ -379,7 +379,7 @@ fn kv(name: &str, value: El) -> El {
 }
 
 /// `.btn.pri`.
-pub(super) fn primary(key: &str, label: &str) -> El {
+pub(crate) fn primary(key: &str, label: &str) -> El {
     row()
         .key(key.to_owned())
         .role("button")

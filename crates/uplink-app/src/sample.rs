@@ -155,7 +155,7 @@ pub fn calls() -> Value {
 }
 
 /// Today, or `days_ago` days before, at a local time, in milliseconds.
-fn at(days_ago: i64, hour: i8, minute: i8) -> f64 {
+pub(crate) fn at(days_ago: i64, hour: i8, minute: i8) -> f64 {
     let zone = TimeZone::system();
     let today = Timestamp::now().to_zoned_datetime(zone.clone()).date();
     today
@@ -164,7 +164,7 @@ fn at(days_ago: i64, hour: i8, minute: i8) -> f64 {
         .map_or(0.0, |at| at.timestamp().as_millisecond() as f64)
 }
 
-fn person(id: &str, name: &str) -> Value {
+pub(crate) fn person(id: &str, name: &str) -> Value {
     json!({ "memberId": id, "name": name, "kind": "person" })
 }
 
@@ -183,7 +183,7 @@ pub fn channels() -> Value {
     ])
 }
 
-fn message(id: &str, seq: u32, author: &Value, posted_at: f64, body: &str) -> Value {
+pub(crate) fn message(id: &str, seq: u32, author: &Value, posted_at: f64, body: &str) -> Value {
     json!({
         "messageId": id, "seq": seq, "author": author, "format": "markdown", "body": body,
         "replyCount": 0, "reactions": [], "postedAt": posted_at,

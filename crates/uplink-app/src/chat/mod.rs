@@ -94,6 +94,8 @@ struct Channel {
     /// A direct message's live runs.
     #[serde(default)]
     runs: Vec<DirectRun>,
+    /// Where tasks from its calls go.
+    project_id: Option<String>,
 }
 
 #[derive(Clone, Deserialize)]
@@ -457,7 +459,7 @@ fn team_args(team: &str) -> Map<String, Value> {
 }
 
 /// Opens a conversation in the main view, live.
-fn open(s: &mut Shell, channel_id: &str) {
+pub(crate) fn open(s: &mut Shell, channel_id: &str) {
     let Some(channel) = s.chat.channel(channel_id) else { return };
     let read_at_open = channel.unread().then_some(channel.read_seq);
     s.place = Place::Conversation;
@@ -472,6 +474,7 @@ fn open(s: &mut Shell, channel_id: &str) {
     });
     watch_messages(s);
     mark_read(s);
+    crate::notes::watch_channel(s, channel_id);
 }
 
 /// Opens a conversation at one of its messages, highlighted: among the messages around it when
@@ -622,6 +625,7 @@ fn mark_read(s: &mut Shell) {
 
 /// Opens the replies to `root` in the side panel, live.
 fn open_thread(s: &mut Shell, root: &str) {
+    s.notes.close_transcript();
     s.chat.thread = Some(Thread {
         root: root.to_owned(),
         replies: None,

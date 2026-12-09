@@ -23,6 +23,7 @@ use crate::room::{Answer, Watch};
 use crate::shell::{Place, Shell};
 use screen::Screen;
 
+pub(crate) use panel::primary;
 pub use terminal::{head, view};
 
 /// How often a watching screen tells the room it's still open (views/TerminalView.tsx,
