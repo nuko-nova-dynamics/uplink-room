@@ -10,15 +10,22 @@ uplink-core.workspace = true
 rmcp = { version = "=3.12.1", default-features = false, features = ["server", "transport-io"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-tokio = { version = "1", features = ["macros", "rt", "sync", "fs", "net", "time", "io-util"] }
+tokio = { version = "1", features = ["macros", "rt", "sync", "fs", "net", "time", "io-util", "signal", "process"] }
 reqwest = "0.13.5"
 url = "2.5.9"
 base64 = "0.22.1"
 sha2 = "0.11.3"
 getrandom = "0.3.4"
+jiff = { version = "1.1.0", default-features = false, features = ["std"] }
+futures-util = "0.3.34"
+hmac = "0.13.0"
+hyper = { version = "1.13.0", features = ["server", "http1"] }
+hyper-util = { version = "0.1.21", features = ["tokio", "server-graceful", "http1"] }
+http-body-util = "0.1.5"
 
 [dev-dependencies]
 base64 = "0.22.1"
 sha2 = "0.11.3"
 tungstenite = "0.28.0"
 tempfile = "3.27.0"
+hmac = "0.13.0"
