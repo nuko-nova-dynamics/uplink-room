@@ -5043,18 +5043,7 @@ dependencies = [
 name = "uplink-bridge"
 version = "0.0.0"
 dependencies = [
- "convex",
- "futures-util",
- "gethostname",
- "libc",
- "ring",
- "serde_json",
- "tempfile",
- "tokio",
- "tokio-tungstenite",
  "uplink-core",
- "uuid",
- "windows-sys 0.101.0",
 ]
 
 [[package]]
