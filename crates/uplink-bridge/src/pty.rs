@@ -151,6 +151,36 @@ impl Pty {
     }
 }
 
+/// Has Windows end this process's terminals, and every program started in them, once the bridge
+/// has exited, however it exited: the bridge joins a job that ends with its last handle, which only
+/// the bridge holds. A console host and its programs join the job as the bridge starts them. (On
+/// Unix, closing the bridge's end of a pty hangs up its programs, as closing a terminal does.)
+#[cfg(windows)]
+pub fn end_terminals_with_bridge() {
+    use windows_sys::Win32::System::JobObjects::{
+        AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
+        SetInformationJobObject,
+    };
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+    limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+    // The job's handle is never closed: closing it is what ends the terminals.
+    unsafe {
+        let job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+        if !job.is_null()
+            && SetInformationJobObject(
+                job,
+                JobObjectExtendedLimitInformation,
+                (&raw const limits).cast(),
+                size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+            ) != 0
+        {
+            AssignProcessToJobObject(job, GetCurrentProcess());
+        }
+    }
+}
+
 fn pty_size((cols, rows): (u16, u16)) -> PtySize {
     PtySize {
         rows,

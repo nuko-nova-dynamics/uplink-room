@@ -246,6 +246,8 @@ pub async fn run(home: &Path, socket: &str) -> Result<(), String> {
     };
     let limits = Limits::read(&saved["limits"])?;
     config::private_folder(home).map_err(|e| format!("Could not use {}: {e}", home.display()))?;
+    #[cfg(windows)]
+    crate::pty::end_terminals_with_bridge();
 
     let (asked_tx, mut asked) = unbounded_channel::<Asked>();
     let (hosts_tx, mut hosts) = unbounded_channel::<Kept>();
