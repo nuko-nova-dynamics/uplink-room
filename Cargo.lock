@@ -5039,6 +5039,7 @@ name = "uplink-app"
 version = "0.0.0"
 dependencies = [
  "rune",
+ "tokio",
  "uplink-core",
 ]
 
