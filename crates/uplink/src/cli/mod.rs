@@ -13,6 +13,7 @@ mod event_state;
 mod remote_events;
 mod room_events;
 mod runs;
+mod setup;
 mod sign_in;
 mod values;
 mod webhooks;
@@ -71,14 +72,7 @@ const BUILTINS: &[&str] = &[
 ];
 
 /// Built-in commands of the TypeScript tool that this one doesn't have yet.
-const NOT_YET: &[&str] = &[
-    "listen",
-    "bridge-board",
-    "hook",
-    "joined-keeper",
-    "skills",
-    "mcp",
-];
+const NOT_YET: &[&str] = &["bridge-board"];
 
 /// Why a command failed: a code a script can test, and a message for a person.
 #[derive(Debug)]
@@ -201,6 +195,9 @@ fn program() -> Command {
     program.commands.extend(room_events::commands());
     program.commands.extend(remote_events::commands());
     program.commands.extend(webhooks::commands());
+    program.commands.extend(setup::commands());
+    program.commands.push(joined::hook::command());
+    program.commands.push(joined::keeper::command());
     program
 }
 
@@ -274,6 +271,10 @@ async fn run_inner(args: &[String]) -> Result<(), Exit> {
         Action::Function(function) => Ok(call_function(function, &parsed).await?),
         Action::Messaging(which) => Ok(messaging::run(*which, &parsed).await?),
         Action::Native(run) => Ok(run(&parsed).await?),
+        Action::Hook => match joined::hook::run(&parsed).await? {
+            0 => Ok(()),
+            code => Err(Exit::Code(code)),
+        },
     }
 }
 

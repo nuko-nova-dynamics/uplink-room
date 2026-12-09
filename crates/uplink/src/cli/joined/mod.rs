@@ -10,7 +10,11 @@
 //! person's sign-in stays in cli.json, and the session's commands and hooks use only the run token.
 
 pub mod claude;
+#[cfg(unix)]
+mod codex;
 pub mod files;
+pub mod hook;
+pub mod keeper;
 pub mod processes;
 
 use std::fs;
@@ -137,9 +141,59 @@ fn list() -> Vec<(String, Session)> {
         .collect()
 }
 
+/// Claude Code's turn, as its hooks last saw it, and the newest idle waiter.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Turn {
+    pub turn: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub waiter_id: Option<String>,
+}
+
+/// A missing or unreadable turn file is a session that joined mid-turn.
+pub fn read_turn(key: &str) -> Turn {
+    path(key, "turn")
+        .ok()
+        .and_then(|file| fs::read_to_string(file).ok())
+        .and_then(|text| serde_json::from_str::<Turn>(&text).ok())
+        .filter(|t| t.turn == "working" || t.turn == "idle")
+        .unwrap_or(Turn {
+            turn: "working".into(),
+            waiter_id: None,
+        })
+}
+
+pub fn write_turn(key: &str, turn: &Turn) -> Result<(), Failure> {
+    let text = serde_json::to_string(turn).map_err(|e| Failure::new("error", e.to_string()))?;
+    replace_file(&path(key, "turn")?, &text, Some(0o600)).map_err(io_failure)
+}
+
 /// Marks the session's turn: `uplink join` runs during one.
 pub fn write_working(key: &str) -> Result<(), Failure> {
-    replace_file(&path(key, "turn")?, r#"{"turn":"working"}"#, Some(0o600)).map_err(io_failure)
+    write_turn(
+        key,
+        &Turn {
+            turn: "working".into(),
+            waiter_id: None,
+        },
+    )
+}
+
+/// How many messages wait, as the keeper last wrote it; None when it hasn't.
+pub fn read_waiting(key: &str) -> Option<u64> {
+    fs::read_to_string(path(key, "waiting").ok()?)
+        .ok()?
+        .trim()
+        .parse()
+        .ok()
+}
+
+pub fn write_waiting(key: &str, waiting: u64) -> Result<(), Failure> {
+    replace_file(&path(key, "waiting")?, &waiting.to_string(), Some(0o600)).map_err(io_failure)
+}
+
+pub fn write_keeper_pid(key: &str, pid: u32) -> Result<(), Failure> {
+    replace_file(&path(key, "keeper")?, &pid.to_string(), Some(0o600)).map_err(io_failure)
 }
 
 pub fn keeper_pid(key: &str) -> Option<u32> {
@@ -167,7 +221,7 @@ pub fn session_from_env() -> Option<(&'static str, String)> {
         .or_else(|| var("CODEX_THREAD_ID").map(|s| ("codex", s)))
 }
 
-async fn from_harness(session: &Session) -> bool {
+pub async fn from_harness(session: &Session) -> bool {
     match session.harness_pid {
         None => true,
         Some(pid) => started_from_harness(&json!({ "harnessPid": pid })).await,
@@ -217,6 +271,38 @@ pub fn client(session: &Session) -> Result<RoomClient, Failure> {
 /// Whether an error says the run token stopped working: the run ended, or its sign-in did.
 pub fn ended(error: &RoomApiError) -> bool {
     error.code == "unauthenticated"
+}
+
+/// What a take claimed: messages (with the claim to answer once the session has them), none,
+/// a room that couldn't be reached, or a run token that stopped working.
+pub enum Taken {
+    Messages(Value),
+    Nothing,
+    Failed,
+    Ended,
+}
+
+pub async fn take(session: &Session, how: &str) -> Taken {
+    let Ok(client) = client(session) else {
+        return Taken::Failed;
+    };
+    match uplink_core::joined::take(&client, how).await {
+        Ok(taken) if taken["messages"].as_array().is_some_and(|m| !m.is_empty()) => {
+            Taken::Messages(taken)
+        }
+        Ok(_) => Taken::Nothing,
+        Err(error) if ended(&error) => Taken::Ended,
+        Err(_) => Taken::Failed,
+    }
+}
+
+/// Answers a take: ack once the session has the messages, release when it can't have them. If
+/// the room can't be reached, the claim lapses and the messages come once more.
+pub async fn settle(session: &Session, taken: &Value, ack: bool) {
+    if let Ok(client) = client(session) {
+        let claim = taken["claimId"].as_str().unwrap_or_default();
+        uplink_core::joined::settle(&client, claim, ack).await;
+    }
 }
 
 /// Takes `hooks`' groups out of their file, except those another joined session (not `key`)
