@@ -8,3 +8,4 @@ publish.workspace = true
 [dependencies]
 uplink-core.workspace = true
 rune.workspace = true
+tokio = { version = "1.54.1", features = ["rt"] }

@@ -1,0 +1,461 @@
+//! The window's frame, as the mockup lays it out: the team rail (only with two or more teams),
+//! the sidebar, the main view and the side panel. The views that later fill the sidebar's
+//! sections, the main view and the side panel plug in here.
+
+use rune::{
+    Current, Cx, El, Icon, ScrollSpec, Spring, col, el, icon, row, text,
+};
+
+use crate::icons;
+use crate::look::{
+    BODY, CURRENT, FAINT, GROUND, HEAD_HEIGHT, HOVER, LINE, MUTED, PANEL_WIDTH, RAIL, RAIL_WIDTH,
+    RAISED, SECTION, SIDEBAR, SIDEBAR_WIDTH, TEAM_ON, TEXT, TITLE, color,
+};
+
+#[derive(Default)]
+pub struct Shell {
+    /// The names of the teams you're in, in the room's order (`people.me`).
+    pub teams: Vec<String>,
+    /// The team the sidebar and main view show, an index into `teams`.
+    pub team: usize,
+    pub place: Place,
+    /// The side panel, which shows the members.
+    pub members_open: bool,
+    /// Why the shell has no teams to show: no sign-in, or the room refused.
+    pub problem: Option<String>,
+    /// The rail button under the pointer, which rounds its corners less (`.rail .team:hover`).
+    rail_hover: Option<String>,
+}
+
+/// What the main view shows, picked in the sidebar.
+#[derive(Clone, Copy, Default, PartialEq)]
+pub enum Place {
+    #[default]
+    Threads,
+    Mentions,
+    DirectMessages,
+}
+
+impl Place {
+    fn label(self) -> &'static str {
+        match self {
+            Place::Threads => "Threads",
+            Place::Mentions => "Mentions",
+            Place::DirectMessages => "Direct messages",
+        }
+    }
+
+    fn icon(self) -> &'static Icon {
+        match self {
+            Place::Threads => &icons::MESSAGES_SQUARE,
+            Place::Mentions => &icons::AT_SIGN,
+            Place::DirectMessages => &icons::INBOX,
+        }
+    }
+
+    fn key(self) -> &'static str {
+        match self {
+            Place::Threads => "place/threads",
+            Place::Mentions => "place/mentions",
+            Place::DirectMessages => "place/direct-messages",
+        }
+    }
+}
+
+pub fn view(s: &Shell, cx: &mut Cx<Shell>) -> El {
+    let (width, _) = cx.window_size();
+    let rail = s.teams.len() >= 2;
+    let beside = SIDEBAR_WIDTH + if rail { RAIL_WIDTH } else { 0.0 };
+    let mut shell = row().key("shell").w_full().h_full().fill(color(GROUND));
+    if rail {
+        shell = shell.child(team_rail(s));
+    }
+    shell = shell.child(sidebar(s)).child(main_view(s));
+    if s.members_open {
+        // Beside the main view while that leaves it at least the panel's width; over it when the
+        // window is narrower, so the conversation keeps its width at the smallest window size.
+        let docked = width - beside - PANEL_WIDTH >= PANEL_WIDTH;
+        let panel = side_panel();
+        shell = shell.child(if docked {
+            panel
+        } else {
+            panel.pin(None, Some(0.0), Some(0.0), Some(0.0))
+        });
+    }
+    shell
+}
+
+/// `.rail`: Direct messages, then each team by its initials, then Add a team.
+fn team_rail(s: &Shell) -> El {
+    let teams = s.teams.iter().enumerate().map(|(i, name)| {
+        let on = i == s.team;
+        let mut button = rail_button(s, format!("team/{i}"), name, on)
+            .on_press(move |s: &mut Shell| s.team = i)
+            .child(text(initials(name)).font(TITLE).color(color(TEXT)).a11y_hidden());
+        if on {
+            button = button.current(Current::Page).child(
+                // `.rail .team.on::before`: the pill at the rail's edge beside the team you're in.
+                el().key(format!("team/{i}/on"))
+                    .absolute(-12.0, 10.0)
+                    .size(4.0, 28.0)
+                    .corners([0.0, 4.0, 4.0, 0.0])
+                    .fill(color(TEXT)),
+            );
+        }
+        button
+    });
+    col()
+        .key("rail")
+        .w(RAIL_WIDTH)
+        .h_full()
+        .py(12.0)
+        .gap(8.0)
+        .items_center()
+        .fill(color(RAIL))
+        .child(
+            rail_button(s, "rail/direct-messages".into(), "Direct messages", false)
+                .child(icon(&icons::MESSAGE_CIRCLE, 18.0).color(color(TEXT))),
+        )
+        .child(el().key("rail/sep").size(32.0, 2.0).radius(2.0).fill(color(LINE)))
+        .children(teams)
+        .child(
+            rail_button(s, "rail/add-team".into(), "Add a team", false)
+                .child(icon(&icons::PLUS, 18.0).color(color(TEXT))),
+        )
+}
+
+fn rail_button(s: &Shell, key: String, label: &str, on: bool) -> El {
+    let hovered = s.rail_hover.as_deref() == Some(key.as_str());
+    let fill = if on {
+        TEAM_ON
+    } else if hovered {
+        HOVER
+    } else {
+        RAISED
+    };
+    let watched = key.clone();
+    el().key(key)
+        .role("button")
+        .label(label)
+        .focusable(true)
+        .size(48.0, 48.0)
+        .center()
+        .radius(if on || hovered { 14.0 } else { 16.0 })
+        .fill(color(fill))
+        // `transition: border-radius .16s ease-out, background .16s ease-out`.
+        .motion(Spring::new(0.16, 0.0))
+        .on_hover_change(move |s: &mut Shell, inside, _| {
+            if inside {
+                s.rail_hover = Some(watched.clone());
+            } else if s.rail_hover.as_ref() == Some(&watched) {
+                s.rail_hover = None;
+            }
+        })
+}
+
+/// A team's initials, as the rail shows it: the first letter of its first two words.
+fn initials(name: &str) -> String {
+    name.split_whitespace()
+        .filter_map(|word| word.chars().next())
+        .take(2)
+        .flat_map(char::to_uppercase)
+        .collect()
+}
+
+/// `.side`: the team's name over its places and sections.
+fn sidebar(s: &Shell) -> El {
+    let name = s.teams.get(s.team).map_or("", String::as_str);
+    let head = row()
+        .key("sidebar/head")
+        .w_full()
+        .h(HEAD_HEIGHT)
+        .pl(16.0)
+        .pr(12.0)
+        .gap(8.0)
+        .center_y()
+        .border_sides([0.0, 0.0, 1.0, 0.0], color(LINE))
+        .child(
+            row()
+                .key("sidebar/team")
+                .grow(1.0)
+                .min_w(0.0)
+                .gap(6.0)
+                .center_y()
+                .child(text(name).key("sidebar/team-name").font(TITLE).color(color(TEXT)).truncate())
+                .child(icon(&icons::CHEVRON_DOWN, 18.0).color(color(TEXT))),
+        )
+        .child(icon_button("sidebar/search", "Search", &icons::SEARCH, 28.0))
+        .child(icon_button("sidebar/new-message", "New message", &icons::SQUARE_PEN, 28.0));
+    let places = [Place::Threads, Place::Mentions, Place::DirectMessages]
+        .map(|place| place_row(place, place == s.place));
+    let list = col()
+        .key("sidebar/list")
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .pt(12.0)
+        .px(8.0)
+        .pb(12.0)
+        .scroll(ScrollSpec { stick_bottom: false })
+        .children(places)
+        .child(section("agents", "Agents", "Add an agent"))
+        .child(section("people", "People", "Invite someone"))
+        .child(section("channels", "Channels", "Add a channel"))
+        .child(section("voice", "Voice", "Add a voice room"));
+    col()
+        .key("sidebar")
+        .w(SIDEBAR_WIDTH)
+        .h_full()
+        .fill(color(SIDEBAR))
+        .child(head)
+        .child(list)
+}
+
+/// `.row`, and `.row.on` for the place the main view shows.
+fn place_row(place: Place, on: bool) -> El {
+    let tint = color(if on { TEXT } else { MUTED });
+    let mut row = row()
+        .key(place.key())
+        .role("button")
+        .label(place.label())
+        .focusable(true)
+        .w_full()
+        .min_h(32.0)
+        .px(8.0)
+        .py(6.0)
+        .gap(10.0)
+        .center_y()
+        .radius(8.0)
+        .hover_group()
+        .hover_fill(color(HOVER))
+        .on_press(move |s: &mut Shell| s.place = place)
+        .child(icon(place.icon(), 18.0).color(tint).group_color(color(TEXT)))
+        .child(
+            text(place.label())
+                .font(BODY)
+                .color(tint)
+                .group_color(color(TEXT))
+                .a11y_hidden(),
+        );
+    if on {
+        row = row.current(Current::Page).fill(color(CURRENT));
+    }
+    row
+}
+
+/// `.sec`: a section's heading and its +. The section's rows come with the views that fill it.
+fn section(key: &str, title: &str, add: &str) -> El {
+    row()
+        .key(format!("section/{key}"))
+        .w_full()
+        .pt(14.0)
+        .px(8.0)
+        .pb(4.0)
+        .center_y()
+        .justify_between()
+        .child(text(title).font(SECTION).color(color(FAINT)))
+        .child(icon_button(&format!("section/{key}/add"), add, &icons::PLUS, 22.0))
+}
+
+/// `.iconbtn`: a round button holding one 18-point icon.
+fn icon_button(key: &str, label: &str, glyph: &'static Icon, size: f32) -> El {
+    el().key(key.to_owned())
+        .role("button")
+        .label(label)
+        .focusable(true)
+        .size(size, size)
+        .center()
+        .radius(size / 2.0)
+        .hover_group()
+        .hover_fill(color(HOVER))
+        .child(icon(glyph, 18.0).color(color(MUTED)).group_color(color(TEXT)))
+}
+
+/// `.main`: its header row over what the place shows.
+fn main_view(s: &Shell) -> El {
+    let members = icon_button(
+        "main/members",
+        if s.members_open { "Hide members" } else { "Show members" },
+        &icons::USERS,
+        28.0,
+    )
+    .checked(s.members_open)
+    .on_press(|s: &mut Shell| s.members_open = !s.members_open);
+    let members = if s.members_open {
+        members.fill(color(CURRENT))
+    } else {
+        members
+    };
+    // `.mhead` is a grid of `1fr auto 1fr`: two equal sides around what sits in the middle.
+    let head = row()
+        .key("main/head")
+        .w_full()
+        .h(HEAD_HEIGHT)
+        .px(16.0)
+        .center_y()
+        .child(
+            row()
+                .key("main/head/start")
+                .grow(1.0)
+                .min_w(0.0)
+                .gap(6.0)
+                .center_y()
+                .child(text(s.place.label()).key("main/title").font(BODY).color(color(TEXT)).truncate()),
+        )
+        .child(row().key("main/head/middle"))
+        .child(
+            row()
+                .key("main/head/end")
+                .grow(1.0)
+                .min_w(0.0)
+                .gap(4.0)
+                .center_y()
+                .justify_end()
+                .child(members),
+        );
+    let mut body = col().key("main/body").w_full().grow(1.0).min_h(0.0);
+    if let Some(problem) = &s.problem {
+        body = body.center().padding(24.0).child(
+            text(problem.as_str())
+                .key("main/problem")
+                .font(BODY)
+                .color(color(FAINT))
+                .wrap(),
+        );
+    }
+    col()
+        .key("main")
+        .grow(1.0)
+        .min_w(0.0)
+        .h_full()
+        .border_sides([0.0, 0.0, 0.0, 1.0], color(LINE))
+        .child(head)
+        .child(body)
+}
+
+/// `.panel`: the members, beside or over the main view.
+fn side_panel() -> El {
+    let head = row()
+        .key("panel/head")
+        .w_full()
+        .h(HEAD_HEIGHT)
+        .pl(20.0)
+        .pr(12.0)
+        .gap(8.0)
+        .center_y()
+        .child(
+            row()
+                .key("panel/title")
+                .grow(1.0)
+                .min_w(0.0)
+                .gap(8.0)
+                .center_y()
+                .child(icon(&icons::USERS, 18.0).color(color(TEXT)))
+                .child(text("Members").font(TITLE).color(color(TEXT))),
+        )
+        .child(
+            icon_button("panel/close", "Close members", &icons::X, 28.0)
+                .on_press(|s: &mut Shell| s.members_open = false),
+        );
+    col()
+        .key("panel")
+        .role("complementary")
+        .label("Side panel")
+        .w(PANEL_WIDTH)
+        .h_full()
+        .fill(color(SIDEBAR))
+        .border_sides([0.0, 0.0, 0.0, 1.0], color(LINE))
+        .child(head)
+}
+
+#[cfg(test)]
+mod tests {
+    use rune::{Env, Runtime};
+
+    use super::{Shell, view};
+
+    fn shell(teams: &[&str], members_open: bool, size: (f32, f32)) -> Runtime<Shell> {
+        let state = Shell {
+            teams: teams.iter().map(|name| name.to_string()).collect(),
+            members_open,
+            ..Shell::default()
+        };
+        let mut rt = Runtime::new(state, view, size, Env::new(true, 1.0));
+        settle(&mut rt);
+        rt
+    }
+
+    fn settle(rt: &mut Runtime<Shell>) {
+        for _ in 0..30 {
+            rt.frame(1.0 / 60.0);
+        }
+    }
+
+    /// Left edge and width of an element, as drawn.
+    fn span(rt: &Runtime<Shell>, key: &str) -> (f32, f32) {
+        let ([x, _, w, _], _) = rt.presented(key).unwrap_or_else(|| panic!("{key} is not shown"));
+        (x, w)
+    }
+
+    fn shown_text(rt: &Runtime<Shell>, key: &str) -> String {
+        rt.elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some(key))
+            .and_then(|e| e.text)
+            .unwrap_or_else(|| panic!("{key} shows no text"))
+    }
+
+    #[test]
+    fn team_rail_shows_only_with_two_or_more_teams() {
+        assert!(shell(&["Nuko Nova"], false, (1920.0, 1080.0)).presented("rail").is_none());
+        assert!(shell(&["Nuko Nova", "Miami Web"], false, (1920.0, 1080.0)).presented("rail").is_some());
+    }
+
+    #[test]
+    fn full_hd_window_lays_out_the_mockup_columns() {
+        let rt = shell(&["Nuko Nova", "Miami Web"], true, (1920.0, 1080.0));
+        assert_eq!(span(&rt, "rail"), (0.0, 72.0));
+        assert_eq!(span(&rt, "sidebar"), (72.0, 288.0));
+        assert_eq!(span(&rt, "main"), (360.0, 1152.0));
+        assert_eq!(span(&rt, "panel"), (1512.0, 408.0));
+    }
+
+    #[test]
+    fn smallest_window_lays_the_panel_over_the_main_view() {
+        let rt = shell(&["Nuko Nova", "Miami Web"], true, (960.0, 600.0));
+        assert_eq!(span(&rt, "main"), (360.0, 600.0));
+        assert_eq!(span(&rt, "panel"), (552.0, 408.0));
+    }
+
+    #[test]
+    fn pressing_a_team_shows_it_in_the_sidebar() {
+        let mut rt = shell(&["Nuko Nova", "Miami Web"], false, (1920.0, 1080.0));
+        assert_eq!(shown_text(&rt, "sidebar/team-name"), "Nuko Nova");
+        rt.click("team/1");
+        settle(&mut rt);
+        assert_eq!(shown_text(&rt, "sidebar/team-name"), "Miami Web");
+        assert!(rt.presented("team/1/on").is_some());
+        assert!(rt.presented("team/0/on").is_none());
+    }
+
+    #[test]
+    fn pressing_a_place_shows_it_in_the_main_view() {
+        let mut rt = shell(&["Nuko Nova"], false, (1920.0, 1080.0));
+        assert_eq!(shown_text(&rt, "main/title"), "Threads");
+        rt.click("place/mentions");
+        settle(&mut rt);
+        assert_eq!(shown_text(&rt, "main/title"), "Mentions");
+    }
+
+    #[test]
+    fn members_button_opens_the_panel_and_close_shuts_it() {
+        let mut rt = shell(&["Nuko Nova"], false, (1920.0, 1080.0));
+        assert!(rt.presented("panel").is_none());
+        rt.click("main/members");
+        settle(&mut rt);
+        assert!(rt.presented("panel").is_some());
+        rt.click("panel/close");
+        settle(&mut rt);
+        assert!(rt.presented("panel").is_none());
+    }
+}
