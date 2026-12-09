@@ -105,13 +105,15 @@ fn numbered(name: &str, n: u32) -> String {
 }
 
 fn private_dir() -> DirBuilder {
-    let mut builder = DirBuilder::new();
     #[cfg(unix)]
     {
         use std::os::unix::fs::DirBuilderExt;
+        let mut builder = DirBuilder::new();
         builder.mode(0o700);
+        builder
     }
-    builder
+    #[cfg(not(unix))]
+    DirBuilder::new()
 }
 
 /// A new folder only this user can open, with a name nobody can guess, in the system's temp

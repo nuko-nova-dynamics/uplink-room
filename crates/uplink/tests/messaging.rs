@@ -622,7 +622,12 @@ fn join_in_claude_code_adds_hooks_and_leave_takes_them_out() {
     let project = tempfile::tempdir().unwrap();
     let claude = home.path().join("claude");
     std::os::unix::fs::symlink("/bin/sh", &claude).unwrap();
-    let settings = project.path().join(".claude/settings.local.json");
+    // The settings path is the project's real one: macOS's temp folder sits behind a symlink.
+    let settings = project
+        .path()
+        .canonicalize()
+        .unwrap()
+        .join(".claude/settings.local.json");
     let script = format!(
         "\"$UPLINK\" join --team Crew --json > joined.json; cp {settings} during.json; \"$UPLINK\" leave > left.txt; exit 0",
         settings = settings.display()
