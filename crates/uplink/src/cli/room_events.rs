@@ -2,7 +2,8 @@
 //! run changes, task board changes) over uplink-core's event streams, which `uplink mcp` serves.
 //!
 //! A wait returns as soon as anything matches, with a cursor to pass back next time; a tail prints
-//! events until it is stopped. Either can keep its place in a `--state-file` across turns.
+//! events until it is stopped; a listen wakes a command on each one, one at a time. Each can keep
+//! its place in a `--state-file` across turns.
 
 use std::collections::HashSet;
 use std::path::PathBuf;
@@ -17,9 +18,10 @@ use uplink_core::events::{self, EventError};
 use uplink_core::room::RoomClient;
 
 use super::command::{Action, Command, Parsed};
-use super::event_state::{LocalSaved, LocalScope, LocalState, Seen};
+use super::event_state::{LocalSaved, LocalScope, LocalState, Seen, now_iso};
 use super::runs::TEAM_ID_HELP;
-use super::{Failure, credentials, out};
+use super::webhooks::{exec, positive};
+use super::{Failure, credentials, err, out};
 
 const ADDR: &str = "room.message.addressed";
 const PAIR: &str = "room.pair.message";
@@ -47,7 +49,19 @@ pub fn commands() -> Vec<Command> {
         Action::Native(|p| Box::pin(tail(p))),
     );
     let tail = stream_options(tail).opt("team-id", Some("teamId"), TEAM_ID_HELP);
-    vec![wait, tail]
+    let listen = Command::new(
+        "listen",
+        "Subscribe to live room, Pair, run, or task board events (zero polling) and run --exec sequentially for each event. Pass --via-mcp to connect through uplink mcp over SEP-3415 events/stream.",
+        Action::Native(|p| Box::pin(listen(p))),
+    )
+    .opt("exec", Some("command"), "shell command to wake on each event (receives UPLINK_EVENT_JSON env + stdin)")
+    .opt("via-mcp", None, "subscribe through uplink mcp over SEP-3415 events/stream instead of direct WebSocket");
+    let listen = stream_options(listen)
+        .opt("fail-on-exec-error", None, "stop with a non-zero exit code without advancing --state-file if --exec exits non-zero")
+        .opt("once", None, "exit cleanly after handling one event")
+        .opt("max-events", Some("n"), "exit cleanly after handling this many events")
+        .opt("team-id", Some("teamId"), TEAM_ID_HELP);
+    vec![wait, tail, listen]
 }
 
 fn stream_options(command: Command) -> Command {
@@ -990,9 +1004,27 @@ struct Streams {
     explicit: Vec<bool>,
     base: Vec<Option<String>>,
     state: Option<LocalState>,
-    /// A tail prints each event as it comes; a wait collects them.
-    tail: Option<bool>,
+    mode: Mode,
     fatal: Option<Failure>,
+    /// A listen that handled as many events as it was asked to.
+    done: bool,
+}
+
+/// A wait collects the events; a tail prints each as it comes; a listen wakes a command on each.
+enum Mode {
+    Wait,
+    Tail { json: bool },
+    Listen(Listen),
+}
+
+struct Listen {
+    json: bool,
+    exec: String,
+    fail_on_exec: bool,
+    max: Option<u64>,
+    handled: u64,
+    /// How the events come: straight from the room (watch) or through `uplink mcp` (mcp).
+    via: &'static str,
 }
 
 fn failure(e: &Value) -> Failure {
@@ -1048,9 +1080,20 @@ impl Streams {
             "active" => {
                 let cursor = params["cursor"].as_str().unwrap_or_default().to_owned();
                 if self.last[i].is_none() {
-                    self.last[i] = Some((cursor, false));
+                    self.last[i] = Some((cursor.clone(), false));
                 }
-                if self.tail.is_some() {
+                if let Mode::Listen(listen) = &self.mode
+                    && listen.json
+                {
+                    let mut line = json!({"type": "active", "via": listen.via});
+                    if self.names.len() > 1 {
+                        line["name"] = json!(self.names[i]);
+                    }
+                    line["at"] = json!(now_iso());
+                    line["cursor"] = json!(cursor);
+                    out(&format!("{line}\n"));
+                }
+                if !matches!(self.mode, Mode::Wait) {
                     self.save().await?;
                 }
                 Ok(false)
@@ -1066,17 +1109,21 @@ impl Streams {
                 if self.seen[i].contains(&id) || skipped || !self.filters[i].matches(&params) {
                     return Ok(false);
                 }
-                if let Some(json) = self.tail {
-                    out(&if json {
-                        format!("{params}\n")
-                    } else {
-                        format!("{}\n", line(&params))
-                    });
-                    self.seen[i].add(id);
-                    self.save().await?;
-                } else {
-                    self.seen[i].add(id);
-                    self.matched.push(params);
+                match &self.mode {
+                    Mode::Wait => {
+                        self.seen[i].add(id);
+                        self.matched.push(params);
+                    }
+                    Mode::Tail { json } => {
+                        out(&if *json {
+                            format!("{params}\n")
+                        } else {
+                            format!("{}\n", line(&params))
+                        });
+                        self.seen[i].add(id);
+                        self.save().await?;
+                    }
+                    Mode::Listen(_) => self.wake(i, id, params).await?,
                 }
                 Ok(true)
             }
@@ -1087,6 +1134,53 @@ impl Streams {
             // Heartbeats carry nothing new, and the stream recovers from its own errors.
             _ => Ok(false),
         }
+    }
+}
+
+impl Streams {
+    /// Runs a listen's command for one event. Its place moves past the event only once the
+    /// command has run, and not at all when it failed with --fail-on-exec-error.
+    async fn wake(&mut self, i: usize, id: String, event: Value) -> Result<(), Failure> {
+        let Mode::Listen(listen) = &self.mode else {
+            return Ok(());
+        };
+        if self.done {
+            return Ok(());
+        }
+        let json = listen.json;
+        out(&if json {
+            format!(
+                "{}\n",
+                json!({"type": "event", "at": now_iso(), "event": event})
+            )
+        } else {
+            format!("{}\n", line(&event))
+        });
+        let ran = exec(&listen.exec, &event, None, "listen")
+            .await
+            .map_err(|e| Failure::new("error", format!("--exec could not start: {e}")))?;
+        if json {
+            let handled = json!({
+                "type": "handled", "at": now_iso(), "event": event, "exitCode": ran.status,
+                "durationMs": ran.ms, "stdout": ran.stdout, "stderr": ran.stderr,
+            });
+            out(&format!("{handled}\n"));
+        } else {
+            out(&ran.stdout);
+            err(&ran.stderr);
+        }
+        if listen.fail_on_exec && ran.status != 0 {
+            return Err(Failure::new(
+                "exec_failed",
+                format!("--exec exited with code {}", ran.status),
+            ));
+        }
+        if let Mode::Listen(listen) = &mut self.mode {
+            listen.handled += 1;
+            self.done = listen.max.is_some_and(|max| listen.handled >= max);
+        }
+        self.seen[i].add(id);
+        self.save().await
     }
 }
 
@@ -1168,6 +1262,20 @@ pub async fn stop_signal() {
 
 type StreamFuture<'a> = Pin<Box<dyn Future<Output = Result<(), EventError>> + 'a>>;
 
+/// Hands one stream's notification to the shared state, waking whoever waits on what it did.
+async fn pass(shared: &Mutex<Streams>, notify: &Notify, i: usize, kind: &str, params: Value) {
+    let mut streams = shared.lock().await;
+    match streams.handle(i, kind, params).await {
+        Ok(true) => notify.notify_one(),
+        Ok(false) if streams.fatal.is_some() => notify.notify_one(),
+        Ok(false) => {}
+        Err(e) => {
+            streams.fatal = Some(e);
+            notify.notify_one();
+        }
+    }
+}
+
 /// Runs every stream, each passing its events to `shared` in turn, until one ends or fails.
 fn run_streams<'a>(
     client: &'a RoomClient,
@@ -1186,16 +1294,7 @@ fn run_streams<'a>(
                     let shared = shared.clone();
                     let notify = notify.clone();
                     Box::pin(async move {
-                        let mut streams = shared.lock().await;
-                        match streams.handle(i, kind, params).await {
-                            Ok(true) => notify.notify_one(),
-                            Ok(false) if streams.fatal.is_some() => notify.notify_one(),
-                            Ok(false) => {}
-                            Err(e) => {
-                                streams.fatal = Some(e);
-                                notify.notify_one();
-                            }
-                        }
+                        pass(&shared, &notify, i, kind, params).await;
                         Ok(())
                     }) as BoxFuture<'_, Result<(), EventError>>
                 };
@@ -1205,7 +1304,7 @@ fn run_streams<'a>(
         .collect()
 }
 
-fn streams_state(setup: &mut Setup, tail: Option<bool>) -> Streams {
+fn streams_state(setup: &mut Setup, mode: Mode) -> Streams {
     let n = setup.names.len();
     Streams {
         names: setup.names.clone(),
@@ -1217,8 +1316,9 @@ fn streams_state(setup: &mut Setup, tail: Option<bool>) -> Streams {
         explicit: setup.explicit.clone(),
         base: setup.base.clone(),
         state: setup.state.take(),
-        tail,
+        mode,
         fatal: None,
+        done: false,
     }
 }
 
@@ -1240,7 +1340,7 @@ async fn wait(p: &Parsed<'_>) -> Result<(), Failure> {
         })??,
         () = stop_signal() => return Err(Failure::new("cancelled", "Cancelled while preparing the wait.")),
     };
-    let shared = Arc::new(Mutex::new(streams_state(&mut setup, None)));
+    let shared = Arc::new(Mutex::new(streams_state(&mut setup, Mode::Wait)));
     let notify = Arc::new(Notify::new());
     let mut stopped = "timeout";
     {
@@ -1318,7 +1418,10 @@ async fn tail(p: &Parsed<'_>) -> Result<(), Failure> {
         setup = setup(plan) => setup?,
         () = stop_signal() => return Ok(()),
     };
-    let shared = Arc::new(Mutex::new(streams_state(&mut setup, Some(p.json))));
+    let shared = Arc::new(Mutex::new(streams_state(
+        &mut setup,
+        Mode::Tail { json: p.json },
+    )));
     let notify = Arc::new(Notify::new());
     let streams = run_streams(&setup.client, &setup.params, &shared, &notify);
     let fatal = async {
@@ -1335,4 +1438,131 @@ async fn tail(p: &Parsed<'_>) -> Result<(), Failure> {
         () = stop_signal() => {}
     }
     Ok(())
+}
+
+async fn listen(p: &Parsed<'_>) -> Result<(), Failure> {
+    let command = p
+        .value("exec")
+        .ok_or_else(|| usage("required option '--exec <command>' not specified"))?;
+    let max = match p.value("max-events") {
+        Some(raw) => Some(positive(raw, "--max-events must be a positive integer.")?),
+        None => p.flag("once").then_some(1),
+    };
+    let via_mcp = p.flag("via-mcp");
+    let plan = plan(p)?;
+    let mut setup = tokio::select! {
+        setup = setup(plan) => setup?,
+        () = stop_signal() => return Ok(()),
+    };
+    let mode = Mode::Listen(Listen {
+        json: p.json,
+        exec: command.to_owned(),
+        fail_on_exec: p.flag("fail-on-exec-error"),
+        max,
+        handled: 0,
+        via: if via_mcp { "mcp" } else { "watch" },
+    });
+    let shared = Arc::new(Mutex::new(streams_state(&mut setup, mode)));
+    let notify = Arc::new(Notify::new());
+    let finished = async {
+        loop {
+            notify.notified().await;
+            let mut streams = shared.lock().await;
+            if let Some(fatal) = streams.fatal.take() {
+                return Err(fatal);
+            }
+            if streams.done {
+                return Ok(());
+            }
+        }
+    };
+    if via_mcp {
+        tokio::select! {
+            result = through_mcp(&setup.params, &shared, &notify) => result,
+            result = finished => result,
+            () = stop_signal() => Ok(()),
+        }
+    } else {
+        let streams = run_streams(&setup.client, &setup.params, &shared, &notify);
+        tokio::select! {
+            (result, _, _) = select_all(streams) => result.map_err(|e| event_failure(&e)),
+            result = finished => result,
+            () = stop_signal() => Ok(()),
+        }
+    }
+}
+
+/// The same streams, served by `uplink mcp` in a child process over SEP-3415 `events/stream`.
+async fn through_mcp(
+    params: &[Value],
+    shared: &Mutex<Streams>,
+    notify: &Notify,
+) -> Result<(), Failure> {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    let (url, key) = credentials()?;
+    let gone = |e: std::io::Error| Failure::new("error", format!("uplink mcp: {e}"));
+    let program = std::env::current_exe().map_err(gone)?;
+    let mut child = tokio::process::Command::new(program)
+        .arg("mcp")
+        .env("UPLINK_URL", url)
+        .env("UPLINK_AGENT_KEY", key)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .map_err(gone)?;
+    let mut input = child.stdin.take().expect("piped");
+    let mut lines = BufReader::new(child.stdout.take().expect("piped")).lines();
+    let mut requests = vec![
+        json!({"jsonrpc": "2.0", "id": 0, "method": "initialize", "params": {
+            "protocolVersion": "2025-11-25", "capabilities": {},
+            "clientInfo": {"name": "uplink listen", "version": "1"},
+        }}),
+    ];
+    let mut initialized = false;
+    loop {
+        for request in requests.drain(..) {
+            input
+                .write_all(format!("{request}\n").as_bytes())
+                .await
+                .map_err(gone)?;
+        }
+        let Some(line) = lines.next_line().await.map_err(gone)? else {
+            return Err(Failure::new("error", "uplink mcp exited."));
+        };
+        let Ok(mut message) = serde_json::from_str::<Value>(&line) else {
+            continue;
+        };
+        if message["error"].is_object() {
+            return Err(failure(&message["error"]));
+        }
+        if let Some(kind) = message["method"]
+            .as_str()
+            .and_then(|m| m.strip_prefix("notifications/events/"))
+        {
+            let kind = kind.to_owned();
+            let mut event = message["params"].take();
+            let id = event["_meta"]["io.modelcontextprotocol/subscriptionId"].as_u64();
+            let Some(i) = id
+                .and_then(|id| usize::try_from(id).ok()?.checked_sub(1))
+                .filter(|i| *i < params.len())
+            else {
+                continue;
+            };
+            if let Some(fields) = event.as_object_mut() {
+                fields.remove("_meta");
+            }
+            pass(shared, notify, i, &kind, event).await;
+        } else if message["id"] == 0 && !initialized {
+            initialized = true;
+            requests.push(json!({"jsonrpc": "2.0", "method": "notifications/initialized"}));
+            requests.extend(params.iter().enumerate().map(|(i, p)| {
+                json!({"jsonrpc": "2.0", "id": i + 1, "method": "events/stream", "params": p})
+            }));
+        } else if message["id"].as_u64().is_some_and(|id| id >= 1) {
+            // A stream that completed: the server stopped it.
+            return Err(Failure::new("error", "uplink mcp ended the event stream."));
+        }
+    }
 }

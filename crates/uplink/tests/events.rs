@@ -290,6 +290,112 @@ fn tail_prints_one_json_event_per_line_until_it_is_stopped() {
     assert_eq!(exit_within(&mut child), Some(0));
 }
 
+/// `listen` runs its command once per event, one at a time, with the event on standard input.
+#[cfg(unix)]
+#[test]
+fn listen_runs_the_command_for_each_event_and_stops_after_max_events() {
+    let (home, room) = (tempfile::tempdir().unwrap(), pair_room());
+    let got = home.path().join("got.ndjson");
+    let exec = format!(
+        "cat >> '{}'; echo >> '{}'; echo ran",
+        got.display(),
+        got.display()
+    );
+    let output = uplink(
+        home.path(),
+        &room.url,
+        &[
+            "listen",
+            "--pair",
+            "p1",
+            "--after",
+            "21",
+            "--exec",
+            &exec,
+            "--max-events",
+            "2",
+            "--json",
+        ],
+    );
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    let given: Vec<Value> = std::fs::read_to_string(&got)
+        .unwrap()
+        .lines()
+        .filter(|l| !l.is_empty())
+        .map(json_line)
+        .collect();
+    let ids: Vec<&Value> = given.iter().map(|e| &e["data"]["messageId"]).collect();
+    assert_eq!(ids, [&json!("m22"), &json!("m23")]);
+    let printed: Vec<Value> = String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .map(json_line)
+        .collect();
+    let handled: Vec<&Value> = printed.iter().filter(|l| l["type"] == "handled").collect();
+    assert_eq!(handled.len(), 2, "{printed:?}");
+    assert_eq!(handled[0]["exitCode"], 0);
+    assert_eq!(handled[0]["stdout"], "ran\n");
+    assert_eq!(handled[1]["event"]["data"]["messageId"], "m23");
+}
+
+/// With --via-mcp the events come through `uplink mcp` over SEP-3415 events/stream.
+#[cfg(unix)]
+#[test]
+fn listen_via_mcp_gets_the_same_events_through_uplink_mcp() {
+    let (home, room) = (tempfile::tempdir().unwrap(), pair_room());
+    let output = uplink(
+        home.path(),
+        &room.url,
+        &[
+            "listen",
+            "--pair",
+            "p1",
+            "--after",
+            "21",
+            "--exec",
+            "cat > /dev/null",
+            "--via-mcp",
+            "--max-events",
+            "2",
+            "--json",
+        ],
+    );
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    let printed: Vec<Value> = String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .map(json_line)
+        .collect();
+    let handled: Vec<&Value> = printed.iter().filter(|l| l["type"] == "handled").collect();
+    let ids: Vec<&Value> = handled
+        .iter()
+        .map(|l| &l["event"]["data"]["messageId"])
+        .collect();
+    assert_eq!(ids, [&json!("m22"), &json!("m23")], "{printed:?}");
+}
+
+#[cfg(unix)]
+#[test]
+fn listen_with_fail_on_exec_error_stops_at_a_failing_command() {
+    let (home, room) = (tempfile::tempdir().unwrap(), pair_room());
+    let output = uplink(
+        home.path(),
+        &room.url,
+        &[
+            "listen",
+            "--pair",
+            "p1",
+            "--after",
+            "21",
+            "--exec",
+            "exit 3",
+            "--fail-on-exec-error",
+            "--json",
+        ],
+    );
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    let error: Value = serde_json::from_slice(&output.stderr).unwrap();
+    assert_eq!(error["error"]["code"], "exec_failed");
+}
+
 // --- Runs and terminals -------------------------------------------------------------------
 
 #[test]

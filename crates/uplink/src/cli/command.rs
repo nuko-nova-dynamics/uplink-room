@@ -66,6 +66,8 @@ pub enum Action {
     Function(Box<RoomFunction>),
     Messaging(Messaging),
     Native(Native),
+    /// A Claude Code hook, which answers with an exit code of its own.
+    Hook,
 }
 
 pub struct Command {
@@ -81,6 +83,8 @@ pub struct Command {
     pub after: Option<String>,
     /// Options it doesn't know are words of its arguments (`run-in-terminal ID ls -la`).
     pub pass_unknown: bool,
+    /// Left out of its parent's help: commands other programs run, not people.
+    pub hidden: bool,
     pub action: Action,
 }
 
@@ -96,6 +100,7 @@ impl Command {
             commands: Vec::new(),
             after: None,
             pass_unknown: false,
+            hidden: false,
             action,
         }
     }
@@ -195,6 +200,7 @@ impl Command {
             let mut items: Vec<_> = self
                 .commands
                 .iter()
+                .filter(|c| !c.hidden)
                 .map(|c| {
                     (
                         c.term_in_list(),
