@@ -1,7 +1,7 @@
 use rune::{Env, Key, KeyEvent, Mods, Runtime};
 use serde_json::{Value, json};
 
-use super::{show_sample, show_sample_typing};
+use super::{show_sample, show_sample_computer, show_sample_typing};
 use crate::cat::Cat;
 use crate::inbox::wall_ms;
 use crate::look::color;
@@ -9,10 +9,14 @@ use crate::sample;
 use crate::shell::{Place, Shell, view};
 
 fn shell(scene: fn(&mut Shell)) -> Runtime<Shell> {
+    shell_at(scene, (1920.0, 1080.0))
+}
+
+fn shell_at(scene: fn(&mut Shell), size: (f32, f32)) -> Runtime<Shell> {
     let mut state = Shell::default();
     state.teams = sample::teams(&["Nuko Nova"]);
     scene(&mut state);
-    let mut rt = Runtime::new(state, view, (1920.0, 1080.0), Env::new(true, 1.0));
+    let mut rt = Runtime::new(state, view, size, Env::new(true, 1.0));
     settle(&mut rt);
     rt
 }
@@ -84,7 +88,7 @@ fn pressing_an_agent_opens_your_conversation_with_it() {
 #[test]
 fn the_header_says_when_the_agents_computer_is_on() {
     let mut rt = shell(show_sample);
-    assert_eq!(label(&rt, "main/pill/computer"), "Codex's computer is on");
+    assert_eq!(label(&rt, "main/pill/computer"), "Show Codex's computer");
     rt.update(|s, _| s.agents.apply_live(Ok(json!([]))));
     settle(&mut rt);
     assert!(!shown(&rt, "main/pill/computer"));
@@ -169,4 +173,81 @@ fn a_working_agent_says_what_it_is_on_over_the_composer_with_stop() {
     settle(&mut rt2);
     assert!(shown(&rt2, "agent/working"));
     assert!(!shown(&rt2, "agent/working/stop"));
+}
+
+/// The sample run's `runs.live` row, driven by `driver`.
+fn drive(rt: &mut Runtime<Shell>, driver: &str) {
+    let live = json!([{
+        "runId": "r-deploy", "state": "working", "title": "Deploying the website",
+        "task": { "taskId": "t-deploy", "title": "Ship the level loader" },
+        "driver": { "memberId": driver, "name": "Someone", "kind": "person" },
+        "accountable": { "memberId": sample::JULIO, "name": "Julio", "kind": "person" },
+        "machine": { "machineId": "m-linux", "name": "build-linux" }, "startedAt": wall_ms(),
+    }]);
+    rt.update(move |s, _| s.agents.apply_live(Ok(live)));
+    settle(rt);
+}
+
+#[test]
+fn an_agents_computer_shows_its_terminal_beside_the_conversation() {
+    let rt = shell(show_sample_computer);
+    assert_eq!(label(&rt, "panel"), "Codex's computer");
+    assert!(shown(&rt, "composer/field"), "the conversation stays in view");
+    let lines: Vec<String> = (0..6).map(|i| label(&rt, &format!("computer/screen/{i}"))).collect();
+    assert_eq!(lines.first().map(String::as_str), Some("✓ levels/tiles.test.ts (176 tests)"), "the newest six lines: {lines:?}");
+    assert_eq!(lines.last().map(String::as_str), Some("paused: waiting for approval"));
+    assert_eq!(label(&rt, "computer/state"), "Working");
+    assert_eq!(label(&rt, "computer/machine"), "build-linux");
+    assert_eq!(label(&rt, "computer/task"), "Ship the level loader");
+    assert!(label(&rt, "computer/started").ends_with("by Julio"));
+    assert_eq!(label(&rt, "main/pill/computer"), "Hide Codex's computer");
+}
+
+#[test]
+fn take_over_opens_the_runs_terminal() {
+    let mut rt = shell(show_sample_computer);
+    rt.click("computer/take");
+    settle(&mut rt);
+    assert!(rt.state.place == Place::Terminal);
+    assert!(!shown(&rt, "computer/screen"), "the terminal's own panel takes the side");
+}
+
+#[test]
+fn once_you_hold_its_keyboard_you_hand_it_back_and_it_stays_its_computer() {
+    let mut rt = shell(show_sample_computer);
+    drive(&mut rt, sample::JULIO);
+    assert_eq!(label(&rt, "panel"), "Codex's computer");
+    assert!(!shown(&rt, "computer/take"));
+    assert_eq!(label(&rt, "computer/hand-back"), "Hand back to Codex");
+    drive(&mut rt, "mcodex0001");
+    assert!(shown(&rt, "computer/take"));
+}
+
+#[test]
+fn close_hides_the_computer_and_the_header_dot_brings_it_back() {
+    let mut rt = shell(show_sample_computer);
+    rt.click("computer/close");
+    settle(&mut rt);
+    assert!(!shown(&rt, "computer/screen"));
+    assert_eq!(label(&rt, "main/pill/computer"), "Show Codex's computer");
+    rt.click("main/pill/computer");
+    settle(&mut rt);
+    assert!(shown(&rt, "computer/screen"));
+}
+
+#[test]
+fn at_the_smallest_window_the_computer_waits_for_the_header_dot() {
+    let mut rt = shell_at(show_sample_computer, (960.0, 600.0));
+    assert!(!shown(&rt, "computer/screen"), "the conversation keeps the window");
+    rt.click("main/pill/computer");
+    settle(&mut rt);
+    assert!(shown(&rt, "computer/screen"));
+}
+
+#[test]
+fn the_computer_goes_when_its_run_ends() {
+    let mut rt = shell(show_sample_computer);
+    rt.update(|s, _| s.agents.apply_live(Ok(json!([]))));
+    settle(&mut rt);
+    assert!(!shown(&rt, "computer/screen"));
 }

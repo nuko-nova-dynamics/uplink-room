@@ -158,11 +158,11 @@ pub fn view(s: &Shell, cx: &mut Cx<Shell>) -> El {
     if rail {
         shell = shell.child(team_rail(s));
     }
-    shell = shell.child(sidebar(s)).child(main_view(s));
+    // A side panel sits beside the main view while that leaves it at least the panel's width; over
+    // it when the window is narrower, so the conversation keeps its width at the smallest size.
+    let docked = width - beside - PANEL_WIDTH >= PANEL_WIDTH;
+    shell = shell.child(sidebar(s)).child(main_view(s, docked));
     if s.members_open || s.chat.thread_open() || work::panel_open(s) {
-        // Beside the main view while that leaves it at least the panel's width; over it when the
-        // window is narrower, so the conversation keeps its width at the smallest window size.
-        let docked = width - beside - PANEL_WIDTH >= PANEL_WIDTH;
         // A thread takes the panel while it's open; closing it brings the members back.
         let panel = if s.chat.thread_open() {
             chat::thread_panel(&s.chat)
@@ -177,9 +177,12 @@ pub fn view(s: &Shell, cx: &mut Cx<Shell>) -> El {
             panel.pin(None, Some(0.0), Some(0.0), Some(0.0))
         });
     }
-    // A run and a terminal's suggestions take the panel when neither of the above wants it.
-    if !s.members_open && !s.chat.thread_open() && let Some(panel) = runs::panel(s) {
-        let docked = width - beside - PANEL_WIDTH >= PANEL_WIDTH;
+    // A run and a terminal's suggestions take the panel when neither of the above wants it, and an
+    // agent's computer when nothing else does.
+    if !s.members_open
+        && !s.chat.thread_open()
+        && let Some(panel) = runs::panel(s).or_else(|| agents::computer_panel(s, docked))
+    {
         shell = shell.child(if docked { panel } else { panel.pin(None, Some(0.0), Some(0.0), Some(0.0)) });
     }
     shell
@@ -392,7 +395,7 @@ pub(crate) fn icon_button(key: &str, label: &str, glyph: &'static Icon, size: f3
 }
 
 /// `.main`: its header row over what the place shows.
-fn main_view(s: &Shell) -> El {
+fn main_view(s: &Shell, docked: bool) -> El {
     let members = icon_button(
         "main/members",
         if s.members_open { "Hide members" } else { "Show members" },
@@ -419,7 +422,7 @@ fn main_view(s: &Shell) -> El {
     let (start, middle) = if s.place == Place::Terminal {
         runs::head(s)
     } else if s.place == Place::Conversation {
-        agents::head(s).unwrap_or_else(|| chat::head(&s.chat))
+        agents::head(s, docked).unwrap_or_else(|| chat::head(&s.chat))
     } else if s.place == Place::Board {
         work::head(&s.work)
     } else if s.place == Place::Search {

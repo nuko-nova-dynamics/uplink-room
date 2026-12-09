@@ -4,9 +4,12 @@
 //! agent's cat in its header, with a dot in its color while its computer is on; says "Delivered"
 //! under your newest message, then shows the agent's typing dots while it writes or works on what
 //! you sent; shows what it's working on over the composer, with Stop; and its composer's send
-//! button takes the agent's color. Live from `teams.roster` (through the people), `runs.live` and
-//! `channels.whoIsTyping`.
+//! button takes the agent's color. Beside it, while the agent drives a run on a machine, the side
+//! panel shows the agent's computer: its terminal, Take over and what the run is. Live from
+//! `teams.roster` (through the people), `runs.live`, `channels.whoIsTyping`, and for the computer
+//! `runs.get` and `terminals.output`.
 
+mod computer;
 mod view;
 #[cfg(test)]
 mod tests;
@@ -22,6 +25,7 @@ use crate::inbox::wall_ms;
 use crate::room::{Answer, Watch};
 use crate::shell::Shell;
 
+pub use computer::{panel as computer_panel, show_sample as show_sample_computer};
 pub use view::{head, look, sidebar_rows};
 
 /// How long after someone's last keystroke they show as typing (packages/backend/convex/channels.ts,
@@ -49,6 +53,8 @@ pub struct Agents {
     problem: Option<String>,
     /// The wall clock in milliseconds, for how long a typist shows.
     now_ms: f64,
+    /// The open conversation's agent's computer, while it drives a run on a machine.
+    computer: Option<computer::Computer>,
 }
 
 struct Typing {
@@ -81,14 +87,30 @@ struct Typist {
 struct LiveRun {
     run_id: String,
     state: String,
+    title: Option<String>,
+    task: Option<Titled>,
     driver: Option<Driver>,
-    machine: Option<Value>,
+    /// The person the run is for.
+    accountable: Option<Named>,
+    machine: Option<Named>,
+    #[serde(default)]
+    started_at: f64,
 }
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Driver {
     member_id: String,
+}
+
+#[derive(Deserialize)]
+struct Titled {
+    title: String,
+}
+
+#[derive(Deserialize)]
+struct Named {
+    name: String,
 }
 
 impl Agents {
@@ -199,6 +221,7 @@ pub fn poll(s: &mut Shell, _t: f64, tx: &mut Tx) -> bool {
             s.agents.typing = Some(Typing { channel_id: channel.clone(), rows: Vec::new(), seen: HashMap::new(), _watch: Some(watch) });
         }
     }
+    computer::follow(s);
     let Some(agent) = s.chat.open_agent().map(|(id, _)| id.to_owned()) else { return false };
     let (before, _) = s.agents.typing(&agent);
     s.agents.now_ms = wall_ms();
@@ -293,6 +316,9 @@ fn sample_live() -> Value {
         "runId": "r-deploy", "label": "Codex (Julio)", "harness": "codex", "state": "working",
         "title": "Deploying the website",
         "driver": { "memberId": "mcodex0001", "name": "Codex", "kind": "agent" },
-        "machine": { "machineId": "m-linux", "name": "build-linux" }, "via": "terminal", "startedAt": 0,
+        "accountable": { "memberId": crate::sample::JULIO, "name": "Julio", "kind": "person" },
+        "task": { "taskId": "t-deploy", "title": "Ship the level loader" },
+        "machine": { "machineId": "m-linux", "name": "build-linux" }, "via": "terminal",
+        "startedAt": wall_ms() - 7.0 * 60_000.0,
     }])
 }

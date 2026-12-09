@@ -11,6 +11,10 @@ mod terminal;
 #[cfg(test)]
 mod tests;
 
+// An agent's computer panel draws a run's terminal with this screen, and its facts as the run panel does.
+pub(crate) use panel::kv;
+pub(crate) use screen::{BACKGROUND, FOREGROUND, Screen};
+
 use std::collections::VecDeque;
 use std::time::Duration;
 
@@ -21,7 +25,6 @@ use serde_json::{Map, Value};
 
 use crate::room::{Answer, Watch};
 use crate::shell::{Place, Shell};
-use screen::Screen;
 
 pub use terminal::{head, view};
 

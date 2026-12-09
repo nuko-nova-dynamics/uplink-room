@@ -147,6 +147,10 @@ const SCENES: &[Scene] = &[
         s.teams = sample::teams(&["Nuko Nova", "Miami Web"]);
         agents::show_sample_typing(s);
     }),
+    ("agent-computer", |s| {
+        s.teams = sample::teams(&["Nuko Nova", "Miami Web"]);
+        agents::show_sample_computer(s);
+    }),
     ("direct", |s| {
         s.teams = sample::teams(&["Nuko Nova", "Miami Web"]);
         people::show_sample(s);

@@ -3,7 +3,7 @@
 
 use rune::{Beat, Current, El, Sequence, col, el, row, text};
 
-use super::{Agents, stop, urgency};
+use super::{Agents, computer, stop, urgency};
 use crate::cat::{self, Cat, Eyes};
 use crate::chat::{self, AgentLook};
 use crate::look::{
@@ -25,7 +25,7 @@ const DOTS: &[Beat] = &[
 const BREATHE: &[Beat] = &[Beat::new(0.0), Beat::new(0.8).opacity(0.55), Beat::new(1.6)];
 
 /// The agent the open conversation is with alone, as the people list it.
-fn open_agent(s: &Shell) -> Option<Agent<'_>> {
+pub(super) fn open_agent(s: &Shell) -> Option<Agent<'_>> {
     if s.place != Place::Conversation {
         return None;
     }
@@ -96,8 +96,9 @@ fn bot_row(agent: &Agent<'_>, on: bool) -> El {
 }
 
 /// The main view's header for a conversation with an agent: `.pill` with its cat, its name, and
-/// `.cdot` in its color while its computer is on.
-pub fn head(s: &Shell) -> Option<(Option<El>, Option<El>)> {
+/// `.cdot` in its color while its computer is on, which shows and hides the computer's panel.
+/// `docked` says whether the side panel fits beside the conversation.
+pub fn head(s: &Shell, docked: bool) -> Option<(Option<El>, Option<El>)> {
     let agent = open_agent(s)?;
     let kind = Cat::of(agent.member_id, agent.name);
     let mut pill = row()
@@ -105,7 +106,8 @@ pub fn head(s: &Shell) -> Option<(Option<El>, Option<El>)> {
         .gap(8.0)
         .center_y()
         .pl(6.0)
-        .pr(14.0)
+        // `.cdot`'s 8 points sit in a 16-point target, which takes 4 of the pill's 14 at its end.
+        .pr(if s.agents.computer_on(agent.member_id) { 10.0 } else { 14.0 })
         .py(4.0)
         .radius(99.0)
         .fill(color(RAISED))
@@ -113,13 +115,17 @@ pub fn head(s: &Shell) -> Option<(Option<El>, Option<El>)> {
         .child(cat::face(kind, Eyes::of(agent.state), 28.0))
         .child(text(agent.name).key("main/title").font(PILL).color(color(TEXT)));
     if s.agents.computer_on(agent.member_id) {
+        let shown = s.agents.computer_shown(agent.member_id, docked);
         pill = pill.child(
             el().key("main/pill/computer")
-                .role("img")
-                .label(format!("{}'s computer is on", agent.name))
-                .size(8.0, 8.0)
-                .radius(4.0)
-                .fill(color(kind.color())),
+                .role("button")
+                .label(format!("{} {}'s computer", if shown { "Hide" } else { "Show" }, agent.name))
+                .focusable(true)
+                .checked(shown)
+                .size(16.0, 16.0)
+                .center()
+                .on_press(move |s: &mut Shell| computer::toggle(s, docked))
+                .child(el().size(8.0, 8.0).radius(4.0).fill(color(kind.color()))),
         );
     }
     Some((None, Some(pill)))

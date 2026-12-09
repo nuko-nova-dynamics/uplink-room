@@ -366,7 +366,7 @@ fn facts(s: &Shell, run: &Run) -> El {
 }
 
 /// `.kv`: a muted name on the left, its value on the right.
-fn kv(name: &str, value: El) -> El {
+pub(crate) fn kv(name: &str, value: El) -> El {
     row()
         .w_full()
         .py(8.0)
