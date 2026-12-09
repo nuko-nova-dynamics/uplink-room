@@ -1,0 +1,850 @@
+//! `uplink-bridge run`: the bridge that keeps this paired machine in the room. It registers the
+//! machine, takes the room's messages for it in order, starts and shares terminals, sends their
+//! output, and answers commands on this machine over the local socket.
+
+use std::collections::HashMap;
+use std::env;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+
+use serde_json::{Value, json};
+use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
+use tokio::sync::oneshot;
+use tokio::time::{Instant, interval_at, sleep, timeout_at};
+use uplink_core::bridge::Link;
+use uplink_core::room::RoomApiError;
+
+use crate::config;
+use crate::local::{self, Asked};
+use crate::pty::{Pty, PtyEvent};
+use crate::shell::{expand_home, terminal_shell};
+
+/// The room shows a machine offline after 90 s without a word (HEARTBEAT_MS in
+/// packages/bridge/src/convexLink.ts).
+const HEARTBEAT: Duration = Duration::from_secs(30);
+/// How long stopping waits for the room to hear the terminals end and for them to exit
+/// (CLOSE_WAIT_MS in packages/bridge/src/bridge.ts).
+const CLOSE_WAIT: Duration = Duration::from_secs(2);
+/// Output goes out 30 ms after it starts to collect, or at once past 16 KiB (bridge.ts, onData).
+const FLUSH_AFTER: Duration = Duration::from_millis(30);
+const FLUSH_AT: usize = 16384;
+/// A new terminal's size, columns by rows (bridge.ts, startTerminalNow).
+const SIZE: (u16, u16) = (120, 30);
+/// The sizes a terminal may be resized to; the room clamps to the same range (bridge.ts).
+const COLS: (f64, f64) = (20.0, 500.0);
+const ROWS: (f64, f64) = (5.0, 200.0);
+
+const LOST: &str = "The bridge lost its room link. Sharing has stopped.";
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Access {
+    Watch,
+    Suggest,
+    Drive,
+    Open,
+}
+
+impl Access {
+    fn parse(value: &Value) -> Option<Self> {
+        Some(match value.as_str()? {
+            "watch" => Self::Watch,
+            "suggest" => Self::Suggest,
+            "drive" => Self::Drive,
+            "open" => Self::Open,
+            _ => return None,
+        })
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::Watch => "watch",
+            Self::Suggest => "suggest",
+            Self::Drive => "drive",
+            Self::Open => "open",
+        }
+    }
+}
+
+/// What this machine allows, whatever the room asks: how open a terminal may be, and how many the
+/// room may start for people other than whoever the machine belongs to.
+struct Limits {
+    most_open: Access,
+    slots: usize,
+}
+
+impl Limits {
+    fn read(limits: &Value) -> Result<Self, String> {
+        let most_open = Access::parse(&limits["mostOpenAccess"]);
+        let slots = limits["slots"].as_u64().and_then(|n| usize::try_from(n).ok());
+        match (most_open, slots) {
+            (Some(most_open), Some(slots)) => Ok(Self { most_open, slots }),
+            _ => Err("The limits in bridge.json aren't valid.".into()),
+        }
+    }
+}
+
+/// What goes to the room, in order.
+enum Out {
+    Message(Value),
+    Ack(f64),
+    /// Answered once everything queued before it has gone.
+    Sent(oneshot::Sender<()>),
+}
+
+/// What the bridge's own tasks tell its loop.
+enum Wake {
+    Flush(u64),
+    /// The features the room named in its answer to a message.
+    Features(Vec<String>),
+    Lost(RoomApiError),
+}
+
+#[derive(Clone)]
+struct Outbox(UnboundedSender<Out>);
+
+impl Outbox {
+    fn emit(&self, message: Value) {
+        let _ = self.0.send(Out::Message(message));
+    }
+
+    fn sent(&self) -> oneshot::Receiver<()> {
+        let (sent, done) = oneshot::channel();
+        let _ = self.0.send(Out::Sent(sent));
+        done
+    }
+
+    fn input_rejected(&self, terminal: &str, member: &str, reason: &str) {
+        self.emit(json!({ "v": 1, "type": "input_rejected", "terminalId": terminal, "memberId": member, "reason": reason }));
+    }
+
+    fn start_failed(&self, terminal: &str, reason: &str) {
+        self.emit(json!({ "v": 1, "type": "terminal_start_failed", "terminalId": terminal, "reason": reason }));
+    }
+
+    fn ended(&self, terminal: &str, reason: &str) {
+        self.emit(json!({ "v": 1, "type": "terminal_ended", "terminalId": terminal, "reason": reason }));
+    }
+}
+
+struct Terminal {
+    /// Its id in the room, or for a terminal shared from this machine the local ref the room links
+    /// to its own id (`terminal_linked`).
+    id: String,
+    pty: Pty,
+    access: Access,
+    started_by: String,
+    driver: Option<String>,
+    uses_slot: bool,
+    room_started: bool,
+    shared: bool,
+    seq: u64,
+    output: String,
+    /// The start of a character the program hasn't finished writing.
+    partial: Vec<u8>,
+    flush_due: bool,
+}
+
+impl Terminal {
+    fn flush(&mut self, out: &Outbox) {
+        self.flush_due = false;
+        if !self.shared || self.output.is_empty() {
+            return;
+        }
+        self.seq += 1;
+        let data = std::mem::take(&mut self.output);
+        out.emit(json!({ "v": 1, "type": "terminal_output", "terminalId": self.id, "seq": self.seq, "data": data }));
+    }
+}
+
+/// A terminal to start, from the room or from this machine (`share`).
+struct Start<'a> {
+    id: String,
+    command: Option<&'a str>,
+    cwd: Option<&'a str>,
+    access: Access,
+    started_by: String,
+    uses_slot: bool,
+    /// A command the room asked a plain shell to run once: it gets the person's shell setup.
+    one_shot: bool,
+    /// Read as text, where color codes would only get in the way (no-color.org).
+    no_color: bool,
+    personal: bool,
+}
+
+struct Bridge {
+    home: PathBuf,
+    token: String,
+    belongs_to: Option<String>,
+    linked_by: Option<String>,
+    limits: Limits,
+    /// Shared with the sender, which checks it as each message leaves.
+    sharing: Arc<AtomicBool>,
+    /// Sharing the room stopped can be resumed from the room; a stop on the machine can't.
+    resumable: bool,
+    room_features: Vec<String>,
+    terminals: HashMap<u64, Terminal>,
+    /// Programs ended here whose exit hasn't come yet; their terminal stays open until it does.
+    ending: HashMap<u64, Pty>,
+    /// The room's id for each terminal shared from this machine, to its local ref.
+    linked: HashMap<String, String>,
+    next_key: u64,
+    out: Outbox,
+    events: UnboundedSender<(u64, PtyEvent)>,
+    wake: UnboundedSender<Wake>,
+}
+
+pub async fn run(home: &Path, socket: &str) -> Result<(), String> {
+    let saved = config::load(home)?;
+    let text = |field: &str| saved.get(field).and_then(Value::as_str).map(str::to_owned);
+    let (Some(url), Some(token)) = (text("url"), text("token")) else {
+        return Err("Pair this machine first.".into());
+    };
+    let limits = Limits::read(&saved["limits"])?;
+    config::private_folder(home).map_err(|e| format!("Could not use {}: {e}", home.display()))?;
+
+    let (asked_tx, mut asked) = unbounded_channel::<Asked>();
+    let server = local::serve(socket, asked_tx).await?;
+    let mut link = Link::connect(&url, &token)
+        .await
+        .map_err(|e| e.message)?;
+    let sharing = Arc::new(AtomicBool::new(true));
+    let (out_tx, out_rx) = unbounded_channel();
+    let (wake_tx, mut wake) = unbounded_channel();
+    let (events_tx, mut events) = unbounded_channel();
+    tokio::spawn(deliver(
+        link.clone(),
+        out_rx,
+        Arc::clone(&sharing),
+        wake_tx.clone(),
+    ));
+    let mut bridge = Bridge {
+        home: home.into(),
+        token: token.clone(),
+        belongs_to: text("belongsTo"),
+        linked_by: text("linkedBy"),
+        limits,
+        sharing,
+        resumable: false,
+        room_features: Vec::new(),
+        terminals: HashMap::new(),
+        ending: HashMap::new(),
+        linked: HashMap::new(),
+        next_key: 0,
+        out: Outbox(out_tx),
+        events: events_tx,
+        wake: wake_tx,
+    };
+
+    let after_seq = saved.get("afterSeq").and_then(Value::as_f64);
+    let mut register = json!({
+        "v": 1,
+        "type": "register_machine",
+        "hostname": gethostname::gethostname().to_string_lossy(),
+        "os": crate::platform(),
+        "bridgeVersion": "0.1.0",
+        "tools": [],
+        "limits": saved["limits"],
+    });
+    if let Some(seq) = after_seq {
+        register["afterSeq"] = seq_json(seq);
+    }
+    bridge.out.emit(register);
+    if bridge.out.sent().await.is_err() {
+        return Err(match wake.recv().await {
+            Some(Wake::Lost(e)) => e.message,
+            _ => LOST.into(),
+        });
+    }
+    let mut cursor_seq = after_seq.unwrap_or(0.0);
+    let mut inbox = link.inbox(cursor_seq).await.map_err(|e| e.message)?;
+    println!("Bridge running.");
+
+    let stop = stopped();
+    tokio::pin!(stop);
+    let mut heartbeat = interval_at(Instant::now() + HEARTBEAT, HEARTBEAT);
+    let outcome = loop {
+        tokio::select! {
+            update = inbox.next() => {
+                let Some(Ok(messages)) = update else { break Err(LOST) };
+                let mut advanced = false;
+                let mut failed = false;
+                for (seq, message) in messages {
+                    if seq <= cursor_seq {
+                        continue;
+                    }
+                    let handled = bridge.receive(&message).and_then(|()| {
+                        config::update_pairing(home, &token, |saved| {
+                            saved.insert("afterSeq".into(), seq_json(seq));
+                        })
+                    });
+                    if let Err(reason) = handled {
+                        eprintln!("{reason}");
+                        failed = true;
+                        break;
+                    }
+                    cursor_seq = seq;
+                    advanced = true;
+                }
+                if failed {
+                    break Err(LOST);
+                }
+                if advanced {
+                    let _ = bridge.out.0.send(Out::Ack(cursor_seq));
+                    match link.inbox(cursor_seq).await {
+                        Ok(next) => inbox = next,
+                        Err(_) => break Err(LOST),
+                    }
+                }
+            }
+            Some((key, event)) = events.recv() => bridge.pty_event(key, event),
+            Some(wake) = wake.recv() => match wake {
+                Wake::Flush(key) => bridge.flush(key),
+                Wake::Features(features) => bridge.learn(features),
+                Wake::Lost(_) => break Err(LOST),
+            },
+            Some((request, answer)) = asked.recv() => bridge.local(&request, answer),
+            _ = heartbeat.tick() => {
+                let mut link = link.clone();
+                let lost = bridge.wake.clone();
+                tokio::spawn(async move {
+                    // A missed heartbeat is harmless; only a token the room no longer takes ends the bridge.
+                    if let Err(e) = link.heartbeat().await
+                        && (e.code == "unauthenticated" || e.code == "forbidden")
+                    {
+                        let _ = lost.send(Wake::Lost(e));
+                    }
+                });
+            }
+            () = &mut stop => break Ok(()),
+        }
+    };
+
+    // Nothing more is asked of a bridge that is stopping.
+    drop(server);
+    bridge.close();
+    let deadline = Instant::now() + CLOSE_WAIT;
+    let _ = timeout_at(deadline, bridge.out.sent()).await;
+    while !bridge.ending.is_empty() {
+        match timeout_at(deadline, events.recv()).await {
+            Ok(Some((key, PtyEvent::Exited(_)))) => {
+                bridge.ending.remove(&key);
+            }
+            Ok(Some(_)) => {}
+            _ => break,
+        }
+    }
+    // The process is about to exit, which closes whatever a program that didn't end still holds;
+    // closing a Windows console here could wait on it.
+    for (_, pty) in bridge.ending.drain() {
+        std::mem::forget(pty);
+    }
+    outcome.map_err(str::to_owned)
+}
+
+/// Sends what the bridge queues, one message at a time and in order. Any failure ends the link:
+/// the room would otherwise miss a message the ones after it depend on.
+async fn deliver(
+    mut link: Link,
+    mut queue: UnboundedReceiver<Out>,
+    sharing: Arc<AtomicBool>,
+    wake: UnboundedSender<Wake>,
+) {
+    while let Some(out) = queue.recv().await {
+        let result = match out {
+            Out::Message(message) => {
+                // Checked as it leaves: output read before sharing stopped never goes after it.
+                if message["type"] == "terminal_output" && !sharing.load(Ordering::SeqCst) {
+                    continue;
+                }
+                link.send(&message).await.map(|reply| {
+                    if let Some(features) = reply["features"].as_array() {
+                        let features = features.iter().filter_map(Value::as_str).map(str::to_owned);
+                        let _ = wake.send(Wake::Features(features.collect()));
+                    }
+                })
+            }
+            Out::Ack(seq) => link.ack(seq).await,
+            Out::Sent(done) => {
+                let _ = done.send(());
+                continue;
+            }
+        };
+        if let Err(e) = result {
+            sharing.store(false, Ordering::SeqCst);
+            let _ = wake.send(Wake::Lost(e));
+            return;
+        }
+    }
+}
+
+impl Bridge {
+    fn sharing(&self) -> bool {
+        self.sharing.load(Ordering::SeqCst)
+    }
+
+    /// Notes what the room says it takes. Once it names `bridge_features`, it hears which of its
+    /// features this bridge handles: none yet, as threads and run messages are still to come.
+    fn learn(&mut self, features: Vec<String>) {
+        for feature in features {
+            if self.room_features.contains(&feature) {
+                continue;
+            }
+            if feature == "bridge_features" {
+                self.out
+                    .emit(json!({ "v": 1, "type": "bridge_features", "features": [] }));
+            }
+            self.room_features.push(feature);
+        }
+    }
+
+    fn receive(&mut self, message: &Value) -> Result<(), String> {
+        if message["v"] != 1 {
+            return Err("Unsupported bridge protocol version".into());
+        }
+        let kind = message["type"].as_str().unwrap_or_default();
+        match kind {
+            "unlink" => return self.unlink(),
+            "stop_sharing" => self.stop_sharing(true),
+            "resume_sharing" => {
+                if !self.sharing() && self.resumable {
+                    self.sharing.store(true, Ordering::SeqCst);
+                    self.resumable = false;
+                }
+            }
+            "start_terminal" => self.start_from_room(message),
+            // Rex tabs are still to come, so the room hears none can be shared.
+            "share_rex_tab" => self.out.start_failed(
+                message["terminalId"].as_str().unwrap_or_default(),
+                if self.sharing() {
+                    "rex_unavailable"
+                } else {
+                    "sharing_stopped"
+                },
+            ),
+            _ if !self.sharing() => {}
+            "terminal_linked" => {
+                if let (Some(local), Some(id)) = (
+                    message["localRef"].as_str(),
+                    message["terminalId"].as_str(),
+                ) && self.terminals.values().any(|t| t.id == local)
+                {
+                    self.linked.insert(id.into(), local.into());
+                }
+            }
+            _ => self.terminal_message(kind, message),
+        }
+        Ok(())
+    }
+
+    fn terminal_message(&mut self, kind: &str, message: &Value) {
+        let Some(id) = message["terminalId"].as_str() else {
+            return;
+        };
+        let local = self.linked.get(id).map_or(id, String::as_str);
+        let found = self
+            .terminals
+            .iter_mut()
+            .find(|(_, t)| t.id == local && t.shared);
+        let from = message["from"]["memberId"].as_str().unwrap_or_default();
+        let Some((&key, terminal)) = found else {
+            if kind == "input" {
+                self.out.input_rejected(id, from, "terminal_not_shared");
+            }
+            return;
+        };
+        match kind {
+            "driver_changed" => {
+                let next = message["driver"]["memberId"].as_str();
+                // Below Drive the wheel can only go back to whoever started the terminal, or to
+                // whoever the machine belongs to, so the room can't hand a Watch or Suggest
+                // terminal to a teammate to type as them (ADR 0025).
+                match next {
+                    Some(member)
+                        if terminal.access < Access::Drive
+                            && member != terminal.started_by
+                            && self.belongs_to.as_deref() != Some(member) =>
+                    {
+                        self.out
+                            .input_rejected(&terminal.id, member, "driver_change_rejected");
+                    }
+                    _ => terminal.driver = next.map(str::to_owned),
+                }
+            }
+            "change_access" => {
+                if let Some(asked) = Access::parse(&message["access"]) {
+                    terminal.access = asked.min(self.limits.most_open);
+                    if terminal.access != asked {
+                        let access = terminal.access.name();
+                        self.out.emit(json!({ "v": 1, "type": "terminal_access", "terminalId": terminal.id, "access": access }));
+                    }
+                }
+            }
+            "stop_terminal" => self.end(key),
+            // The terminal has one size, so as with input only its driver sets it.
+            "resize_terminal" => {
+                if terminal.driver.as_deref() != Some(from) {
+                    self.out.input_rejected(&terminal.id, from, "not_driver");
+                } else if let (Some(cols), Some(rows)) =
+                    (message["cols"].as_f64(), message["rows"].as_f64())
+                {
+                    let clamp = |n: f64, (low, high): (f64, f64)| n.round().clamp(low, high) as u16;
+                    terminal.pty.resize((clamp(cols, COLS), clamp(rows, ROWS)));
+                }
+            }
+            // At every access level, only the driver's input reaches the terminal.
+            "input" => {
+                if terminal.driver.as_deref() != Some(from) {
+                    self.out.input_rejected(&terminal.id, from, "not_driver");
+                } else if let Some(data) = message["data"].as_str() {
+                    terminal.pty.write(data);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn start_from_room(&mut self, message: &Value) {
+        let Some(id) = message["terminalId"].as_str() else {
+            return;
+        };
+        if !self.sharing() {
+            return self.out.start_failed(id, "sharing_stopped");
+        }
+        if self.terminals.values().any(|t| t.id == id) {
+            return;
+        }
+        let started_by = message["startedBy"]["memberId"].as_str().unwrap_or_default();
+        // Slots are counted from who the machine belongs to, never from the room's `usesSlot`.
+        let uses_slot = self.belongs_to.as_deref() != Some(started_by);
+        let refusal = if self.refuses_start(started_by, message["accountable"]["memberId"].as_str())
+        {
+            Some("owner_only")
+        } else if message["inRex"] == true {
+            Some("rex_unavailable")
+        } else if !message["profileId"].is_null() {
+            // Profiles are still to come.
+            Some("profile_not_supported")
+        } else if uses_slot
+            && self.terminals.values().filter(|t| t.uses_slot).count() >= self.limits.slots
+        {
+            Some("no_free_slot")
+        } else {
+            None
+        };
+        if let Some(reason) = refusal {
+            return self.out.start_failed(id, reason);
+        }
+        let command = message["command"].as_str();
+        let started = Access::parse(&message["access"])
+            .ok_or_else(|| "The room asked for an unknown access level.".to_owned())
+            .and_then(|access| {
+                self.start(Start {
+                    id: id.into(),
+                    command,
+                    cwd: message["cwd"].as_str(),
+                    access,
+                    started_by: started_by.into(),
+                    uses_slot,
+                    one_shot: message["harness"] == "shell" && command.is_some(),
+                    no_color: message["noColor"] == true,
+                    personal: false,
+                })
+            });
+        if let Err(reason) = started {
+            eprintln!("Could not start a terminal for the room: {reason}");
+            self.out.start_failed(id, "start_failed");
+        }
+    }
+
+    /// While the machine's own limit is below Drive, a personal machine takes the room's terminals
+    /// only for whoever it belongs to, or for an agent of theirs (ADR 0025). The room refuses them
+    /// first; this is the machine's own check.
+    fn refuses_start(&self, started_by: &str, accountable: Option<&str>) -> bool {
+        let Some(person) = self.belongs_to.as_deref() else {
+            return false;
+        };
+        self.limits.most_open < Access::Drive
+            && started_by != person
+            && accountable != Some(person)
+    }
+
+    fn start(&mut self, start: Start) -> Result<(), String> {
+        let shell = terminal_shell(start.command, start.one_shot);
+        let cwd = match start.cwd {
+            Some(cwd) => expand_home(cwd),
+            None => env::current_dir().map_err(|e| format!("Could not find this folder: {e}"))?,
+        };
+        let pwd = cwd.to_string_lossy();
+        let mut set = Vec::new();
+        // As node-pty did for the TypeScript bridge on Unix: programs read the terminal's type,
+        // and a shell trusts an inherited PWD that names its folder.
+        if cfg!(unix) {
+            set.extend([("TERM", "xterm-256color"), ("PWD", &*pwd)]);
+        }
+        let mut remove = Vec::new();
+        if start.one_shot || start.no_color {
+            set.push(("NO_COLOR", "1"));
+            remove.push("FORCE_COLOR");
+        }
+        let key = self.next_key;
+        self.next_key += 1;
+        let pty = Pty::spawn(&shell, &cwd, &set, &remove, SIZE, key, self.events.clone())?;
+        let access = start.access.min(self.limits.most_open);
+        let mut started = json!({
+            "v": 1,
+            "type": "terminal_started",
+            "localRef": start.id,
+            "title": start.command.unwrap_or(&shell.label),
+            "tool": "shell",
+            "access": access.name(),
+        });
+        if !start.personal {
+            started["terminalId"] = start.id.clone().into();
+        }
+        if let Some(cwd) = start.cwd {
+            started["cwd"] = cwd.into();
+        }
+        self.out.emit(started);
+        self.out.emit(json!({ "v": 1, "type": "run_state_changed", "source": { "kind": "terminal", "terminalId": start.id }, "state": "unknown" }));
+        if access != start.access {
+            self.out.emit(json!({ "v": 1, "type": "terminal_access", "terminalId": start.id, "access": access.name() }));
+        }
+        self.terminals.insert(
+            key,
+            Terminal {
+                id: start.id,
+                pty,
+                access,
+                driver: Some(start.started_by.clone()),
+                started_by: start.started_by,
+                uses_slot: start.uses_slot,
+                room_started: !start.personal,
+                shared: true,
+                seq: 0,
+                output: String::new(),
+                partial: Vec::new(),
+                flush_due: false,
+            },
+        );
+        Ok(())
+    }
+
+    fn pty_event(&mut self, key: u64, event: PtyEvent) {
+        match event {
+            PtyEvent::Output(bytes) => {
+                let Some(terminal) = self.terminals.get_mut(&key) else {
+                    return;
+                };
+                if !terminal.shared {
+                    return;
+                }
+                terminal.partial.extend_from_slice(&bytes);
+                decode(&mut terminal.partial, &mut terminal.output);
+                if terminal.output.len() >= FLUSH_AT {
+                    terminal.flush(&self.out);
+                } else if !terminal.flush_due {
+                    terminal.flush_due = true;
+                    let wake = self.wake.clone();
+                    tokio::spawn(async move {
+                        sleep(FLUSH_AFTER).await;
+                        let _ = wake.send(Wake::Flush(key));
+                    });
+                }
+            }
+            PtyEvent::Exited(code) => {
+                if let Some(pty) = self.ending.remove(&key) {
+                    close(pty);
+                    return;
+                }
+                let Some(mut terminal) = self.terminals.remove(&key) else {
+                    return;
+                };
+                terminal.flush(&self.out);
+                if terminal.shared {
+                    let mut ended = json!({ "v": 1, "type": "terminal_ended", "terminalId": terminal.id, "reason": "exited" });
+                    if let Some(code) = code {
+                        ended["exitCode"] = code.into();
+                    }
+                    self.out.emit(ended);
+                }
+                self.linked.retain(|_, local| *local != terminal.id);
+                close(terminal.pty);
+            }
+        }
+    }
+
+    fn flush(&mut self, key: u64) {
+        if let Some(terminal) = self.terminals.get_mut(&key) {
+            terminal.flush(&self.out);
+        }
+    }
+
+    /// Ends a terminal here. The room hears at once; its program may take longer to exit.
+    fn end(&mut self, key: u64) {
+        let Some(mut terminal) = self.terminals.remove(&key) else {
+            return;
+        };
+        terminal.flush(&self.out);
+        terminal.pty.kill();
+        if terminal.shared {
+            self.out.ended(&terminal.id, "stopped");
+        }
+        self.linked.retain(|_, local| *local != terminal.id);
+        self.ending.insert(key, terminal.pty);
+    }
+
+    /// Stops sharing every terminal. The ones the room started end; the ones shared from this
+    /// machine keep running here. A stop made on the machine can't be undone from the room.
+    fn stop_sharing(&mut self, by_room: bool) {
+        if !by_room {
+            self.resumable = false;
+        } else if self.sharing() {
+            self.resumable = true;
+        }
+        self.sharing.store(false, Ordering::SeqCst);
+        let ended: Vec<u64> = self.terminals.keys().copied().collect();
+        for key in ended {
+            let terminal = self.terminals.get_mut(&key).expect("listed above");
+            terminal.output.clear();
+            terminal.partial.clear();
+            let was_shared = std::mem::replace(&mut terminal.shared, false);
+            if was_shared {
+                self.out.ended(&terminal.id, "stopped");
+            }
+            if terminal.room_started {
+                let mut terminal = self.terminals.remove(&key).expect("listed above");
+                terminal.pty.kill();
+                self.ending.insert(key, terminal.pty);
+            }
+        }
+    }
+
+    /// Forgets this pairing: what was kept for it here, and its token, unless a new pairing
+    /// replaced it meanwhile.
+    fn unlink(&mut self) -> Result<(), String> {
+        self.stop_sharing(false);
+        config::forget_pairing_files(&self.home)?;
+        config::update_pairing(&self.home, &self.token, config::forget_pairing)
+    }
+
+    /// Ends every terminal as the bridge stops. No exit code: the bridge stopped the work, it
+    /// didn't finish.
+    fn close(&mut self) {
+        self.sharing.store(false, Ordering::SeqCst);
+        self.resumable = false;
+        for (key, mut terminal) in self.terminals.drain() {
+            terminal.pty.kill();
+            if terminal.shared {
+                self.out.ended(&terminal.id, "bridge_stopped");
+            }
+            self.ending.insert(key, terminal.pty);
+        }
+    }
+
+    fn local(&mut self, request: &Value, answer: oneshot::Sender<Result<Value, String>>) {
+        let result = match request["type"].as_str().unwrap_or_default() {
+            "probe" => Ok(json!({})),
+            // The desktop app restarts itself to update only while nothing would end.
+            "busy" => Ok(json!({ "terminals": self.terminals.len() })),
+            "stop-sharing" => {
+                self.stop_sharing(false);
+                Ok(json!({}))
+            }
+            "unlink" => self.unlink().map(|()| json!({})),
+            "share" => self.share(request),
+            _ => Err("Local bridge command failed".into()),
+        };
+        // Answered once the room has heard, so whoever asked can count on it.
+        let sent = self.out.sent();
+        tokio::spawn(async move {
+            let _ = sent.await;
+            let _ = answer.send(result);
+        });
+    }
+
+    /// Shares a terminal started here. Whoever linked the machine starts and drives it.
+    fn share(&mut self, request: &Value) -> Result<Value, String> {
+        if !self.sharing() {
+            return Err("Sharing has stopped. Restart the bridge, or resume sharing from the room if it was stopped there.".into());
+        }
+        let access = match &request["access"] {
+            Value::Null => self.limits.most_open,
+            asked => Access::parse(asked).ok_or("Unknown access level")?,
+        };
+        let id = uuid::Uuid::new_v4().to_string();
+        self.start(Start {
+            id: id.clone(),
+            command: request["command"].as_str(),
+            cwd: request["cwd"].as_str(),
+            access,
+            started_by: self.linked_by.clone().unwrap_or_else(|| "local".into()),
+            uses_slot: false,
+            one_shot: false,
+            no_color: false,
+            personal: true,
+        })?;
+        Ok(json!({ "localRef": id }))
+    }
+}
+
+/// Moves what `partial` holds of whole characters to `output`, keeping the start of one the
+/// program hasn't finished writing. Bytes that are no character become U+FFFD: the room refuses a
+/// string that isn't well formed, and with it the link.
+fn decode(partial: &mut Vec<u8>, output: &mut String) {
+    let mut rest = &partial[..];
+    loop {
+        match std::str::from_utf8(rest) {
+            Ok(text) => {
+                output.push_str(text);
+                rest = &[];
+                break;
+            }
+            Err(e) => {
+                let (good, bad) = rest.split_at(e.valid_up_to());
+                output.push_str(std::str::from_utf8(good).expect("checked as valid"));
+                let Some(len) = e.error_len() else {
+                    rest = bad;
+                    break;
+                };
+                output.push(char::REPLACEMENT_CHARACTER);
+                rest = &bad[len..];
+            }
+        }
+    }
+    *partial = rest.to_vec();
+}
+
+/// Closes a terminal off the runtime: on Windows closing the console waits for its output to be
+/// read.
+fn close(pty: Pty) {
+    std::thread::spawn(move || drop(pty));
+}
+
+/// A cursor as the TypeScript bridge saved it: a whole number, without `.0`.
+fn seq_json(seq: f64) -> Value {
+    if seq.fract() == 0.0 && seq.abs() <= 9_007_199_254_740_991.0 {
+        json!(seq as i64)
+    } else {
+        json!(seq)
+    }
+}
+
+/// Settles on Ctrl-C, or on Unix when the bridge is asked to stop (SIGTERM, as systemd does).
+async fn stopped() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        let Ok(mut term) = signal(SignalKind::terminate()) else {
+            let _ = tokio::signal::ctrl_c().await;
+            return;
+        };
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {}
+            _ = term.recv() => {}
+        }
+    }
+    #[cfg(windows)]
+    let _ = tokio::signal::ctrl_c().await;
+}
