@@ -345,7 +345,7 @@ pub fn people() -> Value {
     ])
 }
 
-fn run(id: &str, harness: &str, state: &str, driver: &Value, machine: Option<(&str, &str)>) -> Value {
+fn task_run(id: &str, harness: &str, state: &str, driver: &Value, machine: Option<(&str, &str)>) -> Value {
     let mut run = json!({
         "runId": id, "harness": harness, "state": state, "private": false, "driver": driver,
         "startedAt": at(0, 9, 0), "stateChangedAt": at(0, 10, 0),
@@ -378,19 +378,19 @@ pub fn board(project: Option<&str>) -> Value {
     let studio = Some(("mc-studio", "studio-mac"));
     let reef = Some("p-reef");
     let mut deploy = card("t-deploy", reef, "Ship the level loader", &julio, "needs_someone", "waiting",
-        json!([run("r-deploy", "codex", "waiting", &julio, linux)]));
+        json!([task_run("r-deploy", "codex", "waiting", &julio, linux)]));
     deploy["waitingOn"] = json!([julio]);
     let mut release = card("t-release", reef, "Plan the 1.4 release", &maria, "needs_someone", "waiting",
-        json!([run("r-release", "hermes-agent", "waiting", &maria, linux)]));
+        json!([task_run("r-release", "hermes-agent", "waiting", &maria, linux)]));
     release["waitingOn"] = json!([maria]);
     let crash = card("t-crash", reef, "Fix the save crash", &julio, "needs_someone", "failed", json!([
-        run("r-crash-1", "codex", "failed", &julio, linux),
-        run("r-crash-2", "claude-code", "done", &julio, linux),
+        task_run("r-crash-1", "codex", "failed", &julio, linux),
+        task_run("r-crash-2", "claude-code", "done", &julio, linux),
     ]));
     let tests = card("t-tests", reef, "Write level tests", &julio, "working", "working",
-        json!([run("r-tests", "claude-code", "working", &claude, linux)]));
+        json!([task_run("r-tests", "claude-code", "working", &claude, linux)]));
     let ambience = card("t-ambience", reef, "Mix the reef ambience", &sam, "working", "working",
-        json!([run("r-ambience", "codex", "working", &sam, studio)]));
+        json!([task_run("r-ambience", "codex", "working", &sam, studio)]));
     let mut boss = card("t-boss", reef, "Design the boss fight", &priya, "not_started", "not_started", json!([]));
     boss["description"] = json!("A three-phase fight at the bottom of the trench. Start once the level tests pass.");
     boss["needs"] = json!([{ "taskId": "t-tests", "title": "Write level tests", "closed": false }]);
@@ -399,8 +399,8 @@ pub fn board(project: Option<&str>) -> Value {
         "via": "terminal", "queuedAt": at(0, 9, 30), "queuedBy": priya,
     });
     let mut tiles = card("t-tiles", reef, "Swap in the new tile set", &julio, "done", "done", json!([
-        run("r-tiles-1", "codex", "done", &julio, linux),
-        run("r-tiles-2", "claude-code", "done", &julio, linux),
+        task_run("r-tiles-1", "codex", "done", &julio, linux),
+        task_run("r-tiles-2", "claude-code", "done", &julio, linux),
     ]));
     tiles["description"] = json!("Two takes on the new tiles. Keep the one that reads better at small sizes.");
     tiles["pullRequests"] = json!([{
@@ -409,9 +409,9 @@ pub fn board(project: Option<&str>) -> Value {
         "review": "approved", "checks": "passing",
     }]);
     let mut splash = card("t-splash", reef, "Add splash sounds", &julio, "done", "stopped", json!([
-        run("r-splash-1", "codex", "stopped", &julio, linux),
-        run("r-splash-2", "codex", "stopped", &julio, linux),
-        run("r-splash-3", "claude-code", "done", &julio, linux),
+        task_run("r-splash-1", "codex", "stopped", &julio, linux),
+        task_run("r-splash-2", "codex", "stopped", &julio, linux),
+        task_run("r-splash-3", "claude-code", "done", &julio, linux),
     ]));
     splash["settled"] = json!(true);
     let domain = card("t-domain", None, "Renew the domain", &julio, "not_started", "not_started", json!([]));
@@ -425,7 +425,7 @@ pub fn closed_tasks() -> Value {
     let closed = |id: &str, title: &str, days_ago: i64| {
         let kept = format!("r-{id}");
         let mut task = card(id, Some("p-reef"), title, &julio, "done", "done",
-            json!([run(&kept, "codex", "done", &julio, Some(("mc-linux", "build-linux")))]));
+            json!([task_run(&kept, "codex", "done", &julio, Some(("mc-linux", "build-linux")))]));
         task["closedAt"] = json!(at(days_ago, 17, 0));
         task["keptRunId"] = json!(kept);
         task
