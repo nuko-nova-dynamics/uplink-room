@@ -1,10 +1,10 @@
-//! Run states for terminals that run a tool which keeps one: herdr and tmux. A terminal whose
-//! command starts one of them is shared under that tool's name, and the bridge follows the tool's
-//! own record of the run (waiting, working, done) instead of guessing from the screen. Neither
-//! runs natively on Windows, so a Windows bridge shares their terminals as plain shells, with
-//! status Unknown.
+//! Run states for terminals that run a tool which keeps one: herdr, tmux and Hermes Agent. A
+//! terminal whose command starts one of them is shared under that tool's name, and the bridge
+//! follows the tool's own record of the run (waiting, working, done) instead of guessing from the
+//! screen. This bridge follows none of them on Windows, so a Windows bridge shares their terminals
+//! as plain shells, with status Unknown.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 
 use serde_json::{Value, json};
@@ -15,17 +15,19 @@ use tokio::task::JoinHandle;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Tool {
+    Hermes,
     Herdr,
     Tmux,
 }
 
 /// In the order the TypeScript bridge registered them.
-const TOOLS: [Tool; 2] = [Tool::Herdr, Tool::Tmux];
+const TOOLS: [Tool; 3] = [Tool::Hermes, Tool::Herdr, Tool::Tmux];
 
 impl Tool {
     /// Its name in the room: a terminal's `tool`, and in `register_machine`'s `tools`.
     pub fn name(self) -> &'static str {
         match self {
+            Self::Hermes => "hermes-agent",
             Self::Herdr => "herdr",
             Self::Tmux => "tmux",
         }
@@ -33,6 +35,7 @@ impl Tool {
 
     fn program(self) -> &'static str {
         match self {
+            Self::Hermes => "hermes",
             Self::Herdr => "hc",
             Self::Tmux => "tmux",
         }
@@ -57,18 +60,29 @@ impl Tool {
             .collect()
     }
 
-    /// Starts following the run in a terminal that runs `command` in `cwd`. Each state goes to
-    /// `report`, tagged with `key`. None when the command doesn't say which of the tool's
-    /// terminals or sessions it is: its run stays Unknown.
+    /// Starts following the run in a terminal that runs `command` in `cwd` on the pseudo-terminal
+    /// `tty`. Each state goes to `report`, tagged with `key`. None when the command doesn't say
+    /// which of the tool's terminals or sessions it is: its run stays Unknown.
     pub fn follow(
         self,
         command: &str,
         cwd: &Path,
+        tty: Option<PathBuf>,
         key: u64,
         report: UnboundedSender<(u64, Value)>,
     ) -> Option<Follower> {
         let words = shell_words(command);
         let (args, hello, read): (Vec<String>, _, Reader) = match self {
+            #[cfg(unix)]
+            Self::Hermes => {
+                let profile = flag(&words, "-p").or_else(|| flag(&words, "--profile"));
+                let home = crate::hermes::home(profile);
+                let task = crate::hermes::follow(home, tty?, key, report);
+                return Some(Follower(tokio::spawn(task)));
+            }
+            // The bridge doesn't follow Hermes's gateway on Windows (ADR 0040).
+            #[cfg(windows)]
+            Self::Hermes => return tty.and(None),
             Self::Herdr => {
                 let target = match words.get(1).map(String::as_str) {
                     Some("attach") => words.get(2).cloned(),

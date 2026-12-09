@@ -4,7 +4,7 @@
 //! exit.
 
 use std::io::{ErrorKind, Read, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
@@ -118,6 +118,11 @@ impl Pty {
             input,
             killer,
         })
+    }
+
+    /// The program's end of the terminal, such as `/dev/pts/3`; none on Windows.
+    pub fn tty(&self) -> Option<PathBuf> {
+        self.master.tty_name()
     }
 
     pub fn write(&self, data: &str) {

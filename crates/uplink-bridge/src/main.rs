@@ -6,6 +6,8 @@
 mod adapters;
 mod bridge;
 mod config;
+#[cfg(unix)]
+mod hermes;
 mod limits;
 mod local;
 mod lock;
