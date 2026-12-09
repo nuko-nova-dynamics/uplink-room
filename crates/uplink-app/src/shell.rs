@@ -6,8 +6,9 @@ use rune::{
     Current, Cx, El, Icon, ScrollSpec, Spring, col, el, icon, row, text,
 };
 
+use crate::chat::{self, Chat};
 use crate::icons;
-use crate::inbox::{self, Inbox};
+use crate::inbox::{self, Inbox, count};
 use crate::room::Room;
 use crate::look::{
     BODY, CURRENT, FAINT, GROUND, HEAD_HEIGHT, HOVER, LINE, MUTED, PANEL_WIDTH, RAIL, RAIL_WIDTH,
@@ -28,6 +29,7 @@ pub struct Shell {
     /// The rail button under the pointer, which rounds its corners less (`.rail .team:hover`).
     rail_hover: Option<String>,
     pub inbox: Inbox,
+    pub chat: Chat,
     /// The line to the room, once signed in.
     pub room: Option<Room>,
 }
@@ -35,6 +37,8 @@ pub struct Shell {
 pub struct Team {
     pub id: String,
     pub name: String,
+    /// You, as a member of this team.
+    pub me: Option<String>,
 }
 
 impl Shell {
@@ -47,7 +51,12 @@ impl Shell {
     pub fn open_team(&mut self, i: usize) {
         self.team = i;
         let team = self.team_id().map(str::to_owned);
-        self.inbox.show_team(self.room.as_ref(), team);
+        let me = self.teams.get(i).and_then(|team| team.me.clone());
+        self.inbox.show_team(self.room.as_ref(), team.clone());
+        self.chat.show_team(self.room.as_ref(), team, me);
+        if self.place == Place::Conversation {
+            self.place = Place::Inbox;
+        }
     }
 }
 
@@ -60,6 +69,8 @@ pub enum Place {
     Threads,
     Mentions,
     DirectMessages,
+    /// A channel or direct message, picked under Channels or People.
+    Conversation,
 }
 
 impl Place {
@@ -69,6 +80,7 @@ impl Place {
             Place::Threads => "Threads",
             Place::Mentions => "Mentions",
             Place::DirectMessages => "Direct messages",
+            Place::Conversation => "Conversation",
         }
     }
 
@@ -78,6 +90,7 @@ impl Place {
             Place::Threads => &icons::MESSAGES_SQUARE,
             Place::Mentions => &icons::AT_SIGN,
             Place::DirectMessages => &icons::INBOX,
+            Place::Conversation => &icons::MESSAGE_CIRCLE,
         }
     }
 
@@ -87,6 +100,7 @@ impl Place {
             Place::Threads => "place/threads",
             Place::Mentions => "place/mentions",
             Place::DirectMessages => "place/direct-messages",
+            Place::Conversation => "place/conversation",
         }
     }
 }
@@ -100,11 +114,16 @@ pub fn view(s: &Shell, cx: &mut Cx<Shell>) -> El {
         shell = shell.child(team_rail(s));
     }
     shell = shell.child(sidebar(s)).child(main_view(s));
-    if s.members_open {
+    if s.members_open || s.chat.thread_open() {
         // Beside the main view while that leaves it at least the panel's width; over it when the
         // window is narrower, so the conversation keeps its width at the smallest window size.
         let docked = width - beside - PANEL_WIDTH >= PANEL_WIDTH;
-        let panel = side_panel();
+        // A thread takes the panel while it's open; closing it brings the members back.
+        let panel = if s.chat.thread_open() {
+            chat::thread_panel(&s.chat)
+        } else {
+            side_panel()
+        };
         shell = shell.child(if docked {
             panel
         } else {
@@ -183,7 +202,7 @@ fn rail_button(s: &Shell, key: String, label: &str, on: bool) -> El {
 }
 
 /// A team's initials, as the rail shows it: the first letter of its first two words.
-fn initials(name: &str) -> String {
+pub(crate) fn initials(name: &str) -> String {
     name.split_whitespace()
         .filter_map(|word| word.chars().next())
         .take(2)
@@ -215,8 +234,15 @@ fn sidebar(s: &Shell) -> El {
         )
         .child(icon_button("sidebar/search", "Search", &icons::SEARCH, 28.0))
         .child(icon_button("sidebar/new-message", "New message", &icons::SQUARE_PEN, 28.0));
-    let places = [Place::Inbox, Place::Threads, Place::Mentions, Place::DirectMessages]
-        .map(|place| place_row(place, place == s.place));
+    let mentions = s.chat.mentions();
+    let places = [Place::Inbox, Place::Threads, Place::Mentions, Place::DirectMessages].map(|place| {
+        let row = place_row(place, place == s.place);
+        if place == Place::Mentions && mentions > 0 {
+            row.child(count(mentions))
+        } else {
+            row
+        }
+    });
     let list = col()
         .key("sidebar/list")
         .w_full()
@@ -229,7 +255,9 @@ fn sidebar(s: &Shell) -> El {
         .children(places)
         .child(section("agents", "Agents", "Add an agent"))
         .child(section("people", "People", "Invite someone"))
+        .children(chat::dm_rows(&s.chat, s.place))
         .child(section("channels", "Channels", "Add a channel"))
+        .children(chat::channel_rows(&s.chat, s.place))
         .child(section("voice", "Voice", "Add a voice room"));
     col()
         .key("sidebar")
@@ -257,13 +285,17 @@ fn place_row(place: Place, on: bool) -> El {
         .radius(8.0)
         .hover_group()
         .hover_fill(color(HOVER))
-        .on_press(move |s: &mut Shell| s.place = place)
+        .on_press(move |s: &mut Shell| {
+            s.place = place;
+            s.chat.close();
+        })
         .child(icon(place.icon(), 18.0).color(tint).group_color(color(TEXT)))
         .child(
             text(place.label())
                 .font(BODY)
                 .color(tint)
                 .group_color(color(TEXT))
+                .grow(1.0)
                 .a11y_hidden(),
         );
     if on {
@@ -287,7 +319,7 @@ fn section(key: &str, title: &str, add: &str) -> El {
 }
 
 /// `.iconbtn`: a round button holding one 18-point icon.
-fn icon_button(key: &str, label: &str, glyph: &'static Icon, size: f32) -> El {
+pub(crate) fn icon_button(key: &str, label: &str, glyph: &'static Icon, size: f32) -> El {
     el().key(key.to_owned())
         .role("button")
         .label(label)
@@ -308,12 +340,22 @@ fn main_view(s: &Shell) -> El {
         &icons::USERS,
         28.0,
     )
-    .checked(s.members_open)
-    .on_press(|s: &mut Shell| s.members_open = !s.members_open);
-    let members = if s.members_open {
+    .checked(s.members_open && !s.chat.thread_open())
+    .on_press(|s: &mut Shell| {
+        // With a thread in the panel, the members take its place.
+        s.members_open = !s.members_open || s.chat.thread_open();
+        s.chat.close_thread();
+    });
+    let members = if s.members_open && !s.chat.thread_open() {
         members.fill(color(CURRENT))
     } else {
         members
+    };
+    let (start, middle) = if s.place == Place::Conversation {
+        chat::head(&s.chat)
+    } else {
+        let title = text(s.place.label()).key("main/title").font(BODY).color(color(TEXT)).truncate();
+        (Some(title), None)
     };
     // `.mhead` is a grid of `1fr auto 1fr`: two equal sides around what sits in the middle.
     let head = row()
@@ -329,9 +371,9 @@ fn main_view(s: &Shell) -> El {
                 .min_w(0.0)
                 .gap(6.0)
                 .center_y()
-                .child(text(s.place.label()).key("main/title").font(BODY).color(color(TEXT)).truncate()),
+                .children(start),
         )
-        .child(row().key("main/head/middle"))
+        .child(row().key("main/head/middle").children(middle))
         .child(
             row()
                 .key("main/head/end")
@@ -353,6 +395,8 @@ fn main_view(s: &Shell) -> El {
         );
     } else if s.place == Place::Inbox {
         body = body.child(inbox::view(&s.inbox));
+    } else if s.place == Place::Conversation {
+        body = body.child(chat::conversation(&s.chat));
     }
     col()
         .key("main")
