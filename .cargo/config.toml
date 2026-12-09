@@ -1,0 +1,4 @@
+# LiveKit's prebuilt WebRTC links the C runtime statically on Windows, and MSVC can't link it with
+# code that links it dynamically, such as uplink-notetaker's whisper.cpp.
+[target.'cfg(all(windows, target_env = "msvc"))']
+rustflags = ["-C", "target-feature=+crt-static"]
