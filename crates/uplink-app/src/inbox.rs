@@ -399,7 +399,7 @@ fn morning(now_ms: f64, next_week: bool) -> Option<f64> {
 }
 
 /// "now", "3m", "2h", "5d" (lib/format.ts, `ago`).
-fn ago(ms: f64, now_ms: f64) -> String {
+pub(crate) fn ago(ms: f64, now_ms: f64) -> String {
     const MINUTE: f64 = 60_000.0;
     const HOUR: f64 = 60.0 * MINUTE;
     const DAY: f64 = 24.0 * HOUR;
