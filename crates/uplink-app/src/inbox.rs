@@ -309,7 +309,7 @@ impl Inbox {
     }
 }
 
-fn wall_ms() -> f64 {
+pub fn wall_ms() -> f64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0.0, |since| since.as_millis() as f64)

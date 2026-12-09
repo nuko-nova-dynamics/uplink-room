@@ -65,6 +65,8 @@ pub const EVENT: TextStyle = TextStyle::new(12.5, 400.0).lh(12.5 * LINE_HEIGHT);
 /// `--primary` and `--link`.
 pub const PRIMARY: u32 = 0xececef;
 pub const LINK: u32 = 0x7fb2ff;
+/// `.btn.pri:hover`.
+pub const PRIMARY_HOVER: u32 = 0xd9d9de;
 /// `.msg:hover`.
 pub const MESSAGE_HOVER: u32 = 0x1b1b1f;
 /// `.react[aria-pressed=true]`: a reaction that's yours.
@@ -84,3 +86,13 @@ pub const MESSAGE: TextStyle = TextStyle::new(15.0, 400.0).lh(15.0 * 1.5);
 pub const COMPOSE: TextStyle = TextStyle::new(15.0, 400.0).lh(22.0);
 /// `.pill`: the person a direct message is with, in the header.
 pub const PILL: TextStyle = TextStyle::new(14.0, 600.0).lh(14.0 * LINE_HEIGHT);
+
+/// `.person`: a member's name over what they're doing, at `line-height:1.3`.
+pub const NAME: TextStyle = TextStyle::new(13.0, 600.0).lh(13.0 * 1.3);
+pub const DOING: TextStyle = TextStyle::new(12.0, 400.0).lh(12.0 * 1.3);
+/// `.person .you`.
+pub const YOU: TextStyle = TextStyle::new(11.0, 400.0).lh(11.0 * 1.3);
+/// `.live`: the badge on someone sharing their screen.
+pub const LIVE_BADGE: TextStyle = TextStyle::new(11.0, 700.0).lh(11.0 * LINE_HEIGHT);
+/// `.person.off`: someone offline.
+pub const OFFLINE_OPACITY: f32 = 0.55;

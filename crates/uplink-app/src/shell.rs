@@ -9,6 +9,7 @@ use rune::{
 use crate::chat::{self, Chat};
 use crate::icons;
 use crate::inbox::{self, Inbox, count};
+use crate::people::{self, People};
 use crate::room::Room;
 use crate::look::{
     BODY, CURRENT, FAINT, GROUND, HEAD_HEIGHT, HOVER, LINE, MUTED, PANEL_WIDTH, RAIL, RAIL_WIDTH,
@@ -30,6 +31,7 @@ pub struct Shell {
     rail_hover: Option<String>,
     pub inbox: Inbox,
     pub chat: Chat,
+    pub people: People,
     /// The line to the room, once signed in.
     pub room: Option<Room>,
 }
@@ -53,7 +55,8 @@ impl Shell {
         let team = self.team_id().map(str::to_owned);
         let me = self.teams.get(i).and_then(|team| team.me.clone());
         self.inbox.show_team(self.room.as_ref(), team.clone());
-        self.chat.show_team(self.room.as_ref(), team, me);
+        self.chat.show_team(self.room.as_ref(), team.clone(), me.clone());
+        self.people.show_team(self.room.as_ref(), team, me);
         if self.place == Place::Conversation {
             self.place = Place::Inbox;
         }
@@ -109,7 +112,18 @@ pub fn view(s: &Shell, cx: &mut Cx<Shell>) -> El {
     let (width, _) = cx.window_size();
     let rail = s.teams.len() >= 2;
     let beside = SIDEBAR_WIDTH + if rail { RAIL_WIDTH } else { 0.0 };
-    let mut shell = row().key("shell").w_full().h_full().fill(color(GROUND));
+    // Whether you're using this window, for the presence the app beats (people::poll).
+    let mut shell = row()
+        .key("shell")
+        .w_full()
+        .h_full()
+        .fill(color(GROUND))
+        .on_window_focus(|s: &mut Shell, focused, _| s.people.window_focus(focused))
+        .on_key_preview(|s: &mut Shell, _, _| {
+            s.people.input();
+            false
+        })
+        .on_any_press(|s: &mut Shell, _, _, _| s.people.input());
     if rail {
         shell = shell.child(team_rail(s));
     }
@@ -122,7 +136,7 @@ pub fn view(s: &Shell, cx: &mut Cx<Shell>) -> El {
         let panel = if s.chat.thread_open() {
             chat::thread_panel(&s.chat)
         } else {
-            side_panel()
+            side_panel(s)
         };
         shell = shell.child(if docked {
             panel
@@ -255,7 +269,7 @@ fn sidebar(s: &Shell) -> El {
         .children(places)
         .child(section("agents", "Agents", "Add an agent"))
         .child(section("people", "People", "Invite someone"))
-        .children(chat::dm_rows(&s.chat, s.place))
+        .children(people::sidebar_rows(&s.people, &s.chat, s.place))
         .child(section("channels", "Channels", "Add a channel"))
         .children(chat::channel_rows(&s.chat, s.place))
         .child(section("voice", "Voice", "Add a voice room"));
@@ -409,7 +423,7 @@ fn main_view(s: &Shell) -> El {
 }
 
 /// `.panel`: the members, beside or over the main view.
-fn side_panel() -> El {
+fn side_panel(s: &Shell) -> El {
     let head = row()
         .key("panel/head")
         .w_full()
@@ -441,6 +455,7 @@ fn side_panel() -> El {
         .fill(color(SIDEBAR))
         .border_sides([0.0, 0.0, 0.0, 1.0], color(LINE))
         .child(head)
+        .child(people::member_list(&s.people, &s.chat))
 }
 
 #[cfg(test)]
