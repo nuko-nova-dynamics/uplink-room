@@ -121,8 +121,15 @@ impl Pty {
     }
 
     /// The program's end of the terminal, such as `/dev/pts/3`; none on Windows.
+    #[cfg(unix)]
     pub fn tty(&self) -> Option<PathBuf> {
         self.master.tty_name()
+    }
+
+    /// The program's end of the terminal, such as `/dev/pts/3`; none on Windows.
+    #[cfg(not(unix))]
+    pub fn tty(&self) -> Option<PathBuf> {
+        None
     }
 
     pub fn write(&self, data: &str) {
