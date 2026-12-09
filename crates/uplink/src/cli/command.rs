@@ -4,7 +4,9 @@
 //! Options, Commands, wrapped at 80 columns), without trying to match it byte for byte.
 
 use std::collections::BTreeMap;
+use std::pin::Pin;
 
+use super::Failure;
 use super::catalog::RoomFunction;
 
 const WIDTH: usize = 80;
@@ -44,6 +46,10 @@ impl Opt {
     }
 }
 
+/// A built-in command's body: it reads what was parsed and does the work.
+pub type Native =
+    for<'p> fn(&'p Parsed<'p>) -> Pin<Box<dyn Future<Output = Result<(), Failure>> + 'p>>;
+
 /// What running a command does. A group with no action prints its help.
 pub enum Action {
     Group,
@@ -54,6 +60,7 @@ pub enum Action {
     Functions,
     Call,
     Function(Box<RoomFunction>),
+    Native(Native),
 }
 
 pub struct Command {
@@ -67,6 +74,8 @@ pub struct Command {
     pub options: Vec<Opt>,
     pub commands: Vec<Command>,
     pub after: Option<String>,
+    /// Options it doesn't know are words of its arguments (`run-in-terminal ID ls -la`).
+    pub pass_unknown: bool,
     pub action: Action,
 }
 
@@ -81,6 +90,7 @@ impl Command {
             options: Vec::new(),
             commands: Vec::new(),
             after: None,
+            pass_unknown: false,
             action,
         }
     }
@@ -107,6 +117,11 @@ impl Command {
             value,
             help: help.into(),
         });
+        self
+    }
+
+    pub fn pass_unknown(mut self) -> Self {
+        self.pass_unknown = true;
         self
     }
 
@@ -246,6 +261,8 @@ pub struct Parsed<'a> {
     pub positionals: Vec<String>,
     /// Options by long name: `Some(value)` for one that takes a value, `None` for a flag.
     pub options: BTreeMap<String, Option<String>>,
+    /// Every value each option was given, in order, for one that may be repeated.
+    pub lists: BTreeMap<String, Vec<String>>,
     pub json: bool,
     pub help: bool,
 }
@@ -270,6 +287,10 @@ impl Parsed<'_> {
     pub fn flag(&self, long: &str) -> bool {
         self.options.contains_key(long)
     }
+
+    pub fn values(&self, long: &str) -> &[String] {
+        self.lists.get(long).map_or(&[], Vec::as_slice)
+    }
 }
 
 /// A command line that doesn't fit the command it names: the message, and that command's help.
@@ -290,6 +311,7 @@ pub fn parse<'a>(program: &'a Command, args: &[String]) -> Result<Parsed<'a>, Pa
         chain: vec![program],
         positionals: Vec::new(),
         options: BTreeMap::new(),
+        lists: BTreeMap::new(),
         json: false,
         help: false,
     };
@@ -326,6 +348,10 @@ pub fn parse<'a>(program: &'a Command, args: &[String]) -> Result<Parsed<'a>, Pa
                 .strip_prefix("--")
                 .and_then(|long| current.options.iter().find(|o| o.long == long))
             else {
+                if current.pass_unknown {
+                    parsed.positionals.push(arg.clone());
+                    continue;
+                }
                 let known = current.options.iter().map(|o| format!("--{}", o.long));
                 let known: Vec<_> = known.chain(["--json".into(), "--help".into()]).collect();
                 let hint = suggest(
@@ -358,6 +384,15 @@ pub fn parse<'a>(program: &'a Command, args: &[String]) -> Result<Parsed<'a>, Pa
                 }
                 (None, None) => None,
             };
+            let list = parsed.lists.entry(opt.long.clone()).or_default();
+            list.extend(value.clone());
+            // A variadic option (`--run-id <runId...>`) takes the words after it, up to an option.
+            if opt.value.is_some_and(|v| v.ends_with("...")) {
+                while i < args.len() && !args[i].starts_with('-') {
+                    list.push(args[i].clone());
+                    i += 1;
+                }
+            }
             parsed.options.insert(opt.long.clone(), value);
             continue;
         }

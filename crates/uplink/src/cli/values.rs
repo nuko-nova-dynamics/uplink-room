@@ -38,7 +38,7 @@ pub fn guess(raw: &str, json_required: bool) -> Result<Value, String> {
 }
 
 /// A finite number, written as an integer when it is one.
-fn number(raw: &str) -> Option<Number> {
+pub fn number(raw: &str) -> Option<Number> {
     let text = raw.trim();
     if text.is_empty() {
         return None;

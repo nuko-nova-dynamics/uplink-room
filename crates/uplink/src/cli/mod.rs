@@ -6,8 +6,13 @@
 mod account;
 mod catalog;
 mod command;
+mod event_state;
+mod remote_events;
+mod room_events;
+mod runs;
 mod sign_in;
 mod values;
+mod webhooks;
 
 use std::fmt;
 use std::io::Write;
@@ -65,16 +70,8 @@ const BUILTINS: &[&str] = &[
 /// Built-in commands of the TypeScript tool that this one doesn't have yet.
 const NOT_YET: &[&str] = &[
     "upload",
-    "run-in-terminal",
-    "wait-for-terminal",
-    "wait-for-runs",
-    "wait",
-    "tail",
     "listen",
-    "events",
     "bridge-board",
-    "webhook-receiver",
-    "wait-for-named-runs",
     "join",
     "pair",
     "leave",
@@ -205,6 +202,10 @@ fn program() -> Command {
             "arguments as a JSON object; key=value pairs override it",
         ),
     ];
+    program.commands.extend(runs::commands());
+    program.commands.extend(room_events::commands());
+    program.commands.extend(remote_events::commands());
+    program.commands.extend(webhooks::commands());
     program
 }
 
@@ -280,6 +281,7 @@ async fn run_inner(args: &[String]) -> Result<(), Exit> {
         Action::Functions => Ok(functions(json).await?),
         Action::Call => Ok(call(&parsed).await?),
         Action::Function(function) => Ok(call_function(function, &parsed).await?),
+        Action::Native(run) => Ok(run(&parsed).await?),
     }
 }
 
