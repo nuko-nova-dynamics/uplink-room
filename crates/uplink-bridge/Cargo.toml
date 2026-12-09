@@ -8,17 +8,20 @@ publish.workspace = true
 [dependencies]
 uplink-core.workspace = true
 base64 = "0.23.1"
+futures-util = "0.3.34"
 gethostname = "1.1.0"
+jiff = { version = "1.1.0", default-features = false, features = ["std"] }
 portable-pty = "0.9.0"
+reqwest = "0.13.5"
 serde_json = { version = "1.0.157", features = ["preserve_order"] }
 sha2 = "0.11.3"
 tokio = { version = "1.54.1", features = ["macros", "rt", "net", "io-util", "time", "sync", "signal", "process"] }
+tokio-tungstenite = "0.28.0"
+url = "2.5.9"
 uuid = { version = "1.29.3", features = ["v4"] }
 
 [target.'cfg(unix)'.dependencies]
-futures-util = "0.3.34"
 libc = "0.2.191"
-tokio-tungstenite = "0.28.0"
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.101.0", features = ["Win32_Foundation", "Win32_System_Threading"] }

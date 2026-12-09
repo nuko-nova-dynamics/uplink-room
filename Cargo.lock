@@ -5183,8 +5183,10 @@ dependencies = [
  "base64 0.23.1",
  "futures-util",
  "gethostname",
+ "jiff",
  "libc",
  "portable-pty",
+ "reqwest",
  "serde_json",
  "sha2",
  "tempfile",
@@ -5192,6 +5194,7 @@ dependencies = [
  "tokio-tungstenite",
  "tungstenite",
  "uplink-core",
+ "url",
  "uuid",
  "windows-sys 0.101.0",
 ]
