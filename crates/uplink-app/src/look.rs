@@ -61,3 +61,20 @@ pub const SMALL: TextStyle = TextStyle::new(12.0, 400.0).lh(12.0 * LINE_HEIGHT);
 pub const TAG: TextStyle = TextStyle::new(11.0, 600.0).lh(11.0 * LINE_HEIGHT);
 /// `.event > span`: a quiet centered line.
 pub const EVENT: TextStyle = TextStyle::new(12.5, 400.0).lh(12.5 * LINE_HEIGHT);
+
+/// `--primary`.
+pub const PRIMARY: u32 = 0xececef;
+/// `.btn.pri:hover`.
+pub const PRIMARY_HOVER: u32 = 0xd9d9de;
+/// `.ini`: the backgrounds of a face drawn as initials.
+pub const FACES: [u32; 3] = [0x3b4a3a, 0x4a3b46, 0x3a4352];
+
+/// `.person`: a member's name over what they're doing, at `line-height:1.3`.
+pub const NAME: TextStyle = TextStyle::new(13.0, 600.0).lh(13.0 * 1.3);
+pub const DOING: TextStyle = TextStyle::new(12.0, 400.0).lh(12.0 * 1.3);
+/// `.person .you`.
+pub const YOU: TextStyle = TextStyle::new(11.0, 400.0).lh(11.0 * 1.3);
+/// `.live`: the badge on someone sharing their screen.
+pub const LIVE_BADGE: TextStyle = TextStyle::new(11.0, 700.0).lh(11.0 * LINE_HEIGHT);
+/// `.person.off`: someone offline.
+pub const OFFLINE_OPACITY: f32 = 0.55;

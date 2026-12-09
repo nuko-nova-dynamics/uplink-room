@@ -5,6 +5,9 @@ use serde_json::{Value, json};
 
 use crate::shell::Team;
 
+/// Julio's member id in the sample teams, shaped like the room's ids so mentions of it read.
+pub const JULIO: &str = "mjulio0001";
+
 pub fn teams(names: &[&str]) -> Vec<Team> {
     names
         .iter()
@@ -12,6 +15,7 @@ pub fn teams(names: &[&str]) -> Vec<Team> {
         .map(|(i, name)| Team {
             id: format!("team-{i}"),
             name: (*name).into(),
+            me: Some(JULIO.into()),
         })
         .collect()
 }
@@ -85,4 +89,73 @@ pub fn inbox(now_ms: f64) -> Value {
         ],
         "proposals": [],
     })
+}
+
+fn member(id: &str, name: &str, kind: &str) -> Value {
+    json!({ "memberId": id, "name": name, "kind": kind, "role": "member" })
+}
+
+/// A `teams.members` answer: the mockup's member list.
+pub fn members() -> Value {
+    json!([
+        member(JULIO, "Julio", "person"),
+        member("mmaria0001", "Maria", "person"),
+        member("msam00001", "Sam", "person"),
+        member("mpriya0001", "Priya", "person"),
+        member("mleo00001", "Leo", "person"),
+        member("mcodex0001", "Codex", "agent"),
+        member("mclaude001", "Claude Code", "agent"),
+        member("mhermes001", "Hermes", "agent"),
+        member("mnote00001", "Notetaker", "agent"),
+    ])
+}
+
+/// A `members.presence` answer at `now_ms`: Maria using the app, Sam with it open but idle, Priya
+/// last here yesterday and Leo four days ago. Julio is this app, so the room's beat for him
+/// doesn't matter.
+pub fn presence(now_ms: f64) -> Value {
+    let day = 24.0 * 60.0 * 60_000.0;
+    json!([
+        { "memberId": "mmaria0001", "lastSeenAt": now_ms - 20_000.0, "active": true },
+        { "memberId": "msam00001", "lastSeenAt": now_ms - 40_000.0, "active": false },
+        { "memberId": "mpriya0001", "lastSeenAt": now_ms - day, "active": false },
+        { "memberId": "mleo00001", "lastSeenAt": now_ms - 4.0 * day, "active": false },
+    ])
+}
+
+/// A `teams.roster` answer: what each agent is on.
+pub fn roster() -> Value {
+    let agent = |id: &str, name: &str, state: &str, line: Option<&str>| {
+        json!({ "kind": "agent", "memberId": id, "name": name, "state": state, "runs": 1, "line": line })
+    };
+    json!([
+        agent("mcodex0001", "Codex", "waiting", Some("approve a deploy")),
+        agent("mclaude001", "Claude Code", "working", Some("Writing level tests")),
+        agent("mhermes001", "Hermes", "waiting", Some("pick a release date")),
+        agent("mnote00001", "Notetaker", "idle", None),
+        { "kind": "harness", "name": "shell", "state": "working", "runs": 1, "joined": 0 },
+    ])
+}
+
+/// A `calls.live` answer: Julio, Maria (sharing a screen) and the Notetaker in Build.
+pub fn calls() -> Value {
+    let joined = |id: &str, name: &str, kind: &str, screen: bool| {
+        json!({ "memberId": id, "name": name, "kind": kind, "muted": false, "camera": false, "screen": screen, "takesNotes": kind == "agent", "joinedAt": 0 })
+    };
+    json!([{
+        "callId": "call-build", "channelId": "ch-build", "startedAt": 0,
+        "participants": [
+            joined(JULIO, "Julio", "person", false),
+            joined("mmaria0001", "Maria", "person", true),
+            joined("mnote00001", "Notetaker", "agent", false),
+        ],
+    }])
+}
+
+/// A `channels.list` answer holding the channel the sample call is in.
+pub fn call_rooms() -> Value {
+    json!([
+        { "channelId": "ch-reef", "kind": "channel", "name": "reef-runner" },
+        { "channelId": "ch-build", "kind": "channel", "name": "Build" },
+    ])
 }

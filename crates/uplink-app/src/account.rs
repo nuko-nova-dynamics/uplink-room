@@ -28,6 +28,7 @@ fn teams(me: &Value) -> Vec<Team> {
             Some(Team {
                 id: team["teamId"].as_str()?.to_owned(),
                 name: team["name"].as_str()?.to_owned(),
+                me: team["memberId"].as_str().map(str::to_owned),
             })
         })
         .collect()
