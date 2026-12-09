@@ -70,8 +70,11 @@ impl Room {
         };
         let (calls, replies) = (Arc::clone(&room.calls), Arc::clone(&room.replies));
         thread::spawn(move || {
+            // Each connection on its own thread, so a joined run's keeper, which `join` starts in
+            // the background and which talks to the room too, never holds up a test's call.
             for stream in listener.incoming().flatten() {
-                serve(stream, &calls, &replies);
+                let (calls, replies) = (Arc::clone(&calls), Arc::clone(&replies));
+                thread::spawn(move || serve(stream, &calls, &replies));
             }
         });
         room
@@ -133,6 +136,8 @@ fn serve(
         }
         "/files/1" => (200, "hello".into()),
         "/files/2" => (200, "notes".into()),
+        // Anything but a Room API call (the keeper's live connection) isn't served here.
+        _ if serde_json::from_slice::<Value>(&body).is_err() => (404, "{}".into()),
         _ => {
             let request: Value = serde_json::from_slice(&body).unwrap();
             let function = request["fn"].as_str().unwrap().to_owned();

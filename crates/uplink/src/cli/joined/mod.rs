@@ -478,9 +478,35 @@ pub fn start_keeper(key: &str) {
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
+        // Windows hands a new process every handle that may be inherited, whatever its own
+        // stdio is. This process's stdio came in that way, so without this the keeper would
+        // hold the caller's pipes open and whoever reads `uplink join`'s output would wait on
+        // the keeper too.
+        keep_stdio_to_ourselves();
         const DETACHED_PROCESS: u32 = 0x0000_0008;
         const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
         command.creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP);
     }
     let _ = command.spawn();
+}
+
+/// Stops this process's own stdin, stdout and stderr from passing to the processes it starts.
+#[cfg(windows)]
+fn keep_stdio_to_ourselves() {
+    use windows_sys::Win32::Foundation::{
+        HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE, SetHandleInformation,
+    };
+    use windows_sys::Win32::System::Console::{
+        GetStdHandle, STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE,
+    };
+    for which in [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE] {
+        // SAFETY: GetStdHandle only reads the process's standard handle, and SetHandleInformation
+        // only clears the inherit flag on a handle that's valid for as long as the process runs.
+        unsafe {
+            let handle = GetStdHandle(which);
+            if !handle.is_null() && handle != INVALID_HANDLE_VALUE {
+                SetHandleInformation(handle, HANDLE_FLAG_INHERIT, 0);
+            }
+        }
+    }
 }
