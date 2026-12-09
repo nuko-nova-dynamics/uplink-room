@@ -1,6 +1,7 @@
 //! `uplink-bridge run`: the bridge that keeps this paired machine in the room. It registers the
 //! machine, takes the room's messages for it in order, starts and shares terminals, sends their
-//! output, and answers commands on this machine over the local socket.
+//! output and their runs' states, and answers commands on this machine over the local socket,
+//! among them the hooks of Claude Code and Codex in its terminals.
 
 use std::collections::HashMap;
 use std::env;
@@ -17,7 +18,6 @@ use uplink_core::bridge::Link;
 use uplink_core::room::RoomApiError;
 
 use crate::adapters::{Follower, Tool};
-use crate::config;
 use crate::limits::{Access, Limits, js_number};
 use crate::local::{self, Asked, Kept};
 use crate::pty::{Pty, PtyEvent};
@@ -25,6 +25,7 @@ use crate::rex::{self, Tabs};
 
 mod rex_tabs;
 use crate::shell::{expand_home, terminal_shell};
+use crate::{claude, codex, config};
 
 /// The room shows a machine offline after 90 s without a word (HEARTBEAT_MS in
 /// packages/bridge/src/convexLink.ts).
@@ -57,6 +58,22 @@ enum Wake {
     /// The features the room named in its answer to a message.
     Features(Vec<String>),
     Lost(RoomApiError),
+    /// The hook waiting on this approval went (Claude Code or Codex gave up on it).
+    HookGone(u64, String),
+}
+
+/// What answers a local request.
+type Answer = oneshot::Sender<Result<Value, String>>;
+
+/// An approval a terminal's Claude Code or Codex waits on, which its driver answers in the room.
+struct Approval {
+    /// The id the room must answer, so an answer only applies to the approval it names.
+    prompt_id: String,
+    /// For Codex, the approval's text: one that ends unanswered goes back to Codex's own prompt,
+    /// and the room hears it waits there. None for Claude Code, where it ends denied.
+    codex_text: Option<String>,
+    /// The hook's answer.
+    decide: oneshot::Sender<Value>,
 }
 
 #[derive(Clone)]
@@ -82,7 +99,9 @@ impl Outbox {
     }
 
     fn ended(&self, terminal: &str, reason: &str) {
-        self.emit(json!({ "v": 1, "type": "terminal_ended", "terminalId": terminal, "reason": reason }));
+        self.emit(
+            json!({ "v": 1, "type": "terminal_ended", "terminalId": terminal, "reason": reason }),
+        );
     }
 }
 
@@ -141,9 +160,24 @@ struct Terminal {
     flush_due: bool,
     /// The tool that reports this terminal's run, followed until the terminal is dropped.
     _follower: Option<Follower>,
+    /// In its environment (`UPLINK_TERMINAL_SECRET`), so a local request that acts as this
+    /// terminal (a hook) must come from its own processes.
+    secret: String,
+    approval: Option<Approval>,
+    /// The terminal's Codex app server, once `uplink-bridge codex` registered it.
+    #[cfg(unix)]
+    codex: Option<codex::Link>,
 }
 
 impl Terminal {
+    /// The terminal goes away: its Codex server too, should its wrapper not have stopped it.
+    fn end_codex(&mut self) {
+        #[cfg(unix)]
+        if let Some(link) = self.codex.take() {
+            link.end();
+        }
+    }
+
     fn flush(&mut self, out: &Outbox) {
         self.flush_due = false;
         if !self.shared || self.output.is_empty() {
@@ -172,6 +206,8 @@ struct Start<'a> {
 
 struct Bridge {
     home: PathBuf,
+    /// Where this bridge answers, which its terminals get in their environment.
+    socket: String,
     token: String,
     belongs_to: Option<String>,
     linked_by: Option<String>,
@@ -224,6 +260,7 @@ pub async fn run(home: &Path, socket: &str) -> Result<(), String> {
     ));
     let mut bridge = Bridge {
         home: home.into(),
+        socket: socket.into(),
         token: token.clone(),
         belongs_to: text("belongsTo"),
         linked_by: text("linkedBy"),
@@ -314,6 +351,7 @@ pub async fn run(home: &Path, socket: &str) -> Result<(), String> {
                 Wake::Flush(key) => bridge.flush(key),
                 Wake::Features(features) => bridge.learn(features),
                 Wake::Lost(_) => break Err(LOST),
+                Wake::HookGone(key, prompt) => bridge.hook_gone(key, &prompt),
             },
             Some((request, answer)) = asked.recv() => bridge.local(&request, answer),
             Some(host) = hosts.recv() => bridge.rex_connected(host),
@@ -501,6 +539,25 @@ impl Bridge {
                 }
             }
             "stop_terminal" => self.end(key),
+            // Access limits teammates, never the driver: only the driver's answer counts, and
+            // only for the approval that waits now.
+            "answer_prompt" => {
+                let reason = match &terminal.approval {
+                    _ if terminal.driver.as_deref() != Some(from) => Some("not_driver"),
+                    None => Some("no_pending_approval"),
+                    Some(approval) if message["promptId"] != approval.prompt_id.as_str() => {
+                        Some("stale_prompt")
+                    }
+                    Some(_) => None,
+                };
+                match reason {
+                    Some(reason) => self.out.input_rejected(&terminal.id, from, reason),
+                    None => {
+                        let allowed = message["answer"] == "allow";
+                        self.settle_approval(key, Some(if allowed { "allow" } else { "deny" }));
+                    }
+                }
+            }
             // The terminal has one size, so as with input only its driver sets it.
             "resize_terminal" => {
                 if terminal.driver.as_deref() != Some(from) {
@@ -607,7 +664,11 @@ impl Bridge {
     }
 
     fn start(&mut self, start: Start) -> Result<(), String> {
-        let shell = terminal_shell(start.command, start.one_shot);
+        let run = start
+            .command
+            .filter(|_| !start.one_shot)
+            .map(|command| self.with_hooks(command));
+        let shell = terminal_shell(run.as_deref().or(start.command), start.one_shot);
         let cwd = match start.cwd {
             Some(cwd) => expand_home(cwd),
             None => env::current_dir().map_err(|e| format!("Could not find this folder: {e}"))?,
@@ -619,6 +680,13 @@ impl Bridge {
         if cfg!(unix) {
             set.extend([("TERM", "xterm-256color"), ("PWD", &*pwd)]);
         }
+        // A hook acts as this terminal with its id and the secret only its own processes have.
+        let secret = new_secret();
+        set.extend([
+            ("UPLINK_TERMINAL_REF", &*start.id),
+            ("UPLINK_TERMINAL_SECRET", &*secret),
+            ("UPLINK_BRIDGE_SOCKET", &*self.socket),
+        ]);
         let mut remove = Vec::new();
         if start.one_shot || start.no_color {
             set.push(("NO_COLOR", "1"));
@@ -628,6 +696,7 @@ impl Bridge {
         self.next_key += 1;
         let pty = Pty::spawn(&shell, &cwd, &set, &remove, SIZE, key, self.events.clone())?;
         let access = start.access.min(self.limits.most_open);
+        // The room and the tools see the command as asked, without the hooks.
         let command = start.command.unwrap_or(&shell.label);
         let tool = Tool::of(command);
         let mut started = json!({
@@ -666,9 +735,35 @@ impl Bridge {
                 partial: Vec::new(),
                 flush_due: false,
                 _follower: follower,
+                secret,
+                approval: None,
+                #[cfg(unix)]
+                codex: None,
             },
         );
         Ok(())
+    }
+
+    /// The command a terminal runs for `command`: Claude Code with the bridge's hooks, and on
+    /// macOS and Linux Codex on an app server of its own with them. Anything else, and a command
+    /// whose hooks can't be set up, runs as given.
+    fn with_hooks(&self, command: &str) -> String {
+        let tool = Tool::of(command);
+        if !matches!(tool, Some(Tool::Claude | Tool::Codex)) {
+            return command.into();
+        }
+        let hooked = env::current_exe()
+            .map_err(|e| format!("Could not find the bridge's own program: {e}"))
+            .and_then(|bridge| match tool {
+                Some(Tool::Codex) if cfg!(windows) => Ok(command.into()),
+                Some(Tool::Codex) => Ok(codex::session_command(command, &bridge.to_string_lossy())),
+                _ => claude::write_settings(&self.home, &bridge)
+                    .map(|file| claude::with_settings(command, &file)),
+            });
+        hooked.unwrap_or_else(|reason| {
+            eprintln!("{reason}. The terminal starts without the bridge's hooks.");
+            command.into()
+        })
     }
 
     fn pty_event(&mut self, key: u64, event: PtyEvent) {
@@ -701,6 +796,7 @@ impl Bridge {
                     self.out.emit(ended);
                 }
                 self.linked.retain(|_, local| *local != terminal.id);
+                terminal.end_codex();
                 if let Program::Pty(pty) = terminal.program {
                     close(pty);
                 }
@@ -734,11 +830,7 @@ impl Bridge {
         if update["prompt"]["kind"] == "approval" {
             update["prompt"]["promptId"] = uuid::Uuid::new_v4().to_string().into();
         }
-        let mut message = json!({ "v": 1, "type": "run_state_changed", "source": { "kind": "terminal", "terminalId": terminal.id } });
-        if let (Some(message), Value::Object(update)) = (message.as_object_mut(), update) {
-            message.extend(update);
-        }
-        self.out.emit(message);
+        state(&self.out, &terminal.id, update);
     }
 
     /// Takes new limits set on this machine. Live terminals come down to them at once, and the
@@ -789,6 +881,7 @@ impl Bridge {
     /// kept until its program exits.
     fn let_go(&mut self, key: u64, mut terminal: Terminal) {
         terminal.program.kill();
+        terminal.end_codex();
         if let Program::Pty(pty) = terminal.program {
             self.ending.insert(key, pty);
         }
@@ -805,6 +898,7 @@ impl Bridge {
         self.sharing.store(false, Ordering::SeqCst);
         let ended: Vec<u64> = self.terminals.keys().copied().collect();
         for key in ended {
+            self.settle_approval(key, None);
             let terminal = self.terminals.get_mut(&key).expect("listed above");
             terminal.output.clear();
             terminal.partial.clear();
@@ -843,8 +937,11 @@ impl Bridge {
         }
     }
 
-    fn local(&mut self, request: &Value, answer: oneshot::Sender<Result<Value, String>>) {
+    fn local(&mut self, request: &Value, answer: Answer) {
         let result = match request["type"].as_str().unwrap_or_default() {
+            "hook" | "codex-hook" => return self.hook(request, answer),
+            #[cfg(unix)]
+            "codex-server" => Ok(self.codex_server(request)),
             "probe" => Ok(json!({})),
             // The desktop app restarts itself to update only while nothing would end. A tab the
             // person opened in Rex outlives the bridge.
@@ -864,12 +961,186 @@ impl Bridge {
             "unshare-rex" => self.unshare_rex_locally(request),
             _ => Err("Local bridge command failed".into()),
         };
-        // Answered once the room has heard, so whoever asked can count on it.
+        self.answer(answer, result);
+    }
+
+    /// Answered once the room has heard, so whoever asked can count on it.
+    fn answer(&self, answer: Answer, result: Result<Value, String>) {
         let sent = self.out.sent();
         tokio::spawn(async move {
             let _ = sent.await;
             let _ = answer.send(result);
         });
+    }
+
+    /// The shared terminal a local request acts as: the one it names, when it gives the secret
+    /// the bridge put in that terminal's environment. A process outside the terminal can't act
+    /// as its run by naming its id, though one running as the same user can still read the
+    /// terminal's environment.
+    fn as_terminal(&self, request: &Value) -> Option<u64> {
+        let (id, secret) = (request["terminalId"].as_str()?, request["secret"].as_str()?);
+        if !self.sharing() {
+            return None;
+        }
+        let same = |kept: &str| {
+            kept.len() == secret.len()
+                && kept
+                    .bytes()
+                    .zip(secret.bytes())
+                    .fold(0, |differ, (a, b)| differ | (a ^ b))
+                    == 0
+        };
+        self.terminals
+            .iter()
+            .find(|(_, t)| t.shared && t.id == id && same(&t.secret))
+            .map(|(&key, _)| key)
+    }
+
+    /// A Claude Code hook (`hook EVENT`) or a Codex one (`codex-hook EVENT`) in one of this
+    /// bridge's terminals: the run's state goes to the room, and an approval waits for the run's
+    /// driver to answer it there. Answers the JSON the tool reads from the hook; `{}` changes
+    /// nothing.
+    fn hook(&mut self, request: &Value, answer: Answer) {
+        let codex = request["type"] == "codex-hook";
+        let event = request["event"].as_str().unwrap_or_default();
+        let payload = &request["payload"];
+        let approval = event == "PermissionRequest";
+        let Some(key) = self.as_terminal(request) else {
+            // Anything that isn't the terminal's own process is denied.
+            let refused = if approval && !codex {
+                claude::decision("deny")
+            } else {
+                json!({})
+            };
+            return self.answer(answer, Ok(refused));
+        };
+        #[cfg(unix)]
+        if let (true, Some(thread), Some(link)) = (
+            codex,
+            payload["session_id"].as_str().filter(|t| !t.is_empty()),
+            &self.terminals[&key].codex,
+        ) {
+            link.bind(thread);
+        }
+        let update = if codex {
+            codex::update(event, payload)
+        } else {
+            claude::update(event, payload)
+        };
+        let Some(mut update) = update else {
+            return self.answer(answer, Ok(json!({})));
+        };
+        if !codex {
+            // Claude Code moved on, so an approval it asked for was answered in the terminal.
+            self.settle_approval(key, None);
+        }
+        let terminal = self.terminals.get_mut(&key).expect("found above");
+        if !approval {
+            // A command running beside one that waits on an approval says it works, which would
+            // take the approval out of the room while Codex still waits: the room hears Working
+            // once it's answered.
+            if terminal.approval.is_none() {
+                state(&self.out, &terminal.id, update);
+            }
+            return self.answer(answer, Ok(json!({})));
+        }
+        // One at a time: another that Codex asks meanwhile, from a command running beside the
+        // first, gets no decision, so Codex asks in the terminal.
+        if terminal.approval.is_some() {
+            return self.answer(answer, Ok(json!({})));
+        }
+        let prompt_id = uuid::Uuid::new_v4().to_string();
+        update["prompt"]["promptId"] = prompt_id.clone().into();
+        let (decide, decided) = oneshot::channel();
+        terminal.approval = Some(Approval {
+            prompt_id: prompt_id.clone(),
+            codex_text: codex.then(|| update["prompt"]["text"].as_str().unwrap_or_default().into()),
+            decide,
+        });
+        state(&self.out, &terminal.id, update);
+        let wake = self.wake.clone();
+        let mut answer = answer;
+        tokio::spawn(async move {
+            let decision = tokio::select! {
+                decision = decided => Some(decision),
+                () = answer.closed() => None,
+            };
+            match decision {
+                Some(Ok(decision)) => {
+                    let _ = answer.send(Ok(decision));
+                }
+                // The terminal went, and its approval with it.
+                Some(Err(_)) => {}
+                None => {
+                    let _ = wake.send(Wake::HookGone(key, prompt_id));
+                }
+            }
+        });
+    }
+
+    /// Ends the approval a terminal waits on: with the driver's answer from the room, or with
+    /// none when it ended some other way.
+    fn settle_approval(&mut self, key: u64, answer: Option<&str>) {
+        let live = self.sharing();
+        let Some(terminal) = self.terminals.get_mut(&key) else {
+            return;
+        };
+        let Some(approval) = terminal.approval.take() else {
+            return;
+        };
+        let (decision, update) = match (answer, approval.codex_text) {
+            (Some(answer), codex) => {
+                let after = if answer == "allow" || codex.is_some() {
+                    "working"
+                } else {
+                    "unknown"
+                };
+                (claude::decision(answer), json!({ "state": after }))
+            }
+            (None, None) => (claude::decision("deny"), json!({ "state": "unknown" })),
+            // Codex now asks in the terminal, where the room can't answer.
+            (None, Some(text)) => (
+                json!({}),
+                json!({ "state": "waiting", "prompt": { "kind": "question",
+                    "text": format!("{text} Answer it in the terminal.") } }),
+            ),
+        };
+        let _ = approval.decide.send(decision);
+        if live && terminal.shared {
+            state(&self.out, &terminal.id, update);
+        }
+    }
+
+    fn hook_gone(&mut self, key: u64, prompt_id: &str) {
+        let waiting = self.terminals.get(&key).and_then(|t| t.approval.as_ref());
+        if waiting.is_some_and(|approval| approval.prompt_id == prompt_id) {
+            self.settle_approval(key, None);
+        }
+    }
+
+    /// `uplink-bridge codex` started the terminal's Codex on an app server of its own and says
+    /// where, or with `ended` that it stopped that server.
+    #[cfg(unix)]
+    fn codex_server(&mut self, request: &Value) -> Value {
+        let Some(key) = self.as_terminal(request) else {
+            return json!({});
+        };
+        let terminal = self.terminals.get_mut(&key).expect("found above");
+        terminal.codex = None;
+        let socket = request["socket"].as_str().filter(|s| !s.is_empty());
+        if let (false, Some(socket)) = (request["ended"] == true, socket) {
+            let pid = request["pid"]
+                .as_i64()
+                .and_then(|pid| i32::try_from(pid).ok())
+                .filter(|&pid| pid > 0);
+            terminal.codex = Some(codex::Link::start(
+                socket.into(),
+                pid,
+                key,
+                self.runs.clone(),
+            ));
+        }
+        json!({})
     }
 
     /// Shares a terminal started here. Whoever linked the machine starts and drives it.
@@ -895,6 +1166,24 @@ impl Bridge {
         })?;
         Ok(json!({ "localRef": id }))
     }
+}
+
+/// Tells the room a terminal's run state.
+fn state(out: &Outbox, terminal: &str, update: Value) {
+    let mut message = json!({ "v": 1, "type": "run_state_changed", "source": { "kind": "terminal", "terminalId": terminal } });
+    if let (Some(message), Value::Object(update)) = (message.as_object_mut(), update) {
+        message.extend(update);
+    }
+    out.emit(message);
+}
+
+/// The bytes of two version 4 UUIDs (244 random bits), as base64url.
+fn new_secret() -> String {
+    use base64::Engine;
+    let bytes: Vec<u8> = (0..2)
+        .flat_map(|_| *uuid::Uuid::new_v4().as_bytes())
+        .collect();
+    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes)
 }
 
 /// Moves what `partial` holds of whole characters to `output`, keeping the start of one the

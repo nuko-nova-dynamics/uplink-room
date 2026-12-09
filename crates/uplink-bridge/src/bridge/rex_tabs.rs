@@ -196,6 +196,11 @@ impl Bridge {
                 partial: Vec::new(),
                 flush_due: false,
                 _follower: Some(follower),
+                // No hooks reach a Rex tab, so its secret is never handed out.
+                secret: uuid::Uuid::new_v4().to_string(),
+                approval: None,
+                #[cfg(unix)]
+                codex: None,
             },
         );
         self.report_rex();

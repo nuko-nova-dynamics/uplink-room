@@ -152,7 +152,14 @@ async fn answer(
     if requests.send((request, answered)).is_err() {
         return;
     }
-    let response = match answer.await {
+    // The asker sends nothing after its request, so anything read now means it went, and the
+    // bridge stops waiting on its behalf (a hook Claude Code or Codex gave up on).
+    let mut more = [0u8; 1];
+    let answered = tokio::select! {
+        answered = answer => answered,
+        _ = stream.read(&mut more) => return,
+    };
+    let response = match answered {
         Ok(Ok(result)) => json!({ "result": result }),
         Ok(Err(error)) => json!({ "error": error }),
         Err(_) => return,

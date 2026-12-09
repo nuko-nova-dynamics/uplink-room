@@ -1,8 +1,9 @@
-//! Run states for terminals that run a tool which keeps one: herdr and tmux. A terminal whose
-//! command starts one of them is shared under that tool's name, and the bridge follows the tool's
-//! own record of the run (waiting, working, done) instead of guessing from the screen. Neither
-//! runs natively on Windows, so a Windows bridge shares their terminals as plain shells, with
-//! status Unknown.
+//! The tools a terminal can run that the room knows by name. A terminal whose command starts one
+//! of them is shared under that tool's name. Claude Code and Codex report their run through the
+//! hooks the bridge gives them (`claude.rs`, `codex.rs`). For herdr and tmux the bridge follows
+//! the tool's own record of the run (waiting, working, done) instead of guessing from the screen;
+//! neither runs natively on Windows, so a Windows bridge shares their terminals as plain shells,
+//! with status Unknown.
 
 use std::path::Path;
 use std::process::Stdio;
@@ -15,17 +16,21 @@ use tokio::task::JoinHandle;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Tool {
+    Claude,
+    Codex,
     Herdr,
     Tmux,
 }
 
 /// In the order the TypeScript bridge registered them.
-const TOOLS: [Tool; 2] = [Tool::Herdr, Tool::Tmux];
+const TOOLS: [Tool; 4] = [Tool::Claude, Tool::Codex, Tool::Herdr, Tool::Tmux];
 
 impl Tool {
     /// Its name in the room: a terminal's `tool`, and in `register_machine`'s `tools`.
     pub fn name(self) -> &'static str {
         match self {
+            Self::Claude => "claude",
+            Self::Codex => "codex",
             Self::Herdr => "herdr",
             Self::Tmux => "tmux",
         }
@@ -33,26 +38,30 @@ impl Tool {
 
     fn program(self) -> &'static str {
         match self {
+            Self::Claude => "claude",
+            Self::Codex => "codex",
             Self::Herdr => "hc",
             Self::Tmux => "tmux",
         }
     }
 
+    fn runs_here(self) -> bool {
+        !cfg!(windows) || matches!(self, Self::Claude | Self::Codex)
+    }
+
     /// The tool a terminal's command starts, judged by its first word.
     pub fn of(command: &str) -> Option<Self> {
-        if cfg!(windows) {
-            return None;
-        }
-        let first = shell_words(command).into_iter().next()?;
-        let name = first.rsplit('/').next()?;
-        TOOLS.into_iter().find(|tool| tool.program() == name)
+        let name = program_name(command)?;
+        TOOLS
+            .into_iter()
+            .find(|tool| tool.runs_here() && tool.program() == name)
     }
 
     /// The tools this machine has, by name.
     pub fn installed() -> Vec<&'static str> {
         TOOLS
             .into_iter()
-            .filter(|tool| on_path(tool.program()))
+            .filter(|tool| tool.runs_here() && on_path(tool.program()))
             .map(Tool::name)
             .collect()
     }
@@ -82,6 +91,7 @@ impl Tool {
                 ];
                 (args, None, herdr_reader(target))
             }
+            Self::Claude | Self::Codex => return None,
             Self::Tmux => {
                 let target = flag(&words, "-t")?;
                 let mut args = Vec::new();
@@ -240,8 +250,27 @@ fn flag(words: &[String], name: &str) -> Option<String> {
     }
 }
 
-/// The words of a command's first simple command, unquoted as a POSIX shell would: only that part
-/// says which program runs.
+/// The name of the program a command line starts, without its folder, and on Windows without
+/// its case or a `.exe`, `.cmd` or `.bat` ending.
+fn program_name(command: &str) -> Option<String> {
+    // PowerShell starts a quoted program with the call operator: `& 'C:\Program Files\x.exe'`.
+    let command = match command.trim_start().strip_prefix('&') {
+        Some(rest) if cfg!(windows) => rest,
+        _ => command,
+    };
+    let first = shell_words(command).into_iter().next()?;
+    if !cfg!(windows) {
+        return first.rsplit('/').next().map(str::to_owned);
+    }
+    let name = first.rsplit(['\\', '/']).next()?.to_lowercase();
+    let bare = [".exe", ".cmd", ".bat"]
+        .iter()
+        .find_map(|ending| name.strip_suffix(ending));
+    Some(bare.unwrap_or(&name).to_owned())
+}
+
+/// The words of a command's first simple command, unquoted as a POSIX shell would (where a
+/// backslash escapes; on Windows it separates folders): only that part says which program runs.
 fn shell_words(command: &str) -> Vec<String> {
     let mut words = Vec::new();
     let mut word = String::new();
@@ -258,12 +287,12 @@ fn shell_words(command: &str) -> Vec<String> {
                 while let Some(c) = chars.next() {
                     match c {
                         '"' => break,
-                        '\\' => word.extend(chars.next()),
+                        '\\' if !cfg!(windows) => word.extend(chars.next()),
                         c => word.push(c),
                     }
                 }
             }
-            '\\' => {
+            '\\' if !cfg!(windows) => {
                 started = true;
                 word.extend(chars.next());
             }
@@ -300,8 +329,7 @@ fn on_path(name: &str) -> bool {
     })
 }
 
-/// tmux and herdr don't run natively on Windows.
 #[cfg(windows)]
-fn on_path(_name: &str) -> bool {
-    false
+fn on_path(name: &str) -> bool {
+    crate::shell::on_path(name).is_some()
 }
