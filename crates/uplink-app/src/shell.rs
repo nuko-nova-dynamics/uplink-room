@@ -12,6 +12,7 @@ use crate::icons;
 use crate::inbox::{self, Inbox, count};
 use crate::people::{self, People};
 use crate::room::Room;
+use crate::search::{self, Search};
 use crate::work::{self, Work};
 use crate::look::{
     BODY, CURRENT, FAINT, GROUND, HEAD_HEIGHT, HOVER, LINE, MUTED, PANEL_WIDTH, RAIL, RAIL_WIDTH,
@@ -36,6 +37,7 @@ pub struct Shell {
     pub work: Work,
     pub chat: Chat,
     pub people: People,
+    pub search: Search,
     /// The line to the room, once signed in.
     pub room: Option<Room>,
 }
@@ -61,7 +63,8 @@ impl Shell {
         let me = self.teams.get(i).and_then(|team| team.me.clone());
         self.inbox.show_team(self.room.as_ref(), team.clone());
         self.chat.show_team(self.room.as_ref(), team.clone(), me.clone());
-        self.people.show_team(self.room.as_ref(), team, me);
+        self.people.show_team(self.room.as_ref(), team.clone(), me);
+        self.search.show_team(team);
         if self.place == Place::Conversation {
             self.place = Place::Inbox;
         }
@@ -89,6 +92,8 @@ pub enum Place {
     Conversation,
     /// A project's task board, or the tasks without a project, picked under Projects.
     Board,
+    /// Message search, opened from the sidebar's header.
+    Search,
 }
 
 impl Place {
@@ -101,6 +106,7 @@ impl Place {
             Place::DirectMessages => "Direct messages",
             Place::Conversation => "Conversation",
             Place::Board => "Tasks",
+            Place::Search => "Search",
         }
     }
 
@@ -113,6 +119,7 @@ impl Place {
             Place::DirectMessages => &icons::INBOX,
             Place::Conversation => &icons::MESSAGE_CIRCLE,
             Place::Board => &icons::FOLDER,
+            Place::Search => &icons::SEARCH,
         }
     }
 
@@ -125,6 +132,7 @@ impl Place {
             Place::DirectMessages => "place/direct-messages",
             Place::Conversation => "place/conversation",
             Place::Board => "place/board",
+            Place::Search => "place/search",
         }
     }
 }
@@ -274,7 +282,12 @@ fn sidebar(s: &Shell) -> El {
                 .child(text(name).key("sidebar/team-name").font(TITLE).color(color(TEXT)).truncate())
                 .child(icon(&icons::CHEVRON_DOWN, 18.0).color(color(TEXT))),
         )
-        .child(icon_button("sidebar/search", "Search", &icons::SEARCH, 28.0))
+        .child({
+            let search = icon_button("sidebar/search", "Search", &icons::SEARCH, 28.0)
+                .checked(s.place == Place::Search)
+                .on_press(search::open);
+            if s.place == Place::Search { search.fill(color(CURRENT)) } else { search }
+        })
         .child(icon_button("sidebar/new-message", "New message", &icons::SQUARE_PEN, 28.0));
     let mentions = s.chat.mentions();
     let places = [Place::Inbox, Place::Threads, Place::Mentions, Place::DirectMessages].map(|place| {
@@ -406,6 +419,8 @@ fn main_view(s: &Shell) -> El {
         chat::head(&s.chat)
     } else if s.place == Place::Board {
         work::head(&s.work)
+    } else if s.place == Place::Search {
+        search::head(&s.search)
     } else {
         let title = text(s.place.label()).key("main/title").font(BODY).color(color(TEXT)).truncate();
         (Some(title), None)
@@ -455,6 +470,8 @@ fn main_view(s: &Shell) -> El {
         body = body.child(chat::conversation(&s.chat));
     } else if s.place == Place::Board {
         body = body.child(work::view(&s.work));
+    } else if s.place == Place::Search {
+        body = body.child(search::view(s));
     }
     col()
         .key("main")
