@@ -53,7 +53,7 @@ async fn relay(mut events: UnboundedReceiver<RoomEvent>, heard: UnboundedSender<
                 }
             }
             RoomEvent::Disconnected { reason } => {
-                let _ = heard.send(if reason == DisconnectReason::DuplicateIdentity {
+                let _ = heard.send(if reason == livekit::DisconnectReason::DuplicateIdentity {
                     Heard::Replaced
                 } else {
                     Heard::Disconnected
