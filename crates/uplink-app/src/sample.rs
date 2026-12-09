@@ -177,6 +177,7 @@ pub fn channels() -> Value {
         { "channelId": "ch-general", "kind": "channel", "name": "general", "unread": 4, "mentions": 0, "notify": "all", "readSeq": 10, "lastSeq": 14 },
         { "channelId": "ch-website", "kind": "channel", "name": "website", "unread": 2, "mentions": 0, "notify": "none", "readSeq": 3, "lastSeq": 5 },
         { "channelId": "ch-build", "kind": "channel", "name": "Build", "unread": 0, "mentions": 0, "notify": "all", "readSeq": 9, "lastSeq": 9 },
+        { "channelId": "ch-design", "kind": "private", "name": "design-review", "members": [julio.clone(), maria.clone(), sam.clone()], "createdBy": "mmaria0001", "unread": 0, "mentions": 0, "notify": "all", "readSeq": 3, "lastSeq": 3 },
         { "channelId": "ch-maria", "kind": "direct", "name": "Maria", "members": [julio, maria], "unread": 2, "mentions": 2, "notify": "all", "readSeq": 2, "lastSeq": 4 },
         { "channelId": "ch-sam", "kind": "direct", "name": "Sam", "members": [julio, sam], "unread": 0, "mentions": 0, "notify": "all", "readSeq": 7, "lastSeq": 7 },
         { "channelId": "ch-priya", "kind": "direct", "name": "Priya", "members": [julio, person("mpriya0001", "Priya")], "unread": 0, "mentions": 0, "closed": true, "readSeq": 1, "lastSeq": 1 },
@@ -218,6 +219,44 @@ pub fn messages(channel_id: &str) -> Value {
             ])
         }
     }
+}
+
+/// A `pairs.list` answer: a live Pair with someone from another company, one with three others,
+/// one waiting for someone to join, and one that ended.
+pub fn pairs() -> Value {
+    let you = json!({ "id": "pp-julio", "name": "Julio", "you": true });
+    json!([
+        {
+            "pairId": "pair-ana", "createdAt": at(1, 9, 0), "lastMessageAt": at(0, 10, 12), "seq": 4, "unread": 2,
+            "people": [you, { "id": "pp-ana", "name": "Ana Ruiz" }],
+            "runs": [{ "id": "pr-ana", "label": "ana/reef-art", "harness": "claude", "person": "pp-ana" }],
+            "agents": [{ "id": "pa-ana", "name": "Ana's Claude", "person": "pp-ana" }],
+        },
+        {
+            "pairId": "pair-crew", "createdAt": at(2, 14, 0), "seq": 0, "unread": 0,
+            "people": [you, { "id": "pp-kim", "name": "Kim Ono" }, { "id": "pp-tom", "name": "Tom Berg" }, { "id": "pp-lea", "name": "Lea Moss" }],
+            "runs": [], "agents": [],
+        },
+        { "pairId": "pair-new", "createdAt": at(0, 9, 30), "seq": 0, "unread": 0, "people": [you], "runs": [], "agents": [] },
+        {
+            "pairId": "pair-ended", "createdAt": at(3, 11, 0), "seq": 2, "unread": 0, "endedAt": at(2, 17, 0), "endReason": "too_few_people",
+            "people": [you, { "id": "pp-sam", "name": "Sam Lee" }],
+            "runs": [], "agents": [],
+        },
+    ])
+}
+
+/// A `pairs.messages` answer for the live sample Pair, oldest first: a person, their run and you.
+pub fn pair_messages() -> Value {
+    let ana = json!({ "kind": "person", "id": "pp-ana", "name": "Ana Ruiz" });
+    let run = json!({ "kind": "run", "id": "pr-ana", "name": "ana/reef-art", "person": { "id": "pp-ana", "name": "Ana Ruiz" } });
+    let julio = json!({ "kind": "person", "id": "pp-julio", "name": "Julio" });
+    json!({ "pairId": "pair-ana", "seq": 4, "messages": [
+        { "messageId": "pm-1", "seq": 1, "at": at(1, 9, 5), "from": ana, "body": "Hi! Our art run can hand you the new tile sheets here." },
+        { "messageId": "pm-2", "seq": 2, "at": at(0, 10, 2), "from": run, "body": "Exported 48 tiles to tiles/reef-v2.png at 64 px. Want the 32 px set too?" },
+        { "messageId": "pm-3", "seq": 3, "at": at(0, 10, 9), "from": julio, "body": "64 is enough for now, thanks." },
+        { "messageId": "pm-4", "seq": 4, "at": at(0, 10, 12), "from": ana, "body": "Great. I'll leave the run in the Pair until Friday." },
+    ] })
 }
 
 /// A `machines.list` answer: Julio's build machine, which lets teammates take control.
@@ -317,6 +356,60 @@ pub fn replies() -> Value {
         message("reply-1", 5, &julio, at(0, 10, 22), "<@mcodex0001> can you take this after the test run?"),
         message("reply-2", 6, &codex, at(0, 10, 24), "On it. Starting a run on build-linux."),
     ])
+}
+
+/// A `messages.search` answer for "test run", best match first: a reply in a thread, messages in
+/// #reef-runner, a direct message, and an older message in #general with a file.
+pub fn search_results() -> Value {
+    let (julio, sam) = (person("mjulio0001", "Julio"), person("msam00001", "Sam"));
+    let codex = json!({ "memberId": "mcodex0001", "name": "Codex", "kind": "agent" });
+    let place = |id: &str, kind: &str, name: &str| json!({ "channelId": id, "kind": kind, "name": name });
+    let found = |mut message: Value, channel: Value| {
+        message["channelId"] = channel["channelId"].clone();
+        message["channel"] = channel;
+        message
+    };
+    let reef = place("ch-reef", "channel", "reef-runner");
+    let mut reply = message("reply-1", 5, &julio, at(0, 10, 22), "<@mcodex0001> can you take this after the test run?");
+    reply["replyTo"] = json!("msg-maria");
+    let mut notes = message("msg-notes", 2, &person("mmaria0001", "Maria"), at(6, 15, 5), NOTES);
+    notes["attachments"] = json!([{ "attachmentId": "att-plan", "name": "planning.pdf", "contentType": "application/pdf", "size": 182_000 }]);
+    json!({
+        "results": [
+            found(reply, reef.clone()),
+            found(message("msg-julio", 2, &julio, at(0, 10, 23), "Can you take this one? Ship it after the test run."), reef.clone()),
+            found(message("msg-codex", 4, &codex, at(0, 10, 26), "Tests pass: 214 of 214. The build is ready to deploy."), reef),
+            found(message("dm-run", 8, &sam, at(1, 18, 12), "Is the test run on build-linux green yet? I want to tag 1.4 tonight."), place("ch-sam", "direct", "Sam")),
+            found(notes, place("ch-general", "channel", "general")),
+        ],
+        "cursor": "5",
+        "isDone": true,
+    })
+}
+
+const NOTES: &str = "Notes from Thursday's planning: we move the level editor to the new tile format and keep \
+    the old loader behind a flag for one more release. Before every merge to main we do a full test run on \
+    build-linux and build-mac, so nothing ships without both green. Sam owns the checklist and <@mjulio0001> \
+    owns the flag.";
+
+/// A `messages.around` answer for one of the sample search results: the top-level messages
+/// around it, or around the message it replies to.
+pub fn around(message_id: &str) -> Value {
+    let maria = person("mmaria0001", "Maria");
+    match message_id {
+        "msg-notes" => json!({
+            "messages": [
+                message("msg-plan", 1, &maria, at(6, 15, 1), "Planning starts in five minutes."),
+                message("msg-notes", 2, &maria, at(6, 15, 5), NOTES),
+                message("msg-thanks", 3, &person("msam00001", "Sam"), at(6, 15, 9), "Thanks, I'll start the checklist."),
+            ],
+            "anchorId": "msg-notes", "targetId": "msg-notes", "hasOlder": false, "hasNewer": true,
+        }),
+        _ => json!({
+            "messages": messages("ch-reef"),
+            "anchorId": "msg-maria", "targetId": message_id, "hasOlder": false, "hasNewer": false,
+        }),
+    }
 }
 
 /// A `projects.list` answer.

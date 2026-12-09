@@ -11,10 +11,14 @@ mod chat;
 mod icons;
 mod inbox;
 mod look;
+mod pairs;
+mod pop;
 mod people;
+mod private;
 mod room;
 mod runs;
 mod sample;
+mod search;
 mod shell;
 mod spaces;
 mod work;
@@ -127,18 +131,72 @@ const SCENES: &[Scene] = &[
         chat::show_sample(s, "ch-reef");
         chat::show_sample_thread(s);
     }),
+    ("search", |s| {
+        s.teams = sample::teams(&["Nuko Nova", "Miami Web"]);
+        people::show_sample(s);
+        search::show_sample(s, "test run");
+    }),
+    ("search-filters", |s| {
+        s.teams = sample::teams(&["Nuko Nova", "Miami Web"]);
+        people::show_sample(s);
+        search::show_sample(s, "test run");
+        search::show_sample_menu(s);
+    }),
+    ("search-opened", |s| {
+        s.teams = sample::teams(&["Nuko Nova", "Miami Web"]);
+        people::show_sample(s);
+        search::show_sample(s, "test run");
+        chat::open_at(s, "ch-general", "msg-notes");
+        s.chat.apply_messages("ch-general", Ok(serde_json::json!([])));
+        chat::apply_around(s, "msg-notes", Ok(sample::around("msg-notes")));
+    }),
     ("direct", |s| {
         s.teams = sample::teams(&["Nuko Nova", "Miami Web"]);
         people::show_sample(s);
         chat::show_sample(s, "ch-maria");
         chat::write_sample(s, "Reading them now.");
     }),
+    ("private", |s| {
+        s.teams = sample::teams(&["Nuko Nova", "Miami Web"]);
+        people::show_sample(s);
+        pairs::show_sample(s);
+        chat::show_sample(s, "ch-design");
+        private::show_sample_members(s);
+    }),
+    ("private-new", |s| {
+        s.teams = sample::teams(&["Nuko Nova", "Miami Web"]);
+        people::show_sample(s);
+        pairs::show_sample(s);
+        chat::show_sample(s, "ch-reef");
+        private::show_sample_new(s);
+    }),
+    ("pairs", |s| {
+        s.teams = sample::teams(&["Nuko Nova", "Miami Web"]);
+        people::show_sample(s);
+        chat::show_sample_channels(s);
+        pairs::show_sample_pair(s);
+    }),
+    ("pairs-start", |s| {
+        s.teams = sample::teams(&["Nuko Nova", "Miami Web"]);
+        people::show_sample(s);
+        chat::show_sample_channels(s);
+        pairs::show_sample_pair(s);
+        pairs::show_sample_start(s);
+    }),
+    ("pairs-code", |s| {
+        s.teams = sample::teams(&["Nuko Nova", "Miami Web"]);
+        people::show_sample(s);
+        chat::show_sample_channels(s);
+        pairs::show_sample_pair(s);
+        pairs::show_sample_code(s);
+    }),
 ];
 
 /// Runs at the start of every frame, for each view that keeps time.
 fn poll(s: &mut Shell, t: f64, tx: &mut rune::Tx) -> bool {
     let inbox = inbox::poll(s, t, tx);
-    people::poll(s, t, tx) || inbox
+    let pairs = pairs::poll(s, tx);
+    people::poll(s, t, tx) || inbox || pairs
 }
 
 fn main() {
