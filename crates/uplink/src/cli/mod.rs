@@ -4,8 +4,11 @@
 //! Room API function, made from the deployment's catalog when the tool starts (catalog.rs).
 
 mod account;
+mod attachments;
 mod catalog;
 mod command;
+mod joined;
+mod messaging;
 mod sign_in;
 mod values;
 
@@ -64,7 +67,6 @@ const BUILTINS: &[&str] = &[
 
 /// Built-in commands of the TypeScript tool that this one doesn't have yet.
 const NOT_YET: &[&str] = &[
-    "upload",
     "run-in-terminal",
     "wait-for-terminal",
     "wait-for-runs",
@@ -75,14 +77,6 @@ const NOT_YET: &[&str] = &[
     "bridge-board",
     "webhook-receiver",
     "wait-for-named-runs",
-    "join",
-    "pair",
-    "leave",
-    "open",
-    "close",
-    "say",
-    "reply",
-    "download",
     "hook",
     "joined-keeper",
     "skills",
@@ -205,6 +199,7 @@ fn program() -> Command {
             "arguments as a JSON object; key=value pairs override it",
         ),
     ];
+    program.commands.extend(messaging::commands());
     program
 }
 
@@ -227,11 +222,7 @@ async fn run_inner(args: &[String]) -> Result<(), Exit> {
     let words = args.iter().filter(|a| !a.starts_with('-')).count();
     let help = args.iter().any(|a| a == "-h" || a == "--help");
     if first == Some("inbox") && words == 1 && !help {
-        return Err(Failure::new(
-            "not_yet",
-            "`uplink inbox` for a joined session isn't in the Rust uplink yet. The TypeScript uplink still has it.",
-        )
-        .into());
+        return Ok(messaging::inbox(json).await?);
     }
     let mut program = program();
 
@@ -280,6 +271,7 @@ async fn run_inner(args: &[String]) -> Result<(), Exit> {
         Action::Functions => Ok(functions(json).await?),
         Action::Call => Ok(call(&parsed).await?),
         Action::Function(function) => Ok(call_function(function, &parsed).await?),
+        Action::Messaging(which) => Ok(messaging::run(*which, &parsed).await?),
     }
 }
 

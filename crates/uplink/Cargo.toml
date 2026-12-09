@@ -10,12 +10,15 @@ uplink-core.workspace = true
 rmcp = { version = "=3.12.1", default-features = false, features = ["server", "transport-io"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-tokio = { version = "1", features = ["macros", "rt", "sync", "fs", "net", "time", "io-util"] }
+tokio = { version = "1", features = ["macros", "rt", "sync", "fs", "net", "time", "io-util", "process"] }
 reqwest = "0.13.5"
 url = "2.5.9"
 base64 = "0.22.1"
 sha2 = "0.11.3"
 getrandom = "0.3.4"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2.191"
 
 [dev-dependencies]
 base64 = "0.22.1"

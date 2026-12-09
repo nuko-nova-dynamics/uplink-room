@@ -6,6 +6,7 @@
 use std::collections::BTreeMap;
 
 use super::catalog::RoomFunction;
+use super::messaging::Messaging;
 
 const WIDTH: usize = 80;
 const HELP_FLAG: (&str, &str) = ("-h, --help", "display help for command");
@@ -32,12 +33,15 @@ pub struct Opt {
     pub long: String,
     /// The value's name, for an option that takes one.
     pub value: Option<&'static str>,
+    /// Whether the value may be left out (`--resume [pairId]`).
+    pub optional: bool,
     pub help: String,
 }
 
 impl Opt {
     fn flags(&self) -> String {
         match self.value {
+            Some(value) if self.optional => format!("--{} [{value}]", self.long),
             Some(value) => format!("--{} <{value}>", self.long),
             None => format!("--{}", self.long),
         }
@@ -54,6 +58,7 @@ pub enum Action {
     Functions,
     Call,
     Function(Box<RoomFunction>),
+    Messaging(Messaging),
 }
 
 pub struct Command {
@@ -105,6 +110,18 @@ impl Command {
         self.options.push(Opt {
             long: long.into(),
             value,
+            optional: false,
+            help: help.into(),
+        });
+        self
+    }
+
+    /// An option whose value may be left out: given alone it is a flag.
+    pub fn opt_optional(mut self, long: &str, value: &'static str, help: &str) -> Self {
+        self.options.push(Opt {
+            long: long.into(),
+            value: Some(value),
+            optional: true,
             help: help.into(),
         });
         self
@@ -244,8 +261,10 @@ pub struct Parsed<'a> {
     /// The commands it named, from the program down.
     pub chain: Vec<&'a Command>,
     pub positionals: Vec<String>,
-    /// Options by long name: `Some(value)` for one that takes a value, `None` for a flag.
+    /// Options by long name: `Some(value)` for one that takes a value, `None` for a flag. An
+    /// option given twice keeps its last value here, and every value in `repeated`.
     pub options: BTreeMap<String, Option<String>>,
+    pub repeated: BTreeMap<String, Vec<String>>,
     pub json: bool,
     pub help: bool,
 }
@@ -270,6 +289,11 @@ impl Parsed<'_> {
     pub fn flag(&self, long: &str) -> bool {
         self.options.contains_key(long)
     }
+
+    /// Every value given for an option that can be repeated (`--file a --file b`).
+    pub fn values(&self, long: &str) -> &[String] {
+        self.repeated.get(long).map_or(&[], Vec::as_slice)
+    }
 }
 
 /// A command line that doesn't fit the command it names: the message, and that command's help.
@@ -290,6 +314,7 @@ pub fn parse<'a>(program: &'a Command, args: &[String]) -> Result<Parsed<'a>, Pa
         chain: vec![program],
         positionals: Vec::new(),
         options: BTreeMap::new(),
+        repeated: BTreeMap::new(),
         json: false,
         help: false,
     };
@@ -340,6 +365,11 @@ pub fn parse<'a>(program: &'a Command, args: &[String]) -> Result<Parsed<'a>, Pa
             };
             let value = match (opt.value, inline) {
                 (Some(_), Some(value)) => Some(value),
+                (Some(_), None) if opt.optional => {
+                    let next = args.get(i).filter(|a| !a.starts_with('-'));
+                    i += usize::from(next.is_some());
+                    next.cloned()
+                }
                 (Some(_), None) if i < args.len() => {
                     i += 1;
                     Some(args[i - 1].clone())
@@ -358,6 +388,10 @@ pub fn parse<'a>(program: &'a Command, args: &[String]) -> Result<Parsed<'a>, Pa
                 }
                 (None, None) => None,
             };
+            if let Some(value) = &value {
+                let all = parsed.repeated.entry(opt.long.clone()).or_default();
+                all.push(value.clone());
+            }
             parsed.options.insert(opt.long.clone(), value);
             continue;
         }
