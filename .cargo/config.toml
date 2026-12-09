@@ -1,4 +1,9 @@
 # LiveKit's prebuilt WebRTC links the C runtime statically on Windows, and MSVC can't link it with
-# code that links it dynamically, such as uplink-notetaker's whisper.cpp.
+# code that links it dynamically, so everything links it statically there.
 [target.'cfg(all(windows, target_env = "msvc"))']
 rustflags = ["-C", "target-feature=+crt-static"]
+
+[env]
+# whisper-rs-sys passes CMAKE_ variables to whisper.cpp's CMake build, which takes the C runtime
+# from this rather than from crt-static. Only MSVC reads it.
+CMAKE_MSVC_RUNTIME_LIBRARY = "MultiThreaded"
