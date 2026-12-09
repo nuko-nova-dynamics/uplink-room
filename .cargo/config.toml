@@ -4,6 +4,8 @@
 rustflags = ["-C", "target-feature=+crt-static"]
 
 [env]
-# whisper-rs-sys passes CMAKE_ variables to whisper.cpp's CMake build, which takes the C runtime
-# from this rather than from crt-static. Only MSVC reads it.
+# whisper-rs-sys passes CMAKE_ variables to whisper.cpp's CMake build. Its CMake takes the C runtime
+# from its own defaults rather than from crt-static, unless policy CMP0091 lets this variable pick
+# it. Only MSVC reads the variable.
+CMAKE_POLICY_DEFAULT_CMP0091 = "NEW"
 CMAKE_MSVC_RUNTIME_LIBRARY = "MultiThreaded"
