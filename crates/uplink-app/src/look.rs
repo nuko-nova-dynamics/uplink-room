@@ -41,3 +41,23 @@ pub const BODY: TextStyle = TextStyle::new(13.0, 400.0).lh(13.0 * LINE_HEIGHT);
 pub const SECTION: TextStyle = TextStyle::new(12.0, 600.0).lh(12.0 * LINE_HEIGHT);
 /// `.side .head .name`, `.panel .phead h2` and `.rail .team`.
 pub const TITLE: TextStyle = TextStyle::new(15.0, 600.0).lh(15.0 * LINE_HEIGHT);
+
+/// `--on-primary`, `--wait`, `--speak` and `--live`.
+pub const ON_PRIMARY: u32 = 0x121214;
+pub const WAIT: u32 = 0xf2994a;
+pub const SPEAK: u32 = 0x3ecf8e;
+pub const LIVE: u32 = 0xc8323a;
+/// `.btn.sec2:hover`.
+pub const BUTTON_HOVER: u32 = 0x303036;
+
+/// `.col`: the feed's column.
+pub const COLUMN_WIDTH: f32 = 780.0;
+
+/// `.bot .who` and `.btn`.
+pub const STRONG: TextStyle = TextStyle::new(13.0, 600.0).lh(13.0 * LINE_HEIGHT);
+/// `.bot .pre` and `.hint`.
+pub const SMALL: TextStyle = TextStyle::new(12.0, 400.0).lh(12.0 * LINE_HEIGHT);
+/// `.row .count` and `.msg .tag`.
+pub const TAG: TextStyle = TextStyle::new(11.0, 600.0).lh(11.0 * LINE_HEIGHT);
+/// `.event > span`: a quiet centered line.
+pub const EVENT: TextStyle = TextStyle::new(12.5, 400.0).lh(12.5 * LINE_HEIGHT);

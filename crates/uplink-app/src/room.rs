@@ -1,0 +1,96 @@
+//! The app's line to the room, shared by every screen: one client signed in as the person on this
+//! computer, whose calls and live queries run off the UI thread and come back as updates to the
+//! app's state. Live queries are the same `live:query` watches `uplink mcp` and `uplink wait` use.
+
+use std::sync::Arc;
+
+use rune::{AppHandle, Tx};
+use serde_json::{Map, Value};
+use tokio::runtime::Runtime;
+use tokio::task::JoinHandle;
+use uplink_core::room::RoomClient;
+use uplink_core::sign_in::room_credentials;
+
+use crate::shell::Shell;
+
+/// The room URL a desktop build ships with, as the `uplink` CLI takes it.
+const BUILT_IN_URL: Option<&str> = option_env!("UPLINK_BUILT_IN_URL");
+
+/// What a call or a live query answers: its result, or the room's message for why not.
+pub type Answer = Result<Value, String>;
+
+#[derive(Clone)]
+pub struct Room {
+    client: Arc<RoomClient>,
+    runtime: Arc<Runtime>,
+    app: AppHandle<Shell>,
+}
+
+impl Room {
+    /// Signs in with the CLI's saved sign-in (`uplink login`), until the app signs in itself.
+    pub fn connect(app: AppHandle<Shell>) -> Result<Room, String> {
+        let credentials = room_credentials(BUILT_IN_URL).map_err(|e| e.to_string())?;
+        let (Some(url), Some(key)) = (credentials.url, credentials.key) else {
+            return Err("Not signed in. Run `uplink login` to sign in as yourself.".into());
+        };
+        let client = RoomClient::new(&url, &key).map_err(|e| e.to_string())?;
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .map_err(|e| e.to_string())?;
+        Ok(Room {
+            client: Arc::new(client),
+            runtime: Arc::new(runtime),
+            app,
+        })
+    }
+
+    /// Calls a Room API function once and hands its answer to `done` on the UI thread.
+    pub fn call(
+        &self,
+        function: &'static str,
+        args: Map<String, Value>,
+        done: impl FnOnce(&mut Shell, &mut Tx, Answer) + Send + 'static,
+    ) {
+        let (client, app) = (self.client.clone(), self.app.clone());
+        self.runtime.spawn(async move {
+            let answer = client.call(function, args).await.map_err(|e| e.to_string());
+            app.update(move |s, tx| done(s, tx, answer));
+        });
+    }
+
+    /// Watches a Room API query and hands `each` every new answer on the UI thread, until the
+    /// returned [`Watch`] is dropped or the room ends the watch (a revoked sign-in).
+    pub fn watch(
+        &self,
+        function: &'static str,
+        args: Map<String, Value>,
+        each: impl Fn(&mut Shell, &mut Tx, Answer) + Send + Sync + 'static,
+    ) -> Watch {
+        let (client, app) = (self.client.clone(), self.app.clone());
+        let each = Arc::new(each);
+        let task = self.runtime.spawn(async move {
+            let mut watch = match client.watch(function, args).await {
+                Ok(watch) => watch,
+                Err(e) => {
+                    app.update(move |s, tx| each(s, tx, Err(e.to_string())));
+                    return;
+                }
+            };
+            while let Some(answer) = watch.next().await {
+                let each = each.clone();
+                app.update(move |s, tx| each(s, tx, answer.map_err(|e| e.to_string())));
+            }
+        });
+        Watch(task)
+    }
+}
+
+/// A live query in progress; dropping it ends the watch and its connection.
+pub struct Watch(JoinHandle<()>);
+
+impl Drop for Watch {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}

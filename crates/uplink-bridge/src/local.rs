@@ -1,11 +1,14 @@
-//! Requests to the bridge running on this machine with the same folder, over its local socket (a
-//! named pipe on Windows): one JSON line out, one JSON line back, `{ result }` or `{ error }`.
+//! The local socket (a named pipe on Windows) of the bridge running on this machine with the same
+//! folder: one JSON line in, one JSON line back, `{ result }` or `{ error }`. Commands send their
+//! requests here, and `uplink-bridge run` answers them.
 
 use std::io;
 use std::time::Duration;
 
-use serde_json::Value;
-use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
+use serde_json::{Value, json};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
+use tokio::sync::{mpsc, oneshot};
+use tokio::task::JoinHandle;
 use tokio::time::timeout;
 
 /// How long a request may take (localRequest's default in packages/bridge/src/localSocket.ts).
@@ -74,4 +77,137 @@ async fn connect(path: &str) -> io::Result<tokio::net::UnixStream> {
 #[cfg(windows)]
 async fn connect(path: &str) -> io::Result<tokio::net::windows::named_pipe::NamedPipeClient> {
     tokio::net::windows::named_pipe::ClientOptions::new().open(path)
+}
+
+/// The longest request a running bridge reads (localSocket.ts).
+const MAX_REQUEST: u64 = 1024 * 1024;
+
+/// A request a running bridge was sent, and where its answer goes: a result, or why it failed.
+pub type Asked = (Value, oneshot::Sender<Result<Value, String>>);
+
+/// The running bridge's side of the socket. Dropping it stops answering.
+pub struct Server {
+    accepting: JoinHandle<()>,
+    #[cfg(unix)]
+    path: String,
+}
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        self.accepting.abort();
+        #[cfg(unix)]
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+/// Starts answering at `path`, handing each request to `requests`. Only this account can send
+/// one: the Unix socket is made private, and a named pipe's default security admits only its
+/// creator, SYSTEM and administrators to write.
+pub async fn serve(path: &str, requests: mpsc::UnboundedSender<Asked>) -> Result<Server, String> {
+    let mut listener = Listener::bind(path).await?;
+    let accepting = tokio::spawn(async move {
+        while let Ok(stream) = listener.accept().await {
+            tokio::spawn(answer(stream, requests.clone()));
+        }
+    });
+    Ok(Server {
+        accepting,
+        #[cfg(unix)]
+        path: path.into(),
+    })
+}
+
+async fn answer(stream: impl AsyncRead + AsyncWrite + Unpin, requests: mpsc::UnboundedSender<Asked>) {
+    let mut stream = BufReader::new(stream);
+    let mut line = Vec::new();
+    let mut limited = (&mut stream).take(MAX_REQUEST);
+    let read = limited.read_until(b'\n', &mut line);
+    if !matches!(timeout(REQUEST_TIMEOUT, read).await, Ok(Ok(_))) || line.last() != Some(&b'\n') {
+        return;
+    }
+    let Ok(request) = serde_json::from_slice::<Value>(&line) else {
+        return;
+    };
+    let (answered, answer) = oneshot::channel();
+    if requests.send((request, answered)).is_err() {
+        return;
+    }
+    let response = match answer.await {
+        Ok(Ok(result)) => json!({ "result": result }),
+        Ok(Err(error)) => json!({ "error": error }),
+        Err(_) => return,
+    };
+    let _ = stream
+        .get_mut()
+        .write_all(format!("{response}\n").as_bytes())
+        .await;
+    let _ = stream.get_mut().shutdown().await;
+}
+
+#[cfg(unix)]
+struct Listener(tokio::net::UnixListener);
+
+#[cfg(unix)]
+impl Listener {
+    async fn bind(path: &str) -> Result<Self, String> {
+        use std::os::unix::fs::{FileTypeExt, PermissionsExt};
+        match std::fs::symlink_metadata(path) {
+            Ok(found) if !found.file_type().is_socket() => {
+                return Err(format!("Bridge socket path {path} is occupied"));
+            }
+            // A socket no bridge answers on is left by one that exited without removing it.
+            Ok(_) => match request(path, json!({ "type": "probe" })).await {
+                Err(LocalError::NoBridge) => match std::fs::remove_file(path) {
+                    Err(e) if e.kind() != io::ErrorKind::NotFound => {
+                        return Err(format!("Could not remove {path}: {e}"));
+                    }
+                    _ => {}
+                },
+                _ => return Err("A bridge is already running".into()),
+            },
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(format!("Could not use {path}: {e}")),
+        }
+        let listener = tokio::net::UnixListener::bind(path).map_err(|e| match e.kind() {
+            io::ErrorKind::AddrInUse => "A bridge is already running".into(),
+            _ => format!("Could not listen at {path}: {e}"),
+        })?;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
+            .map_err(|e| format!("Could not make {path} private: {e}"))?;
+        Ok(Self(listener))
+    }
+
+    async fn accept(&mut self) -> io::Result<tokio::net::UnixStream> {
+        Ok(self.0.accept().await?.0)
+    }
+}
+
+#[cfg(windows)]
+struct Listener {
+    path: String,
+    next: tokio::net::windows::named_pipe::NamedPipeServer,
+}
+
+#[cfg(windows)]
+impl Listener {
+    async fn bind(path: &str) -> Result<Self, String> {
+        // A named pipe ends with the process that made it, so none is ever stale.
+        let next = tokio::net::windows::named_pipe::ServerOptions::new()
+            .first_pipe_instance(true)
+            .create(path)
+            .map_err(|e| match e.kind() {
+                io::ErrorKind::PermissionDenied => "A bridge is already running".into(),
+                _ => format!("Could not listen at {path}: {e}"),
+            })?;
+        Ok(Self {
+            path: path.into(),
+            next,
+        })
+    }
+
+    async fn accept(&mut self) -> io::Result<tokio::net::windows::named_pipe::NamedPipeServer> {
+        self.next.connect().await?;
+        let fresh = tokio::net::windows::named_pipe::ServerOptions::new().create(&self.path)?;
+        Ok(std::mem::replace(&mut self.next, fresh))
+    }
 }

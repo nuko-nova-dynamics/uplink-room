@@ -8,4 +8,7 @@ publish.workspace = true
 [dependencies]
 uplink-core.workspace = true
 rune.workspace = true
-tokio = { version = "1.54.1", features = ["rt"] }
+jiff = "1.1.1"
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = { version = "1.0.157", features = ["arbitrary_precision", "preserve_order"] }
+tokio = { version = "1.54.1", features = ["rt", "rt-multi-thread"] }

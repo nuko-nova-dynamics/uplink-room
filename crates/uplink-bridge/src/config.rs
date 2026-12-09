@@ -73,6 +73,23 @@ pub fn update(home: &Path, change: impl FnOnce(&mut Map<String, Value>)) -> Resu
     })
 }
 
+/// As `update`, but only while `bridge.json` still holds `token`: a running bridge's saves must not
+/// undo a `pair` that replaced its pairing meanwhile.
+pub fn update_pairing(
+    home: &Path,
+    token: &str,
+    change: impl FnOnce(&mut Map<String, Value>),
+) -> Result<(), String> {
+    with_lock(home, || {
+        let mut config = load(home)?;
+        if config.get("token").and_then(Value::as_str) != Some(token) {
+            return Ok(());
+        }
+        change(&mut config);
+        save(home, &config)
+    })
+}
+
 /// Removes what one pairing wrote, keeping the machine's own settings (its limits, its T3 Code
 /// session, its URL).
 pub fn forget_pairing(config: &mut Map<String, Value>) {
