@@ -13,6 +13,7 @@ mod look;
 mod room;
 mod sample;
 mod shell;
+mod work;
 
 use rune::{App, AppSpec, Chrome};
 
@@ -52,6 +53,30 @@ const SCENES: &[Scene] = &[
         s.teams = sample::teams(&["Nuko Nova", "Miami Web"]);
         inbox::show_sample(s);
         inbox::settle(s, "t-tiles");
+    }),
+    ("tasks-board", |s| {
+        s.teams = sample::teams(&["Nuko Nova", "Miami Web"]);
+        work::show_sample(s, work::Scope::Project("p-reef".into()));
+    }),
+    ("tasks-history", |s| {
+        s.teams = sample::teams(&["Nuko Nova", "Miami Web"]);
+        work::show_sample(s, work::Scope::Project("p-reef".into()));
+        work::show_sample_history(s);
+    }),
+    ("tasks-panel", |s| {
+        s.teams = sample::teams(&["Nuko Nova", "Miami Web"]);
+        work::show_sample(s, work::Scope::Project("p-reef".into()));
+        work::open_task(s, "t-tiles");
+    }),
+    ("tasks-plan", |s| {
+        s.teams = sample::teams(&["Nuko Nova", "Miami Web"]);
+        work::show_sample(s, work::Scope::Project("p-reef".into()));
+        work::open_task(s, "t-boss");
+        work::show_sample_handoffs(s);
+    }),
+    ("tasks-unfiled", |s| {
+        s.teams = sample::teams(&["Nuko Nova", "Miami Web"]);
+        work::show_sample(s, work::Scope::Unfiled);
     }),
     ("channel", |s| {
         s.teams = sample::teams(&["Nuko Nova", "Miami Web"]);
