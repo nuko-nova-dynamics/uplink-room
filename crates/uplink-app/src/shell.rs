@@ -7,6 +7,8 @@ use rune::{
 };
 
 use crate::icons;
+use crate::inbox::{self, Inbox};
+use crate::room::Room;
 use crate::look::{
     BODY, CURRENT, FAINT, GROUND, HEAD_HEIGHT, HOVER, LINE, MUTED, PANEL_WIDTH, RAIL, RAIL_WIDTH,
     RAISED, SECTION, SIDEBAR, SIDEBAR_WIDTH, TEAM_ON, TEXT, TITLE, color,
@@ -14,8 +16,8 @@ use crate::look::{
 
 #[derive(Default)]
 pub struct Shell {
-    /// The names of the teams you're in, in the room's order (`people.me`).
-    pub teams: Vec<String>,
+    /// The teams you're in, in the room's order (`people.me`).
+    pub teams: Vec<Team>,
     /// The team the sidebar and main view show, an index into `teams`.
     pub team: usize,
     pub place: Place,
@@ -25,12 +27,36 @@ pub struct Shell {
     pub problem: Option<String>,
     /// The rail button under the pointer, which rounds its corners less (`.rail .team:hover`).
     rail_hover: Option<String>,
+    pub inbox: Inbox,
+    /// The line to the room, once signed in.
+    pub room: Option<Room>,
+}
+
+pub struct Team {
+    pub id: String,
+    pub name: String,
+}
+
+impl Shell {
+    /// The team the sidebar and main view show.
+    pub fn team_id(&self) -> Option<&str> {
+        self.teams.get(self.team).map(|team| team.id.as_str())
+    }
+
+    /// Shows team `i`, and its Inbox.
+    pub fn open_team(&mut self, i: usize) {
+        self.team = i;
+        let team = self.team_id().map(str::to_owned);
+        self.inbox.show_team(self.room.as_ref(), team);
+    }
 }
 
 /// What the main view shows, picked in the sidebar.
 #[derive(Clone, Copy, Default, PartialEq)]
 pub enum Place {
+    /// The app opens to the Inbox, as the Electron app did (Shell.tsx).
     #[default]
+    Inbox,
     Threads,
     Mentions,
     DirectMessages,
@@ -39,6 +65,7 @@ pub enum Place {
 impl Place {
     fn label(self) -> &'static str {
         match self {
+            Place::Inbox => "Inbox",
             Place::Threads => "Threads",
             Place::Mentions => "Mentions",
             Place::DirectMessages => "Direct messages",
@@ -47,6 +74,7 @@ impl Place {
 
     fn icon(self) -> &'static Icon {
         match self {
+            Place::Inbox => &icons::INBOX,
             Place::Threads => &icons::MESSAGES_SQUARE,
             Place::Mentions => &icons::AT_SIGN,
             Place::DirectMessages => &icons::INBOX,
@@ -55,6 +83,7 @@ impl Place {
 
     fn key(self) -> &'static str {
         match self {
+            Place::Inbox => "place/inbox",
             Place::Threads => "place/threads",
             Place::Mentions => "place/mentions",
             Place::DirectMessages => "place/direct-messages",
@@ -87,11 +116,11 @@ pub fn view(s: &Shell, cx: &mut Cx<Shell>) -> El {
 
 /// `.rail`: Direct messages, then each team by its initials, then Add a team.
 fn team_rail(s: &Shell) -> El {
-    let teams = s.teams.iter().enumerate().map(|(i, name)| {
+    let teams = s.teams.iter().enumerate().map(|(i, team)| {
         let on = i == s.team;
-        let mut button = rail_button(s, format!("team/{i}"), name, on)
-            .on_press(move |s: &mut Shell| s.team = i)
-            .child(text(initials(name)).font(TITLE).color(color(TEXT)).a11y_hidden());
+        let mut button = rail_button(s, format!("team/{i}"), &team.name, on)
+            .on_press(move |s: &mut Shell| s.open_team(i))
+            .child(text(initials(&team.name)).font(TITLE).color(color(TEXT)).a11y_hidden());
         if on {
             button = button.current(Current::Page).child(
                 // `.rail .team.on::before`: the pill at the rail's edge beside the team you're in.
@@ -164,7 +193,7 @@ fn initials(name: &str) -> String {
 
 /// `.side`: the team's name over its places and sections.
 fn sidebar(s: &Shell) -> El {
-    let name = s.teams.get(s.team).map_or("", String::as_str);
+    let name = s.teams.get(s.team).map_or("", |team| team.name.as_str());
     let head = row()
         .key("sidebar/head")
         .w_full()
@@ -186,7 +215,7 @@ fn sidebar(s: &Shell) -> El {
         )
         .child(icon_button("sidebar/search", "Search", &icons::SEARCH, 28.0))
         .child(icon_button("sidebar/new-message", "New message", &icons::SQUARE_PEN, 28.0));
-    let places = [Place::Threads, Place::Mentions, Place::DirectMessages]
+    let places = [Place::Inbox, Place::Threads, Place::Mentions, Place::DirectMessages]
         .map(|place| place_row(place, place == s.place));
     let list = col()
         .key("sidebar/list")
@@ -322,6 +351,8 @@ fn main_view(s: &Shell) -> El {
                 .color(color(FAINT))
                 .wrap(),
         );
+    } else if s.place == Place::Inbox {
+        body = body.child(inbox::view(&s.inbox));
     }
     col()
         .key("main")
@@ -373,10 +404,11 @@ mod tests {
     use rune::{Env, Runtime};
 
     use super::{Shell, view};
+    use crate::sample;
 
     fn shell(teams: &[&str], members_open: bool, size: (f32, f32)) -> Runtime<Shell> {
         let state = Shell {
-            teams: teams.iter().map(|name| name.to_string()).collect(),
+            teams: sample::teams(teams),
             members_open,
             ..Shell::default()
         };
@@ -441,7 +473,7 @@ mod tests {
     #[test]
     fn pressing_a_place_shows_it_in_the_main_view() {
         let mut rt = shell(&["Nuko Nova"], false, (1920.0, 1080.0));
-        assert_eq!(shown_text(&rt, "main/title"), "Threads");
+        assert_eq!(shown_text(&rt, "main/title"), "Inbox");
         rt.click("place/mentions");
         settle(&mut rt);
         assert_eq!(shown_text(&rt, "main/title"), "Mentions");

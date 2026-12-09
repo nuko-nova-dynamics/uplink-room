@@ -1,26 +1,34 @@
 //! Who is signed in, as far as the shell needs it: the teams they're in.
 
-use uplink_core::room::RoomClient;
-use uplink_core::sign_in::room_credentials;
+use serde_json::Value;
 
-/// The room URL a desktop build ships with, as the `uplink` CLI takes it.
-const BUILT_IN_URL: Option<&str> = option_env!("UPLINK_BUILT_IN_URL");
+use crate::room::Room;
+use crate::shell::{Shell, Team};
 
-/// The names of the teams the person on this computer's sign-in is in (`people.me`).
-pub async fn teams() -> Result<Vec<String>, String> {
-    let credentials = room_credentials(BUILT_IN_URL).map_err(|e| e.to_string())?;
-    let (Some(url), Some(key)) = (credentials.url, credentials.key) else {
-        return Err("Not signed in. Run `uplink login` to sign in as yourself.".into());
-    };
-    let client = RoomClient::new(&url, &key).map_err(|e| e.to_string())?;
-    let me = client
-        .call("people.me", Default::default())
-        .await
-        .map_err(|e| e.to_string())?;
-    Ok(me["teams"]
+/// Loads the teams the signed-in person is in (`people.me`), then opens the first one.
+pub fn load_teams(room: &Room) {
+    room.call("people.me", Default::default(), |s: &mut Shell, tx, me| {
+        tx.instant();
+        match me {
+            Ok(me) => {
+                s.teams = teams(&me);
+                s.open_team(0);
+            }
+            Err(problem) => s.problem = Some(problem),
+        }
+    });
+}
+
+fn teams(me: &Value) -> Vec<Team> {
+    me["teams"]
         .as_array()
         .into_iter()
         .flatten()
-        .filter_map(|team| team["name"].as_str().map(str::to_owned))
-        .collect())
+        .filter_map(|team| {
+            Some(Team {
+                id: team["teamId"].as_str()?.to_owned(),
+                name: team["name"].as_str()?.to_owned(),
+            })
+        })
+        .collect()
 }
