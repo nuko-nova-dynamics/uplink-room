@@ -85,6 +85,14 @@ const MAX_REQUEST: u64 = 1024 * 1024;
 /// A request a running bridge was sent, and where its answer goes: a result, or why it failed.
 pub type Asked = (Value, oneshot::Sender<Result<Value, String>>);
 
+/// Either end of a connection to the socket.
+pub trait Stream: AsyncRead + AsyncWrite + Unpin + Send {}
+impl<T: AsyncRead + AsyncWrite + Unpin + Send> Stream for T {}
+
+/// A connection that stays open after its first line, a `rex_host` hello: the rest of the stream,
+/// with whatever came after the hello still in its buffer.
+pub type Kept = (Value, BufReader<Box<dyn Stream>>);
+
 /// The running bridge's side of the socket. Dropping it stops answering.
 pub struct Server {
     accepting: JoinHandle<()>,
@@ -100,14 +108,18 @@ impl Drop for Server {
     }
 }
 
-/// Starts answering at `path`, handing each request to `requests`. Only this account can send
-/// one: the Unix socket is made private, and a named pipe's default security admits only its
-/// creator, SYSTEM and administrators to write.
-pub async fn serve(path: &str, requests: mpsc::UnboundedSender<Asked>) -> Result<Server, String> {
+/// Starts answering at `path`, handing each request to `requests` and each Rex tab's host to
+/// `hosts`. Only this account can connect: the Unix socket is made private, and a named pipe's
+/// default security admits only its creator, SYSTEM and administrators to write.
+pub async fn serve(
+    path: &str,
+    requests: mpsc::UnboundedSender<Asked>,
+    hosts: mpsc::UnboundedSender<Kept>,
+) -> Result<Server, String> {
     let mut listener = Listener::bind(path).await?;
     let accepting = tokio::spawn(async move {
         while let Ok(stream) = listener.accept().await {
-            tokio::spawn(answer(stream, requests.clone()));
+            tokio::spawn(answer(Box::new(stream), requests.clone(), hosts.clone()));
         }
     });
     Ok(Server {
@@ -117,7 +129,11 @@ pub async fn serve(path: &str, requests: mpsc::UnboundedSender<Asked>) -> Result
     })
 }
 
-async fn answer(stream: impl AsyncRead + AsyncWrite + Unpin, requests: mpsc::UnboundedSender<Asked>) {
+async fn answer(
+    stream: Box<dyn Stream>,
+    requests: mpsc::UnboundedSender<Asked>,
+    hosts: mpsc::UnboundedSender<Kept>,
+) {
     let mut stream = BufReader::new(stream);
     let mut line = Vec::new();
     let mut limited = (&mut stream).take(MAX_REQUEST);
@@ -128,6 +144,10 @@ async fn answer(stream: impl AsyncRead + AsyncWrite + Unpin, requests: mpsc::Unb
     let Ok(request) = serde_json::from_slice::<Value>(&line) else {
         return;
     };
+    if request["type"] == "rex_host" {
+        let _ = hosts.send((request, stream));
+        return;
+    }
     let (answered, answer) = oneshot::channel();
     if requests.send((request, answered)).is_err() {
         return;

@@ -103,7 +103,7 @@ impl Tool {
 type Reader = Box<dyn FnMut(&str) -> Option<Value> + Send>;
 
 /// A tool's own stream of a terminal's run states, read for as long as this lives.
-pub struct Follower(JoinHandle<()>);
+pub struct Follower(pub JoinHandle<()>);
 
 impl Drop for Follower {
     fn drop(&mut self) {
@@ -207,7 +207,7 @@ fn herdr_reader(target: String) -> Reader {
 
 /// A program-status record (OSC 7501, as herdr keeps it) as a run state. A blocked program asking
 /// for permission waits on an approval; any other blocked one, on a question.
-fn program_status(record: &Value) -> Value {
+pub fn program_status(record: &Value) -> Value {
     if record["state"] == "blocked" {
         let kind = if record["kind"] == "permission" {
             "approval"
