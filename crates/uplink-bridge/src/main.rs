@@ -1,12 +1,16 @@
 //! `uplink-bridge`, which links this machine to an Uplink Room team. It pairs the machine, runs
-//! the bridge that shares its terminals and starts the room's runs, shares a terminal from here,
-//! stops sharing and unlinks; the rest is still in the TypeScript bridge.
+//! the bridge that shares its terminals and starts the room's runs, keeps it running as a service,
+//! sets the machine's limits, shares a terminal from here, stops sharing and unlinks; the rest is
+//! still in the TypeScript bridge.
 
+mod adapters;
 mod bridge;
 mod config;
+mod limits;
 mod local;
 mod lock;
 mod pty;
+mod service;
 mod shell;
 
 use std::path::PathBuf;
@@ -20,10 +24,13 @@ const USAGE: &str = "Usage: uplink-bridge pair <code> --url <url> | service inst
 
 const PAIR_USAGE: &str = "Usage: uplink-bridge pair <code> --url <convex url>";
 
+pub(crate) const LIMITS_USAGE: &str = "Usage: uplink-bridge limits [--most-open-access watch|suggest|drive|open] [--slots N] [--longest-profile-ms N]";
+
+const SERVICE_USAGE: &str =
+    "Usage: uplink-bridge service install [--no-linger] | uninstall | status";
+
 /// Commands of the TypeScript bridge that this one doesn't have yet.
 const NOT_YET: &[&str] = &[
-    "service",
-    "limits",
     "t3-pair",
     "t3-threads",
     "t3-share",
@@ -64,6 +71,8 @@ async fn run(args: &[String]) -> Result<(), String> {
             bridge::run(&home, &socket).await
         }
         "share" => share(rest).await,
+        "limits" => limits(rest).await,
+        "service" => service(rest).await,
         "unlink" => unlink().await,
         "stop-sharing" => stop_sharing().await,
         name if NOT_YET.contains(&name) => Err(format!(
@@ -137,6 +146,65 @@ async fn share(args: &[String]) -> Result<(), String> {
             Err("No bridge is running with this config. Start one with uplink-bridge run.".into())
         }
         Err(LocalError::Failed(reason)) => Err(reason),
+    }
+}
+
+/// Shows the machine's limits, or sets them first: on the running bridge, which lowers its
+/// terminals to them at once and saves them, or in `bridge.json` when none runs.
+async fn limits(args: &[String]) -> Result<(), String> {
+    let (home, socket) = place()?;
+    if !args.is_empty() {
+        let saved = config::load(&home)?;
+        let limits = limits::with_flags(&saved["limits"], args)?;
+        match local::request(
+            &socket,
+            json!({ "type": "limits", "limits": limits.json() }),
+        )
+        .await
+        {
+            Ok(_) => {}
+            // Only the flags' fields change: another command may have saved the rest meanwhile.
+            Err(LocalError::NoBridge) => config::update(&home, |saved| {
+                if let Ok(limits) = limits::with_flags(&saved["limits"], args) {
+                    saved.insert("limits".into(), limits.json());
+                }
+            })?,
+            Err(LocalError::Failed(reason)) => return Err(reason),
+        }
+    }
+    let shown = limits::Limits::read(&config::load(&home)?["limits"])?.json();
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&shown).expect("JSON values serialize")
+    );
+    Ok(())
+}
+
+async fn service(args: &[String]) -> Result<(), String> {
+    match args.first().map(String::as_str) {
+        Some("install") => {
+            let (home, socket) = place()?;
+            let saved = config::load(&home)?;
+            let text = |field: &str| saved.get(field).and_then(|value| value.as_str());
+            if text("url").is_none() || text("token").is_none() {
+                return Err(
+                    "Pair this machine first: uplink-bridge pair <code> --url <convex url>.".into(),
+                );
+            }
+            // A bridge started by hand holds the socket, and a second one beside it would share
+            // nothing.
+            if local::bridge_running(&socket).await && !service::active() {
+                return Err("A bridge is already running here (uplink-bridge run, or the Uplink Room app). Stop it, then install the service.".into());
+            }
+            let chosen_home = std::env::var_os("UPLINK_BRIDGE_HOME").is_some_and(|h| !h.is_empty());
+            service::install(
+                !args.iter().any(|arg| arg == "--no-linger"),
+                chosen_home.then_some(home.as_path()),
+            )
+        }
+        Some("uninstall") => service::uninstall(),
+        Some("status") => service::status(),
+        _ => Err(SERVICE_USAGE.into()),
     }
 }
 

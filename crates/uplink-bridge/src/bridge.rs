@@ -16,7 +16,9 @@ use tokio::time::{Instant, interval_at, sleep, timeout_at};
 use uplink_core::bridge::Link;
 use uplink_core::room::RoomApiError;
 
+use crate::adapters::{Follower, Tool};
 use crate::config;
+use crate::limits::{Access, Limits, js_number};
 use crate::local::{self, Asked};
 use crate::pty::{Pty, PtyEvent};
 use crate::shell::{expand_home, terminal_shell};
@@ -37,53 +39,6 @@ const COLS: (f64, f64) = (20.0, 500.0);
 const ROWS: (f64, f64) = (5.0, 200.0);
 
 const LOST: &str = "The bridge lost its room link. Sharing has stopped.";
-
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-enum Access {
-    Watch,
-    Suggest,
-    Drive,
-    Open,
-}
-
-impl Access {
-    fn parse(value: &Value) -> Option<Self> {
-        Some(match value.as_str()? {
-            "watch" => Self::Watch,
-            "suggest" => Self::Suggest,
-            "drive" => Self::Drive,
-            "open" => Self::Open,
-            _ => return None,
-        })
-    }
-
-    fn name(self) -> &'static str {
-        match self {
-            Self::Watch => "watch",
-            Self::Suggest => "suggest",
-            Self::Drive => "drive",
-            Self::Open => "open",
-        }
-    }
-}
-
-/// What this machine allows, whatever the room asks: how open a terminal may be, and how many the
-/// room may start for people other than whoever the machine belongs to.
-struct Limits {
-    most_open: Access,
-    slots: usize,
-}
-
-impl Limits {
-    fn read(limits: &Value) -> Result<Self, String> {
-        let most_open = Access::parse(&limits["mostOpenAccess"]);
-        let slots = limits["slots"].as_u64().and_then(|n| usize::try_from(n).ok());
-        match (most_open, slots) {
-            (Some(most_open), Some(slots)) => Ok(Self { most_open, slots }),
-            _ => Err("The limits in bridge.json aren't valid.".into()),
-        }
-    }
-}
 
 /// What goes to the room, in order.
 enum Out {
@@ -144,6 +99,8 @@ struct Terminal {
     /// The start of a character the program hasn't finished writing.
     partial: Vec<u8>,
     flush_due: bool,
+    /// The tool that reports this terminal's run, followed until the terminal is dropped.
+    _follower: Option<Follower>,
 }
 
 impl Terminal {
@@ -192,6 +149,8 @@ struct Bridge {
     next_key: u64,
     out: Outbox,
     events: UnboundedSender<(u64, PtyEvent)>,
+    /// The run states the tools in terminals report.
+    runs: UnboundedSender<(u64, Value)>,
     wake: UnboundedSender<Wake>,
 }
 
@@ -213,6 +172,7 @@ pub async fn run(home: &Path, socket: &str) -> Result<(), String> {
     let (out_tx, out_rx) = unbounded_channel();
     let (wake_tx, mut wake) = unbounded_channel();
     let (events_tx, mut events) = unbounded_channel();
+    let (runs_tx, mut runs) = unbounded_channel();
     tokio::spawn(deliver(
         link.clone(),
         out_rx,
@@ -234,6 +194,7 @@ pub async fn run(home: &Path, socket: &str) -> Result<(), String> {
         next_key: 0,
         out: Outbox(out_tx),
         events: events_tx,
+        runs: runs_tx,
         wake: wake_tx,
     };
 
@@ -244,11 +205,11 @@ pub async fn run(home: &Path, socket: &str) -> Result<(), String> {
         "hostname": gethostname::gethostname().to_string_lossy(),
         "os": crate::platform(),
         "bridgeVersion": "0.1.0",
-        "tools": [],
-        "limits": saved["limits"],
+        "tools": Tool::installed(),
+        "limits": bridge.limits.json(),
     });
     if let Some(seq) = after_seq {
-        register["afterSeq"] = seq_json(seq);
+        register["afterSeq"] = js_number(seq);
     }
     bridge.out.emit(register);
     if bridge.out.sent().await.is_err() {
@@ -276,7 +237,7 @@ pub async fn run(home: &Path, socket: &str) -> Result<(), String> {
                     }
                     let handled = bridge.receive(&message).and_then(|()| {
                         config::update_pairing(home, &token, |saved| {
-                            saved.insert("afterSeq".into(), seq_json(seq));
+                            saved.insert("afterSeq".into(), js_number(seq));
                         })
                     });
                     if let Err(reason) = handled {
@@ -299,6 +260,7 @@ pub async fn run(home: &Path, socket: &str) -> Result<(), String> {
                 }
             }
             Some((key, event)) = events.recv() => bridge.pty_event(key, event),
+            Some((key, update)) = runs.recv() => bridge.run_state(key, update),
             Some(wake) = wake.recv() => match wake {
                 Wake::Flush(key) => bridge.flush(key),
                 Wake::Features(features) => bridge.learn(features),
@@ -592,12 +554,14 @@ impl Bridge {
         self.next_key += 1;
         let pty = Pty::spawn(&shell, &cwd, &set, &remove, SIZE, key, self.events.clone())?;
         let access = start.access.min(self.limits.most_open);
+        let command = start.command.unwrap_or(&shell.label);
+        let tool = Tool::of(command);
         let mut started = json!({
             "v": 1,
             "type": "terminal_started",
             "localRef": start.id,
-            "title": start.command.unwrap_or(&shell.label),
-            "tool": "shell",
+            "title": command,
+            "tool": tool.map_or("shell", Tool::name),
             "access": access.name(),
         });
         if !start.personal {
@@ -611,6 +575,7 @@ impl Bridge {
         if access != start.access {
             self.out.emit(json!({ "v": 1, "type": "terminal_access", "terminalId": start.id, "access": access.name() }));
         }
+        let follower = tool.and_then(|tool| tool.follow(command, &cwd, key, self.runs.clone()));
         self.terminals.insert(
             key,
             Terminal {
@@ -626,6 +591,7 @@ impl Bridge {
                 output: String::new(),
                 partial: Vec::new(),
                 flush_due: false,
+                _follower: follower,
             },
         );
         Ok(())
@@ -673,6 +639,46 @@ impl Bridge {
                 close(terminal.pty);
             }
         }
+    }
+
+    /// Passes on a run state a terminal's tool reported. Every approval gets a fresh id, so an
+    /// answer can only apply to the approval it names.
+    fn run_state(&mut self, key: u64, mut update: Value) {
+        let Some(terminal) = self.terminals.get(&key).filter(|t| t.shared) else {
+            return;
+        };
+        if update["prompt"]["kind"] == "approval" {
+            update["prompt"]["promptId"] = uuid::Uuid::new_v4().to_string().into();
+        }
+        let mut message = json!({ "v": 1, "type": "run_state_changed", "source": { "kind": "terminal", "terminalId": terminal.id } });
+        if let (Some(message), Value::Object(update)) = (message.as_object_mut(), update) {
+            message.extend(update);
+        }
+        self.out.emit(message);
+    }
+
+    /// Takes new limits set on this machine. Live terminals come down to them at once, and the
+    /// room hears `limits_changed`, which keeps them live where registering again would end them.
+    fn set_limits(&mut self, request: &Value) -> Result<Value, String> {
+        let limits = Limits::read(&request["limits"])?;
+        let shown = limits.json();
+        // The limits belong to the machine, not to a pairing, so they're saved whatever the token.
+        config::update(&self.home, |saved| {
+            saved.insert("limits".into(), shown.clone());
+        })?;
+        for terminal in self.terminals.values_mut() {
+            let access = terminal.access.min(limits.most_open);
+            if access != terminal.access {
+                terminal.access = access;
+                if terminal.shared {
+                    self.out.emit(json!({ "v": 1, "type": "terminal_access", "terminalId": terminal.id, "access": access.name() }));
+                }
+            }
+        }
+        self.limits = limits;
+        self.out
+            .emit(json!({ "v": 1, "type": "limits_changed", "limits": shown }));
+        Ok(shown)
     }
 
     fn flush(&mut self, key: u64) {
@@ -754,6 +760,7 @@ impl Bridge {
             }
             "unlink" => self.unlink().map(|()| json!({})),
             "share" => self.share(request),
+            "limits" => self.set_limits(request),
             _ => Err("Local bridge command failed".into()),
         };
         // Answered once the room has heard, so whoever asked can count on it.
@@ -820,15 +827,6 @@ fn decode(partial: &mut Vec<u8>, output: &mut String) {
 /// read.
 fn close(pty: Pty) {
     std::thread::spawn(move || drop(pty));
-}
-
-/// A cursor as the TypeScript bridge saved it: a whole number, without `.0`.
-fn seq_json(seq: f64) -> Value {
-    if seq.fract() == 0.0 && seq.abs() <= 9_007_199_254_740_991.0 {
-        json!(seq as i64)
-    } else {
-        json!(seq)
-    }
 }
 
 /// Settles on Ctrl-C, or on Unix when the bridge is asked to stop (SIGTERM, as systemd does).

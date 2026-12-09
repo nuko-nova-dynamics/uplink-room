@@ -416,12 +416,12 @@ fn a_config_lock_left_by_an_exited_process_does_not_block() {
 fn commands_not_rewritten_yet_say_so() {
     let home = tempfile::tempdir().unwrap();
 
-    let out = bridge(home.path(), &["limits"]);
+    let out = bridge(home.path(), &["t3-threads"]);
 
     assert_eq!(out.status.code(), Some(1));
     assert_eq!(
         text(&out.stderr),
-        "Bridge command failed: `uplink-bridge limits` isn't in the Rust uplink-bridge yet. The TypeScript uplink-bridge still has it.\n"
+        "Bridge command failed: `uplink-bridge t3-threads` isn't in the Rust uplink-bridge yet. The TypeScript uplink-bridge still has it.\n"
     );
     let usage = bridge(home.path(), &[]);
     assert!(usage.status.success());
