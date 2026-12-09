@@ -92,7 +92,7 @@ impl LiveWatch {
     }
 }
 
-fn render(result: &FunctionResult) -> Result<Json, RoomApiError> {
+pub(crate) fn render(result: &FunctionResult) -> Result<Json, RoomApiError> {
     match result {
         FunctionResult::Value(value) => {
             // Only the tagged ADR 0046 envelope is an error; untagged workflow

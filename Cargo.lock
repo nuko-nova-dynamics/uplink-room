@@ -5080,7 +5080,15 @@ dependencies = [
 name = "uplink-bridge"
 version = "0.0.0"
 dependencies = [
+ "gethostname",
+ "libc",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "tokio",
+ "tungstenite",
  "uplink-core",
+ "windows-sys 0.101.0",
 ]
 
 [[package]]
