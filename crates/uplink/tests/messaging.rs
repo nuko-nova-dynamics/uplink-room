@@ -49,7 +49,9 @@ fn answer(function: &str, args: &Value) -> (u16, Value) {
         "joined.download" => ok(json!({ "messageId": "m1", "files": [
             { "name": "../why?.txt", "kind": "file", "size": 5, "url": "/files/1" },
             { "name": "notes.txt", "kind": "file", "size": 5, "url": "/files/2" } ] })),
-        "joined.leave" | "joined.ack" | "pairs.end" => ok(Value::Null),
+        "joined.leave" | "joined.ack" | "joined.release" | "joined.heartbeat" | "pairs.end" => {
+            ok(Value::Null)
+        }
         _ => (
             404,
             json!({ "error": { "code": "not_found", "message": format!("No function {function}.") } }),
@@ -68,8 +70,11 @@ impl Room {
         };
         let (calls, replies) = (Arc::clone(&room.calls), Arc::clone(&room.replies));
         thread::spawn(move || {
+            // Each connection on its own thread, so a joined run's keeper, which `join` starts in
+            // the background and which talks to the room too, never holds up a test's call.
             for stream in listener.incoming().flatten() {
-                serve(stream, &calls, &replies);
+                let (calls, replies) = (Arc::clone(&calls), Arc::clone(&replies));
+                thread::spawn(move || serve(stream, &calls, &replies));
             }
         });
         room
@@ -131,6 +136,8 @@ fn serve(
         }
         "/files/1" => (200, "hello".into()),
         "/files/2" => (200, "notes".into()),
+        // Anything but a Room API call (the keeper's live connection) isn't served here.
+        _ if serde_json::from_slice::<Value>(&body).is_err() => (404, "{}".into()),
         _ => {
             let request: Value = serde_json::from_slice(&body).unwrap();
             let function = request["fn"].as_str().unwrap().to_owned();
@@ -670,4 +677,133 @@ fn join_in_claude_code_adds_hooks_and_leave_takes_them_out() {
         "Left: Ada's agent is no longer a live run in Crew.\n"
     );
     assert!(!settings.exists(), "the file the join made is gone");
+}
+
+/// The hooks `uplink join` writes, run as Claude Code runs them: with the session's id on
+/// standard input and only `--home` to find the run. During a turn a hook hands the session its
+/// messages as context; once the session is idle, the Stop waiter wakes it with exit code 2; and
+/// the session's end leaves the room.
+#[cfg(unix)]
+#[test]
+fn claude_code_hooks_deliver_messages_and_end_the_run() {
+    let room = Room::start();
+    let home = signed_in(&room);
+    let project = tempfile::tempdir().unwrap();
+    let claude = home.path().join("claude");
+    std::os::unix::fs::symlink("/bin/sh", &claude).unwrap();
+    let settings = project
+        .path()
+        .canonicalize()
+        .unwrap()
+        .join(".claude/settings.local.json");
+    for (id, text) in [("m1", "Mid-task note"), ("m2", "Next task")] {
+        let message = json!({ "messageId": id, "place": "#general", "text": text,
+            "from": { "name": "Grace", "kind": "person" }, "accountable": { "name": "Grace" } });
+        room.reply_once(
+            "joined.take",
+            200,
+            json!({ "ok": true, "result": { "claimId": id, "messages": [message], "waiting": 0 } }),
+        );
+    }
+    let hook = |event: &str, name: &str, out: &str| {
+        format!(
+            "echo '{{\"session_id\":\"abc\",\"hook_event_name\":\"{name}\"}}' | env -u UPLINK_HOME \"$UPLINK\" hook claude {event} --home \"$HOOK_HOME\" {out}; echo $? >> codes.txt"
+        )
+    };
+    let script = [
+        "\"$UPLINK\" join --team Crew > /dev/null".to_owned(),
+        hook("post-tool-use", "PostToolUse", "> post.json"),
+        hook("stop", "Stop", "2> stop.txt"),
+        hook("session-end", "SessionEnd", ""),
+    ]
+    .join("; ");
+    let mut claude_code = Command::new(&claude);
+    outside_sessions(&mut claude_code, home.path(), &room);
+    claude_code
+        .env("CLAUDE_CODE_SESSION_ID", "abc")
+        .env("UPLINK", env!("CARGO_BIN_EXE_uplink"))
+        .env("HOOK_HOME", home.path())
+        .env("CLAUDE_PROJECT_DIR", project.path())
+        .current_dir(project.path());
+    let output = run(claude_code, &["-c", &script], "");
+    assert!(output.status.success(), "{}", text(&output.stderr));
+    let read = |name: &str| std::fs::read_to_string(project.path().join(name)).unwrap();
+
+    assert_eq!(read("codes.txt"), "0\n2\n0\n");
+    let post: Value = serde_json::from_str(&read("post.json")).unwrap();
+    assert_eq!(post["hookSpecificOutput"]["hookEventName"], "PostToolUse");
+    let context = post["hookSpecificOutput"]["additionalContext"]
+        .as_str()
+        .unwrap();
+    assert!(context.contains("\n> Mid-task note\n"), "{context}");
+    assert!(
+        read("stop.txt").contains("\n> Next task\n"),
+        "{}",
+        read("stop.txt")
+    );
+    let takes: Vec<_> = room
+        .calls_of("joined.take")
+        .into_iter()
+        .map(|(_, a)| a)
+        .collect();
+    assert_eq!(takes[0]["how"], "mid_task");
+    assert_eq!(takes[1]["how"], "next_turn");
+    assert_eq!(
+        room.calls_of("joined.ack"),
+        [
+            ("urt_run".to_owned(), json!({ "claimId": "m1" })),
+            ("urt_run".to_owned(), json!({ "claimId": "m2" }))
+        ]
+    );
+    assert_eq!(
+        room.calls_of("joined.leave"),
+        [("urt_run".to_owned(), json!({ "reason": "session_ended" }))]
+    );
+    assert!(!settings.exists(), "the hooks came out");
+    assert!(!home.path().join("joined/claude-code-abc.json").exists());
+}
+
+/// The keeper `uplink join` starts sends the run's heartbeat while the harness runs, and ends the
+/// run once the harness exits.
+#[cfg(unix)]
+#[test]
+fn the_keeper_beats_while_the_harness_runs_and_leaves_when_it_exits() {
+    let room = Room::start();
+    let home = signed_in(&room);
+    let mut harness = Command::new("sleep").arg("60").spawn().unwrap();
+    let session = json!({ "url": room.url, "token": "urt_run", "runId": "r1", "label": "Ada's agent",
+        "teamId": "t1", "team": "Crew", "harness": "test-agent", "sessionRef": "s1",
+        "hearing": "none", "via": "inbox", "heartbeatMs": 100, "harnessPid": harness.id(),
+        "joinedAt": 0 });
+    let joined = home.path().join("joined");
+    std::fs::create_dir_all(&joined).unwrap();
+    std::fs::write(joined.join("test-agent-s1.json"), session.to_string()).unwrap();
+
+    let mut keeper = Command::new(env!("CARGO_BIN_EXE_uplink"));
+    outside_sessions(&mut keeper, home.path(), &room);
+    let mut keeper = keeper
+        .env_remove("UPLINK_HOME")
+        .args(["joined-keeper", "test-agent-s1", "--home"])
+        .arg(home.path())
+        .spawn()
+        .unwrap();
+    let started = std::time::Instant::now();
+    while room.calls_of("joined.heartbeat").is_empty() {
+        assert!(started.elapsed().as_secs() < 10, "no heartbeat");
+        thread::sleep(std::time::Duration::from_millis(50));
+    }
+    assert!(room.calls_of("joined.leave").is_empty());
+
+    harness.kill().unwrap();
+    harness.wait().unwrap();
+    assert!(keeper.wait().unwrap().success());
+    assert_eq!(
+        room.calls_of("joined.heartbeat")[0],
+        ("urt_run".to_owned(), json!({}))
+    );
+    assert_eq!(
+        room.calls_of("joined.leave"),
+        [("urt_run".to_owned(), json!({ "reason": "session_ended" }))]
+    );
+    assert!(!joined.join("test-agent-s1.json").exists());
 }

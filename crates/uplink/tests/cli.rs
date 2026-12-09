@@ -513,7 +513,7 @@ fn says_what_is_missing() {
         home.path(),
         &room,
         Some("urk_agent"),
-        &["hook", "--json"],
+        &["bridge-board", "--json"],
         "",
     );
     let error: Value = serde_json::from_slice(&output.stderr).unwrap();

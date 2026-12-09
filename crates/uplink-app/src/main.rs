@@ -6,10 +6,12 @@
 #![forbid(unsafe_code)]
 
 mod account;
+mod cat;
 mod chat;
 mod icons;
 mod inbox;
 mod look;
+mod people;
 mod room;
 mod sample;
 mod shell;
@@ -38,6 +40,19 @@ const SCENES: &[Scene] = &[
         s.teams = sample::teams(&["Nuko Nova", "Miami Web"]);
         s.place = shell::Place::Threads;
         s.members_open = true;
+    }),
+    ("members", |s| {
+        s.teams = sample::teams(&["Nuko Nova"]);
+        s.place = shell::Place::Threads;
+        s.members_open = true;
+        people::show_sample(s);
+    }),
+    ("members-status", |s| {
+        s.teams = sample::teams(&["Nuko Nova"]);
+        s.place = shell::Place::Threads;
+        s.members_open = true;
+        people::show_sample(s);
+        people::edit_sample_status(s, "Reviewing PRs");
     }),
     ("inbox", |s| {
         s.teams = sample::teams(&["Nuko Nova", "Miami Web"]);
@@ -80,25 +95,34 @@ const SCENES: &[Scene] = &[
     }),
     ("channel", |s| {
         s.teams = sample::teams(&["Nuko Nova", "Miami Web"]);
+        people::show_sample(s);
         chat::show_sample(s, "ch-reef");
     }),
     ("thread", |s| {
         s.teams = sample::teams(&["Nuko Nova", "Miami Web"]);
+        people::show_sample(s);
         chat::show_sample(s, "ch-reef");
         chat::show_sample_thread(s);
     }),
     ("direct", |s| {
         s.teams = sample::teams(&["Nuko Nova", "Miami Web"]);
+        people::show_sample(s);
         chat::show_sample(s, "ch-maria");
         chat::write_sample(s, "Reading them now.");
     }),
 ];
 
+/// Runs at the start of every frame, for each view that keeps time.
+fn poll(s: &mut Shell, t: f64, tx: &mut rune::Tx) -> bool {
+    let inbox = inbox::poll(s, t, tx);
+    people::poll(s, t, tx) || inbox
+}
+
 fn main() {
     let app = App::new(AppSpec {
         min_size: Some(MIN_SIZE),
         scenes: SCENES,
-        poll: Some(inbox::poll),
+        poll: Some(poll),
         ..AppSpec::new("Uplink Room", SIZE, Shell::default, shell::view)
     })
     // The mockup draws no title bar, so the window keeps the system's own rather than laying

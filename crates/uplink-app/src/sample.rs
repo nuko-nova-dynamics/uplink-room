@@ -93,6 +93,67 @@ pub fn inbox(now_ms: f64) -> Value {
     })
 }
 
+fn member(id: &str, name: &str, kind: &str) -> Value {
+    json!({ "memberId": id, "name": name, "kind": kind, "role": "member" })
+}
+
+/// A `teams.members` answer: the mockup's member list.
+pub fn members() -> Value {
+    json!([
+        member(JULIO, "Julio", "person"),
+        member("mmaria0001", "Maria", "person"),
+        member("msam00001", "Sam", "person"),
+        member("mpriya0001", "Priya", "person"),
+        member("mleo00001", "Leo", "person"),
+        member("mcodex0001", "Codex", "agent"),
+        member("mclaude001", "Claude Code", "agent"),
+        member("mhermes001", "Hermes", "agent"),
+        member("mnote00001", "Notetaker", "agent"),
+    ])
+}
+
+/// A `members.presence` answer at `now_ms`: Maria using the app, Sam with it open but idle, Priya
+/// last here yesterday and Leo four days ago. Julio is this app, so the room's beat for him
+/// doesn't matter.
+pub fn presence(now_ms: f64) -> Value {
+    let day = 24.0 * 60.0 * 60_000.0;
+    json!([
+        { "memberId": "mmaria0001", "lastSeenAt": now_ms - 20_000.0, "active": true },
+        { "memberId": "msam00001", "lastSeenAt": now_ms - 40_000.0, "active": false },
+        { "memberId": "mpriya0001", "lastSeenAt": now_ms - day, "active": false },
+        { "memberId": "mleo00001", "lastSeenAt": now_ms - 4.0 * day, "active": false },
+    ])
+}
+
+/// A `teams.roster` answer: what each agent is on.
+pub fn roster() -> Value {
+    let agent = |id: &str, name: &str, state: &str, line: Option<&str>| {
+        json!({ "kind": "agent", "memberId": id, "name": name, "state": state, "runs": 1, "line": line })
+    };
+    json!([
+        agent("mcodex0001", "Codex", "waiting", Some("approve a deploy")),
+        agent("mclaude001", "Claude Code", "working", Some("Writing level tests")),
+        agent("mhermes001", "Hermes", "waiting", Some("pick a release date")),
+        agent("mnote00001", "Notetaker", "idle", None),
+        { "kind": "harness", "name": "shell", "state": "working", "runs": 1, "joined": 0 },
+    ])
+}
+
+/// A `calls.live` answer: Julio, Maria (sharing a screen) and the Notetaker in Build.
+pub fn calls() -> Value {
+    let joined = |id: &str, name: &str, kind: &str, screen: bool| {
+        json!({ "memberId": id, "name": name, "kind": kind, "muted": false, "camera": false, "screen": screen, "takesNotes": kind == "agent", "joinedAt": 0 })
+    };
+    json!([{
+        "callId": "call-build", "channelId": "ch-build", "startedAt": 0,
+        "participants": [
+            joined(JULIO, "Julio", "person", false),
+            joined("mmaria0001", "Maria", "person", true),
+            joined("mnote00001", "Notetaker", "agent", false),
+        ],
+    }])
+}
+
 /// Today, or `days_ago` days before, at a local time, in milliseconds.
 fn at(days_ago: i64, hour: i8, minute: i8) -> f64 {
     let zone = TimeZone::system();
@@ -107,13 +168,15 @@ fn person(id: &str, name: &str) -> Value {
     json!({ "memberId": id, "name": name, "kind": "person" })
 }
 
-/// A `channels.list` answer: the mockup's channels, then direct messages.
+/// A `channels.list` answer: the mockup's channels (Build holds the sample call), then direct
+/// messages.
 pub fn channels() -> Value {
     let (julio, maria, sam) = (person("mjulio0001", "Julio"), person("mmaria0001", "Maria"), person("msam00001", "Sam"));
     json!([
         { "channelId": "ch-reef", "kind": "channel", "name": "reef-runner", "unread": 0, "mentions": 0, "notify": "all", "readSeq": 4, "lastSeq": 4 },
         { "channelId": "ch-general", "kind": "channel", "name": "general", "unread": 4, "mentions": 0, "notify": "all", "readSeq": 10, "lastSeq": 14 },
         { "channelId": "ch-website", "kind": "channel", "name": "website", "unread": 2, "mentions": 0, "notify": "none", "readSeq": 3, "lastSeq": 5 },
+        { "channelId": "ch-build", "kind": "channel", "name": "Build", "unread": 0, "mentions": 0, "notify": "all", "readSeq": 9, "lastSeq": 9 },
         { "channelId": "ch-maria", "kind": "direct", "name": "Maria", "members": [julio, maria], "unread": 2, "mentions": 2, "notify": "all", "readSeq": 2, "lastSeq": 4 },
         { "channelId": "ch-sam", "kind": "direct", "name": "Sam", "members": [julio, sam], "unread": 0, "mentions": 0, "notify": "all", "readSeq": 7, "lastSeq": 7 },
         { "channelId": "ch-priya", "kind": "direct", "name": "Priya", "members": [julio, person("mpriya0001", "Priya")], "unread": 0, "mentions": 0, "closed": true, "readSeq": 1, "lastSeq": 1 },
