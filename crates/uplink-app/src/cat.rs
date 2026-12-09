@@ -2,7 +2,7 @@
 //! construction, a body, two ears, a visor and two eye marks, varied by shape and color; the eyes
 //! say what the agent is doing.
 
-use rune::{El, Icon, el, icon};
+use rune::{Beat, El, Icon, Sequence, el, icon};
 
 /// Which of the mockup's four cats an agent is.
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -19,6 +19,11 @@ pub enum Eyes {
     Idle,
     Working,
     Waiting,
+    /// Stuck: its run failed.
+    Blocked,
+    /// About to answer: shown beside its typing dots.
+    Thinking,
+    Done,
 }
 
 impl Cat {
@@ -40,6 +45,17 @@ impl Cat {
         }
     }
 
+    /// The cat's color (`--codex`, `--claude`, `--hermes`, `--note`), which an agent's one-to-one
+    /// conversation takes for its send button and its computer's dot.
+    pub fn color(self) -> u32 {
+        match self {
+            Cat::Codex => 0x8c6cf2,
+            Cat::Claude => 0xf08a3c,
+            Cat::Hermes => 0x4f86f7,
+            Cat::Note => 0x59b87b,
+        }
+    }
+
     fn body(self) -> &'static Icon {
         match self {
             Cat::Codex => &CODEX,
@@ -51,21 +67,44 @@ impl Cat {
 }
 
 impl Eyes {
+    /// The eyes for an agent's roster state (`teams.roster`): the state of its most urgent run.
+    pub fn of(state: &str) -> Eyes {
+        match state {
+            "working" => Eyes::Working,
+            "waiting" => Eyes::Waiting,
+            "failed" => Eyes::Blocked,
+            "done" => Eyes::Done,
+            _ => Eyes::Idle,
+        }
+    }
+
     fn icon(self) -> &'static Icon {
         match self {
             Eyes::Idle => &IDLE,
             Eyes::Working => &WORKING,
             Eyes::Waiting => &WAITING,
+            Eyes::Blocked => &BLOCKED,
+            Eyes::Thinking => &THINKING,
+            Eyes::Done => &DONE,
         }
     }
 }
 
+/// `@keyframes look`: working eyes glance left and right.
+const LOOK: &[Beat] = &[
+    Beat::new(0.0),
+    Beat::new(0.72).translate(-1.0, 0.0),
+    Beat::new(1.44).translate(1.0, 0.0),
+    Beat::new(2.4),
+];
+
 /// A cat `size` points square, its eyes drawn over its body.
 pub fn face(cat: Cat, eyes: Eyes, size: f32) -> El {
-    el().size(size, size)
-        .child(icon(cat.body(), size))
-        .child(el().absolute(0.0, 0.0).child(icon(eyes.icon(), size)))
-        .a11y_hidden()
+    let mut marks = el().absolute(0.0, 0.0).child(icon(eyes.icon(), size));
+    if eyes == Eyes::Working {
+        marks = marks.sequence(Sequence::new(LOOK).repeating());
+    }
+    el().size(size, size).child(icon(cat.body(), size)).child(marks).a11y_hidden()
 }
 
 const fn cat(name: &'static str, body: &'static str) -> Icon {
@@ -106,4 +145,19 @@ static WORKING: Icon = cat(
 static WAITING: Icon = cat(
     "cat-eyes-waiting",
     r##"<rect x="10.8" y="16.8" width="4.2" height="1.8" rx=".9" fill="#ffffff"/><rect x="17" y="16.8" width="4.2" height="1.8" rx=".9" fill="#ffffff"/>"##,
+);
+
+static BLOCKED: Icon = cat(
+    "cat-eyes-blocked",
+    r##"<rect x="14.9" y="14" width="2.2" height="4.6" rx="1.1" fill="#ffffff"/><circle cx="16" cy="20.6" r="1.2" fill="#ffffff"/>"##,
+);
+
+static THINKING: Icon = cat(
+    "cat-eyes-thinking",
+    r##"<circle cx="12.6" cy="17.6" r="1.1" fill="#ffffff"/><circle cx="16" cy="17.6" r="1.1" fill="#ffffff" opacity=".7"/><circle cx="19.4" cy="17.6" r="1.1" fill="#ffffff" opacity=".45"/>"##,
+);
+
+static DONE: Icon = cat(
+    "cat-eyes-done",
+    r##"<path d="M11.6 16.4l2 1.6M20.4 16.4l-2 1.6" stroke="#ffffff" stroke-width="1.8" stroke-linecap="round" fill="none"/><path d="M13.4 20.2q2.6 1.8 5.2 0" stroke="#ffffff" stroke-width="1.6" fill="none" stroke-linecap="round"/>"##,
 );

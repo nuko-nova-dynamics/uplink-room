@@ -6,6 +6,7 @@ use rune::{
     Current, Cx, El, Icon, ScrollSpec, Spring, col, el, icon, row, text,
 };
 
+use crate::agents::{self, Agents};
 use crate::runs::{self, Runs};
 use crate::chat::{self, Chat};
 use crate::icons;
@@ -38,6 +39,7 @@ pub struct Shell {
     pub chat: Chat,
     pub people: People,
     pub search: Search,
+    pub agents: Agents,
     /// The line to the room, once signed in.
     pub room: Option<Room>,
 }
@@ -309,6 +311,7 @@ fn sidebar(s: &Shell) -> El {
         .scroll(ScrollSpec { stick_bottom: false })
         .children(places)
         .child(section("agents", "Agents", "Add an agent"))
+        .children(agents::sidebar_rows(s))
         .child(section("people", "People", "Invite someone"))
         .children(people::sidebar_rows(&s.people, &s.chat, s.place))
         .child(section("channels", "Channels", "Add a channel"))
@@ -416,7 +419,7 @@ fn main_view(s: &Shell) -> El {
     let (start, middle) = if s.place == Place::Terminal {
         runs::head(s)
     } else if s.place == Place::Conversation {
-        chat::head(&s.chat)
+        agents::head(s).unwrap_or_else(|| chat::head(&s.chat))
     } else if s.place == Place::Board {
         work::head(&s.work)
     } else if s.place == Place::Search {
@@ -467,7 +470,7 @@ fn main_view(s: &Shell) -> El {
     } else if s.place == Place::Inbox {
         body = body.child(inbox::view(&s.inbox));
     } else if s.place == Place::Conversation {
-        body = body.child(chat::conversation(&s.chat));
+        body = body.child(chat::conversation(&s.chat, agents::look(s)));
     } else if s.place == Place::Board {
         body = body.child(work::view(&s.work));
     } else if s.place == Place::Search {

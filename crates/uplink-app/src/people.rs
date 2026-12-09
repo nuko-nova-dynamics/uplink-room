@@ -160,6 +160,18 @@ impl Group {
     }
 }
 
+/// An agent in the team, as the sidebar's Agents section and its conversation show it.
+pub struct Agent<'a> {
+    pub member_id: &'a str,
+    pub name: &'a str,
+    /// The state of its most urgent run (`teams.roster`), or "idle".
+    pub state: &'a str,
+    /// What it's on: its most urgent run's title.
+    pub line: Option<&'a str>,
+    /// The line under its name, as the member list has it.
+    pub doing: String,
+}
+
 /// One member as the lists show them.
 struct Person<'a> {
     member: &'a Member,
@@ -306,6 +318,21 @@ impl People {
         people
     }
 
+    /// The team's agents, by name. `chat` names the channel a call is in.
+    pub fn agents<'a>(&'a self, chat: &'a Chat) -> Vec<Agent<'a>> {
+        self.everyone(chat)
+            .into_iter()
+            .filter(|p| p.member.kind == "agent")
+            .map(|p| Agent {
+                member_id: &p.member.member_id,
+                name: &p.member.name,
+                state: p.agent.map_or("idle", |agent| agent.state.as_str()),
+                line: p.agent.and_then(|agent| agent.line.as_deref()),
+                doing: p.doing(self.now_ms),
+            })
+            .collect()
+    }
+
     fn my_status(&self) -> Option<&str> {
         let me = self.me.as_deref()?;
         self.members.iter().flatten().find(|m| m.member_id == me)?.status.as_deref()
@@ -407,11 +434,7 @@ impl Person<'_> {
     }
 
     fn eyes(&self) -> Eyes {
-        match self.agent.map(|agent| agent.state.as_str()) {
-            Some("waiting") => Eyes::Waiting,
-            Some("working") => Eyes::Working,
-            _ => Eyes::Idle,
-        }
+        Eyes::of(self.agent.map_or("idle", |agent| agent.state.as_str()))
     }
 }
 
@@ -502,7 +525,8 @@ fn initials_face(id: &str, name: &str, size: f32) -> El {
 }
 
 /// The sidebar's People section: who else is around and whoever you have a direct message with,
-/// then your direct messages with more than one other member, then All members. Each person's
+/// then your direct messages with more than one other member, then All members. Agents have their
+/// own section (agents::sidebar_rows). Each person's
 /// row has their presence and, when your direct message with them has something new, their name
 /// in bold and how many messages there mention you. Pressing it opens that direct message.
 pub fn sidebar_rows(people: &People, chat: &Chat, place: Place) -> Vec<El> {
@@ -512,7 +536,7 @@ pub fn sidebar_rows(people: &People, chat: &Chat, place: Place) -> Vec<El> {
     let direct_with = |id: &str| directs.iter().find(|d| d.with == id);
     let mut rows: Vec<El> = everyone
         .iter()
-        .filter(|p| !p.me)
+        .filter(|p| !p.me && p.member.kind != "agent")
         .filter_map(|person| {
             let id = person.member.member_id.as_str();
             let direct = direct_with(id);

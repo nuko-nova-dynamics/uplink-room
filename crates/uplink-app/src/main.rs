@@ -6,6 +6,7 @@
 #![forbid(unsafe_code)]
 
 mod account;
+mod agents;
 mod cat;
 mod chat;
 mod icons;
@@ -138,6 +139,14 @@ const SCENES: &[Scene] = &[
         s.chat.apply_messages("ch-general", Ok(serde_json::json!([])));
         chat::apply_around(s, "msg-notes", Ok(sample::around("msg-notes")));
     }),
+    ("agent", |s| {
+        s.teams = sample::teams(&["Nuko Nova", "Miami Web"]);
+        agents::show_sample(s);
+    }),
+    ("agent-working", |s| {
+        s.teams = sample::teams(&["Nuko Nova", "Miami Web"]);
+        agents::show_sample_typing(s);
+    }),
     ("direct", |s| {
         s.teams = sample::teams(&["Nuko Nova", "Miami Web"]);
         people::show_sample(s);
@@ -149,7 +158,8 @@ const SCENES: &[Scene] = &[
 /// Runs at the start of every frame, for each view that keeps time.
 fn poll(s: &mut Shell, t: f64, tx: &mut rune::Tx) -> bool {
     let inbox = inbox::poll(s, t, tx);
-    people::poll(s, t, tx) || inbox
+    let agents = agents::poll(s, t, tx);
+    people::poll(s, t, tx) || inbox || agents
 }
 
 fn main() {

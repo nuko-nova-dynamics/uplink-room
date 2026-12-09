@@ -16,8 +16,8 @@ use serde_json::{Map, Value};
 use crate::room::{Answer, Room, Watch};
 use crate::shell::{Place, Shell};
 
-pub use view::{channel_rows, conversation, group_rows, head, thread_panel};
-pub(crate) use view::{face, mentions};
+pub use view::{AgentLook, channel_rows, conversation, group_rows, head, thread_panel};
+pub(crate) use view::{face, mentions, tag};
 
 /// Messages a conversation opens with, and how many more each scroll to the top loads
 /// (apps/desktop/src/renderer/views/ChannelView.tsx, `PAGE`).
@@ -123,6 +123,9 @@ struct Message {
     addressed_runs: Vec<AddressedRun>,
     pinned: Option<Value>,
     system: Option<System>,
+    /// What happened to it at agents the room reaches but doesn't follow (`messages.list`).
+    #[serde(default)]
+    deliveries: Vec<Delivery>,
     edited_at: Option<f64>,
     deleted_at: Option<f64>,
     posted_at: f64,
@@ -135,6 +138,15 @@ struct Author {
     name: String,
     #[serde(default)]
     kind: String,
+}
+
+/// A message on its way to an agent by a webhook, or waiting for one that checks in.
+#[derive(Clone, Deserialize)]
+struct Delivery {
+    to: Author,
+    /// "sending", "sent", "failed", "waiting" or "seen".
+    status: String,
+    reason: Option<String>,
 }
 
 #[derive(Clone, Deserialize)]
@@ -313,7 +325,7 @@ impl Chat {
         }));
     }
 
-    fn apply_channels(&mut self, answer: Answer) {
+    pub(crate) fn apply_channels(&mut self, answer: Answer) {
         match answer.and_then(|v| serde_json::from_value::<Vec<Channel>>(v).map_err(|e| e.to_string())) {
             Ok(channels) => self.channels = Some(channels),
             Err(problem) => self.problem = Some(problem),
@@ -389,6 +401,27 @@ impl Chat {
             mentions: c.mentions,
             news: c.news(),
         })
+    }
+
+    /// The open conversation's id.
+    pub fn open_id(&self) -> Option<&str> {
+        self.open.as_ref().map(|open| open.channel_id.as_str())
+    }
+
+    /// The agent the open conversation is with, by member id and name, when it's a direct
+    /// message with that agent alone.
+    pub fn open_agent(&self) -> Option<(&str, &str)> {
+        let channel = self.open_channel().filter(|c| c.kind == "direct")?;
+        let me = self.me.as_deref();
+        let mut others = channel.members.iter().filter(|m| Some(m.member_id.as_str()) != me);
+        let agent = others.next().filter(|m| m.kind == "agent")?;
+        others.next().is_none().then_some((agent.member_id.as_str(), agent.name.as_str()))
+    }
+
+    /// What's waiting to be sent, in order.
+    #[cfg(test)]
+    pub(crate) fn outbox_bodies(&self) -> Vec<String> {
+        self.outbox.iter().map(|o| o.body.clone()).collect()
     }
 
     /// Whether the side panel shows a thread.

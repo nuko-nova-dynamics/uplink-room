@@ -8,7 +8,8 @@ use rune::{
     text_input,
 };
 
-use super::{Channel, Chat, Message, send};
+use super::{Channel, Chat, Delivery, Message, send};
+use crate::cat::{self, Cat, Eyes};
 use crate::icons;
 use crate::inbox::count;
 use crate::look::{
@@ -152,8 +153,21 @@ pub fn head(chat: &Chat) -> (Option<El>, Option<El>) {
     (Some(name), None)
 }
 
+/// What a one-to-one conversation with an agent adds to a plain one (agents::look): the send
+/// button in the agent's color, what the composer says, what the agent is doing after the
+/// messages, and its working line over the composer.
+pub struct AgentLook {
+    pub tint: u32,
+    pub placeholder: String,
+    pub after: Vec<El>,
+    pub working: Option<El>,
+}
+
+/// `.send.ready` in an agent's color draws its arrow white.
+const AGENT_ARROW: u32 = 0xffffff;
+
 /// The open conversation: its messages over the composer.
-pub fn conversation(chat: &Chat) -> El {
+pub fn conversation(chat: &Chat, mut agent: Option<AgentLook>) -> El {
     let mut body = col().key("chat").w_full().grow(1.0).min_h(0.0);
     let (Some(open), Some(channel)) = (&chat.open, chat.open_channel()) else { return body };
     let mut column = col().key("chat/column").w_full().max_w(COLUMN_WIDTH);
@@ -175,6 +189,13 @@ pub fn conversation(chat: &Chat) -> El {
         }
         let new_at = new_divider(messages, open.read_at_open, chat.me.as_deref());
         column = column.children(feed(chat, "chat", messages, None, new_at, open.read_at_open));
+        // Your newest message to an agent says it arrived, under it as iMessage does, until the
+        // agent answers.
+        if agent.is_some()
+            && let Some(last) = messages.last().filter(|m| m.wrote(chat.me.as_deref()) && m.system.is_none())
+        {
+            column = column.children(sent_notes(&last.deliveries));
+        }
         if around {
             column = column.child(
                 row().w_full().my(14.0).justify_center().child(
@@ -196,6 +217,9 @@ pub fn conversation(chat: &Chat) -> El {
             );
         }
     }
+    if let Some(agent) = &mut agent {
+        column = column.children(std::mem::take(&mut agent.after));
+    }
     body = body.child(
         col()
             .key("chat/feed")
@@ -215,7 +239,41 @@ pub fn conversation(chat: &Chat) -> El {
         format!("Message #{}", channel.name)
     };
     let warnings: Vec<&str> = channel.runs.iter().filter_map(|r| r.warning.as_deref()).collect();
-    body.child(composer(chat, "composer", &channel.channel_id, &placeholder, &warnings, false))
+    let Some(agent) = agent else {
+        return body.child(composer(chat, "composer", &channel.channel_id, &placeholder, &warnings, false, PRIMARY));
+    };
+    let body = body.children(agent.working);
+    body.child(composer(chat, "composer", &channel.channel_id, &agent.placeholder, &warnings, false, agent.tint))
+}
+
+/// `.sent-note`: "Delivered" under your newest message to an agent. An agent the room reaches by
+/// a webhook or that checks in on its own schedule says instead what happened to the message
+/// (components/chat/Deliveries.tsx, `deliveryLine`).
+fn sent_notes(deliveries: &[Delivery]) -> Vec<El> {
+    let note = |key: String, said: String, tint: u32| {
+        text(said).key(key).font(SMALL).color(color(tint)).mt(2.0).ml(60.0).wrap()
+    };
+    if deliveries.is_empty() {
+        return vec![note("chat/delivered".into(), "Delivered".into(), FAINT)];
+    }
+    deliveries
+        .iter()
+        .enumerate()
+        .map(|(i, d)| {
+            let name = &d.to.name;
+            let (said, tint) = match d.status.as_str() {
+                "sending" => (format!("Sending to {name}…"), FAINT),
+                "sent" => (format!("Sent to {name}. It answers here when its run is done."), FAINT),
+                "failed" => (
+                    format!("Failed to send to {name}: {}", d.reason.as_deref().unwrap_or("webhook rejected it.")),
+                    WAIT,
+                ),
+                "waiting" => (format!("{name} checks in on its own schedule and sees this when it next checks."), FAINT),
+                _ => (format!("Seen by {name}"), FAINT),
+            };
+            note(format!("chat/delivered/{i}"), said, tint)
+        })
+        .collect()
 }
 
 /// Where the "new" divider goes: before the first message after what you had read when you
@@ -350,6 +408,9 @@ fn message_view(chat: &Chat, scope: &str, message: &Message, continues: bool, re
     }
     let face = if continues {
         el().w(40.0).h(1.0)
+    } else if message.author.kind == "agent" && message.as_run.is_none() {
+        // An agent's messages carry its cat, as the sidebar and the member list draw it.
+        cat::face(Cat::of(&message.author.member_id, &message.author.name), Eyes::Idle, 40.0)
     } else {
         face(&message.author.member_id, message.speaker(), 40.0)
     };
@@ -389,7 +450,7 @@ fn message_view(chat: &Chat, scope: &str, message: &Message, continues: bool, re
 }
 
 /// `.msg .tag`.
-fn tag(label: &str) -> El {
+pub(crate) fn tag(label: &str) -> El {
     el().radius(4.0)
         .fill(color(RAISED))
         .px(6.0)
@@ -537,7 +598,8 @@ pub(crate) fn face(id: &str, name: &str, size: f32) -> El {
 
 /// `.composer`: the + button, then the field with its emoji and send buttons. The mic turns into
 /// send once something is written. `reply` sends to the open thread.
-fn composer(chat: &Chat, key: &str, draft: &str, placeholder: &str, notes: &[&str], reply: bool) -> El {
+/// `tint` fills the send button: the agent's color in a one-to-one conversation with one.
+fn composer(chat: &Chat, key: &str, draft: &str, placeholder: &str, notes: &[&str], reply: bool, tint: u32) -> El {
     let edit = chat.drafts.get(draft);
     let written = edit.is_some_and(|e| !e.text.trim().is_empty());
     let focused = edit.is_some_and(|e| e.focused);
@@ -561,9 +623,9 @@ fn composer(chat: &Chat, key: &str, draft: &str, placeholder: &str, notes: &[&st
             .size(30.0, 30.0)
             .center()
             .radius(15.0)
-            .fill(color(PRIMARY))
+            .fill(color(tint))
             .on_press(move |s: &mut Shell| send(s, reply))
-            .child(icon(&icons::ARROW_UP, 20.0).color(color(ON_PRIMARY)))
+            .child(icon(&icons::ARROW_UP, 20.0).color(color(if tint == PRIMARY { ON_PRIMARY } else { AGENT_ARROW })))
     } else {
         el().key(format!("{key}/mic"))
             .role("button")
@@ -672,5 +734,5 @@ pub fn thread_panel(chat: &Chat) -> El {
             .scroll(ScrollSpec { stick_bottom: true })
             .children(items),
     );
-    panel.child(composer(chat, "thread/composer", &thread.root, "Reply", &[], true))
+    panel.child(composer(chat, "thread/composer", &thread.root, "Reply", &[], true, PRIMARY))
 }
