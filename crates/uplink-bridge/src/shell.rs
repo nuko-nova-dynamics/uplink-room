@@ -82,7 +82,7 @@ fn windows_shell() -> String {
 
 /// Finds a program on PATH the way Windows does: a bare name also tries each PATHEXT extension,
 /// and a name with a folder is taken as given.
-fn on_path(name: &str) -> Option<String> {
+pub fn on_path(name: &str) -> Option<String> {
     if name.contains(['\\', '/']) {
         return Path::new(name).is_file().then(|| name.into());
     }

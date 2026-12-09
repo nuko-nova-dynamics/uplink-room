@@ -9,7 +9,9 @@ use rune::{
 use crate::chat::{self, Chat};
 use crate::icons;
 use crate::inbox::{self, Inbox, count};
+use crate::people::{self, People};
 use crate::room::Room;
+use crate::work::{self, Work};
 use crate::look::{
     BODY, CURRENT, FAINT, GROUND, HEAD_HEIGHT, HOVER, LINE, MUTED, PANEL_WIDTH, RAIL, RAIL_WIDTH,
     RAISED, SECTION, SIDEBAR, SIDEBAR_WIDTH, TEAM_ON, TEXT, TITLE, color,
@@ -29,7 +31,9 @@ pub struct Shell {
     /// The rail button under the pointer, which rounds its corners less (`.rail .team:hover`).
     rail_hover: Option<String>,
     pub inbox: Inbox,
+    pub work: Work,
     pub chat: Chat,
+    pub people: People,
     /// The line to the room, once signed in.
     pub room: Option<Room>,
 }
@@ -53,10 +57,17 @@ impl Shell {
         let team = self.team_id().map(str::to_owned);
         let me = self.teams.get(i).and_then(|team| team.me.clone());
         self.inbox.show_team(self.room.as_ref(), team.clone());
-        self.chat.show_team(self.room.as_ref(), team, me);
+        self.chat.show_team(self.room.as_ref(), team.clone(), me.clone());
+        self.people.show_team(self.room.as_ref(), team, me);
         if self.place == Place::Conversation {
             self.place = Place::Inbox;
         }
+        // A board is one team's: another team opens to its Inbox.
+        if self.place == Place::Board {
+            self.place = Place::Inbox;
+        }
+        let me = self.teams.get(i).and_then(|team| team.me.clone());
+        self.work.show_team(self.room.as_ref(), self.team_id().map(str::to_owned), me);
     }
 }
 
@@ -71,6 +82,8 @@ pub enum Place {
     DirectMessages,
     /// A channel or direct message, picked under Channels or People.
     Conversation,
+    /// A project's task board, or the tasks without a project, picked under Projects.
+    Board,
 }
 
 impl Place {
@@ -81,6 +94,7 @@ impl Place {
             Place::Mentions => "Mentions",
             Place::DirectMessages => "Direct messages",
             Place::Conversation => "Conversation",
+            Place::Board => "Tasks",
         }
     }
 
@@ -91,6 +105,7 @@ impl Place {
             Place::Mentions => &icons::AT_SIGN,
             Place::DirectMessages => &icons::INBOX,
             Place::Conversation => &icons::MESSAGE_CIRCLE,
+            Place::Board => &icons::FOLDER,
         }
     }
 
@@ -101,6 +116,7 @@ impl Place {
             Place::Mentions => "place/mentions",
             Place::DirectMessages => "place/direct-messages",
             Place::Conversation => "place/conversation",
+            Place::Board => "place/board",
         }
     }
 }
@@ -109,20 +125,33 @@ pub fn view(s: &Shell, cx: &mut Cx<Shell>) -> El {
     let (width, _) = cx.window_size();
     let rail = s.teams.len() >= 2;
     let beside = SIDEBAR_WIDTH + if rail { RAIL_WIDTH } else { 0.0 };
-    let mut shell = row().key("shell").w_full().h_full().fill(color(GROUND));
+    // Whether you're using this window, for the presence the app beats (people::poll).
+    let mut shell = row()
+        .key("shell")
+        .w_full()
+        .h_full()
+        .fill(color(GROUND))
+        .on_window_focus(|s: &mut Shell, focused, _| s.people.window_focus(focused))
+        .on_key_preview(|s: &mut Shell, _, _| {
+            s.people.input();
+            false
+        })
+        .on_any_press(|s: &mut Shell, _, _, _| s.people.input());
     if rail {
         shell = shell.child(team_rail(s));
     }
     shell = shell.child(sidebar(s)).child(main_view(s));
-    if s.members_open || s.chat.thread_open() {
+    if s.members_open || s.chat.thread_open() || work::panel_open(s) {
         // Beside the main view while that leaves it at least the panel's width; over it when the
         // window is narrower, so the conversation keeps its width at the smallest window size.
         let docked = width - beside - PANEL_WIDTH >= PANEL_WIDTH;
         // A thread takes the panel while it's open; closing it brings the members back.
         let panel = if s.chat.thread_open() {
             chat::thread_panel(&s.chat)
+        } else if work::panel_open(s) {
+            work::panel(&s.work)
         } else {
-            side_panel()
+            side_panel(s)
         };
         shell = shell.child(if docked {
             panel
@@ -255,9 +284,10 @@ fn sidebar(s: &Shell) -> El {
         .children(places)
         .child(section("agents", "Agents", "Add an agent"))
         .child(section("people", "People", "Invite someone"))
-        .children(chat::dm_rows(&s.chat, s.place))
+        .children(people::sidebar_rows(&s.people, &s.chat, s.place))
         .child(section("channels", "Channels", "Add a channel"))
         .children(chat::channel_rows(&s.chat, s.place))
+        .children(work::sidebar(&s.work, s.place))
         .child(section("voice", "Voice", "Add a voice room"));
     col()
         .key("sidebar")
@@ -340,19 +370,27 @@ fn main_view(s: &Shell) -> El {
         &icons::USERS,
         28.0,
     )
-    .checked(s.members_open && !s.chat.thread_open())
+    .checked(s.members_open && !s.chat.thread_open() && !work::panel_open(s))
     .on_press(|s: &mut Shell| {
+        // With a task in the panel, the members take its place too.
+        if work::panel_open(s) {
+            s.work.close_task();
+            s.members_open = true;
+            return;
+        }
         // With a thread in the panel, the members take its place.
         s.members_open = !s.members_open || s.chat.thread_open();
         s.chat.close_thread();
     });
-    let members = if s.members_open && !s.chat.thread_open() {
+    let members = if s.members_open && !s.chat.thread_open() && !work::panel_open(s) {
         members.fill(color(CURRENT))
     } else {
         members
     };
     let (start, middle) = if s.place == Place::Conversation {
         chat::head(&s.chat)
+    } else if s.place == Place::Board {
+        work::head(&s.work)
     } else {
         let title = text(s.place.label()).key("main/title").font(BODY).color(color(TEXT)).truncate();
         (Some(title), None)
@@ -382,6 +420,7 @@ fn main_view(s: &Shell) -> El {
                 .gap(4.0)
                 .center_y()
                 .justify_end()
+                .children((s.place == Place::Board).then(|| work::actions(&s.work)).into_iter().flatten())
                 .child(members),
         );
     let mut body = col().key("main/body").w_full().grow(1.0).min_h(0.0);
@@ -397,6 +436,8 @@ fn main_view(s: &Shell) -> El {
         body = body.child(inbox::view(&s.inbox));
     } else if s.place == Place::Conversation {
         body = body.child(chat::conversation(&s.chat));
+    } else if s.place == Place::Board {
+        body = body.child(work::view(&s.work));
     }
     col()
         .key("main")
@@ -409,7 +450,7 @@ fn main_view(s: &Shell) -> El {
 }
 
 /// `.panel`: the members, beside or over the main view.
-fn side_panel() -> El {
+fn side_panel(s: &Shell) -> El {
     let head = row()
         .key("panel/head")
         .w_full()
@@ -441,6 +482,7 @@ fn side_panel() -> El {
         .fill(color(SIDEBAR))
         .border_sides([0.0, 0.0, 0.0, 1.0], color(LINE))
         .child(head)
+        .child(people::member_list(&s.people, &s.chat))
 }
 
 #[cfg(test)]

@@ -1,10 +1,13 @@
 //! `uplink-bridge`, which links this machine to an Uplink Room team. It pairs the machine, runs
 //! the bridge that shares its terminals and starts the room's runs, keeps it running as a service,
-//! sets the machine's limits, shares a terminal from here, stops sharing and unlinks; the rest is
-//! still in the TypeScript bridge.
+//! sets the machine's limits, shares a terminal from here, runs Codex and the Claude Code and
+//! Codex hooks of a shared terminal, stops sharing and unlinks; the rest is still in the
+//! TypeScript bridge.
 
 mod adapters;
 mod bridge;
+mod claude;
+mod codex;
 mod config;
 #[cfg(unix)]
 mod hermes;
@@ -18,7 +21,7 @@ mod shell;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use serde_json::json;
+use serde_json::{Map, Value, json};
 
 use crate::local::LocalError;
 
@@ -37,9 +40,6 @@ const NOT_YET: &[&str] = &[
     "t3-threads",
     "t3-share",
     "t3-unshare",
-    "codex",
-    "codex-hook",
-    "hook",
     "inbox",
     "say",
     "reply",
@@ -77,6 +77,19 @@ async fn run(args: &[String]) -> Result<(), String> {
         "service" => service(rest).await,
         "unlink" => unlink().await,
         "stop-sharing" => stop_sharing().await,
+        "hook" | "codex-hook" => hook(command, rest).await,
+        "codex" => {
+            // `codex [ARGS]` runs `codex ARGS`, and `codex -- PROGRAM ARGS` runs that program as
+            // Codex.
+            let words = match rest.iter().position(|word| word == "--") {
+                Some(dashes) => rest[dashes + 1..].to_vec(),
+                None => std::iter::once("codex".to_owned())
+                    .chain(rest.iter().cloned())
+                    .collect(),
+            };
+            let (_, socket) = place()?;
+            std::process::exit(codex::run_session(words, socket).await)
+        }
         name if NOT_YET.contains(&name) => Err(format!(
             "`uplink-bridge {name}` isn't in the Rust uplink-bridge yet. The TypeScript uplink-bridge still has it."
         )),
@@ -235,6 +248,58 @@ async fn stop_sharing() -> Result<(), String> {
         }
         Err(LocalError::Failed(reason)) => Err(reason),
     }
+}
+
+/// A Claude Code hook (`hook EVENT`) or a Codex one (`codex-hook EVENT`) in a shared terminal:
+/// the tool writes the event's JSON on stdin and reads the bridge's answer, JSON, from stdout.
+async fn hook(kind: &str, args: &[String]) -> Result<(), String> {
+    use std::io::Read;
+    let terminal = std::env::var("UPLINK_TERMINAL_REF").unwrap_or_default();
+    let Some(event) = args.first().filter(|_| !terminal.is_empty()) else {
+        return Err("A hook must run inside a shared terminal".into());
+    };
+    let mut input = String::new();
+    std::io::stdin()
+        .read_to_string(&mut input)
+        .map_err(|e| format!("Could not read the hook's input: {e}"))?;
+    let (_, socket) = place()?;
+    let request = json!({ "type": kind, "terminalId": terminal, "event": event,
+        "secret": std::env::var("UPLINK_TERMINAL_SECRET").unwrap_or_default(),
+        "payload": hook_payload(&input) });
+    let answer = match local::request(&socket, request).await {
+        Ok(answer) => answer,
+        // A lost bridge must never turn a Claude Code approval into an allow. Codex with no
+        // decision asks in the terminal itself.
+        Err(_) if kind == "hook" && event == "PermissionRequest" => json!({ "hookSpecificOutput": {
+            "hookEventName": event,
+            "decision": { "behavior": "deny", "message": "The bridge is unavailable." } } }),
+        // Any other hook answers nothing: these run after every tool call, and a bridge that's
+        // gone must not put an error in front of the session each time.
+        Err(_) => json!({}),
+    };
+    println!("{answer}");
+    Ok(())
+}
+
+/// What the bridge reads of a hook's input. A tool's output and input can be large, and the
+/// local socket takes at most a megabyte.
+fn hook_payload(input: &str) -> Value {
+    let given: Value = serde_json::from_str(input).unwrap_or_default();
+    let texts = |from: &Value, fields: &[&str]| -> Map<String, Value> {
+        fields
+            .iter()
+            .filter_map(|&field| Some((field.to_owned(), from[field].as_str()?.into())))
+            .collect()
+    };
+    let mut payload = texts(
+        &given,
+        &["session_id", "tool_name", "message", "notification_type"],
+    );
+    let tool_input = texts(&given["tool_input"], &["command", "description"]);
+    if !tool_input.is_empty() {
+        payload.insert("tool_input".into(), tool_input.into());
+    }
+    payload.into()
 }
 
 /// The machine's system in Node's names, which the room has always been sent.

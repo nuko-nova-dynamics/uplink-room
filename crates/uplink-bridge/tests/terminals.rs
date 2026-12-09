@@ -1,6 +1,7 @@
 //! `uplink-bridge run` against a fixture room: terminals the room starts and the ones shared from
 //! this machine, what reaches the room from them, what the room's members can do to them, the
-//! machine's own limits on them, and the run states tmux and herdr report for them.
+//! machine's own limits on them, and the run states tmux and herdr report for them and that Claude Code
+//! and Codex report through the bridge's hooks.
 //! The terminals run `/bin/sh`, so these run on Unix; Windows builds them but has no pty here.
 #![cfg(unix)]
 
@@ -782,4 +783,314 @@ fn a_herdr_terminal_reports_the_run_state_herdr_keeps() {
     assert_eq!(waiting["prompt"]["kind"], "approval");
     assert_eq!(waiting["prompt"]["text"], "Approve build?");
     assert!(waiting["prompt"]["promptId"].is_string());
+}
+
+/// Writes an executable script into `dir`.
+fn stand_in(dir: &std::path::Path, name: &str, script: &str) {
+    let file = dir.join(name);
+    fs::write(&file, script).unwrap();
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+fn with_path(dir: &std::path::Path) -> String {
+    format!("{}:{}", dir.display(), std::env::var("PATH").unwrap())
+}
+
+/// Waits for a file a stand-in writes, and reads it.
+fn read_when_written(file: &std::path::Path) -> String {
+    let started = Instant::now();
+    loop {
+        if let Ok(text) = fs::read_to_string(file) {
+            return text;
+        }
+        assert!(started.elapsed() < WAIT, "{} was never written", file.display());
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// The variables a hook acts as its terminal with, from what `env` printed in the terminal.
+fn terminal_env(printed: &str) -> Vec<(String, String)> {
+    printed
+        .lines()
+        .filter_map(|line| line.split_once('='))
+        .filter(|(name, _)| name.starts_with("UPLINK_"))
+        .map(|(name, value)| (name.into(), value.into()))
+        .collect()
+}
+
+/// Runs a hook as Claude Code or Codex would: the event's JSON on stdin, the answer on stdout.
+fn run_hook(mut command: Command, env: &[(String, String)], payload: Value) -> String {
+    let mut hook = command
+        .envs(env.iter().map(|(name, value)| (name, value)))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    use std::io::Write;
+    hook.stdin
+        .take()
+        .unwrap()
+        .write_all(payload.to_string().as_bytes())
+        .unwrap();
+    let out = hook.wait_with_output().unwrap();
+    assert!(out.status.success(), "{out:?}");
+    String::from_utf8(out.stdout).unwrap()
+}
+
+fn reported(room: &Room, terminal: &str) -> Vec<Value> {
+    states(room, terminal)
+        .into_iter()
+        .map(|m| m["state"].clone())
+        .collect()
+}
+
+#[test]
+fn a_claude_code_terminal_reports_its_run_through_the_bridges_hooks() {
+    // Claude Code as far as the bridge uses it: it takes `--settings FILE` and runs the hooks
+    // there, as the test does below with what it printed.
+    let tools = tempfile::tempdir().unwrap();
+    let printed = tools.path().join("printed");
+    fs::create_dir(&printed).unwrap();
+    stand_in(
+        tools.path(),
+        "claude",
+        &format!(
+            "#!/bin/sh\nenv > '{0}/env'\nprintf '%s\\n' \"$@\" > '{0}/args.tmp'\nmv '{0}/args.tmp' '{0}/args'\nexec sleep 30\n",
+            printed.display()
+        ),
+    );
+    let room = Room::start();
+    let _bridge = Running::start_with_path(&room, None, "drive", &with_path(tools.path()));
+    let registered = room.wait_for("the machine registering", |m| m["type"] == "register_machine");
+    assert!(registered["tools"].as_array().unwrap().contains(&json!("claude")));
+
+    room.push(start_terminal("term_claude", "mem_a", json!({ "command": "claude --model opus" })));
+    let started = room.wait_for("the terminal starting", of("terminal_started", "term_claude"));
+    assert_eq!(started["tool"], "claude");
+    assert_eq!(started["title"], "claude --model opus");
+
+    let args = read_when_written(&printed.join("args"));
+    let args: Vec<&str> = args.lines().collect();
+    assert_eq!(args[0], "--settings");
+    assert_eq!(args[2..], ["--model", "opus"]);
+    let settings: Value = serde_json::from_str(&fs::read_to_string(args[1]).unwrap()).unwrap();
+    let env = terminal_env(&fs::read_to_string(printed.join("env")).unwrap());
+    let hook = |event: &str, env: &[(String, String)]| {
+        let hook = &settings["hooks"][event][0]["hooks"][0];
+        let mut command = Command::new(hook["command"].as_str().unwrap());
+        command.args(hook["args"].as_array().unwrap().iter().map(|a| a.as_str().unwrap()));
+        run_hook(command, env, json!({ "hook_event_name": event }))
+    };
+
+    // Only the terminal's own processes have its secret.
+    let stranger: Vec<(String, String)> = env
+        .iter()
+        .map(|(name, value)| match name.as_str() {
+            "UPLINK_TERMINAL_SECRET" => (name.clone(), "not-the-secret".into()),
+            _ => (name.clone(), value.clone()),
+        })
+        .collect();
+    assert_eq!(hook("UserPromptSubmit", &stranger), "{}\n");
+    assert_eq!(reported(&room, "term_claude"), ["unknown"]);
+
+    assert_eq!(hook("UserPromptSubmit", &env), "{}\n");
+    assert_eq!(hook("PostToolUse", &env), "{}\n");
+    assert_eq!(hook("Stop", &env), "{}\n");
+    assert_eq!(hook("StopFailure", &env), "{}\n");
+    assert_eq!(
+        reported(&room, "term_claude"),
+        ["unknown", "working", "working", "done", "failed"]
+    );
+}
+
+#[derive(Default)]
+struct AppServerState {
+    /// Threads a connection followed (`thread/resume`).
+    resumed: Vec<String>,
+    /// A thread whose turn fails now, told to the connection that follows it.
+    fail: Option<String>,
+}
+
+/// A Codex session as far as the bridge uses it: `codex app-server` (served by the test on the
+/// socket the wrapper names) and the terminal UI on it. Its first server hashes hooks differently
+/// from the bridge, as a newer Codex might, so the wrapper has to start it again.
+struct CodexSession {
+    room: Room,
+    _bridge: Running,
+    _tools: tempfile::TempDir,
+    terminal: &'static str,
+    server: Arc<Mutex<AppServerState>>,
+    /// Each hooked event's command, as the server was given it.
+    hooks: Vec<(String, String)>,
+    env: Vec<(String, String)>,
+}
+
+impl CodexSession {
+    fn start(terminal: &'static str) -> Self {
+        let tools = tempfile::tempdir().unwrap();
+        let printed = tools.path().join("printed");
+        fs::create_dir(&printed).unwrap();
+        stand_in(
+            tools.path(),
+            "codex",
+            &format!(
+                "#!/bin/sh\nif [ \"$1\" = app-server ]; then\n  env > '{0}/server.env'\n  printf '%s\\n' \"$@\" > '{0}/server.tmp'\n  mv '{0}/server.tmp' '{0}/server.args'\n  exec sleep 30\nfi\nprintf '%s\\n' \"$@\" > '{0}/tui.args'\nexec sleep 30\n",
+                printed.display()
+            ),
+        );
+        let room = Room::start();
+        let bridge = Running::start_with_path(&room, None, "drive", &with_path(tools.path()));
+        room.push(start_terminal(terminal, "mem_a", json!({ "command": "codex" })));
+        let started = room.wait_for("the terminal starting", of("terminal_started", terminal));
+        assert_eq!(started["tool"], "codex");
+
+        let server = Arc::new(Mutex::new(AppServerState::default()));
+        let first = Self::serve(&printed, false, &server);
+        assert!(!first.iter().any(|arg| arg.contains("from-codex")));
+        let args = Self::serve(&printed, true, &server);
+        let socket = &args[args.iter().position(|arg| arg == "--listen").unwrap() + 1];
+        let tui = read_when_written(&printed.join("tui.args"));
+        assert_eq!(tui.lines().collect::<Vec<_>>(), ["--remote", socket.as_str()]);
+
+        let hooks = args
+            .iter()
+            .filter_map(|arg| {
+                let (event, rest) = arg.strip_prefix("hooks.")?.split_once('=')?;
+                let quoted = rest.split_once("command=\"")?.1.split_once("\",timeout=")?.0;
+                Some((event.into(), quoted.replace("\\\"", "\"").replace("\\\\", "\\")))
+            })
+            .collect();
+        let env = terminal_env(&fs::read_to_string(printed.join("server.env")).unwrap());
+        Self { room, _bridge: bridge, _tools: tools, terminal, server, hooks, env }
+    }
+
+    /// Serves one start of the app server and gives its arguments. An untrusting server says
+    /// it would trust the bridge's hooks by its own hash; a trusting one trusts them only by it.
+    fn serve(printed: &std::path::Path, trusting: bool, state: &Arc<Mutex<AppServerState>>) -> Vec<String> {
+        let file = printed.join("server.args");
+        let args: Vec<String> = read_when_written(&file).lines().map(Into::into).collect();
+        fs::remove_file(&file).unwrap();
+        let at = args.iter().position(|arg| arg == "--listen").unwrap() + 1;
+        let socket = args[at].strip_prefix("unix://").unwrap();
+        let listener = std::os::unix::net::UnixListener::bind(socket).unwrap();
+        let trusted = trusting
+            && args.iter().any(|arg| arg.starts_with("hooks.state=") && arg.contains("\"sha256:from-codex\""));
+        let state = Arc::clone(state);
+        thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let state = Arc::clone(&state);
+                thread::spawn(move || {
+                    if let Ok(ws) = tungstenite::accept(stream) {
+                        Self::answer(ws, trusted, &state);
+                    }
+                });
+            }
+        });
+        args
+    }
+
+    fn answer(
+        mut ws: tungstenite::WebSocket<std::os::unix::net::UnixStream>,
+        trusted: bool,
+        state: &Mutex<AppServerState>,
+    ) {
+        ws.get_ref().set_read_timeout(Some(Duration::from_millis(20))).unwrap();
+        let mut following = None;
+        loop {
+            match ws.read() {
+                Ok(Message::Text(text)) => {
+                    let call: Value = serde_json::from_str(&text).unwrap();
+                    let result = match call["method"].as_str().unwrap() {
+                        "initialize" => json!({ "userAgent": "codex-stand-in/1" }),
+                        "hooks/list" => {
+                            let hooks: Vec<Value> = ["session_start", "user_prompt_submit", "pre_tool_use",
+                                "post_tool_use", "permission_request", "stop", "interrupt"]
+                                .iter()
+                                .map(|event| json!({ "key": format!("/<session-flags>/config.toml:{event}:0:0"),
+                                    "currentHash": "sha256:from-codex", "enabled": true,
+                                    "trustStatus": if trusted { "trusted" } else { "untrusted" } }))
+                                .collect();
+                            json!({ "data": [{ "hooks": hooks }] })
+                        }
+                        "thread/resume" => {
+                            let thread = call["params"]["threadId"].as_str().unwrap().to_owned();
+                            state.lock().unwrap().resumed.push(thread.clone());
+                            following = Some(thread);
+                            json!({})
+                        }
+                        _ => continue,
+                    };
+                    let answer = json!({ "id": call["id"], "result": result });
+                    ws.send(Message::Text(answer.to_string().into())).unwrap();
+                }
+                Ok(_) => {}
+                Err(tungstenite::Error::Io(e))
+                    if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {}
+                Err(_) => return,
+            }
+            let mut state = state.lock().unwrap();
+            if following.is_some() && state.fail == following {
+                state.fail = None;
+                let failed = json!({ "method": "turn/completed",
+                    "params": { "threadId": following, "turn": { "status": "failed" } } });
+                ws.send(Message::Text(failed.to_string().into())).unwrap();
+            }
+        }
+    }
+
+    fn hook(&self, event: &str, payload: Value) -> String {
+        let command = &self.hooks.iter().find(|(named, _)| named == event).unwrap().1;
+        let mut shell = Command::new("/bin/sh");
+        shell.args(["-c", command]);
+        run_hook(shell, &self.env, payload)
+    }
+}
+
+#[test]
+fn a_codex_terminal_reports_its_run_through_its_own_app_server() {
+    let codex = CodexSession::start("term_codex_states");
+    let room = &codex.room;
+
+    assert_eq!(codex.hook("UserPromptSubmit", json!({ "session_id": "thr_1" })), "{}\n");
+    wait_for_state(room, codex.terminal, "working");
+    // Codex fires no hook when a turn fails: the bridge hears it from the thread it follows.
+    let started = Instant::now();
+    while !codex.server.lock().unwrap().resumed.contains(&"thr_1".to_owned()) {
+        assert!(started.elapsed() < WAIT, "the bridge never followed the session's thread");
+        thread::sleep(Duration::from_millis(20));
+    }
+    codex.server.lock().unwrap().fail = Some("thr_1".into());
+    wait_for_state(room, codex.terminal, "failed");
+    assert_eq!(codex.hook("Stop", json!({ "session_id": "thr_1" })), "{}\n");
+
+    assert_eq!(reported(room, codex.terminal), ["unknown", "working", "failed", "done"]);
+}
+
+#[test]
+fn a_codex_approval_waits_for_the_drivers_answer_in_the_room() {
+    let codex = Arc::new(CodexSession::start("term_codex_approval"));
+    let room = &codex.room;
+
+    let asking = Arc::clone(&codex);
+    let decision = thread::spawn(move || {
+        asking.hook("PermissionRequest", json!({ "session_id": "thr_1", "tool_name": "Bash",
+            "tool_input": { "command": "rm -rf build", "description": "Remove the build folder" } }))
+    });
+    let waiting = wait_for_state(room, codex.terminal, "waiting");
+    let prompt = &waiting["prompt"];
+    assert_eq!(prompt["kind"], "approval");
+    assert_eq!(prompt["text"], "Remove the build folder");
+    assert_eq!(prompt["action"], "rm -rf build");
+    let answer = |from: &str| json!({ "v": 1, "type": "answer_prompt", "terminalId": codex.terminal,
+        "from": { "memberId": from, "name": from }, "promptId": prompt["promptId"], "answer": "allow" });
+
+    room.push(answer("mem_b"));
+    let rejected = room.wait_for("the teammate's answer refused", of("input_rejected", codex.terminal));
+    assert_eq!(rejected["reason"], "not_driver");
+    room.push(answer("mem_a"));
+
+    let decision: Value = serde_json::from_str(&decision.join().unwrap()).unwrap();
+    assert_eq!(decision, json!({ "hookSpecificOutput": { "hookEventName": "PermissionRequest",
+        "decision": { "behavior": "allow" } } }));
+    wait_for_state(room, codex.terminal, "working");
 }
