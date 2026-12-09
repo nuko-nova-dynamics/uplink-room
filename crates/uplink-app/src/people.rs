@@ -1,8 +1,10 @@
 //! People and presence: who in the team is here, what they're doing, and your own custom status.
-//! The sidebar's People section lists who is around, and the Members panel lists everyone,
-//! grouped Online, Away, Agents and Offline, as the mockup draws it. Both come live from
-//! `teams.members`, `members.presence`, `teams.roster` and `calls.live`, and this app says you're
-//! here with `members.heartbeat`.
+//! The sidebar's People section lists who is around and whoever you have a direct message with,
+//! each with their presence and what's unread there, and pressing one opens your direct message
+//! with them. The Members panel lists everyone, grouped Online, Away, Agents and Offline, as the
+//! mockup draws it. Both come live from `teams.members`, `members.presence`, `teams.roster` and
+//! `calls.live` (with the call's channel named from the chat's `channels.list`), and this app says
+//! you're here with `members.heartbeat`.
 
 use std::collections::hash_map::RandomState;
 use std::hash::BuildHasher;
@@ -10,20 +12,24 @@ use std::time::Duration;
 
 use jiff::Timestamp;
 use jiff::tz::TimeZone;
-use rune::{El, ScrollSpec, TextEdit, Tx, WakeKey, col, edit_access, el, icon, row, text, text_input};
+use rune::{
+    Current, El, ScrollSpec, TextEdit, Tx, WakeKey, col, edit_access, el, icon, row, text, text_input,
+};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Map, Value};
 
 use crate::cat::{self, Cat, Eyes};
+use crate::chat::{self, Chat, Direct};
 use crate::icons;
-use crate::inbox::wall_ms;
+use crate::inbox::{count, wall_ms};
 use crate::look::{
     BODY, BUTTON_HOVER, CURRENT, DOING, FACES, FAINT, HOVER, LINE, LIVE, LIVE_BADGE, MUTED, NAME, OFFLINE_OPACITY,
-    ON_PRIMARY, PRIMARY, PRIMARY_HOVER, RAISED, SECTION, SIDEBAR, SMALL, SPEAK, STRONG, TAG, TEXT, WAIT, YOU, color,
+    ON_PRIMARY, PRIMARY, PRIMARY_HOVER, RAISED, SECTION, SIDEBAR, SMALL, SPEAK, STRONG, TAG, TEXT, UNREAD, WAIT, YOU,
+    color,
 };
 use crate::room::{Answer, Room, Watch};
-use crate::shell::{Shell, initials};
+use crate::shell::{Place, Shell, initials};
 
 /// Someone whose newest beat is older than this reads as offline: a beat a minute, with room for
 /// one late one (apps/desktop/src/renderer/lib/presence.ts, `ONLINE_MS`).
@@ -51,8 +57,6 @@ pub struct People {
     seen: Vec<Seen>,
     roster: Vec<Rostered>,
     calls: Vec<Call>,
-    /// The team's channels, for the name of the one a call is in.
-    rooms: Vec<Channel>,
     /// Why the member list can't be shown: the room refused one of its queries.
     problem: Option<String>,
     /// The wall clock in milliseconds, for presence and "Last seen".
@@ -118,13 +122,6 @@ struct Joined {
     screen: bool,
 }
 
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct Channel {
-    channel_id: String,
-    name: String,
-}
-
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Presence {
     Active,
@@ -185,7 +182,6 @@ impl Default for People {
             seen: Vec::new(),
             roster: Vec::new(),
             calls: Vec::new(),
-            rooms: Vec::new(),
             problem: None,
             now_ms: 0.0,
             focused: true,
@@ -206,7 +202,6 @@ impl People {
         self.seen.clear();
         self.roster.clear();
         self.calls.clear();
-        self.rooms.clear();
         self.problem = None;
         self.editing = None;
         self.watches.clear();
@@ -217,12 +212,12 @@ impl People {
         self.now_ms = wall_ms();
         let mut args = Map::new();
         args.insert("teamId".into(), Value::String(team.clone()));
-        let queries: [(&'static str, Apply); 5] = [
+        // The call's channel is named from the chat's own `channels.list` (Chat::channel_name).
+        let queries: [(&'static str, Apply); 4] = [
             ("teams.members", |p, a| p.members = p.take(a).or(p.members.take())),
             ("members.presence", |p, a| p.seen = p.take(a).unwrap_or_default()),
             ("teams.roster", |p, a| p.roster = p.take(a).unwrap_or_default()),
             ("calls.live", |p, a| p.calls = p.take(a).unwrap_or_default()),
-            ("channels.list", |p, a| p.rooms = p.take(a).unwrap_or_default()),
         ];
         for (function, apply) in queries {
             let team = team.clone();
@@ -246,12 +241,11 @@ impl People {
     }
 
     /// Fills in the team's people from the room's answers, for headless renders and tests.
-    pub fn apply(&mut self, members: Value, seen: Value, roster: Value, calls: Value, rooms: Value) {
+    pub fn apply(&mut self, members: Value, seen: Value, roster: Value, calls: Value) {
         self.members = self.take(Ok(members));
         self.seen = self.take(Ok(seen)).unwrap_or_default();
         self.roster = self.take(Ok(roster)).unwrap_or_default();
         self.calls = self.take(Ok(calls)).unwrap_or_default();
-        self.rooms = self.take(Ok(rooms)).unwrap_or_default();
     }
 
     /// The window came to the front or went behind another.
@@ -278,8 +272,8 @@ impl People {
         (presence, Some(seen.last_seen_at))
     }
 
-    /// Everyone in the team, most present first.
-    fn everyone(&self) -> Vec<Person<'_>> {
+    /// Everyone in the team, most present first. `chat` names the channel a call is in.
+    fn everyone<'a>(&'a self, chat: &'a Chat) -> Vec<Person<'a>> {
         let mut people: Vec<Person<'_>> = self
             .members
             .iter()
@@ -289,8 +283,7 @@ impl People {
                 let (presence, last_seen) = self.presence(&member.member_id);
                 let call = self.calls.iter().find_map(|call| {
                     let joined = call.participants.iter().find(|p| p.member_id == member.member_id)?;
-                    let room = self.rooms.iter().find(|room| room.channel_id == call.channel_id);
-                    Some((room.map_or("a call", |room| room.name.as_str()), joined.screen))
+                    Some((chat.channel_name(&call.channel_id).unwrap_or("a call"), joined.screen))
                 });
                 Person {
                     member,
@@ -475,14 +468,7 @@ fn face(person: &Person<'_>, size: f32) -> El {
     if member.kind == "agent" {
         return cat::face(Cat::of(&member.member_id, &member.name), person.eyes(), size);
     }
-    let shade = FACES[member.member_id.bytes().map(usize::from).sum::<usize>() % FACES.len()];
-    let mut face = el().size(size, size).child(
-        el().size(size, size)
-            .radius(size / 2.0)
-            .center()
-            .fill(color(shade))
-            .child(text(initials(&member.name)).font(TAG).color(color(TEXT))),
-    );
+    let mut face = el().size(size, size).child(initials_face(&member.member_id, &member.name, size));
     // `.pres`, and the smaller `.pav.sm .pres` beside the sidebar's names. Its ring is the panel's
     // color, so it reads as cut out of the face.
     let (dot, out) = if size < 32.0 { (11.0, 3.0) } else { (12.0, 2.0) };
@@ -505,47 +491,43 @@ fn face(person: &Person<'_>, size: f32) -> El {
     face.a11y_hidden()
 }
 
-/// The sidebar's People section: who else is around, then All members.
-pub fn sidebar_rows(people: &People) -> Vec<El> {
-    let everyone = people.everyone();
+/// `.ini`: a face drawn as initials, shaded by who it is, so it matches the one on their messages.
+fn initials_face(id: &str, name: &str, size: f32) -> El {
+    let shade = FACES[id.bytes().map(usize::from).sum::<usize>() % FACES.len()];
+    el().size(size, size)
+        .radius(size / 2.0)
+        .center()
+        .fill(color(shade))
+        .child(text(initials(name)).font(TAG).color(color(TEXT)))
+}
+
+/// The sidebar's People section: who else is around and whoever you have a direct message with,
+/// then your direct messages with more than one other member, then All members. Each person's
+/// row has their presence and, when your direct message with them has something new, their name
+/// in bold and how many messages there mention you. Pressing it opens that direct message.
+pub fn sidebar_rows(people: &People, chat: &Chat, place: Place) -> Vec<El> {
+    let everyone = people.everyone(chat);
     let online = everyone.iter().filter(|p| p.group() == Group::Online).count();
+    let directs: Vec<Direct<'_>> = chat.directs().collect();
+    let direct_with = |id: &str| directs.iter().find(|d| d.with == id);
     let mut rows: Vec<El> = everyone
         .iter()
-        .filter(|p| !p.me && matches!(p.group(), Group::Online | Group::Away))
-        .map(|person| {
-            let hint = person.hint();
-            let label = match &hint {
-                Some(hint) => format!("{}, {hint}", person.member.name),
-                None => person.member.name.clone(),
-            };
-            // `.person-row`.
-            let mut row = row()
-                .key(format!("people/{}", person.member.member_id))
-                .label(label)
-                .w_full()
-                .min_h(32.0)
-                .px(8.0)
-                .py(5.0)
-                .gap(10.0)
-                .center_y()
-                .radius(8.0)
-                .hover_fill(color(HOVER))
-                .child(face(person, 24.0))
-                .child(text(person.member.name.as_str()).font(BODY).color(color(TEXT)).truncate().a11y_hidden());
-            if let Some(hint) = hint {
-                row = row.child(
-                    text(hint)
-                        .key(format!("people/{}/hint", person.member.member_id))
-                        .font(SMALL)
-                        .color(color(FAINT))
-                        .truncate()
-                        .min_w(0.0)
-                        .a11y_hidden(),
-                );
-            }
-            row
+        .filter(|p| !p.me)
+        .filter_map(|person| {
+            let id = person.member.member_id.as_str();
+            let direct = direct_with(id);
+            let around = matches!(person.group(), Group::Online | Group::Away);
+            (around || direct.is_some()).then(|| person_row(chat, place, id, &person.member.name, Some(person), direct))
         })
         .collect();
+    // A direct message with someone the member list doesn't have (yet) still gets their row.
+    rows.extend(
+        directs
+            .iter()
+            .filter(|d| !everyone.iter().any(|p| p.member.member_id == d.with))
+            .map(|d| person_row(chat, place, d.with, d.name, None, Some(d))),
+    );
+    rows.extend(chat::group_rows(chat, place));
     let said = format!("{online} online");
     // `.row`: All members opens the member list, as Discord's does.
     rows.push(
@@ -563,7 +545,11 @@ pub fn sidebar_rows(people: &People) -> Vec<El> {
             .radius(8.0)
             .hover_group()
             .hover_fill(color(HOVER))
-            .on_press(|s: &mut Shell| s.members_open = true)
+            .on_press(|s: &mut Shell| {
+                // The members take the panel from a thread, as the header's Members button does.
+                s.chat.close_thread();
+                s.members_open = true;
+            })
             .child(icon(&icons::USERS, 18.0).color(color(MUTED)).group_color(color(TEXT)))
             .child(
                 text("All members")
@@ -578,8 +564,72 @@ pub fn sidebar_rows(people: &People) -> Vec<El> {
     rows
 }
 
+/// `.person-row`: a person's face, name and hint, and what's new in your direct message with them.
+fn person_row(
+    chat: &Chat,
+    place: Place,
+    id: &str,
+    name: &str,
+    person: Option<&Person<'_>>,
+    direct: Option<&Direct<'_>>,
+) -> El {
+    let hint = person.and_then(Person::hint);
+    let unread = direct.is_some_and(|d| d.unread);
+    let on = place == Place::Conversation && direct.is_some_and(|d| chat.is_open(d.channel_id));
+    let label = [Some(name.to_owned()), hint.clone(), direct.and_then(|d| d.news.clone())]
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>()
+        .join(", ");
+    let face = match person {
+        Some(person) => face(person, 24.0),
+        None => initials_face(id, name, 24.0).a11y_hidden(),
+    };
+    let member = id.to_owned();
+    let mut row = row()
+        .key(format!("people/{id}"))
+        .role("button")
+        .label(label)
+        .focusable(true)
+        .w_full()
+        .min_h(32.0)
+        .px(8.0)
+        .py(5.0)
+        .gap(10.0)
+        .center_y()
+        .radius(8.0)
+        .hover_fill(color(HOVER))
+        .on_press(move |s: &mut Shell| chat::message(s, &member))
+        .child(face)
+        .child(
+            text(name)
+                .font(if unread { UNREAD } else { BODY })
+                .color(color(TEXT))
+                .truncate()
+                .a11y_hidden(),
+        );
+    if let Some(hint) = hint {
+        row = row.child(
+            text(hint)
+                .key(format!("people/{id}/hint"))
+                .font(SMALL)
+                .color(color(FAINT))
+                .truncate()
+                .min_w(0.0)
+                .a11y_hidden(),
+        );
+    }
+    if let Some(direct) = direct.filter(|d| d.mentions > 0) {
+        row = row.child(el().grow(1.0)).child(count(direct.mentions));
+    }
+    if on {
+        row = row.current(Current::Page).fill(color(CURRENT));
+    }
+    row
+}
+
 /// `.pbody.mlist`: everyone, grouped Online, Away, Agents and Offline, each group with its count.
-pub fn member_list(people: &People) -> El {
+pub fn member_list(people: &People, chat: &Chat) -> El {
     let mut list = col()
         .key("members")
         .w_full()
@@ -592,7 +642,7 @@ pub fn member_list(people: &People) -> El {
     if let Some(problem) = &people.problem {
         return list.child(text(problem.as_str()).key("members/problem").font(SMALL).color(color(FAINT)).wrap().px(8.0));
     }
-    let everyone = people.everyone();
+    let everyone = people.everyone(chat);
     let mut first = true;
     for group in Group::ALL {
         let members: Vec<&Person<'_>> = everyone.iter().filter(|p| p.group() == group).collect();
@@ -823,7 +873,10 @@ pub fn show_sample(s: &mut Shell) {
     s.people.team = s.team_id().map(str::to_owned);
     s.people.me = s.teams.get(s.team).and_then(|team| team.me.clone());
     s.people.now_ms = now_ms;
-    s.people.apply(sample::members(), sample::presence(now_ms), sample::roster(), sample::calls(), sample::call_rooms());
+    s.people.apply(sample::members(), sample::presence(now_ms), sample::roster(), sample::calls());
+    // The People section shows your direct messages on their people's rows, and the call's
+    // channel is named from the conversations.
+    chat::show_sample_channels(s);
 }
 
 /// Opens your status with `text` written in it, for headless renders.
@@ -842,7 +895,7 @@ mod tests {
 
     use super::show_sample;
     use crate::sample;
-    use crate::shell::{Shell, view};
+    use crate::shell::{Place, Shell, view};
 
     fn people() -> Runtime<Shell> {
         let mut state = Shell::default();
@@ -862,6 +915,14 @@ mod tests {
 
     fn shown(rt: &Runtime<Shell>, key: &str) -> bool {
         rt.presented(key).is_some()
+    }
+
+    fn label(rt: &Runtime<Shell>, key: &str) -> String {
+        rt.elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some(key))
+            .and_then(|e| e.label)
+            .unwrap_or_else(|| panic!("{key} has no label"))
     }
 
     fn shown_text(rt: &Runtime<Shell>, key: &str) -> String {
@@ -966,7 +1027,56 @@ mod tests {
         assert_eq!(listed(&rt, "online", Some("agents")), [sample::JULIO, "msam00001"]);
         assert_eq!(listed(&rt, "offline", None), ["mleo00001", "mmaria0001", "mpriya0001"]);
         assert_eq!(shown_text(&rt, "members/person/mmaria0001/doing"), "Last seen 3 min ago");
-        assert!(!shown(&rt, "people/mmaria0001"));
+        // Gone from who's around, Maria keeps her row for your direct message, with no dot or hint.
+        assert_eq!(label(&rt, "people/mmaria0001"), "Maria, 2 mentions");
+        assert!(!shown(&rt, "people/mmaria0001/hint"));
+    }
+
+    #[test]
+    fn a_person_row_shows_their_presence_and_what_is_new_in_your_direct_message() {
+        let rt = people();
+        assert_eq!(label(&rt, "people/mmaria0001"), "Maria, In Build, 2 mentions");
+        assert_eq!(label(&rt, "people/msam00001"), "Sam, Away");
+        // One row each: their direct messages are on their rows, not beside them.
+        assert!(!shown(&rt, "direct/ch-maria"));
+        assert!(!shown(&rt, "direct/ch-sam"));
+        // Offline with a direct message you closed, Priya stays out.
+        assert!(!shown(&rt, "people/mpriya0001"));
+        assert!(top(&rt, "people/mmaria0001") < top(&rt, "people/msam00001"));
+        assert!(top(&rt, "people/msam00001") < top(&rt, "people/all"));
+    }
+
+    #[test]
+    fn pressing_a_person_opens_your_direct_message_with_them() {
+        let mut rt = people();
+        rt.click("people/mmaria0001");
+        rt.update(|s, _| s.chat.apply_messages("ch-maria", Ok(sample::messages("ch-maria"))));
+        settle(&mut rt);
+        assert!(rt.state.place == Place::Conversation);
+        assert_eq!(shown_text(&rt, "main/title"), "Maria");
+        assert!(shown(&rt, "chat/message/dm-3"));
+        // Reading it clears what was new; her presence stays.
+        assert_eq!(label(&rt, "people/mmaria0001"), "Maria, In Build");
+        assert!(rt.state.chat.is_open("ch-maria"));
+
+        rt.click("people/msam00001");
+        settle(&mut rt);
+        assert!(rt.state.chat.is_open("ch-sam"));
+        assert_eq!(shown_text(&rt, "main/title"), "Sam");
+    }
+
+    #[test]
+    fn all_members_takes_the_panel_from_an_open_thread() {
+        let mut rt = people();
+        rt.update(|s, _| {
+            crate::chat::show_sample(s, "ch-reef");
+            crate::chat::show_sample_thread(s);
+        });
+        settle(&mut rt);
+        assert_eq!(label(&rt, "panel"), "Thread");
+        rt.click("people/all");
+        settle(&mut rt);
+        assert!(shown(&rt, "members"));
     }
 
     #[test]

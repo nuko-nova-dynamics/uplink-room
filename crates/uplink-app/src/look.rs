@@ -62,12 +62,30 @@ pub const TAG: TextStyle = TextStyle::new(11.0, 600.0).lh(11.0 * LINE_HEIGHT);
 /// `.event > span`: a quiet centered line.
 pub const EVENT: TextStyle = TextStyle::new(12.5, 400.0).lh(12.5 * LINE_HEIGHT);
 
-/// `--primary`.
+/// `--primary` and `--link`.
 pub const PRIMARY: u32 = 0xececef;
+pub const LINK: u32 = 0x7fb2ff;
 /// `.btn.pri:hover`.
 pub const PRIMARY_HOVER: u32 = 0xd9d9de;
+/// `.msg:hover`.
+pub const MESSAGE_HOVER: u32 = 0x1b1b1f;
+/// `.react[aria-pressed=true]`: a reaction that's yours.
+pub const REACTED: u32 = 0x24314a;
+/// `.field:focus-within`.
+pub const FIELD_FOCUS: u32 = 0x3d3d45;
 /// `.ini`: the backgrounds of a face drawn as initials.
 pub const FACES: [u32; 3] = [0x3b4a3a, 0x4a3b46, 0x3a4352];
+
+/// `.row.unread`: a conversation with something new in it.
+pub const UNREAD: TextStyle = TextStyle::new(13.0, 600.0).lh(13.0 * LINE_HEIGHT);
+/// `.msg .meta b`: who wrote a message.
+pub const AUTHOR: TextStyle = TextStyle::new(15.0, 600.0).lh(15.0 * LINE_HEIGHT);
+/// `.msg p`.
+pub const MESSAGE: TextStyle = TextStyle::new(15.0, 400.0).lh(15.0 * 1.5);
+/// `.field textarea`.
+pub const COMPOSE: TextStyle = TextStyle::new(15.0, 400.0).lh(22.0);
+/// `.pill`: the person a direct message is with, in the header.
+pub const PILL: TextStyle = TextStyle::new(14.0, 600.0).lh(14.0 * LINE_HEIGHT);
 
 /// `.person`: a member's name over what they're doing, at `line-height:1.3`.
 pub const NAME: TextStyle = TextStyle::new(13.0, 600.0).lh(13.0 * 1.3);

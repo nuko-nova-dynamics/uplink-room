@@ -1,0 +1,804 @@
+//! Channels and direct messages: the sidebar's conversations with their unread state, an open
+//! conversation's messages, a thread in the side panel, reactions and the composer. Live from
+//! `channels.list`, `messages.list` and `messages.replies`.
+
+mod view;
+
+use std::collections::{HashMap, VecDeque};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use jiff::Timestamp;
+use jiff::tz::TimeZone;
+use rune::TextEdit;
+use serde::Deserialize;
+use serde_json::{Map, Value};
+
+use crate::room::{Answer, Room, Watch};
+use crate::shell::{Place, Shell};
+
+pub use view::{channel_rows, conversation, group_rows, head, thread_panel};
+
+/// Messages a conversation opens with, and how many more each scroll to the top loads
+/// (apps/desktop/src/renderer/views/ChannelView.tsx, `PAGE`).
+const PAGE: usize = 50;
+/// The most `messages.list` returns at once (packages/backend/convex/messages.ts, `list`).
+const MOST: usize = 200;
+/// Messages from one author this close together show under one name
+/// (apps/desktop/src/renderer/lib/chat.ts, `RUN_GAP_MS`).
+const RUN_GAP_MS: f64 = 5.0 * 60_000.0;
+
+#[derive(Default)]
+pub struct Chat {
+    team: Option<String>,
+    /// You, in this team: what you write doesn't count as new to you.
+    me: Option<String>,
+    /// The team's conversations (`channels.list`), none before its first answer.
+    channels: Option<Vec<Channel>>,
+    /// Members' names by id, for the `<@memberId>` mentions in messages (`teams.members`).
+    names: HashMap<String, String>,
+    open: Option<Open>,
+    thread: Option<Thread>,
+    /// What's written in each composer and not sent yet: a conversation's by its id, a thread's
+    /// by its first message's.
+    drafts: HashMap<String, TextEdit>,
+    /// Messages on their way to the room, sent one at a time so they arrive in the order written.
+    outbox: VecDeque<Outgoing>,
+    sending: bool,
+    /// What the room last refused, said above the composer until the next send.
+    problem: Option<String>,
+    /// The direct message the room just opened for you, until `channels.list` lists it.
+    opening: Option<String>,
+    channels_watch: Option<Watch>,
+    members_watch: Option<Watch>,
+}
+
+/// A direct message with one other member, which the People section shows on that member's row.
+pub struct Direct<'a> {
+    pub channel_id: &'a str,
+    /// Who it's with.
+    pub with: &'a str,
+    pub name: &'a str,
+    /// Whether it has something new in it, which bolds the name.
+    pub unread: bool,
+    /// Unread messages in it that mention you or reply to you.
+    pub mentions: usize,
+    /// What's new in it, for a screen reader: "2 mentions" or "4 unread".
+    pub news: Option<String>,
+}
+
+#[derive(Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Channel {
+    channel_id: String,
+    /// "channel", "private" or "direct".
+    kind: String,
+    name: String,
+    #[serde(default)]
+    unread: usize,
+    /// Unread messages that mention you or reply to you.
+    #[serde(default)]
+    mentions: usize,
+    /// "all", "mentions" or "none": with none, what's unread isn't shown.
+    notify: Option<String>,
+    #[serde(default)]
+    read_seq: f64,
+    #[serde(default)]
+    last_seq: f64,
+    /// A direct message you closed, with nothing posted since.
+    #[serde(default)]
+    closed: bool,
+    /// A private channel's or direct message's members.
+    #[serde(default)]
+    members: Vec<Author>,
+    /// A direct message's live runs.
+    #[serde(default)]
+    runs: Vec<DirectRun>,
+}
+
+#[derive(Clone, Deserialize)]
+struct DirectRun {
+    /// Who sees what the run does, when that's more than this direct message (ADR 0039).
+    warning: Option<String>,
+}
+
+#[derive(Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Message {
+    message_id: String,
+    seq: Option<f64>,
+    author: Author,
+    #[serde(default)]
+    body: String,
+    #[serde(default)]
+    reply_count: usize,
+    last_reply_at: Option<f64>,
+    last_reply_seq: Option<f64>,
+    #[serde(default)]
+    reactions: Vec<Reaction>,
+    /// A run posting as itself (ADR 0029): its driver is the author and answers for it.
+    as_run: Option<RunLabel>,
+    /// The live runs its `<@run:runId>` mentions are for.
+    #[serde(default)]
+    addressed_runs: Vec<AddressedRun>,
+    pinned: Option<Value>,
+    system: Option<System>,
+    edited_at: Option<f64>,
+    deleted_at: Option<f64>,
+    posted_at: f64,
+}
+
+#[derive(Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Author {
+    member_id: String,
+    name: String,
+    #[serde(default)]
+    kind: String,
+}
+
+#[derive(Clone, Deserialize)]
+struct RunLabel {
+    label: String,
+}
+
+#[derive(Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct AddressedRun {
+    run_id: String,
+    label: String,
+}
+
+#[derive(Clone, Deserialize)]
+struct Reaction {
+    emoji: String,
+    count: usize,
+    #[serde(default)]
+    mine: bool,
+}
+
+/// A line the room wrote rather than someone: a pin, or what happened to an agent's run.
+#[derive(Clone, Deserialize)]
+struct System {
+    kind: String,
+    text: Option<String>,
+    tone: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Member {
+    member_id: String,
+    name: String,
+}
+
+struct Open {
+    channel_id: String,
+    /// Oldest first, none before the first answer.
+    messages: Option<Vec<Message>>,
+    limit: usize,
+    /// How far you had read when you opened it, if anything was unread: the "new" divider goes
+    /// after it.
+    read_at_open: Option<f64>,
+    watch: Option<Watch>,
+}
+
+struct Thread {
+    /// The message the replies are to.
+    root: String,
+    /// Oldest first, none before the first answer.
+    replies: Option<Vec<Message>>,
+    watch: Option<Watch>,
+}
+
+struct Outgoing {
+    /// The composer it came from: a conversation's id, or a thread's first message's.
+    draft: String,
+    body: String,
+    args: Map<String, Value>,
+}
+
+impl Channel {
+    /// Whether the sidebar shows it as having something new.
+    fn unread(&self) -> bool {
+        self.unread > 0 && self.notify.as_deref() != Some("none")
+    }
+
+    /// What's new in it, as a screen reader hears it after the name (Shell.tsx, `UnreadBadges`).
+    fn news(&self) -> Option<String> {
+        match self.mentions {
+            0 if self.unread() => Some(format!("{} unread", self.unread)),
+            0 => None,
+            1 => Some("1 mention".into()),
+            n => Some(format!("{n} mentions")),
+        }
+    }
+
+    /// A direct message with just you and one other member, and no runs: that member's own.
+    fn one_to_one(&self, me: Option<&str>) -> bool {
+        self.kind == "direct"
+            && self.runs.is_empty()
+            && self.members.iter().filter(|m| Some(m.member_id.as_str()) != me).count() == 1
+    }
+
+    /// Who a direct message is with, so their face matches the one on their messages.
+    fn other(&self, me: Option<&str>) -> &str {
+        self.members
+            .iter()
+            .find(|m| Some(m.member_id.as_str()) != me)
+            .map_or(&self.channel_id, |m| &m.member_id)
+    }
+}
+
+impl Message {
+    fn speaker(&self) -> &str {
+        self.as_run.as_ref().map_or(&self.author.name, |run| &run.label)
+    }
+
+    /// Whether you wrote it: a run's message is stored under its driver, who didn't
+    /// (lib/chat.ts, `wroteIt`).
+    fn wrote(&self, me: Option<&str>) -> bool {
+        Some(self.author.member_id.as_str()) == me && self.as_run.is_none()
+    }
+
+    /// A message that keeps its own name over it.
+    fn plain(&self) -> bool {
+        self.system.is_none() && self.deleted_at.is_none() && self.pinned.is_none()
+    }
+
+    /// Whether it shows under `prev`'s name: the same author, the same day, within a few minutes
+    /// (lib/chat.ts, `continuesRun`).
+    fn continues(&self, prev: &Message) -> bool {
+        prev.plain()
+            && self.plain()
+            && prev.author.member_id == self.author.member_id
+            && prev.as_run.as_ref().map(|r| &r.label) == self.as_run.as_ref().map(|r| &r.label)
+            && self.posted_at >= prev.posted_at
+            && self.posted_at - prev.posted_at <= RUN_GAP_MS
+            && same_day(prev.posted_at, self.posted_at)
+    }
+}
+
+impl Chat {
+    /// Shows `team`'s conversations, live, in place of whatever was shown.
+    pub fn show_team(&mut self, room: Option<&Room>, team: Option<String>, me: Option<String>) {
+        *self = Chat {
+            drafts: std::mem::take(&mut self.drafts),
+            outbox: std::mem::take(&mut self.outbox),
+            sending: self.sending,
+            team: team.clone(),
+            me,
+            ..Chat::default()
+        };
+        let (Some(room), Some(team)) = (room, team) else { return };
+        let args = team_args(&team);
+        let mine = team.clone();
+        self.channels_watch = Some(room.watch("channels.list", args.clone(), move |s, _, answer| {
+            if s.chat.team.as_deref() == Some(mine.as_str()) {
+                s.chat.apply_channels(answer);
+                open_opening(s);
+                mark_read(s);
+            }
+        }));
+        self.members_watch = Some(room.watch("teams.members", args, move |s, _, answer| {
+            if s.chat.team.as_deref() == Some(team.as_str())
+                && let Ok(members) = answer.and_then(|v| {
+                    serde_json::from_value::<Vec<Member>>(v).map_err(|e| e.to_string())
+                })
+            {
+                s.chat.names = members.into_iter().map(|m| (m.member_id, m.name)).collect();
+            }
+        }));
+    }
+
+    fn apply_channels(&mut self, answer: Answer) {
+        match answer.and_then(|v| serde_json::from_value::<Vec<Channel>>(v).map_err(|e| e.to_string())) {
+            Ok(channels) => self.channels = Some(channels),
+            Err(problem) => self.problem = Some(problem),
+        }
+    }
+
+    pub(crate) fn apply_messages(&mut self, channel_id: &str, answer: Answer) {
+        let Some(open) = self.open.as_mut().filter(|open| open.channel_id == channel_id) else { return };
+        match answer.and_then(|v| serde_json::from_value::<Vec<Message>>(v).map_err(|e| e.to_string())) {
+            Ok(messages) => open.messages = Some(messages),
+            Err(problem) => self.problem = Some(problem),
+        }
+    }
+
+    fn apply_replies(&mut self, root: &str, answer: Answer) {
+        let Some(thread) = self.thread.as_mut().filter(|thread| thread.root == root) else { return };
+        match answer.and_then(|v| serde_json::from_value::<Vec<Message>>(v).map_err(|e| e.to_string())) {
+            Ok(replies) => thread.replies = Some(replies),
+            Err(problem) => self.problem = Some(problem),
+        }
+    }
+
+    fn channel(&self, id: &str) -> Option<&Channel> {
+        self.channels.as_ref()?.iter().find(|c| c.channel_id == id)
+    }
+
+    fn open_channel(&self) -> Option<&Channel> {
+        self.channel(&self.open.as_ref()?.channel_id)
+    }
+
+    /// The open thread's first message, from the open conversation.
+    fn thread_root(&self) -> Option<&Message> {
+        let root = &self.thread.as_ref()?.root;
+        self.open.as_ref()?.messages.as_ref()?.iter().find(|m| &m.message_id == root)
+    }
+
+    /// A conversation's name, such as the channel a call is in.
+    pub fn channel_name(&self, id: &str) -> Option<&str> {
+        self.channel(id).map(|c| c.name.as_str())
+    }
+
+    /// Your direct messages with one other member each, leaving out the ones you closed.
+    pub fn directs(&self) -> impl Iterator<Item = Direct<'_>> {
+        let me = self.me.as_deref();
+        self.channels.iter().flatten().filter(move |c| !c.closed && c.one_to_one(me)).map(move |c| Direct {
+            channel_id: &c.channel_id,
+            with: c.other(me),
+            name: &c.name,
+            unread: c.unread(),
+            mentions: c.mentions,
+            news: c.news(),
+        })
+    }
+
+    /// Whether the side panel shows a thread.
+    pub fn thread_open(&self) -> bool {
+        self.thread.is_some()
+    }
+
+    /// Unread messages across the team that mention you or reply to you.
+    pub fn mentions(&self) -> usize {
+        self.channels.iter().flatten().map(|c| c.mentions).sum()
+    }
+
+    pub fn close_thread(&mut self) {
+        self.thread = None;
+    }
+
+    /// Leaves the open conversation and its thread.
+    pub fn close(&mut self) {
+        self.open = None;
+        self.thread = None;
+    }
+
+    fn draft(&mut self, id: &str) -> &mut TextEdit {
+        self.drafts.entry(id.to_owned()).or_insert_with(|| TextEdit::new(""))
+    }
+
+    /// Finds a message in the open conversation or its thread.
+    fn message_mut(&mut self, id: &str) -> Option<&mut Message> {
+        let listed = self.open.as_mut().and_then(|o| o.messages.as_mut()).into_iter().flatten();
+        let replies = self.thread.as_mut().and_then(|t| t.replies.as_mut()).into_iter().flatten();
+        listed.chain(replies).find(|m| m.message_id == id)
+    }
+}
+
+fn team_args(team: &str) -> Map<String, Value> {
+    let mut args = Map::new();
+    args.insert("teamId".into(), Value::String(team.into()));
+    args
+}
+
+/// Opens a conversation in the main view, live.
+fn open(s: &mut Shell, channel_id: &str) {
+    let Some(channel) = s.chat.channel(channel_id) else { return };
+    let read_at_open = channel.unread().then_some(channel.read_seq);
+    s.place = Place::Conversation;
+    s.chat.thread = None;
+    s.chat.open = Some(Open {
+        channel_id: channel_id.to_owned(),
+        messages: None,
+        limit: PAGE,
+        read_at_open,
+        watch: None,
+    });
+    watch_messages(s);
+    mark_read(s);
+}
+
+fn watch_messages(s: &mut Shell) {
+    let (Some(room), Some(team), Some(open)) = (&s.room, &s.chat.team, &mut s.chat.open) else { return };
+    let mut args = team_args(team);
+    args.insert("channelId".into(), Value::String(open.channel_id.clone()));
+    args.insert("limit".into(), Value::from(open.limit));
+    let channel = open.channel_id.clone();
+    open.watch = Some(room.watch("messages.list", args, move |s, _, answer| {
+        s.chat.apply_messages(&channel, answer);
+        mark_read(s);
+    }));
+}
+
+/// Opens your direct message with `member`: the one you have, or a new one the room opens for you
+/// (`channels.openDirect`), which also brings back one you closed.
+pub fn message(s: &mut Shell, member: &str) {
+    let existing = s.chat.directs().find(|d| d.with == member).map(|d| d.channel_id.to_owned());
+    if let Some(id) = existing {
+        open(s, &id);
+        return;
+    }
+    let (Some(room), Some(team)) = (&s.room, &s.chat.team) else { return };
+    let mut args = team_args(team);
+    args.insert("memberIds".into(), Value::Array(vec![Value::String(member.to_owned())]));
+    let mine = team.clone();
+    room.call("channels.openDirect", args, move |s, _, answer| {
+        if s.chat.team.as_deref() != Some(mine.as_str()) {
+            return;
+        }
+        match answer {
+            Ok(opened) => {
+                s.chat.opening = opened["channelId"].as_str().map(str::to_owned);
+                open_opening(s);
+            }
+            Err(problem) => s.chat.problem = Some(problem),
+        }
+    });
+}
+
+/// Opens the direct message the room just opened, once `channels.list` lists it.
+fn open_opening(s: &mut Shell) {
+    let Some(id) = s.chat.opening.clone() else { return };
+    let Some(channel) = s.chat.channels.iter_mut().flatten().find(|c| c.channel_id == id) else { return };
+    channel.closed = false;
+    s.chat.opening = None;
+    open(s, &id);
+}
+
+/// Loads older messages, once the oldest loaded one is in view.
+fn load_older(s: &mut Shell) {
+    let Some(open) = &mut s.chat.open else { return };
+    let full = open.messages.as_ref().is_some_and(|m| m.len() >= open.limit);
+    if !full || open.limit >= MOST {
+        return;
+    }
+    open.limit = (open.limit + PAGE).min(MOST);
+    watch_messages(s);
+}
+
+/// Marks the open conversation read up to its newest message, as you see it. Its unread state
+/// clears here at once, and the room's next answer agrees.
+fn mark_read(s: &mut Shell) {
+    if s.place != Place::Conversation {
+        return;
+    }
+    let Some(id) = s.chat.open.as_ref().map(|o| o.channel_id.clone()) else { return };
+    let Some(channel) = s.chat.channels.iter_mut().flatten().find(|c| c.channel_id == id) else { return };
+    if channel.unread == 0 && channel.mentions == 0 {
+        return;
+    }
+    channel.unread = 0;
+    channel.mentions = 0;
+    channel.read_seq = channel.last_seq;
+    let (Some(room), Some(team)) = (&s.room, &s.chat.team) else { return };
+    let mut args = team_args(team);
+    args.insert("channelId".into(), Value::String(id));
+    room.call("channels.markRead", args, |s, _, answer| {
+        if let Err(problem) = answer {
+            s.chat.problem = Some(problem);
+        }
+    });
+}
+
+/// Opens the replies to `root` in the side panel, live.
+fn open_thread(s: &mut Shell, root: &str) {
+    s.chat.thread = Some(Thread {
+        root: root.to_owned(),
+        replies: None,
+        watch: None,
+    });
+    let (Some(room), Some(team), Some(thread)) = (&s.room, &s.chat.team, &mut s.chat.thread) else { return };
+    let mut args = team_args(team);
+    args.insert("messageId".into(), Value::String(root.to_owned()));
+    let mine = root.to_owned();
+    thread.watch = Some(room.watch("messages.replies", args, move |s, _, answer| {
+        s.chat.apply_replies(&mine, answer);
+    }));
+}
+
+/// Adds your reaction, or takes it back if it's there. Shown at once; the room's next answer
+/// agrees, or a refusal says why.
+fn react(s: &mut Shell, message_id: &str, emoji: &str) {
+    let Some(message) = s.chat.message_mut(message_id) else { return };
+    let mine = match message.reactions.iter_mut().find(|r| r.emoji == emoji) {
+        Some(reaction) => {
+            let mine = reaction.mine;
+            reaction.mine = !mine;
+            reaction.count = if mine { reaction.count.saturating_sub(1) } else { reaction.count + 1 };
+            mine
+        }
+        None => {
+            message.reactions.push(Reaction { emoji: emoji.to_owned(), count: 1, mine: true });
+            false
+        }
+    };
+    message.reactions.retain(|r| r.count > 0);
+    let (Some(room), Some(team)) = (&s.room, &s.chat.team) else { return };
+    let mut args = team_args(team);
+    args.insert("messageId".into(), Value::String(message_id.to_owned()));
+    args.insert("emoji".into(), Value::String(emoji.to_owned()));
+    room.call(if mine { "messages.unreact" } else { "messages.react" }, args, |s, _, answer| {
+        if let Err(problem) = answer {
+            s.chat.problem = Some(problem);
+        }
+    });
+}
+
+/// Sends what's written in a composer: the open conversation's, or with `reply` the thread's.
+/// The composer clears at once; a refused message goes back into it (Composer.tsx, `restore`).
+fn send(s: &mut Shell, reply: bool) {
+    let chat = &mut s.chat;
+    let (Some(team), Some(open)) = (&chat.team, &chat.open) else { return };
+    let reply_to = if reply {
+        let Some(thread) = &chat.thread else { return };
+        Some(thread.root.clone())
+    } else {
+        None
+    };
+    let key = reply_to.clone().unwrap_or_else(|| open.channel_id.clone());
+    let mut args = team_args(team);
+    args.insert("channelId".into(), Value::String(open.channel_id.clone()));
+    // A direct message whose run's output others see says so above the composer, so what's sent
+    // there was written knowing it (ADR 0039).
+    if chat.open_channel().is_some_and(|c| c.runs.iter().any(|r| r.warning.is_some())) {
+        args.insert("acknowledgeWarning".into(), Value::Bool(true));
+    }
+    let draft = chat.draft(&key);
+    let body = draft.text.trim().to_owned();
+    if body.is_empty() {
+        return;
+    }
+    let focused = draft.focused;
+    *draft = TextEdit::new("");
+    draft.focused = focused;
+    args.insert("body".into(), Value::String(body.clone()));
+    if let Some(root) = reply_to {
+        args.insert("replyTo".into(), Value::String(root));
+    }
+    chat.problem = None;
+    chat.outbox.push_back(Outgoing { draft: key, body, args });
+    send_next(s);
+}
+
+fn send_next(s: &mut Shell) {
+    let Some(room) = &s.room else { return };
+    if s.chat.sending {
+        return;
+    }
+    let Some(next) = s.chat.outbox.front() else { return };
+    s.chat.sending = true;
+    room.call("messages.post", next.args.clone(), |s, _, answer| {
+        s.chat.sending = false;
+        if let (Some(sent), Err(problem)) = (s.chat.outbox.pop_front(), answer) {
+            let draft = s.chat.draft(&sent.draft);
+            draft.text = if draft.text.is_empty() {
+                sent.body
+            } else {
+                format!("{}\n{}", sent.body, draft.text)
+            };
+            s.chat.problem = Some(problem);
+        }
+        send_next(s);
+    });
+}
+
+fn now_ms() -> f64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0.0, |since| since.as_millis() as f64)
+}
+
+/// Whether two times fall on the same local day.
+fn same_day(a: f64, b: f64) -> bool {
+    matches!((local(a), local(b)), (Some(a), Some(b)) if a.date() == b.date())
+}
+
+fn local(ms: f64) -> Option<jiff::ZonedDateTime> {
+    Some(Timestamp::from_millisecond(ms as i64).ok()?.to_zoned_datetime(TimeZone::system()))
+}
+
+/// Fills the sidebar's conversations with sample data.
+pub fn show_sample_channels(s: &mut Shell) {
+    s.chat.team = s.team_id().map(str::to_owned);
+    s.chat.me = Some(crate::sample::JULIO.into());
+    s.chat.apply_channels(Ok(crate::sample::channels()));
+    s.chat.names = [("mjulio0001", "Julio"), ("mmaria0001", "Maria"), ("mcodex0001", "Codex")]
+        .map(|(id, name)| (id.to_owned(), name.to_owned()))
+        .into();
+}
+
+/// Fills the sidebar's conversations and opens one of them, for headless renders.
+pub fn show_sample(s: &mut Shell, open_id: &str) {
+    show_sample_channels(s);
+    open(s, open_id);
+    s.chat.apply_messages(open_id, Ok(crate::sample::messages(open_id)));
+}
+
+/// Opens the sample thread on Maria's question, for headless renders.
+pub fn show_sample_thread(s: &mut Shell) {
+    open_thread(s, "msg-maria");
+    s.chat.apply_replies("msg-maria", Ok(crate::sample::replies()));
+}
+
+/// Writes `text` in the open conversation's composer, for headless renders.
+pub fn write_sample(s: &mut Shell, text: &str) {
+    if let Some(id) = s.chat.open.as_ref().map(|o| o.channel_id.clone()) {
+        s.chat.draft(&id).text = text.into();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use rune::{Env, Key, KeyEvent, Mods, Runtime};
+
+    use super::show_sample_channels;
+    use crate::sample;
+    use crate::shell::{Shell, view};
+
+    fn chat() -> Runtime<Shell> {
+        let mut state = Shell::default();
+        state.teams = sample::teams(&["Nuko Nova"]);
+        show_sample_channels(&mut state);
+        let mut rt = Runtime::new(state, view, (1920.0, 1080.0), Env::new(true, 1.0));
+        settle(&mut rt);
+        rt
+    }
+
+    /// Opens a sample conversation from the sidebar, with its messages as the room answers them.
+    fn open(rt: &mut Runtime<Shell>, row: &str, id: &'static str) {
+        rt.click(row);
+        rt.update(move |s, _| s.chat.apply_messages(id, Ok(sample::messages(id))));
+        settle(rt);
+    }
+
+    fn settle(rt: &mut Runtime<Shell>) {
+        for _ in 0..30 {
+            rt.frame(1.0 / 60.0);
+        }
+    }
+
+    fn label(rt: &Runtime<Shell>, key: &str) -> String {
+        rt.elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some(key))
+            .and_then(|e| e.label)
+            .unwrap_or_else(|| panic!("{key} has no label"))
+    }
+
+    /// The texts drawn inside an element.
+    fn texts_in(rt: &Runtime<Shell>, key: &str) -> Vec<String> {
+        let ([x, y, w, h], _) = rt.presented(key).unwrap_or_else(|| panic!("{key} is not shown"));
+        rt.elements()
+            .into_iter()
+            .filter(|e| {
+                let [ex, ey, ew, eh] = e.rect;
+                ex >= x && ey >= y && ex + ew <= x + w && ey + eh <= y + h
+            })
+            .filter_map(|e| e.text)
+            .collect()
+    }
+
+    fn top(rt: &Runtime<Shell>, key: &str) -> f32 {
+        rt.presented(key).unwrap_or_else(|| panic!("{key} is not shown")).0[1]
+    }
+
+    fn type_text(rt: &mut Runtime<Shell>, text: &str) {
+        rt.key(KeyEvent { key: Key::Text(text.into()), mods: Mods::default() });
+        rt.frame(0.0);
+    }
+
+    fn enter(rt: &mut Runtime<Shell>, shift: bool) {
+        rt.key(KeyEvent { key: Key::Enter, mods: Mods { shift, ..Mods::default() } });
+        settle(rt);
+    }
+
+    #[test]
+    fn sidebar_lists_conversations_with_what_is_new_and_leaves_closed_ones_out() {
+        // The member list hasn't answered here, so each direct message still gets its person's row.
+        let rt = chat();
+        assert_eq!(label(&rt, "channel/ch-reef"), "reef-runner");
+        assert_eq!(label(&rt, "channel/ch-general"), "general, 4 unread");
+        // Notifications off: what's unread there isn't shown.
+        assert_eq!(label(&rt, "channel/ch-website"), "website");
+        assert_eq!(label(&rt, "people/mmaria0001"), "Maria, 2 mentions");
+        assert_eq!(label(&rt, "people/msam00001"), "Sam");
+        assert!(rt.presented("people/mpriya0001").is_none());
+    }
+
+    #[test]
+    fn opening_a_conversation_reads_it_and_marks_where_the_new_messages_start() {
+        let mut rt = chat();
+        open(&mut rt, "people/mmaria0001", "ch-maria");
+        assert_eq!(label(&rt, "people/mmaria0001"), "Maria");
+        assert!(top(&rt, "chat/message/dm-2") < top(&rt, "chat/new"));
+        assert!(top(&rt, "chat/new") < top(&rt, "chat/message/dm-3"));
+        assert!(rt.presented("chat/day/dm-1").is_some(), "yesterday's messages have their day");
+        assert!(rt.presented("chat/day/dm-3").is_some(), "today's have theirs");
+    }
+
+    #[test]
+    fn messages_close_together_from_one_author_show_under_one_name() {
+        let mut rt = chat();
+        open(&mut rt, "people/mmaria0001", "ch-maria");
+        assert!(texts_in(&rt, "chat/message/dm-3").contains(&"Maria".to_owned()));
+        assert_eq!(texts_in(&rt, "chat/message/dm-4"), ["The draft is in #general."]);
+    }
+
+    #[test]
+    fn mentions_show_the_name_they_stand_for() {
+        let mut rt = chat();
+        open(&mut rt, "people/mmaria0001", "ch-maria");
+        assert!(
+            texts_in(&rt, "chat/message/dm-3/body")
+                .contains(&"@Julio can you read the 1.4 release notes before lunch?".to_owned())
+        );
+    }
+
+    #[test]
+    fn pressing_a_reaction_adds_yours_and_pressing_it_again_takes_it_back() {
+        let mut rt = chat();
+        open(&mut rt, "channel/ch-reef", "ch-reef");
+        let reaction = "chat/message/msg-codex/react/0";
+        assert_eq!(label(&rt, reaction), "👍 1");
+        rt.click(reaction);
+        settle(&mut rt);
+        assert_eq!(label(&rt, reaction), "👍 2");
+        rt.click(reaction);
+        settle(&mut rt);
+        assert_eq!(label(&rt, reaction), "👍 1");
+    }
+
+    #[test]
+    fn replies_open_in_the_side_panel_and_close_from_it() {
+        let mut rt = chat();
+        open(&mut rt, "channel/ch-reef", "ch-reef");
+        assert_eq!(label(&rt, "chat/message/msg-maria/replies"), "2 replies");
+        rt.click("chat/message/msg-maria/replies");
+        rt.update(|s, _| s.chat.apply_replies("msg-maria", Ok(sample::replies())));
+        settle(&mut rt);
+        assert_eq!(label(&rt, "panel"), "Thread");
+        assert!(rt.presented("thread/message/msg-maria").is_some());
+        assert!(top(&rt, "thread/message/msg-maria") < top(&rt, "thread/message/reply-1"));
+        assert!(top(&rt, "thread/message/reply-1") < top(&rt, "thread/message/reply-2"));
+        rt.click("thread/close");
+        settle(&mut rt);
+        assert!(rt.presented("panel").is_none());
+    }
+
+    #[test]
+    fn return_sends_what_is_written_and_shift_return_starts_a_new_line() {
+        let mut rt = chat();
+        open(&mut rt, "channel/ch-reef", "ch-reef");
+        assert!(rt.presented("composer/mic").is_some());
+        rt.update(|s, _| s.chat.draft("ch-reef").focused = true);
+        type_text(&mut rt, "Shipping");
+        enter(&mut rt, true);
+        type_text(&mut rt, "now");
+        settle(&mut rt);
+        assert_eq!(rt.state.chat.drafts["ch-reef"].text, "Shipping\nnow");
+        assert!(rt.presented("composer/send").is_some(), "send takes the mic's place");
+        enter(&mut rt, false);
+        assert_eq!(rt.state.chat.drafts["ch-reef"].text, "");
+        assert!(rt.presented("composer/mic").is_some());
+        let sent = &rt.state.chat.outbox[0].args;
+        assert_eq!(sent["channelId"], "ch-reef");
+        assert_eq!(sent["body"], "Shipping\nnow");
+        assert!(sent.get("replyTo").is_none());
+    }
+
+    #[test]
+    fn a_reply_written_in_a_thread_is_sent_to_it() {
+        let mut rt = chat();
+        open(&mut rt, "channel/ch-reef", "ch-reef");
+        rt.click("chat/message/msg-julio/reply");
+        settle(&mut rt);
+        rt.update(|s, _| s.chat.draft("msg-julio").focused = true);
+        type_text(&mut rt, "On it");
+        enter(&mut rt, false);
+        let sent = &rt.state.chat.outbox[0].args;
+        assert_eq!(sent["replyTo"], "msg-julio");
+        assert_eq!(sent["body"], "On it");
+    }
+}

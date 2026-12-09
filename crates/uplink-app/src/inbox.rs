@@ -722,7 +722,7 @@ fn summary(needs: usize, working: usize, done: usize) -> El {
 }
 
 /// `.row .count`.
-fn count(n: usize) -> El {
+pub(crate) fn count(n: usize) -> El {
     el().radius(99.0)
         .fill(color(TEXT))
         .px(7.0)
