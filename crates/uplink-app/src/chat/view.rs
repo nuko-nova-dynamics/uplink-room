@@ -62,10 +62,12 @@ pub fn channel_rows(chat: &Chat, place: Place) -> Vec<El> {
         .collect()
 }
 
-/// Your direct messages, under People, newest first: `.person-row`. One you closed stays out
-/// until something new is posted in it.
-pub fn dm_rows(chat: &Chat, place: Place) -> Vec<El> {
-    conversations(chat, |c| c.kind == "direct" && !c.closed)
+/// Your direct messages with more than one other member (or with a run), under People after the
+/// people, newest first: `.person-row`. A direct message with one person is on their row instead
+/// (people::sidebar_rows). One you closed stays out until something new is posted in it.
+pub fn group_rows(chat: &Chat, place: Place) -> Vec<El> {
+    let me = chat.me.as_deref();
+    conversations(chat, |c| c.kind == "direct" && !c.closed && !c.one_to_one(me))
         .map(|dm| {
             let on = place == Place::Conversation && chat.is_open(&dm.channel_id);
             let id = dm.channel_id.clone();
@@ -104,13 +106,11 @@ pub fn dm_rows(chat: &Chat, place: Place) -> Vec<El> {
         .collect()
 }
 
-/// A row's name, with what's new in it for a screen reader (Shell.tsx, `UnreadBadges`).
+/// A row's name, with what's new in it for a screen reader.
 fn row_label(channel: &Channel) -> String {
-    match channel.mentions {
-        0 if channel.unread() => format!("{}, {} unread", channel.name, channel.unread),
-        0 => channel.name.clone(),
-        1 => format!("{}, 1 mention", channel.name),
-        n => format!("{}, {n} mentions", channel.name),
+    match channel.news() {
+        Some(news) => format!("{}, {news}", channel.name),
+        None => channel.name.clone(),
     }
 }
 
@@ -119,7 +119,8 @@ fn conversations(chat: &Chat, keep: impl Fn(&Channel) -> bool) -> impl Iterator<
 }
 
 impl Chat {
-    fn is_open(&self, id: &str) -> bool {
+    /// Whether `id` is the conversation open in the main view.
+    pub fn is_open(&self, id: &str) -> bool {
         self.open.as_ref().is_some_and(|open| open.channel_id == id)
     }
 }

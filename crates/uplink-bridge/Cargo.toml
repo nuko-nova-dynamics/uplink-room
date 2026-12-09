@@ -16,7 +16,9 @@ tokio = { version = "1.54.1", features = ["macros", "rt", "net", "io-util", "tim
 uuid = { version = "1.29.3", features = ["v4"] }
 
 [target.'cfg(unix)'.dependencies]
+futures-util = "0.3.34"
 libc = "0.2.191"
+tokio-tungstenite = "0.28.0"
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.101.0", features = ["Win32_Foundation", "Win32_System_Threading"] }

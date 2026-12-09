@@ -16,7 +16,7 @@ use serde_json::{Map, Value};
 use crate::room::{Answer, Room, Watch};
 use crate::shell::{Place, Shell};
 
-pub use view::{channel_rows, conversation, dm_rows, head, thread_panel};
+pub use view::{channel_rows, conversation, group_rows, head, thread_panel};
 
 /// Messages a conversation opens with, and how many more each scroll to the top loads
 /// (apps/desktop/src/renderer/views/ChannelView.tsx, `PAGE`).
@@ -46,8 +46,24 @@ pub struct Chat {
     sending: bool,
     /// What the room last refused, said above the composer until the next send.
     problem: Option<String>,
+    /// The direct message the room just opened for you, until `channels.list` lists it.
+    opening: Option<String>,
     channels_watch: Option<Watch>,
     members_watch: Option<Watch>,
+}
+
+/// A direct message with one other member, which the People section shows on that member's row.
+pub struct Direct<'a> {
+    pub channel_id: &'a str,
+    /// Who it's with.
+    pub with: &'a str,
+    pub name: &'a str,
+    /// Whether it has something new in it, which bolds the name.
+    pub unread: bool,
+    /// Unread messages in it that mention you or reply to you.
+    pub mentions: usize,
+    /// What's new in it, for a screen reader: "2 mentions" or "4 unread".
+    pub news: Option<String>,
 }
 
 #[derive(Clone, Deserialize)]
@@ -190,6 +206,23 @@ impl Channel {
         self.unread > 0 && self.notify.as_deref() != Some("none")
     }
 
+    /// What's new in it, as a screen reader hears it after the name (Shell.tsx, `UnreadBadges`).
+    fn news(&self) -> Option<String> {
+        match self.mentions {
+            0 if self.unread() => Some(format!("{} unread", self.unread)),
+            0 => None,
+            1 => Some("1 mention".into()),
+            n => Some(format!("{n} mentions")),
+        }
+    }
+
+    /// A direct message with just you and one other member, and no runs: that member's own.
+    fn one_to_one(&self, me: Option<&str>) -> bool {
+        self.kind == "direct"
+            && self.runs.is_empty()
+            && self.members.iter().filter(|m| Some(m.member_id.as_str()) != me).count() == 1
+    }
+
     /// Who a direct message is with, so their face matches the one on their messages.
     fn other(&self, me: Option<&str>) -> &str {
         self.members
@@ -245,6 +278,7 @@ impl Chat {
         self.channels_watch = Some(room.watch("channels.list", args.clone(), move |s, _, answer| {
             if s.chat.team.as_deref() == Some(mine.as_str()) {
                 s.chat.apply_channels(answer);
+                open_opening(s);
                 mark_read(s);
             }
         }));
@@ -266,7 +300,7 @@ impl Chat {
         }
     }
 
-    fn apply_messages(&mut self, channel_id: &str, answer: Answer) {
+    pub(crate) fn apply_messages(&mut self, channel_id: &str, answer: Answer) {
         let Some(open) = self.open.as_mut().filter(|open| open.channel_id == channel_id) else { return };
         match answer.and_then(|v| serde_json::from_value::<Vec<Message>>(v).map_err(|e| e.to_string())) {
             Ok(messages) => open.messages = Some(messages),
@@ -294,6 +328,24 @@ impl Chat {
     fn thread_root(&self) -> Option<&Message> {
         let root = &self.thread.as_ref()?.root;
         self.open.as_ref()?.messages.as_ref()?.iter().find(|m| &m.message_id == root)
+    }
+
+    /// A conversation's name, such as the channel a call is in.
+    pub fn channel_name(&self, id: &str) -> Option<&str> {
+        self.channel(id).map(|c| c.name.as_str())
+    }
+
+    /// Your direct messages with one other member each, leaving out the ones you closed.
+    pub fn directs(&self) -> impl Iterator<Item = Direct<'_>> {
+        let me = self.me.as_deref();
+        self.channels.iter().flatten().filter(move |c| !c.closed && c.one_to_one(me)).map(move |c| Direct {
+            channel_id: &c.channel_id,
+            with: c.other(me),
+            name: &c.name,
+            unread: c.unread(),
+            mentions: c.mentions,
+            news: c.news(),
+        })
     }
 
     /// Whether the side panel shows a thread.
@@ -361,6 +413,41 @@ fn watch_messages(s: &mut Shell) {
         s.chat.apply_messages(&channel, answer);
         mark_read(s);
     }));
+}
+
+/// Opens your direct message with `member`: the one you have, or a new one the room opens for you
+/// (`channels.openDirect`), which also brings back one you closed.
+pub fn message(s: &mut Shell, member: &str) {
+    let existing = s.chat.directs().find(|d| d.with == member).map(|d| d.channel_id.to_owned());
+    if let Some(id) = existing {
+        open(s, &id);
+        return;
+    }
+    let (Some(room), Some(team)) = (&s.room, &s.chat.team) else { return };
+    let mut args = team_args(team);
+    args.insert("memberIds".into(), Value::Array(vec![Value::String(member.to_owned())]));
+    let mine = team.clone();
+    room.call("channels.openDirect", args, move |s, _, answer| {
+        if s.chat.team.as_deref() != Some(mine.as_str()) {
+            return;
+        }
+        match answer {
+            Ok(opened) => {
+                s.chat.opening = opened["channelId"].as_str().map(str::to_owned);
+                open_opening(s);
+            }
+            Err(problem) => s.chat.problem = Some(problem),
+        }
+    });
+}
+
+/// Opens the direct message the room just opened, once `channels.list` lists it.
+fn open_opening(s: &mut Shell) {
+    let Some(id) = s.chat.opening.clone() else { return };
+    let Some(channel) = s.chat.channels.iter_mut().flatten().find(|c| c.channel_id == id) else { return };
+    channel.closed = false;
+    s.chat.opening = None;
+    open(s, &id);
 }
 
 /// Loads older messages, once the oldest loaded one is in view.
@@ -516,7 +603,7 @@ fn local(ms: f64) -> Option<jiff::ZonedDateTime> {
 }
 
 /// Fills the sidebar's conversations with sample data.
-fn show_sample_channels(s: &mut Shell) {
+pub fn show_sample_channels(s: &mut Shell) {
     s.chat.team = s.team_id().map(str::to_owned);
     s.chat.me = Some(crate::sample::JULIO.into());
     s.chat.apply_channels(Ok(crate::sample::channels()));
@@ -612,21 +699,22 @@ mod tests {
 
     #[test]
     fn sidebar_lists_conversations_with_what_is_new_and_leaves_closed_ones_out() {
+        // The member list hasn't answered here, so each direct message still gets its person's row.
         let rt = chat();
         assert_eq!(label(&rt, "channel/ch-reef"), "reef-runner");
         assert_eq!(label(&rt, "channel/ch-general"), "general, 4 unread");
         // Notifications off: what's unread there isn't shown.
         assert_eq!(label(&rt, "channel/ch-website"), "website");
-        assert_eq!(label(&rt, "direct/ch-maria"), "Maria, 2 mentions");
-        assert_eq!(label(&rt, "direct/ch-sam"), "Sam");
-        assert!(rt.presented("direct/ch-priya").is_none());
+        assert_eq!(label(&rt, "people/mmaria0001"), "Maria, 2 mentions");
+        assert_eq!(label(&rt, "people/msam00001"), "Sam");
+        assert!(rt.presented("people/mpriya0001").is_none());
     }
 
     #[test]
     fn opening_a_conversation_reads_it_and_marks_where_the_new_messages_start() {
         let mut rt = chat();
-        open(&mut rt, "direct/ch-maria", "ch-maria");
-        assert_eq!(label(&rt, "direct/ch-maria"), "Maria");
+        open(&mut rt, "people/mmaria0001", "ch-maria");
+        assert_eq!(label(&rt, "people/mmaria0001"), "Maria");
         assert!(top(&rt, "chat/message/dm-2") < top(&rt, "chat/new"));
         assert!(top(&rt, "chat/new") < top(&rt, "chat/message/dm-3"));
         assert!(rt.presented("chat/day/dm-1").is_some(), "yesterday's messages have their day");
@@ -636,7 +724,7 @@ mod tests {
     #[test]
     fn messages_close_together_from_one_author_show_under_one_name() {
         let mut rt = chat();
-        open(&mut rt, "direct/ch-maria", "ch-maria");
+        open(&mut rt, "people/mmaria0001", "ch-maria");
         assert!(texts_in(&rt, "chat/message/dm-3").contains(&"Maria".to_owned()));
         assert_eq!(texts_in(&rt, "chat/message/dm-4"), ["The draft is in #general."]);
     }
@@ -644,7 +732,7 @@ mod tests {
     #[test]
     fn mentions_show_the_name_they_stand_for() {
         let mut rt = chat();
-        open(&mut rt, "direct/ch-maria", "ch-maria");
+        open(&mut rt, "people/mmaria0001", "ch-maria");
         assert!(
             texts_in(&rt, "chat/message/dm-3/body")
                 .contains(&"@Julio can you read the 1.4 release notes before lunch?".to_owned())
