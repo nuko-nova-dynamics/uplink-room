@@ -582,6 +582,152 @@ fn a_tmux_terminal_reports_the_run_state_its_options_set() {
     wait_for_state(&room, "term_1", "done");
 }
 
+/// Hermes Agent's gateway, as far as the bridge uses it: the control socket in a Hermes home that
+/// answers `identify` and `session-ticket`, and the loopback WebSocket that takes the ticket and
+/// answers `session.resume`. `sess_1` is the only session it knows; once a client follows it, the
+/// gateway pushes `events`.
+fn hermes_gateway(hermes_home: &std::path::Path, events: Vec<Value>) {
+    use std::io::{BufRead, BufReader, Write};
+    use tungstenite::handshake::server::{Request, Response};
+
+    let api = TcpListener::bind("127.0.0.1:0").unwrap();
+    let origin = format!("http://{}", api.local_addr().unwrap());
+    fs::create_dir_all(hermes_home).unwrap();
+    let control = std::os::unix::net::UnixListener::bind(hermes_home.join("gateway.sock")).unwrap();
+    let served = hermes_home.to_string_lossy().into_owned();
+    thread::spawn(move || {
+        for stream in control.incoming().flatten() {
+            let mut line = String::new();
+            BufReader::new(&stream).read_line(&mut line).unwrap();
+            let request: Value = serde_json::from_str(&line).unwrap();
+            let result = match request["verb"].as_str() {
+                Some("identify") => json!({ "state": "ready", "instance_id": "inst_1",
+                    "capabilities": ["session-authority-v1"], "api_origin": origin,
+                    "served_profiles": [{ "home": served, "profile_id": "default" }] }),
+                _ => json!({ "ticket": "tk_1" }),
+            };
+            let answer =
+                json!({ "protocol": 1, "id": request["id"], "ok": true, "result": result });
+            writeln!(&stream, "{answer}").unwrap();
+        }
+    });
+    thread::spawn(move || {
+        for stream in api.incoming().flatten() {
+            let events = events.clone();
+            thread::spawn(move || {
+                let mut ws =
+                    tungstenite::accept_hdr(stream, |request: &Request, mut response: Response| {
+                        let offered = request.headers()["Sec-WebSocket-Protocol"]
+                            .to_str()
+                            .unwrap();
+                        assert!(offered.contains("hermes-gateway-ticket.tk_1"), "{offered}");
+                        response.headers_mut().insert(
+                            "Sec-WebSocket-Protocol",
+                            "hermes-gateway-v1".parse().unwrap(),
+                        );
+                        Ok(response)
+                    })
+                    .unwrap();
+                while let Ok(Message::Text(text)) = ws.read() {
+                    let call: Value = serde_json::from_str(&text).unwrap();
+                    let known = call["params"]["session_id"] == "sess_1";
+                    let answer = if known {
+                        json!({ "jsonrpc": "2.0", "id": call["id"], "result": { "running": false,
+                            "prompts": [], "replay_epoch": "ep_1", "last_sequence": 3 } })
+                    } else {
+                        json!({ "jsonrpc": "2.0", "id": call["id"], "error": { "code": -32000,
+                            "message": "no such session", "data": { "reason": "not_found" } } })
+                    };
+                    ws.send(Message::Text(answer.to_string().into())).unwrap();
+                    if known {
+                        for event in &events {
+                            let frame =
+                                json!({ "jsonrpc": "2.0", "method": "event", "params": event });
+                            ws.send(Message::Text(frame.to_string().into())).unwrap();
+                        }
+                    }
+                }
+            });
+        }
+    });
+}
+
+#[test]
+fn a_hermes_terminal_reports_the_run_state_its_gateway_session_gives() {
+    // Hermes's classic interface, as far as the bridge sees it: it records the terminal's session in
+    // a breadcrumb named after its tty, first a provisional id the gateway doesn't know yet.
+    let tools = tempfile::tempdir().unwrap();
+    let hermes = tools.path().join("hermes");
+    let script = r#"#!/bin/sh
+crumbs="$HOME/.hermes/terminal-sessions"
+name=$(tty | sed 's#^/*##; s#/*$##; s#[^A-Za-z0-9._-]#-#g')
+mkdir -p "$crumbs"
+echo '{"session_id":"provisional"}' > "$crumbs/tty-$name"
+sleep 2
+echo '{"session_id":"sess_1"}' > "$crumbs/tty-$name"
+exec sleep 30
+"#;
+    fs::write(&hermes, script).unwrap();
+    fs::set_permissions(&hermes, fs::Permissions::from_mode(0o755)).unwrap();
+    let path = format!(
+        "{}:{}",
+        tools.path().display(),
+        std::env::var("PATH").unwrap()
+    );
+    let room = Room::start();
+    let bridge = Running::start_with_path(&room, None, "drive", &path);
+    let event = |seq: u64, kind: &str, payload: Value| json!({ "type": kind, "session_id": "sess_1", "replay_epoch": "ep_1", "seq": seq, "payload": payload });
+    hermes_gateway(
+        &bridge.home.path().join(".hermes"),
+        vec![
+            // From before the bridge followed the session: already counted in its snapshot.
+            event(3, "message.complete", json!({ "outcome": "completed" })),
+            event(4, "message.start", json!({})),
+            json!({ "type": "message.complete", "session_id": "sess_other", "payload": {} }),
+            event(
+                5,
+                "approval.request",
+                json!({ "description": "Run the tests", "command": "cargo test" }),
+            ),
+            event(6, "approval.settled", json!({})),
+            event(7, "message.complete", json!({ "outcome": "failed" })),
+        ],
+    );
+
+    let registered = room.wait_for("the machine registering", |m| {
+        m["type"] == "register_machine"
+    });
+    assert!(
+        registered["tools"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("hermes-agent"))
+    );
+    room.push(start_terminal(
+        "term_1",
+        "mem_a",
+        json!({ "command": "hermes" }),
+    ));
+    let started = room.wait_for("the terminal starting", of("terminal_started", "term_1"));
+    assert_eq!(started["tool"], "hermes-agent");
+
+    wait_for_state(&room, "term_1", "failed");
+    let reported: Vec<Value> = states(&room, "term_1")
+        .into_iter()
+        .map(|m| m["state"].clone())
+        .collect();
+    assert_eq!(
+        reported,
+        ["unknown", "working", "waiting", "working", "failed"]
+    );
+    let waiting = wait_for_state(&room, "term_1", "waiting");
+    assert_eq!(waiting["prompt"]["kind"], "question");
+    assert_eq!(
+        waiting["prompt"]["text"],
+        "Run the tests: cargo test. Answer it in the terminal."
+    );
+}
+
 #[test]
 fn a_herdr_terminal_reports_the_run_state_herdr_keeps() {
     // herdr's CLI, as far as the bridge uses it: `hc events` prints the terminal's status changes
