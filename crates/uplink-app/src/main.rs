@@ -15,6 +15,7 @@ mod people;
 mod room;
 mod runs;
 mod sample;
+mod search;
 mod shell;
 mod work;
 
@@ -117,6 +118,25 @@ const SCENES: &[Scene] = &[
         people::show_sample(s);
         chat::show_sample(s, "ch-reef");
         chat::show_sample_thread(s);
+    }),
+    ("search", |s| {
+        s.teams = sample::teams(&["Nuko Nova", "Miami Web"]);
+        people::show_sample(s);
+        search::show_sample(s, "test run");
+    }),
+    ("search-filters", |s| {
+        s.teams = sample::teams(&["Nuko Nova", "Miami Web"]);
+        people::show_sample(s);
+        search::show_sample(s, "test run");
+        search::show_sample_menu(s);
+    }),
+    ("search-opened", |s| {
+        s.teams = sample::teams(&["Nuko Nova", "Miami Web"]);
+        people::show_sample(s);
+        search::show_sample(s, "test run");
+        chat::open_at(s, "ch-general", "msg-notes");
+        s.chat.apply_messages("ch-general", Ok(serde_json::json!([])));
+        chat::apply_around(s, "msg-notes", Ok(sample::around("msg-notes")));
     }),
     ("direct", |s| {
         s.teams = sample::teams(&["Nuko Nova", "Miami Web"]);
