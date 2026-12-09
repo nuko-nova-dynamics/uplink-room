@@ -1,5 +1,5 @@
 //! `uplink-bridge`, which links this machine to an Uplink Room team. It pairs the machine, runs
-//! the bridge that shares its terminals and starts the room's runs, keeps it running as a service,
+//! the bridge that shares its terminals and Cua Spaces and starts the room's runs, keeps it running as a service,
 //! sets the machine's limits, shares a terminal from here, runs Codex and the Claude Code and
 //! Codex hooks of a shared terminal, stops sharing and unlinks; the rest is still in the
 //! TypeScript bridge.

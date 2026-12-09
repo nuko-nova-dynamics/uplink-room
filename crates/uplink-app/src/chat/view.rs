@@ -18,17 +18,19 @@ use crate::look::{
 };
 use crate::shell::{Place, Shell, icon_button, initials};
 
-/// The team's channels, under Channels. Private channels come with their own item.
+/// The team's channels under Channels: a private one (ADR 0016) with a lock where a team
+/// channel has its #.
 pub fn channel_rows(chat: &Chat, place: Place) -> Vec<El> {
-    conversations(chat, |c| c.kind == "channel")
+    conversations(chat, |c| c.kind == "channel" || c.kind == "private")
         .map(|channel| {
+            let private = channel.kind == "private";
             let on = place == Place::Conversation && chat.is_open(&channel.channel_id);
             let tint = color(if on || channel.unread() { TEXT } else { MUTED });
             let id = channel.channel_id.clone();
             let mut row = row()
                 .key(format!("channel/{}", channel.channel_id))
                 .role("button")
-                .label(row_label(channel))
+                .label(if private { format!("{}, private", row_label(channel)) } else { row_label(channel) })
                 .focusable(true)
                 .w_full()
                 .min_h(32.0)
@@ -40,7 +42,7 @@ pub fn channel_rows(chat: &Chat, place: Place) -> Vec<El> {
                 .hover_group()
                 .hover_fill(color(HOVER))
                 .on_press(move |s: &mut Shell| super::open(s, &id))
-                .child(icon(&icons::HASH, 18.0).color(tint).group_color(color(TEXT)))
+                .child(icon(if private { &icons::LOCK } else { &icons::HASH }, 18.0).color(tint).group_color(color(TEXT)))
                 .child(
                     text(channel.name.as_str())
                         .font(if channel.unread() { UNREAD } else { BODY })
@@ -125,10 +127,15 @@ impl Chat {
     }
 }
 
-/// The main view's header for the open conversation: a channel's name at the start, or the
-/// person a direct message is with as `.pill` in the middle.
-pub fn head(chat: &Chat) -> (Option<El>, Option<El>) {
+/// The main view's header for the open conversation: a channel's name at the start (a private
+/// one's with its members), the person a direct message is with as `.pill` in the middle, or a
+/// Pair's own header.
+pub fn head(s: &Shell) -> (Option<El>, Option<El>) {
+    let chat = &s.chat;
     let Some(channel) = chat.open_channel() else { return (None, None) };
+    if channel.is_pair() {
+        return crate::pairs::head(s);
+    }
     if channel.kind == "direct" {
         let pill = row()
             .key("main/pill")
@@ -144,11 +151,16 @@ pub fn head(chat: &Chat) -> (Option<El>, Option<El>) {
             .child(text(channel.name.as_str()).key("main/title").font(PILL).color(color(TEXT)));
         return (None, Some(pill));
     }
-    let name = row()
+    let private = channel.kind == "private";
+    let mut name = row()
         .gap(6.0)
+        .min_w(0.0)
         .center_y()
-        .child(icon(&icons::HASH, 18.0).color(color(TEXT)))
+        .child(icon(if private { &icons::LOCK } else { &icons::HASH }, 18.0).color(color(TEXT)))
         .child(text(channel.name.as_str()).key("main/title").font(BODY).color(color(TEXT)).truncate());
+    if private {
+        name = name.label(format!("Private channel {}", channel.name)).child(crate::private::members_button(s));
+    }
     (Some(name), None)
 }
 
@@ -157,20 +169,44 @@ pub fn conversation(chat: &Chat) -> El {
     let mut body = col().key("chat").w_full().grow(1.0).min_h(0.0);
     let (Some(open), Some(channel)) = (&chat.open, chat.open_channel()) else { return body };
     let mut column = col().key("chat/column").w_full().max_w(COLUMN_WIDTH);
-    if let Some(messages) = &open.messages {
-        // Older messages load once the oldest one loaded comes into view.
-        column = column.child(
-            el().key("chat/older")
-                .w_full()
-                .h(1.0)
-                .on_visible(|s: &mut Shell, seen, _| {
-                    if seen {
-                        super::load_older(s);
-                    }
-                }),
-        );
-        let new_at = new_divider(messages, open.read_at_open, chat.me.as_deref());
+    // Opened at an older message: the ones around it, until you jump to the newest.
+    let around = open.around_shown();
+    if let Some(messages) = open.shown() {
+        if !around {
+            // Older messages load once the oldest one loaded comes into view.
+            column = column.child(
+                el().key("chat/older")
+                    .w_full()
+                    .h(1.0)
+                    .on_visible(|s: &mut Shell, seen, _| {
+                        if seen {
+                            super::load_older(s);
+                        }
+                    }),
+            );
+        }
+        let new_at = new_divider(messages, open.read_at_open, chat.me_here());
         column = column.children(feed(chat, "chat", messages, None, new_at, open.read_at_open));
+        if around {
+            column = column.child(
+                row().w_full().my(14.0).justify_center().child(
+                    row()
+                        .key("chat/newest")
+                        .role("button")
+                        .label("Jump to the newest messages")
+                        .focusable(true)
+                        .px(12.0)
+                        .py(4.0)
+                        .gap(8.0)
+                        .center_y()
+                        .radius(99.0)
+                        .hover_fill(color(HOVER))
+                        .on_press_tx(|s: &mut Shell, tx| super::jump_to_newest(s, tx))
+                        .child(icon(&icons::ARROW_DOWN, 14.0).color(color(LINK)))
+                        .child(text("Jump to the newest messages").font(EVENT).color(color(LINK)).a11y_hidden()),
+                ),
+            );
+        }
     }
     body = body.child(
         col()
@@ -185,10 +221,24 @@ pub fn conversation(chat: &Chat) -> El {
             .scroll(ScrollSpec { stick_bottom: true })
             .child(column),
     );
-    let placeholder = if channel.kind == "direct" {
-        format!("Message {}", channel.name)
-    } else {
+    // An ended Pair can be read, not written in (lib/pairs.ts, `pairEndedLine`).
+    if let Some(ended) = &channel.ended {
+        return body.child(
+            row().w_full().px(24.0).pb(20.0).justify_center().child(
+                row()
+                    .w_full()
+                    .max_w(COLUMN_WIDTH)
+                    .min_h(40.0)
+                    .center_y()
+                    .justify_center()
+                    .child(text(ended.as_str()).key("composer/ended").font(BODY).color(color(MUTED)).wrap()),
+            ),
+        );
+    }
+    let placeholder = if channel.kind == "channel" {
         format!("Message #{}", channel.name)
+    } else {
+        format!("Message {}", channel.name)
     };
     let warnings: Vec<&str> = channel.runs.iter().filter_map(|r| r.warning.as_deref()).collect();
     body.child(composer(chat, "composer", &channel.channel_id, &placeholder, &warnings, false))
@@ -342,7 +392,12 @@ fn message_view(chat: &Chat, scope: &str, message: &Message, continues: bool, re
         .hover_fill(color(MESSAGE_HOVER))
         .child(face)
         .child(content);
-    if scope == "chat" && message.deleted_at.is_none() {
+    // The message the conversation was opened at, such as a search result.
+    if chat.target() == Some(message.message_id.as_str()) {
+        item = item.fill(color(REACTED));
+    }
+    // A Pair has no threads.
+    if scope == "chat" && message.deleted_at.is_none() && chat.open_pair().is_none() {
         // Replying starts a thread, or adds to one; it shows while the pointer is on the message.
         let root = message.message_id.clone();
         item = item.child(
@@ -389,7 +444,7 @@ fn body_view(key: &str, chat: &Chat, message: &Message) -> El {
 
 /// The body with each `<@memberId>` and `<@run:runId>` written as the name it stands for, and
 /// where each mention and `@everyone` is in it (lib/chat.ts, `TOKEN` and `encodeMentions`).
-fn mentions(body: &str, names: &HashMap<String, String>, runs: &[super::AddressedRun]) -> (String, Vec<(usize, usize)>) {
+pub(crate) fn mentions(body: &str, names: &HashMap<String, String>, runs: &[super::AddressedRun]) -> (String, Vec<(usize, usize)>) {
     let mut out = String::with_capacity(body.len());
     let mut ranges = Vec::new();
     let mut rest = body;
@@ -497,7 +552,7 @@ fn replies_link(key: &str, message: &Message, read: Option<f64>) -> El {
 
 /// A person's or agent's face: their initials on one of the mockup's backgrounds, picked by id
 /// so a face keeps its color.
-fn face(id: &str, name: &str, size: f32) -> El {
+pub(crate) fn face(id: &str, name: &str, size: f32) -> El {
     let shade = FACES[id.bytes().map(usize::from).sum::<usize>() % FACES.len()];
     el().size(size, size)
         .radius(size / 2.0)
@@ -591,7 +646,7 @@ fn composer(chat: &Chat, key: &str, draft: &str, placeholder: &str, notes: &[&st
 /// replies to it.
 pub fn thread_panel(chat: &Chat) -> El {
     let channel = chat.open_channel();
-    let where_ = channel.map(|c| if c.kind == "direct" { c.name.clone() } else { format!("#{}", c.name) });
+    let where_ = channel.map(|c| if c.kind == "channel" { format!("#{}", c.name) } else { c.name.clone() });
     let mut title = row()
         .key("thread/title")
         .grow(1.0)

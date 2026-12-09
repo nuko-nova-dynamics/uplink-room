@@ -10,8 +10,11 @@ use crate::runs::{self, Runs};
 use crate::chat::{self, Chat};
 use crate::icons;
 use crate::inbox::{self, Inbox, count};
+use crate::pairs::{self, Pairs};
 use crate::people::{self, People};
+use crate::private::{self, Private};
 use crate::room::Room;
+use crate::search::{self, Search};
 use crate::work::{self, Work};
 use crate::look::{
     BODY, CURRENT, FAINT, GROUND, HEAD_HEIGHT, HOVER, LINE, MUTED, PANEL_WIDTH, RAIL, RAIL_WIDTH,
@@ -36,6 +39,9 @@ pub struct Shell {
     pub work: Work,
     pub chat: Chat,
     pub people: People,
+    pub private: Private,
+    pub pairs: Pairs,
+    pub search: Search,
     /// The line to the room, once signed in.
     pub room: Option<Room>,
 }
@@ -61,7 +67,11 @@ impl Shell {
         let me = self.teams.get(i).and_then(|team| team.me.clone());
         self.inbox.show_team(self.room.as_ref(), team.clone());
         self.chat.show_team(self.room.as_ref(), team.clone(), me.clone());
-        self.people.show_team(self.room.as_ref(), team, me);
+        self.people.show_team(self.room.as_ref(), team.clone(), me);
+        self.search.show_team(team);
+        self.private.close();
+        // Your Pairs are outside every team: one watch, whichever team is shown.
+        pairs::watch(self);
         if self.place == Place::Conversation {
             self.place = Place::Inbox;
         }
@@ -89,6 +99,8 @@ pub enum Place {
     Conversation,
     /// A project's task board, or the tasks without a project, picked under Projects.
     Board,
+    /// Message search, opened from the sidebar's header.
+    Search,
 }
 
 impl Place {
@@ -101,6 +113,7 @@ impl Place {
             Place::DirectMessages => "Direct messages",
             Place::Conversation => "Conversation",
             Place::Board => "Tasks",
+            Place::Search => "Search",
         }
     }
 
@@ -113,6 +126,7 @@ impl Place {
             Place::DirectMessages => &icons::INBOX,
             Place::Conversation => &icons::MESSAGE_CIRCLE,
             Place::Board => &icons::FOLDER,
+            Place::Search => &icons::SEARCH,
         }
     }
 
@@ -125,6 +139,7 @@ impl Place {
             Place::DirectMessages => "place/direct-messages",
             Place::Conversation => "place/conversation",
             Place::Board => "place/board",
+            Place::Search => "place/search",
         }
     }
 }
@@ -172,7 +187,8 @@ pub fn view(s: &Shell, cx: &mut Cx<Shell>) -> El {
         let docked = width - beside - PANEL_WIDTH >= PANEL_WIDTH;
         shell = shell.child(if docked { panel } else { panel.pin(None, Some(0.0), Some(0.0), Some(0.0)) });
     }
-    shell
+    // Popovers, at the root so no scrolling list clips them.
+    shell.children(private::overlays(s)).children(pairs::overlays(s))
 }
 
 /// `.rail`: Direct messages, then each team by its initials, then Add a team.
@@ -274,7 +290,12 @@ fn sidebar(s: &Shell) -> El {
                 .child(text(name).key("sidebar/team-name").font(TITLE).color(color(TEXT)).truncate())
                 .child(icon(&icons::CHEVRON_DOWN, 18.0).color(color(TEXT))),
         )
-        .child(icon_button("sidebar/search", "Search", &icons::SEARCH, 28.0))
+        .child({
+            let search = icon_button("sidebar/search", "Search", &icons::SEARCH, 28.0)
+                .checked(s.place == Place::Search)
+                .on_press(search::open);
+            if s.place == Place::Search { search.fill(color(CURRENT)) } else { search }
+        })
         .child(icon_button("sidebar/new-message", "New message", &icons::SQUARE_PEN, 28.0));
     let mentions = s.chat.mentions();
     let places = [Place::Inbox, Place::Threads, Place::Mentions, Place::DirectMessages].map(|place| {
@@ -298,8 +319,13 @@ fn sidebar(s: &Shell) -> El {
         .child(section("agents", "Agents", "Add an agent"))
         .child(section("people", "People", "Invite someone"))
         .children(people::sidebar_rows(&s.people, &s.chat, s.place))
-        .child(section("channels", "Channels", "Add a channel"))
+        .child(section_with(
+            "channels",
+            "Channels",
+            icon_button("section/channels/add", "Add a channel", &icons::PLUS, 22.0).on_press(private::open_new),
+        ))
         .children(chat::channel_rows(&s.chat, s.place))
+        .children(pairs::sidebar(s))
         .children(work::sidebar(&s.work, s.place))
         .child(section("voice", "Voice", "Add a voice room"));
     col()
@@ -349,6 +375,11 @@ fn place_row(place: Place, on: bool) -> El {
 
 /// `.sec`: a section's heading and its +. The section's rows come with the views that fill it.
 fn section(key: &str, title: &str, add: &str) -> El {
+    section_with(key, title, icon_button(&format!("section/{key}/add"), add, &icons::PLUS, 22.0))
+}
+
+/// A section's heading with its own button, which a view gives what to do.
+pub(crate) fn section_with(key: &str, title: &str, add: El) -> El {
     row()
         .key(format!("section/{key}"))
         .w_full()
@@ -358,7 +389,7 @@ fn section(key: &str, title: &str, add: &str) -> El {
         .center_y()
         .justify_between()
         .child(text(title).font(SECTION).color(color(FAINT)))
-        .child(icon_button(&format!("section/{key}/add"), add, &icons::PLUS, 22.0))
+        .child(add)
 }
 
 /// `.iconbtn`: a round button holding one 18-point icon.
@@ -403,9 +434,11 @@ fn main_view(s: &Shell) -> El {
     let (start, middle) = if s.place == Place::Terminal {
         runs::head(s)
     } else if s.place == Place::Conversation {
-        chat::head(&s.chat)
+        chat::head(s)
     } else if s.place == Place::Board {
         work::head(&s.work)
+    } else if s.place == Place::Search {
+        search::head(&s.search)
     } else {
         let title = text(s.place.label()).key("main/title").font(BODY).color(color(TEXT)).truncate();
         (Some(title), None)
@@ -436,7 +469,9 @@ fn main_view(s: &Shell) -> El {
                 .center_y()
                 .justify_end()
                 .children((s.place == Place::Board).then(|| work::actions(&s.work)).into_iter().flatten())
-                .child(members),
+                .children(pairs::actions(s))
+                // A Pair is outside the team, so the team's members don't belong beside it.
+                .children(pairs::actions(s).is_empty().then_some(members)),
         );
     let mut body = col().key("main/body").w_full().grow(1.0).min_h(0.0);
     if let Some(problem) = &s.problem {
@@ -455,6 +490,8 @@ fn main_view(s: &Shell) -> El {
         body = body.child(chat::conversation(&s.chat));
     } else if s.place == Place::Board {
         body = body.child(work::view(&s.work));
+    } else if s.place == Place::Search {
+        body = body.child(search::view(s));
     }
     col()
         .key("main")

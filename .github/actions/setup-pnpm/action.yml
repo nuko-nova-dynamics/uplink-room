@@ -72,7 +72,12 @@ runs:
             chmod +x "${dest}/pnpm"
             ;;
           *.zip)
-            unzip -qo "$archive" -d "$dest"
+            if command -v unzip >/dev/null 2>&1; then
+              unzip -qo "$archive" -d "$dest"
+            else
+              # Some Windows runner images no longer ship unzip in Git Bash.
+              powershell -NoProfile -Command "Expand-Archive -LiteralPath '$(cygpath -w "$archive")' -DestinationPath '$(cygpath -w "$dest")' -Force"
+            fi
             ;;
         esac
         rm -f "$archive"
