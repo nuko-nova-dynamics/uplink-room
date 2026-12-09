@@ -22,6 +22,7 @@ use crate::limits::{Access, Limits, js_number};
 use crate::local::{self, Asked};
 use crate::pty::{Pty, PtyEvent};
 use crate::shell::{expand_home, terminal_shell};
+use crate::t3_threads::{self, T3, Told};
 use crate::{claude, codex, config};
 
 /// The room shows a machine offline after 90 s without a word (HEARTBEAT_MS in
@@ -188,6 +189,12 @@ struct Bridge {
     /// The run states the tools in terminals report.
     runs: UnboundedSender<(u64, Value)>,
     wake: UnboundedSender<Wake>,
+    /// The machine's T3 Code threads, while sharing.
+    t3: Option<T3>,
+    /// What the T3 Code side tells the room, and the pairing's last status, told again once the
+    /// room says it takes `t3_status`.
+    t3_told: UnboundedSender<Told>,
+    t3_status: Option<Value>,
 }
 
 pub async fn run(home: &Path, socket: &str) -> Result<(), String> {
@@ -209,6 +216,7 @@ pub async fn run(home: &Path, socket: &str) -> Result<(), String> {
     let (wake_tx, mut wake) = unbounded_channel();
     let (events_tx, mut events) = unbounded_channel();
     let (runs_tx, mut runs) = unbounded_channel();
+    let (t3_tx, mut t3_told) = unbounded_channel();
     tokio::spawn(deliver(
         link.clone(),
         out_rx,
@@ -233,6 +241,9 @@ pub async fn run(home: &Path, socket: &str) -> Result<(), String> {
         events: events_tx,
         runs: runs_tx,
         wake: wake_tx,
+        t3: None,
+        t3_told: t3_tx,
+        t3_status: None,
     };
 
     let after_seq = saved.get("afterSeq").and_then(Value::as_f64);
@@ -258,6 +269,7 @@ pub async fn run(home: &Path, socket: &str) -> Result<(), String> {
     let mut cursor_seq = after_seq.unwrap_or(0.0);
     let mut inbox = link.inbox(cursor_seq).await.map_err(|e| e.message)?;
     println!("Bridge running.");
+    bridge.start_t3();
 
     let stop = stopped();
     tokio::pin!(stop);
@@ -298,6 +310,7 @@ pub async fn run(home: &Path, socket: &str) -> Result<(), String> {
             }
             Some((key, event)) = events.recv() => bridge.pty_event(key, event),
             Some((key, update)) = runs.recv() => bridge.run_state(key, update),
+            Some(told) = t3_told.recv() => bridge.t3_told(told),
             Some(wake) = wake.recv() => match wake {
                 Wake::Flush(key) => bridge.flush(key),
                 Wake::Features(features) => bridge.learn(features),
@@ -395,7 +408,11 @@ impl Bridge {
                 self.out
                     .emit(json!({ "v": 1, "type": "bridge_features", "features": [] }));
             }
+            let t3_status = feature == "t3_status";
             self.room_features.push(feature);
+            if t3_status && let Some(status) = self.t3_status.clone() {
+                self.t3_told(Told::Status(status));
+            }
         }
     }
 
@@ -411,6 +428,7 @@ impl Bridge {
                 if !self.sharing() && self.resumable {
                     self.sharing.store(true, Ordering::SeqCst);
                     self.resumable = false;
+                    self.start_t3();
                 }
             }
             "start_terminal" => self.start_from_room(message),
@@ -803,6 +821,7 @@ impl Bridge {
             self.resumable = true;
         }
         self.sharing.store(false, Ordering::SeqCst);
+        self.t3 = None;
         let ended: Vec<u64> = self.terminals.keys().copied().collect();
         for key in ended {
             self.settle_approval(key, None);
@@ -835,6 +854,7 @@ impl Bridge {
     fn close(&mut self) {
         self.sharing.store(false, Ordering::SeqCst);
         self.resumable = false;
+        self.t3 = None;
         for (key, mut terminal) in self.terminals.drain() {
             terminal.pty.kill();
             terminal.end_codex();
@@ -860,9 +880,64 @@ impl Bridge {
             "unlink" => self.unlink().map(|()| json!({})),
             "share" => self.share(request),
             "limits" => self.set_limits(request),
+            "t3-threads" => match &self.t3 {
+                Some(t3) => return t3.ask(t3_threads::Ask::Threads(answer)),
+                None => Ok(t3_threads::stopped_view(self.pairing().map(|p| p.machine_id).as_deref())),
+            },
+            "t3-share" => match &self.t3 {
+                Some(t3) => return t3.ask(t3_threads::Ask::Share(request.clone(), answer)),
+                None => Err("Sharing is stopped on this machine, so its T3 Code threads can't be shared. Resume sharing first.".into()),
+            },
             _ => Err("Local bridge command failed".into()),
         };
         self.answer(answer, result);
+    }
+
+    /// The pairing this bridge runs for, as `bridge.json` names it.
+    fn pairing(&self) -> Option<t3_threads::Pairing> {
+        let saved = config::load(&self.home).ok()?;
+        Some(t3_threads::Pairing {
+            machine_id: saved.get("machineId")?.as_str()?.into(),
+            team_id: saved
+                .get("teamId")
+                .and_then(Value::as_str)
+                .map(str::to_owned),
+        })
+    }
+
+    /// Starts following this machine's T3 Code, for a bridge that shares.
+    fn start_t3(&mut self) {
+        if let Some(pairing) = self.pairing() {
+            self.t3 = Some(T3::start(self.home.clone(), pairing, self.t3_told.clone()));
+        }
+    }
+
+    /// Passes on what the T3 Code side says, while sharing and only what the room takes.
+    fn t3_told(&mut self, told: Told) {
+        let message = match told {
+            Told::Run(message) => message,
+            Told::Status(status) => {
+                self.t3_status = Some(status.clone());
+                if !self.room_features.iter().any(|f| f == "t3_status") {
+                    return;
+                }
+                let mut message = json!({ "v": 1, "type": "t3_status" });
+                message
+                    .as_object_mut()
+                    .expect("an object")
+                    .extend(status.as_object().cloned().unwrap_or_default());
+                message
+            }
+            Told::Closed(thread) => {
+                if !self.room_features.iter().any(|f| f == "thread_closed") {
+                    return;
+                }
+                json!({ "v": 1, "type": "thread_closed", "threadRef": thread })
+            }
+        };
+        if self.sharing() && self.t3.is_some() {
+            self.out.emit(message);
+        }
     }
 
     /// Answered once the room has heard, so whoever asked can count on it.

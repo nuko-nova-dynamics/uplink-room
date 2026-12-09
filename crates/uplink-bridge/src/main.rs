@@ -15,6 +15,8 @@ mod lock;
 mod pty;
 mod service;
 mod shell;
+mod t3;
+mod t3_threads;
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -34,10 +36,6 @@ const SERVICE_USAGE: &str =
 
 /// Commands of the TypeScript bridge that this one doesn't have yet.
 const NOT_YET: &[&str] = &[
-    "t3-pair",
-    "t3-threads",
-    "t3-share",
-    "t3-unshare",
     "inbox",
     "say",
     "reply",
@@ -76,6 +74,9 @@ async fn run(args: &[String]) -> Result<(), String> {
         "unlink" => unlink().await,
         "stop-sharing" => stop_sharing().await,
         "hook" | "codex-hook" => hook(command, rest).await,
+        "t3-pair" => t3_pair(rest).await,
+        "t3-threads" => t3_threads().await,
+        "t3-share" | "t3-unshare" => t3_share(command, rest).await,
         "codex" => {
             // `codex [ARGS]` runs `codex ARGS`, and `codex -- PROGRAM ARGS` runs that program as
             // Codex.
@@ -245,6 +246,145 @@ async fn stop_sharing() -> Result<(), String> {
             Err("No bridge is running with this config, so nothing is shared.".into())
         }
         Err(LocalError::Failed(reason)) => Err(reason),
+    }
+}
+
+/// Pairs with T3 Code: a one-time token, exchanged for a bearer session with only the scopes the
+/// bridge needs. Without `--token`, one is minted with this machine's `t3` CLI (it lasts five
+/// minutes). A running bridge does the same by itself when it has no session or T3 Code refuses
+/// its one.
+async fn t3_pair(args: &[String]) -> Result<(), String> {
+    let flag = |name: &str| {
+        args.iter()
+            .position(|word| word == name)
+            .and_then(|at| args.get(at + 1))
+            .map(String::as_str)
+    };
+    let home = config::home()?;
+    let url = flag("--url").unwrap_or(t3::DEFAULT_URL);
+    let (session, scope) = t3::pair(url, flag("--token"), flag("--base-dir")).await?;
+    // Only this field, under the lock: a running bridge may have saved its cursor meanwhile.
+    config::update(&home, |saved| {
+        saved.insert("t3".into(), session.json());
+    })?;
+    println!(
+        "Paired with T3 Code at {url} ({scope}){}. A running bridge picks it up within 30 seconds if T3 Code refused its old pairing; otherwise restart uplink-bridge run to use it.",
+        t3::until(&session)
+    );
+    Ok(())
+}
+
+async fn t3_ask(request: Value) -> Result<Value, String> {
+    let (_, socket) = place()?;
+    local::request(&socket, request).await.map_err(|e| match e {
+        LocalError::NoBridge => {
+            "No bridge is running with this config. Start one with uplink-bridge run.".into()
+        }
+        LocalError::Failed(reason) => reason,
+    })
+}
+
+async fn t3_threads() -> Result<(), String> {
+    let view = t3_ask(json!({ "type": "t3-threads" })).await?;
+    println!("{}", t3_threads_text(&view));
+    Ok(())
+}
+
+/// Shares or stops sharing the threads named, keeping the rest of what is shared.
+async fn t3_share(command: &str, ids: &[String]) -> Result<(), String> {
+    if ids.is_empty() {
+        return Err(format!("Usage: uplink-bridge {command} <thread id> [...]"));
+    }
+    let view = t3_ask(json!({ "type": "t3-threads" })).await?;
+    if view["state"] != "ready"
+        || !view["environmentId"].is_string()
+        || !view["machineId"].is_string()
+    {
+        return Err(t3_threads_text(&view));
+    }
+    let listed = view["threads"].as_array().cloned().unwrap_or_default();
+    let missing = view["missing"].as_array().cloned().unwrap_or_default();
+    let mut picked: Vec<Value> = listed
+        .iter()
+        .filter(|t| t["shared"] == true && t["fromRoom"] != true)
+        .chain(&missing)
+        .map(|t| t["id"].clone())
+        .collect();
+    for id in ids {
+        if command == "t3-unshare"
+            && listed
+                .iter()
+                .any(|t| t["id"] == id.as_str() && t["fromRoom"] == true)
+        {
+            return Err(format!(
+                "{id} was started from the room, so it stays shared. End it from the room or in T3 Code."
+            ));
+        }
+        picked.retain(|known| known != id.as_str());
+        if command == "t3-share" {
+            picked.push(id.as_str().into());
+        }
+    }
+    let next = t3_ask(json!({ "type": "t3-share", "machineId": view["machineId"],
+        "environmentId": view["environmentId"], "revision": view["revision"], "threads": picked }))
+    .await?;
+    println!("{}", t3_threads_text(&next));
+    Ok(())
+}
+
+/// `t3-threads`' answer as lines: shared threads first, each with the id to pass to `t3-share` or
+/// `t3-unshare`.
+fn t3_threads_text(view: &Value) -> String {
+    let text = |value: &Value| value.as_str().unwrap_or_default().to_owned();
+    match view["state"].as_str().unwrap_or_default() {
+        "sharing_stopped" => {
+            return "Sharing is stopped on this machine. Restart the bridge to share again.".into();
+        }
+        "not_paired" | "needs_pairing" => {
+            return "The bridge isn't paired with T3 Code on this machine: uplink-bridge t3-pair."
+                .into();
+        }
+        "connecting" => return "The bridge is connecting to T3 Code. Is T3 Code open?".into(),
+        _ => {}
+    }
+    let mut threads = view["threads"].as_array().cloned().unwrap_or_default();
+    threads.sort_by_key(|t| (t["shared"] != true, text(&t["project"]), text(&t["title"])));
+    let mut lines: Vec<String> = threads
+        .iter()
+        .map(|t| {
+            let mark = if t["fromRoom"] == true {
+                "room   "
+            } else if t["shared"] == true {
+                "shared "
+            } else {
+                "private"
+            };
+            format!(
+                "{mark}  {}  {} ({}, {})",
+                text(&t["id"]),
+                text(&t["title"]),
+                text(&t["project"]),
+                text(&t["state"])
+            )
+        })
+        .collect();
+    for t in view["missing"].as_array().into_iter().flatten() {
+        let title = t["title"].as_str().unwrap_or("Not in T3 Code's list now");
+        let project = t["project"]
+            .as_str()
+            .map(|p| format!(" ({p})"))
+            .unwrap_or_default();
+        lines.push(format!("shared   {}  {title}{project}", text(&t["id"])));
+    }
+    if let Some(other) = view["otherEnvironment"].as_u64().filter(|&n| n > 0) {
+        lines.push(format!(
+            "{other} thread(s) were picked in another T3 Code environment and aren't shared here."
+        ));
+    }
+    if lines.is_empty() {
+        "T3 Code has no threads on this machine.".into()
+    } else {
+        lines.join("\n")
     }
 }
 
