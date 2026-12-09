@@ -365,7 +365,7 @@ pub fn poll(s: &mut Shell, t: f64, tx: &mut Tx) -> bool {
 
 /// A time as the Inbox says it: "4:12 PM" today, else "Dec 10, 9:00 AM" (lib/format.ts,
 /// `formatTime`).
-fn format_time(ms: f64, now_ms: f64) -> String {
+pub(crate) fn format_time(ms: f64, now_ms: f64) -> String {
     let (Some(at), Some(now)) = (local(ms), local(now_ms)) else {
         return String::new();
     };
@@ -416,7 +416,7 @@ fn ago(ms: f64, now_ms: f64) -> String {
 }
 
 /// What to call a harness (lib/format.ts, `HARNESS_LABELS`).
-fn harness_label(harness: &str) -> &str {
+pub(crate) fn harness_label(harness: &str) -> &str {
     match harness {
         "claude-code" => "Claude Code",
         "codex" => "Codex",
@@ -562,7 +562,7 @@ fn capitalized(text: &str) -> String {
 }
 
 /// A run state's words (lib/states.ts, `STATE_META`).
-fn state_label(state: &str) -> &str {
+pub(crate) fn state_label(state: &str) -> &str {
     match state {
         "waiting" => "Waiting",
         "working" => "Working",
@@ -731,7 +731,7 @@ pub(crate) fn count(n: usize) -> El {
 }
 
 /// `.btn.sec2`.
-fn button(key: String, label: &str) -> El {
+pub(crate) fn button(key: String, label: &str) -> El {
     row()
         .key(key)
         .role("button")
