@@ -404,6 +404,267 @@ fn a_terminal_shared_from_the_machine_reaches_the_room_under_its_room_id() {
     room.wait_for_output(local_ref, "hello");
 }
 
+/// Rex's CLI, as far as the bridge uses it, in a folder of its own: one session, "Work", with a
+/// window "Build" holding the tab `b_tab1` and one other terminal; a status stream that says the
+/// tab's program is blocked; and `new` answering with the tab `b_run`. It notes every call in
+/// `calls`, the words of the tab it opens in `opened`, and the sizes it is asked for in `resized`.
+fn rex_stand_in() -> (tempfile::TempDir, String) {
+    let tools = tempfile::tempdir().unwrap();
+    let windows = json!({ "windows": [{ "window_id": "w_1", "label": "Build", "layers": [{ "blocks": [
+        { "block_id": "b_tab1", "label": "server", "creator_name": "com.superlogical.terminal" },
+        { "block_id": "b_other", "label": "logs", "creator_name": "com.superlogical.terminal" },
+        { "block_id": "b_notes", "creator_name": "com.superlogical.notes" },
+    ] }] }] });
+    let blocked = json!({ "type": "session_event", "payload": { "session_id": "s_1", "event": {
+        "type": "block_event", "payload": { "block_id": "b_tab1", "creator_name": "com.superlogical.terminal",
+        "name": "program_status_changed", "payload": { "record": { "state": "blocked", "msg": "Deploy now?" } } } } } });
+    let script = format!(
+        r#"#!/bin/sh
+dir=$(dirname "$0")
+echo "$*" >> "$dir/calls"
+[ "$1" = --autostart=false ] || exit 9
+shift
+case "$1 $2" in
+  "ls --json") echo '{{"sessions":[{{"session_id":"s_1","label":"Work"}}]}}' ;;
+  "window ls") echo '{windows}' ;;
+  "events -s") echo '{{"type":"client_connected"}}'; sleep 1; echo '{blocked}'; exec sleep 30 ;;
+  "block call") case "$*" in
+      *program_status*) echo '{{"records":[{{"state":"working"}}]}}' ;;
+      *resize*) echo "$8" >> "$dir/resized" ;;
+    esac ;;
+  "new Uplink Room") printf '%s\n' "$@" > "$dir/opened"; echo '{{"block_ids":["b_run"]}}' ;;
+  *) exit 1 ;;
+esac
+"#
+    );
+    let rex = tools.path().join("rex");
+    fs::write(&rex, script).unwrap();
+    fs::set_permissions(&rex, fs::Permissions::from_mode(0o755)).unwrap();
+    let path = format!(
+        "{}:{}",
+        tools.path().display(),
+        std::env::var("PATH").unwrap()
+    );
+    (tools, path)
+}
+
+/// A shell command that runs `rex-host` as Rex runs a tab's program: in the tab's own terminal,
+/// told its session and tab.
+fn in_rex_tab(session: &str, tab: &str, words: &[String]) -> String {
+    let quoted: Vec<String> = words.iter().map(|word| format!("'{word}'")).collect();
+    format!(
+        "env REX_SESSION={session} REX_BLOCK={tab} {}",
+        quoted.join(" ")
+    )
+}
+
+fn rex_found(room: &Room, what: &str, matches: impl Fn(&Value) -> bool) -> Value {
+    room.wait_for(what, |m| m["type"] == "rex_found" && matches(m))
+}
+
+fn wait_for_file(path: &std::path::Path) -> String {
+    let started = Instant::now();
+    loop {
+        if let Ok(text) = fs::read_to_string(path) {
+            return text;
+        }
+        assert!(
+            started.elapsed() < WAIT,
+            "{} never appeared",
+            path.display()
+        );
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[test]
+fn a_rex_tab_is_found_shared_and_let_go_while_its_program_keeps_running() {
+    let (tools, path) = rex_stand_in();
+    let room = Room::start();
+    let bridge = Running::start_with_path(&room, None, "drive", &path);
+    let registered = room.wait_for("the machine registering", |m| {
+        m["type"] == "register_machine"
+    });
+    assert!(
+        registered["tools"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("rex-tabs"))
+    );
+    room.push(json!({ "v": 1, "type": "room_features", "features": ["rex"] }));
+
+    // The person's tab: its program is a shell, run through rex-host inside the tab.
+    let host = [
+        BRIDGE.to_owned(),
+        "rex-host".into(),
+        "--".into(),
+        "sh".into(),
+    ];
+    room.push(start_terminal(
+        "term_tab",
+        "mem_a",
+        json!({ "command": in_rex_tab("s_1", "b_tab1", &host) }),
+    ));
+    let found = rex_found(&room, "the tab with its labels", |m| {
+        m["tabs"][0]["title"] == "Build · server"
+    });
+    assert_eq!(found["running"], true);
+    assert_eq!(found["otherTabs"].as_f64(), Some(1.0));
+    let tab = &found["tabs"][0];
+    assert_eq!(
+        (&tab["tabRef"], &tab["sessionRef"], &tab["session"]),
+        (&json!("b_tab1"), &json!("s_1"), &json!("Work"))
+    );
+    let listed = bridge.command(&["rex-tabs"]);
+    assert!(
+        String::from_utf8_lossy(&listed.stdout).contains("b_tab1  Work / Build · server  'sh'"),
+        "{listed:?}"
+    );
+
+    room.push(
+        json!({ "v": 1, "type": "share_rex_tab", "terminalId": "term_rex", "tabRef": "b_tab1",
+        "access": "drive", "sharedBy": { "memberId": "mem_a", "name": "A" } }),
+    );
+    let started = room.wait_for("the tab shared", of("terminal_started", "term_rex"));
+    assert_eq!(started["tool"], "rex");
+    assert_eq!(started["localRef"], "b_tab1");
+    assert_eq!(
+        started["rex"],
+        json!({ "sessionRef": "s_1", "tabRef": "b_tab1" })
+    );
+    let size = room.wait_for("the tab's size", of("terminal_size", "term_rex"));
+    assert_eq!((size["cols"].as_f64(), size["rows"].as_f64()), (Some(120.0), Some(30.0)));
+    rex_found(&room, "the tab as shared", |m| {
+        m["tabs"][0]["terminalRef"] == "term_rex"
+    });
+
+    // The room screen's own answer to a query is dropped: Rex answers it in the tab. Had it
+    // reached the shell, the next line would not run.
+    room.push(json!({ "v": 1, "type": "input", "terminalId": "term_rex", "from": { "memberId": "mem_a", "name": "A" },
+        "data": "\u{1b}[?1;2c", "reply": true }));
+    room.push(input("term_rex", "mem_a", "echo shared-$((40+2))\r"));
+    room.wait_for_output("term_rex", "shared-42");
+
+    wait_for_state(&room, "term_rex", "waiting");
+    let reported: Vec<Value> = states(&room, "term_rex")
+        .into_iter()
+        .map(|m| m["state"].clone())
+        .collect();
+    assert_eq!(reported[..3], ["unknown", "working", "waiting"]);
+    let waiting = wait_for_state(&room, "term_rex", "waiting");
+    assert_eq!(
+        waiting["prompt"],
+        json!({ "kind": "question", "text": "Deploy now? Answer it in the terminal." })
+    );
+
+    room.push(
+        json!({ "v": 1, "type": "resize_terminal", "terminalId": "term_rex",
+        "from": { "memberId": "mem_a", "name": "A" }, "cols": 100, "rows": 40 }),
+    );
+    let resized = wait_for_file(&tools.path().join("resized"));
+    assert_eq!(
+        serde_json::from_str::<Value>(resized.trim()).unwrap(),
+        json!({ "columns": 100, "rows": 40 })
+    );
+
+    // Unsharing lets the tab go; its program keeps running in Rex.
+    let unshared = bridge.command(&["unshare-rex", "b_tab1"]);
+    assert!(unshared.status.success(), "{unshared:?}");
+    let ended = room.wait_for("the share ending", of("terminal_ended", "term_rex"));
+    assert_eq!(ended["reason"], "stopped");
+    room.push(input("term_tab", "mem_a", "echo still-$((2+3))\r"));
+    room.wait_for_output("term_tab", "still-5");
+
+    // Shared again from the machine, by the end of its id, then its program exits.
+    let shared = bridge.command(&["share-rex", "tab1"]);
+    assert_eq!(
+        String::from_utf8_lossy(&shared.stdout),
+        "Sharing Rex tab b_tab1\n",
+        "{shared:?}"
+    );
+    let again = room.wait_for("the tab shared from the machine", |m| {
+        m["type"] == "terminal_started" && m["localRef"] == "b_tab1" && m["terminalId"].is_null()
+    });
+    assert_eq!(again["tool"], "rex");
+    assert!(String::from_utf8_lossy(&bridge.command(&["rex-tabs"]).stdout).contains("(shared)"));
+    room.push(input("term_tab", "mem_a", "exit 4\r"));
+    let exited = room.wait_for("the tab's program exiting", of("terminal_ended", "b_tab1"));
+    assert_eq!((&exited["reason"], exited["exitCode"].as_f64()), (&json!("exited"), Some(4.0)));
+    rex_found(&room, "no tabs left", |m| m["tabs"] == json!([]));
+}
+
+#[test]
+fn a_run_the_room_starts_in_rex_opens_a_tab_and_ends_with_its_program() {
+    let (tools, path) = rex_stand_in();
+    let room = Room::start();
+    let bridge = Running::start_with_path(&room, None, "drive", &path);
+    room.push(json!({ "v": 1, "type": "room_features", "features": ["rex"] }));
+
+    room.push(start_terminal(
+        "term_run",
+        "mem_a",
+        json!({ "inRex": true, "title": "Deploy",
+        "command": "echo in-rex; exit 3" }),
+    ));
+    let opened = wait_for_file(&tools.path().join("opened"));
+    let words: Vec<String> = opened.lines().map(str::to_owned).collect();
+    let dashes = words.iter().position(|word| word == "--").unwrap();
+    assert_eq!(words[..4], ["new", "Uplink Room", "--window", "Deploy"]);
+    let socket = bridge.home.path().join("bridge.sock");
+    assert_eq!(
+        words[dashes + 1..dashes + 7],
+        [
+            BRIDGE,
+            "rex-host",
+            "--socket",
+            socket.to_str().unwrap(),
+            "--terminal",
+            "term_run"
+        ]
+    );
+
+    // Rex runs the tab's program in a terminal of its own.
+    room.push(start_terminal(
+        "term_tab",
+        "mem_a",
+        json!({ "command": in_rex_tab("s_9", "b_run", &words[dashes + 1..]) }),
+    ));
+    let started = room.wait_for("the run's tab shared", of("terminal_started", "term_run"));
+    assert_eq!(
+        (&started["tool"], &started["localRef"]),
+        (&json!("rex"), &json!("term_run"))
+    );
+    room.wait_for_output("term_run", "in-rex");
+    let ended = room.wait_for("the run ending", of("terminal_ended", "term_run"));
+    assert_eq!((&ended["reason"], ended["exitCode"].as_f64()), (&json!("exited"), Some(3.0)));
+}
+
+#[test]
+fn rex_open_opens_a_shareable_tab_in_the_uplink_room_session() {
+    let (tools, path) = rex_stand_in();
+    let home = tempfile::tempdir().unwrap();
+    let out = Command::new(BRIDGE)
+        .args(["rex-open", "--title", "Server", "--", "npm", "run", "dev"])
+        .env("UPLINK_BRIDGE_HOME", home.path())
+        .env("PATH", &path)
+        .env_remove("REX_SESSION")
+        .current_dir(home.path())
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "Opened Rex tab b_run. Share it in Uplink Room (Settings, Machines) or with uplink-bridge share-rex b_run.\n"
+    );
+    let opened = fs::read_to_string(tools.path().join("opened")).unwrap();
+    let words: Vec<&str> = opened.lines().collect();
+    assert_eq!(words[..4], ["new", "Uplink Room", "--window", "Server"]);
+    assert!(
+        words.ends_with(&["--command", "'npm' 'run' 'dev'"]),
+        "{words:?}"
+    );
+}
+
 #[test]
 fn a_personal_machine_below_drive_starts_terminals_only_for_its_person() {
     let room = Room::start();
@@ -580,6 +841,152 @@ fn a_tmux_terminal_reports_the_run_state_its_options_set() {
     assert!(waiting["prompt"]["promptId"].is_string());
     tmux.run(&["set-option", "-t", "work", "@uplink_state", "done"]);
     wait_for_state(&room, "term_1", "done");
+}
+
+/// Hermes Agent's gateway, as far as the bridge uses it: the control socket in a Hermes home that
+/// answers `identify` and `session-ticket`, and the loopback WebSocket that takes the ticket and
+/// answers `session.resume`. `sess_1` is the only session it knows; once a client follows it, the
+/// gateway pushes `events`.
+fn hermes_gateway(hermes_home: &std::path::Path, events: Vec<Value>) {
+    use std::io::{BufRead, BufReader, Write};
+    use tungstenite::handshake::server::{Request, Response};
+
+    let api = TcpListener::bind("127.0.0.1:0").unwrap();
+    let origin = format!("http://{}", api.local_addr().unwrap());
+    fs::create_dir_all(hermes_home).unwrap();
+    let control = std::os::unix::net::UnixListener::bind(hermes_home.join("gateway.sock")).unwrap();
+    let served = hermes_home.to_string_lossy().into_owned();
+    thread::spawn(move || {
+        for stream in control.incoming().flatten() {
+            let mut line = String::new();
+            BufReader::new(&stream).read_line(&mut line).unwrap();
+            let request: Value = serde_json::from_str(&line).unwrap();
+            let result = match request["verb"].as_str() {
+                Some("identify") => json!({ "state": "ready", "instance_id": "inst_1",
+                    "capabilities": ["session-authority-v1"], "api_origin": origin,
+                    "served_profiles": [{ "home": served, "profile_id": "default" }] }),
+                _ => json!({ "ticket": "tk_1" }),
+            };
+            let answer =
+                json!({ "protocol": 1, "id": request["id"], "ok": true, "result": result });
+            writeln!(&stream, "{answer}").unwrap();
+        }
+    });
+    thread::spawn(move || {
+        for stream in api.incoming().flatten() {
+            let events = events.clone();
+            thread::spawn(move || {
+                let mut ws =
+                    tungstenite::accept_hdr(stream, |request: &Request, mut response: Response| {
+                        let offered = request.headers()["Sec-WebSocket-Protocol"]
+                            .to_str()
+                            .unwrap();
+                        assert!(offered.contains("hermes-gateway-ticket.tk_1"), "{offered}");
+                        response.headers_mut().insert(
+                            "Sec-WebSocket-Protocol",
+                            "hermes-gateway-v1".parse().unwrap(),
+                        );
+                        Ok(response)
+                    })
+                    .unwrap();
+                while let Ok(Message::Text(text)) = ws.read() {
+                    let call: Value = serde_json::from_str(&text).unwrap();
+                    let known = call["params"]["session_id"] == "sess_1";
+                    let answer = if known {
+                        json!({ "jsonrpc": "2.0", "id": call["id"], "result": { "running": false,
+                            "prompts": [], "replay_epoch": "ep_1", "last_sequence": 3 } })
+                    } else {
+                        json!({ "jsonrpc": "2.0", "id": call["id"], "error": { "code": -32000,
+                            "message": "no such session", "data": { "reason": "not_found" } } })
+                    };
+                    ws.send(Message::Text(answer.to_string().into())).unwrap();
+                    if known {
+                        for event in &events {
+                            let frame =
+                                json!({ "jsonrpc": "2.0", "method": "event", "params": event });
+                            ws.send(Message::Text(frame.to_string().into())).unwrap();
+                        }
+                    }
+                }
+            });
+        }
+    });
+}
+
+#[test]
+fn a_hermes_terminal_reports_the_run_state_its_gateway_session_gives() {
+    // Hermes's classic interface, as far as the bridge sees it: it records the terminal's session in
+    // a breadcrumb named after its tty, first a provisional id the gateway doesn't know yet.
+    let tools = tempfile::tempdir().unwrap();
+    let hermes = tools.path().join("hermes");
+    let script = r#"#!/bin/sh
+crumbs="$HOME/.hermes/terminal-sessions"
+name=$(tty | sed 's#^/*##; s#/*$##; s#[^A-Za-z0-9._-]#-#g')
+mkdir -p "$crumbs"
+echo '{"session_id":"provisional"}' > "$crumbs/tty-$name"
+sleep 2
+echo '{"session_id":"sess_1"}' > "$crumbs/tty-$name"
+exec sleep 30
+"#;
+    fs::write(&hermes, script).unwrap();
+    fs::set_permissions(&hermes, fs::Permissions::from_mode(0o755)).unwrap();
+    let path = format!(
+        "{}:{}",
+        tools.path().display(),
+        std::env::var("PATH").unwrap()
+    );
+    let room = Room::start();
+    let bridge = Running::start_with_path(&room, None, "drive", &path);
+    let event = |seq: u64, kind: &str, payload: Value| json!({ "type": kind, "session_id": "sess_1", "replay_epoch": "ep_1", "seq": seq, "payload": payload });
+    hermes_gateway(
+        &bridge.home.path().join(".hermes"),
+        vec![
+            // From before the bridge followed the session: already counted in its snapshot.
+            event(3, "message.complete", json!({ "outcome": "completed" })),
+            event(4, "message.start", json!({})),
+            json!({ "type": "message.complete", "session_id": "sess_other", "payload": {} }),
+            event(
+                5,
+                "approval.request",
+                json!({ "description": "Run the tests", "command": "cargo test" }),
+            ),
+            event(6, "approval.settled", json!({})),
+            event(7, "message.complete", json!({ "outcome": "failed" })),
+        ],
+    );
+
+    let registered = room.wait_for("the machine registering", |m| {
+        m["type"] == "register_machine"
+    });
+    assert!(
+        registered["tools"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("hermes-agent"))
+    );
+    room.push(start_terminal(
+        "term_1",
+        "mem_a",
+        json!({ "command": "hermes" }),
+    ));
+    let started = room.wait_for("the terminal starting", of("terminal_started", "term_1"));
+    assert_eq!(started["tool"], "hermes-agent");
+
+    wait_for_state(&room, "term_1", "failed");
+    let reported: Vec<Value> = states(&room, "term_1")
+        .into_iter()
+        .map(|m| m["state"].clone())
+        .collect();
+    assert_eq!(
+        reported,
+        ["unknown", "working", "waiting", "working", "failed"]
+    );
+    let waiting = wait_for_state(&room, "term_1", "waiting");
+    assert_eq!(waiting["prompt"]["kind"], "question");
+    assert_eq!(
+        waiting["prompt"]["text"],
+        "Run the tests: cargo test. Answer it in the terminal."
+    );
 }
 
 #[test]

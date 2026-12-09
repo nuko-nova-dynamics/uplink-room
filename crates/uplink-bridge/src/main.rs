@@ -9,10 +9,15 @@ mod bridge;
 mod claude;
 mod codex;
 mod config;
+#[cfg(unix)]
+mod hermes;
 mod limits;
 mod local;
 mod lock;
 mod pty;
+mod rex;
+#[cfg(unix)]
+mod rex_host;
 mod service;
 mod shell;
 mod t3;
@@ -39,11 +44,6 @@ const NOT_YET: &[&str] = &[
     "inbox",
     "say",
     "reply",
-    "rex-open",
-    "rex-host",
-    "rex-tabs",
-    "share-rex",
-    "unshare-rex",
 ];
 
 #[tokio::main(flavor = "current_thread")]
@@ -69,6 +69,15 @@ async fn run(args: &[String]) -> Result<(), String> {
             bridge::run(&home, &socket).await
         }
         "share" => share(rest).await,
+        "rex-open" | "rex-tabs" | "share-rex" | "unshare-rex" => {
+            let (_, socket) = place()?;
+            rex::command(command, rest, &socket).await
+        }
+        // Runs inside a Rex tab, with or without a bridge, so it needs no pairing.
+        #[cfg(unix)]
+        "rex-host" => std::process::exit(rex_host::run(rest).await?),
+        #[cfg(windows)]
+        "rex-host" => Err("Rex tabs are shared on macOS and Linux only.".into()),
         "limits" => limits(rest).await,
         "service" => service(rest).await,
         "unlink" => unlink().await,

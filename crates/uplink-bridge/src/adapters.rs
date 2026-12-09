@@ -1,11 +1,11 @@
 //! The tools a terminal can run that the room knows by name. A terminal whose command starts one
 //! of them is shared under that tool's name. Claude Code and Codex report their run through the
-//! hooks the bridge gives them (`claude.rs`, `codex.rs`). For herdr and tmux the bridge follows
-//! the tool's own record of the run (waiting, working, done) instead of guessing from the screen;
-//! neither runs natively on Windows, so a Windows bridge shares their terminals as plain shells,
-//! with status Unknown.
+//! hooks the bridge gives them (`claude.rs`, `codex.rs`). For Hermes Agent, herdr and tmux the
+//! bridge follows the tool's own record of the run (waiting, working, done) instead of guessing
+//! from the screen; it follows none of those three on Windows, so a Windows bridge shares their
+//! terminals as plain shells, with status Unknown.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 
 use serde_json::{Value, json};
@@ -18,12 +18,13 @@ use tokio::task::JoinHandle;
 pub enum Tool {
     Claude,
     Codex,
+    Hermes,
     Herdr,
     Tmux,
 }
 
 /// In the order the TypeScript bridge registered them.
-const TOOLS: [Tool; 4] = [Tool::Claude, Tool::Codex, Tool::Herdr, Tool::Tmux];
+const TOOLS: [Tool; 5] = [Tool::Claude, Tool::Codex, Tool::Hermes, Tool::Herdr, Tool::Tmux];
 
 impl Tool {
     /// Its name in the room: a terminal's `tool`, and in `register_machine`'s `tools`.
@@ -31,6 +32,7 @@ impl Tool {
         match self {
             Self::Claude => "claude",
             Self::Codex => "codex",
+            Self::Hermes => "hermes-agent",
             Self::Herdr => "herdr",
             Self::Tmux => "tmux",
         }
@@ -40,6 +42,7 @@ impl Tool {
         match self {
             Self::Claude => "claude",
             Self::Codex => "codex",
+            Self::Hermes => "hermes",
             Self::Herdr => "hc",
             Self::Tmux => "tmux",
         }
@@ -66,18 +69,29 @@ impl Tool {
             .collect()
     }
 
-    /// Starts following the run in a terminal that runs `command` in `cwd`. Each state goes to
-    /// `report`, tagged with `key`. None when the command doesn't say which of the tool's
-    /// terminals or sessions it is: its run stays Unknown.
+    /// Starts following the run in a terminal that runs `command` in `cwd` on the pseudo-terminal
+    /// `tty`. Each state goes to `report`, tagged with `key`. None when the command doesn't say
+    /// which of the tool's terminals or sessions it is: its run stays Unknown.
     pub fn follow(
         self,
         command: &str,
         cwd: &Path,
+        tty: Option<PathBuf>,
         key: u64,
         report: UnboundedSender<(u64, Value)>,
     ) -> Option<Follower> {
         let words = shell_words(command);
         let (args, hello, read): (Vec<String>, _, Reader) = match self {
+            #[cfg(unix)]
+            Self::Hermes => {
+                let profile = flag(&words, "-p").or_else(|| flag(&words, "--profile"));
+                let home = crate::hermes::home(profile);
+                let task = crate::hermes::follow(home, tty?, key, report);
+                return Some(Follower(tokio::spawn(task)));
+            }
+            // The bridge doesn't follow Hermes's gateway on Windows (ADR 0040).
+            #[cfg(windows)]
+            Self::Hermes => return tty.and(None),
             Self::Herdr => {
                 let target = match words.get(1).map(String::as_str) {
                     Some("attach") => words.get(2).cloned(),
@@ -113,7 +127,7 @@ impl Tool {
 type Reader = Box<dyn FnMut(&str) -> Option<Value> + Send>;
 
 /// A tool's own stream of a terminal's run states, read for as long as this lives.
-pub struct Follower(JoinHandle<()>);
+pub struct Follower(pub JoinHandle<()>);
 
 impl Drop for Follower {
     fn drop(&mut self) {
@@ -217,7 +231,7 @@ fn herdr_reader(target: String) -> Reader {
 
 /// A program-status record (OSC 7501, as herdr keeps it) as a run state. A blocked program asking
 /// for permission waits on an approval; any other blocked one, on a question.
-fn program_status(record: &Value) -> Value {
+pub fn program_status(record: &Value) -> Value {
     if record["state"] == "blocked" {
         let kind = if record["kind"] == "permission" {
             "approval"

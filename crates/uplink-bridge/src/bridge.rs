@@ -13,14 +13,17 @@ use std::time::Duration;
 use serde_json::{Value, json};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio::sync::oneshot;
-use tokio::time::{Instant, interval_at, sleep, timeout_at};
+use tokio::time::{Instant, interval, interval_at, sleep, timeout_at};
 use uplink_core::bridge::Link;
 use uplink_core::room::RoomApiError;
 
 use crate::adapters::{Follower, Tool};
 use crate::limits::{Access, Limits, js_number};
-use crate::local::{self, Asked};
+use crate::local::{self, Asked, Kept};
 use crate::pty::{Pty, PtyEvent};
+use crate::rex::{self, Tabs};
+
+mod rex_tabs;
 use crate::shell::{expand_home, terminal_shell};
 use crate::t3_threads::{self, T3, Told};
 use crate::{claude, codex, config};
@@ -103,11 +106,48 @@ impl Outbox {
     }
 }
 
+/// What runs in a terminal: a program on the bridge's own pty, or a Rex tab's.
+enum Program {
+    Pty(Pty),
+    Rex(rex::Shared),
+}
+
+impl Program {
+    fn write(&self, data: &str) {
+        match self {
+            Self::Pty(pty) => pty.write(data),
+            Self::Rex(tab) => tab.write(data),
+        }
+    }
+
+    fn resize(&self, size: (u16, u16)) {
+        match self {
+            Self::Pty(pty) => pty.resize(size),
+            Self::Rex(tab) => tab.resize(size),
+        }
+    }
+
+    fn kill(&mut self) {
+        match self {
+            Self::Pty(pty) => pty.kill(),
+            Self::Rex(tab) => tab.kill(),
+        }
+    }
+
+    /// The Rex tab's connection, for one.
+    fn tab(&self) -> Option<&rex::Shared> {
+        match self {
+            Self::Rex(tab) => Some(tab),
+            Self::Pty(_) => None,
+        }
+    }
+}
+
 struct Terminal {
     /// Its id in the room, or for a terminal shared from this machine the local ref the room links
     /// to its own id (`terminal_linked`).
     id: String,
-    pty: Pty,
+    program: Program,
     access: Access,
     started_by: String,
     driver: Option<String>,
@@ -195,6 +235,7 @@ struct Bridge {
     /// room says it takes `t3_status`.
     t3_told: UnboundedSender<Told>,
     t3_status: Option<Value>,
+    rex: Tabs,
 }
 
 pub async fn run(home: &Path, socket: &str) -> Result<(), String> {
@@ -207,7 +248,8 @@ pub async fn run(home: &Path, socket: &str) -> Result<(), String> {
     config::private_folder(home).map_err(|e| format!("Could not use {}: {e}", home.display()))?;
 
     let (asked_tx, mut asked) = unbounded_channel::<Asked>();
-    let server = local::serve(socket, asked_tx).await?;
+    let (hosts_tx, mut hosts) = unbounded_channel::<Kept>();
+    let server = local::serve(socket, asked_tx, hosts_tx).await?;
     let mut link = Link::connect(&url, &token)
         .await
         .map_err(|e| e.message)?;
@@ -217,6 +259,7 @@ pub async fn run(home: &Path, socket: &str) -> Result<(), String> {
     let (events_tx, mut events) = unbounded_channel();
     let (runs_tx, mut runs) = unbounded_channel();
     let (t3_tx, mut t3_told) = unbounded_channel();
+    let (news_tx, mut news) = unbounded_channel();
     tokio::spawn(deliver(
         link.clone(),
         out_rx,
@@ -244,7 +287,12 @@ pub async fn run(home: &Path, socket: &str) -> Result<(), String> {
         t3: None,
         t3_told: t3_tx,
         t3_status: None,
+        rex: Tabs::new(socket, news_tx),
     };
+    let mut tools = Tool::installed();
+    if bridge.rex.available() {
+        tools.push(rex::TOOL);
+    }
 
     let after_seq = saved.get("afterSeq").and_then(Value::as_f64);
     let mut register = json!({
@@ -253,7 +301,7 @@ pub async fn run(home: &Path, socket: &str) -> Result<(), String> {
         "hostname": gethostname::gethostname().to_string_lossy(),
         "os": crate::platform(),
         "bridgeVersion": "0.1.0",
-        "tools": Tool::installed(),
+        "tools": tools,
         "limits": bridge.limits.json(),
     });
     if let Some(seq) = after_seq {
@@ -274,6 +322,7 @@ pub async fn run(home: &Path, socket: &str) -> Result<(), String> {
     let stop = stopped();
     tokio::pin!(stop);
     let mut heartbeat = interval_at(Instant::now() + HEARTBEAT, HEARTBEAT);
+    let mut discovery = interval(rex::DISCOVERY);
     let outcome = loop {
         tokio::select! {
             update = inbox.next() => {
@@ -318,6 +367,9 @@ pub async fn run(home: &Path, socket: &str) -> Result<(), String> {
                 Wake::HookGone(key, prompt) => bridge.hook_gone(key, &prompt),
             },
             Some((request, answer)) = asked.recv() => bridge.local(&request, answer),
+            Some(host) = hosts.recv() => bridge.rex_connected(host),
+            Some(news) = news.recv() => bridge.rex_news(news),
+            _ = discovery.tick() => bridge.rex.look(),
             _ = heartbeat.tick() => {
                 let mut link = link.clone();
                 let lost = bridge.wake.clone();
@@ -408,12 +460,16 @@ impl Bridge {
                 self.out
                     .emit(json!({ "v": 1, "type": "bridge_features", "features": [] }));
             }
+            if feature == rex::FEATURE {
+                self.rex.enable_reports();
+            }
             let t3_status = feature == "t3_status";
             self.room_features.push(feature);
             if t3_status && let Some(status) = self.t3_status.clone() {
                 self.t3_told(Told::Status(status));
             }
         }
+        self.report_rex();
     }
 
     fn receive(&mut self, message: &Value) -> Result<(), String> {
@@ -431,16 +487,17 @@ impl Bridge {
                     self.start_t3();
                 }
             }
+            "room_features" => {
+                let features = message["features"].as_array().into_iter().flatten();
+                self.learn(
+                    features
+                        .filter_map(Value::as_str)
+                        .map(str::to_owned)
+                        .collect(),
+                );
+            }
             "start_terminal" => self.start_from_room(message),
-            // Rex tabs are still to come, so the room hears none can be shared.
-            "share_rex_tab" => self.out.start_failed(
-                message["terminalId"].as_str().unwrap_or_default(),
-                if self.sharing() {
-                    "rex_unavailable"
-                } else {
-                    "sharing_stopped"
-                },
-            ),
+            "share_rex_tab" => self.share_rex_tab(message),
             _ if !self.sharing() => {}
             "terminal_linked" => {
                 if let (Some(local), Some(id)) = (
@@ -527,15 +584,26 @@ impl Bridge {
                     (message["cols"].as_f64(), message["rows"].as_f64())
                 {
                     let clamp = |n: f64, (low, high): (f64, f64)| n.round().clamp(low, high) as u16;
-                    terminal.pty.resize((clamp(cols, COLS), clamp(rows, ROWS)));
+                    terminal
+                        .program
+                        .resize((clamp(cols, COLS), clamp(rows, ROWS)));
                 }
             }
+            // A Rex tab's program gets its terminal's own replies from Rex, which answers queries
+            // even with no Rex app open. The room screen answers them too, so its automatic replies,
+            // as the room marks them, are dropped: one answer per query. Typing always passes.
+            "input"
+                if terminal.program.tab().is_some()
+                    && message["reply"] == true
+                    && message["data"]
+                        .as_str()
+                        .is_some_and(rex::is_terminal_replies) => {}
             // At every access level, only the driver's input reaches the terminal.
             "input" => {
                 if terminal.driver.as_deref() != Some(from) {
                     self.out.input_rejected(&terminal.id, from, "not_driver");
                 } else if let Some(data) = message["data"].as_str() {
-                    terminal.pty.write(data);
+                    terminal.program.write(data);
                 }
             }
             _ => {}
@@ -558,7 +626,7 @@ impl Bridge {
         let refusal = if self.refuses_start(started_by, message["accountable"]["memberId"].as_str())
         {
             Some("owner_only")
-        } else if message["inRex"] == true {
+        } else if message["inRex"] == true && !self.rex.available() {
             Some("rex_unavailable")
         } else if !message["profileId"].is_null() {
             // Profiles are still to come.
@@ -574,6 +642,12 @@ impl Bridge {
             return self.out.start_failed(id, reason);
         }
         let command = message["command"].as_str();
+        let one_shot = message["harness"] == "shell" && command.is_some();
+        if message["inRex"] == true && Access::parse(&message["access"]).is_some() {
+            return self
+                .rex
+                .open(message, one_shot, one_shot || message["noColor"] == true);
+        }
         let started = Access::parse(&message["access"])
             .ok_or_else(|| "The room asked for an unknown access level.".to_owned())
             .and_then(|access| {
@@ -584,7 +658,7 @@ impl Bridge {
                     access,
                     started_by: started_by.into(),
                     uses_slot,
-                    one_shot: message["harness"] == "shell" && command.is_some(),
+                    one_shot,
                     no_color: message["noColor"] == true,
                     personal: false,
                 })
@@ -662,12 +736,13 @@ impl Bridge {
         if access != start.access {
             self.out.emit(json!({ "v": 1, "type": "terminal_access", "terminalId": start.id, "access": access.name() }));
         }
-        let follower = tool.and_then(|tool| tool.follow(command, &cwd, key, self.runs.clone()));
+        let follower =
+            tool.and_then(|tool| tool.follow(command, &cwd, pty.tty(), key, self.runs.clone()));
         self.terminals.insert(
             key,
             Terminal {
                 id: start.id,
-                pty,
+                program: Program::Pty(pty),
                 access,
                 driver: Some(start.started_by.clone()),
                 started_by: start.started_by,
@@ -721,16 +796,7 @@ impl Bridge {
                 }
                 terminal.partial.extend_from_slice(&bytes);
                 decode(&mut terminal.partial, &mut terminal.output);
-                if terminal.output.len() >= FLUSH_AT {
-                    terminal.flush(&self.out);
-                } else if !terminal.flush_due {
-                    terminal.flush_due = true;
-                    let wake = self.wake.clone();
-                    tokio::spawn(async move {
-                        sleep(FLUSH_AFTER).await;
-                        let _ = wake.send(Wake::Flush(key));
-                    });
-                }
+                self.collected(key);
             }
             PtyEvent::Exited(code) => {
                 if let Some(pty) = self.ending.remove(&key) {
@@ -750,8 +816,27 @@ impl Bridge {
                 }
                 self.linked.retain(|_, local| *local != terminal.id);
                 terminal.end_codex();
-                close(terminal.pty);
+                if let Program::Pty(pty) = terminal.program {
+                    close(pty);
+                }
             }
+        }
+    }
+
+    /// Sends what a terminal collected 30 ms after it started to, or at once past 16 KiB.
+    fn collected(&mut self, key: u64) {
+        let Some(terminal) = self.terminals.get_mut(&key) else {
+            return;
+        };
+        if terminal.output.len() >= FLUSH_AT {
+            terminal.flush(&self.out);
+        } else if !terminal.flush_due {
+            terminal.flush_due = true;
+            let wake = self.wake.clone();
+            tokio::spawn(async move {
+                sleep(FLUSH_AFTER).await;
+                let _ = wake.send(Wake::Flush(key));
+            });
         }
     }
 
@@ -803,17 +888,26 @@ impl Bridge {
             return;
         };
         terminal.flush(&self.out);
-        terminal.pty.kill();
-        terminal.end_codex();
         if terminal.shared {
             self.out.ended(&terminal.id, "stopped");
         }
         self.linked.retain(|_, local| *local != terminal.id);
-        self.ending.insert(key, terminal.pty);
+        self.let_go(key, terminal);
+        self.report_rex();
+    }
+
+    /// Ends a terminal's program, or for a tab the person opened in Rex only its sharing. A pty is
+    /// kept until its program exits.
+    fn let_go(&mut self, key: u64, mut terminal: Terminal) {
+        terminal.program.kill();
+        terminal.end_codex();
+        if let Program::Pty(pty) = terminal.program {
+            self.ending.insert(key, pty);
+        }
     }
 
     /// Stops sharing every terminal. The ones the room started end; the ones shared from this
-    /// machine keep running here. A stop made on the machine can't be undone from the room.
+    /// machine keep running here, and Rex tabs are let go so they can be shared again. A stop made on the machine can't be undone from the room.
     fn stop_sharing(&mut self, by_room: bool) {
         if !by_room {
             self.resumable = false;
@@ -832,13 +926,12 @@ impl Bridge {
             if was_shared {
                 self.out.ended(&terminal.id, "stopped");
             }
-            if terminal.room_started {
-                let mut terminal = self.terminals.remove(&key).expect("listed above");
-                terminal.pty.kill();
-                terminal.end_codex();
-                self.ending.insert(key, terminal.pty);
+            if terminal.room_started || terminal.program.tab().is_some() {
+                let terminal = self.terminals.remove(&key).expect("listed above");
+                self.let_go(key, terminal);
             }
         }
+        self.report_rex();
     }
 
     /// Forgets this pairing: what was kept for it here, and its token, unless a new pairing
@@ -855,13 +948,13 @@ impl Bridge {
         self.sharing.store(false, Ordering::SeqCst);
         self.resumable = false;
         self.t3 = None;
-        for (key, mut terminal) in self.terminals.drain() {
-            terminal.pty.kill();
-            terminal.end_codex();
+        let keys: Vec<u64> = self.terminals.keys().copied().collect();
+        for key in keys {
+            let terminal = self.terminals.remove(&key).expect("listed above");
             if terminal.shared {
                 self.out.ended(&terminal.id, "bridge_stopped");
             }
-            self.ending.insert(key, terminal.pty);
+            self.let_go(key, terminal);
         }
     }
 
@@ -871,8 +964,12 @@ impl Bridge {
             #[cfg(unix)]
             "codex-server" => Ok(self.codex_server(request)),
             "probe" => Ok(json!({})),
-            // The desktop app restarts itself to update only while nothing would end.
-            "busy" => Ok(json!({ "terminals": self.terminals.len() })),
+            // The desktop app restarts itself to update only while nothing would end. A tab the
+            // person opened in Rex outlives the bridge.
+            "busy" => {
+                let ending = |t: &&Terminal| t.program.tab().is_none_or(|tab| tab.owns);
+                Ok(json!({ "terminals": self.terminals.values().filter(ending).count() }))
+            }
             "stop-sharing" => {
                 self.stop_sharing(false);
                 Ok(json!({}))
@@ -888,6 +985,9 @@ impl Bridge {
                 Some(t3) => return t3.ask(t3_threads::Ask::Share(request.clone(), answer)),
                 None => Err("Sharing is stopped on this machine, so its T3 Code threads can't be shared. Resume sharing first.".into()),
             },
+            "rex-tabs" => Ok(json!({ "tabs": self.rex.list(&self.rex_shared()) })),
+            "share-rex" => self.share_rex_locally(request),
+            "unshare-rex" => self.unshare_rex_locally(request),
             _ => Err("Local bridge command failed".into()),
         };
         self.answer(answer, result);
@@ -1165,7 +1265,7 @@ fn new_secret() -> String {
 /// Moves what `partial` holds of whole characters to `output`, keeping the start of one the
 /// program hasn't finished writing. Bytes that are no character become U+FFFD: the room refuses a
 /// string that isn't well formed, and with it the link.
-fn decode(partial: &mut Vec<u8>, output: &mut String) {
+pub(crate) fn decode(partial: &mut Vec<u8>, output: &mut String) {
     let mut rest = &partial[..];
     loop {
         match std::str::from_utf8(rest) {
