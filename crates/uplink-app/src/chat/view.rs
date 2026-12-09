@@ -194,7 +194,7 @@ pub fn conversation(chat: &Chat) -> El {
 }
 
 /// Where the "new" divider goes: before the first message after what you had read when you
-/// opened the conversation, unless you wrote it (lib/chat.ts, `newDividerIndex`).
+/// opened the conversation, unless you wrote it (lib/chat.ts, `unreadMark`).
 fn new_divider(messages: &[Message], read: Option<f64>, me: Option<&str>) -> Option<usize> {
     let read = read?;
     messages
@@ -378,7 +378,7 @@ fn body_view(key: &str, chat: &Chat, message: &Message) -> El {
 }
 
 /// The body with each `<@memberId>` and `<@run:runId>` written as the name it stands for, and
-/// where each mention and `@everyone` is in it (lib/chat.ts, `MENTION_TOKEN` and `EVERYONE`).
+/// where each mention and `@everyone` is in it (lib/chat.ts, `TOKEN` and `encodeMentions`).
 fn mentions(body: &str, names: &HashMap<String, String>, runs: &[super::AddressedRun]) -> (String, Vec<(usize, usize)>) {
     let mut out = String::with_capacity(body.len());
     let mut ranges = Vec::new();
