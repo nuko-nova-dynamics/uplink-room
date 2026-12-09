@@ -1,10 +1,13 @@
-//! `uplink-bridge`, which links this machine to an Uplink Room team. This first part pairs the
-//! machine, unlinks it, and stops a running bridge's sharing; the rest is still in the TypeScript
-//! bridge.
+//! `uplink-bridge`, which links this machine to an Uplink Room team. It pairs the machine, runs
+//! the bridge that shares its terminals and starts the room's runs, shares a terminal from here,
+//! stops sharing and unlinks; the rest is still in the TypeScript bridge.
 
+mod bridge;
 mod config;
 mod local;
 mod lock;
+mod pty;
+mod shell;
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -19,9 +22,7 @@ const PAIR_USAGE: &str = "Usage: uplink-bridge pair <code> --url <convex url>";
 
 /// Commands of the TypeScript bridge that this one doesn't have yet.
 const NOT_YET: &[&str] = &[
-    "run",
     "service",
-    "share",
     "limits",
     "t3-pair",
     "t3-threads",
@@ -58,6 +59,11 @@ async fn run(args: &[String]) -> Result<(), String> {
         .map_or(("", &[][..]), |(command, rest)| (command.as_str(), rest));
     match command {
         "pair" => pair(rest).await,
+        "run" => {
+            let (home, socket) = place()?;
+            bridge::run(&home, &socket).await
+        }
+        "share" => share(rest).await,
         "unlink" => unlink().await,
         "stop-sharing" => stop_sharing().await,
         name if NOT_YET.contains(&name) => Err(format!(
@@ -108,6 +114,32 @@ async fn pair(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+async fn share(args: &[String]) -> Result<(), String> {
+    let (_, socket) = place()?;
+    let words = match args.iter().position(|word| word == "--") {
+        Some(dashes) => &args[dashes + 1..],
+        None => args,
+    };
+    let cwd = std::env::current_dir().map_err(|e| format!("Could not find this folder: {e}"))?;
+    let mut request = json!({ "type": "share", "cwd": cwd.to_string_lossy() });
+    if !words.is_empty() {
+        request["command"] = shell::quote_command(words).into();
+    }
+    match local::request(&socket, request).await {
+        Ok(shared) => {
+            println!(
+                "Sharing terminal {}",
+                shared["localRef"].as_str().unwrap_or_default()
+            );
+            Ok(())
+        }
+        Err(LocalError::NoBridge) => {
+            Err("No bridge is running with this config. Start one with uplink-bridge run.".into())
+        }
+        Err(LocalError::Failed(reason)) => Err(reason),
+    }
+}
+
 async fn unlink() -> Result<(), String> {
     let (home, socket) = place()?;
     match local::request(&socket, json!({ "type": "unlink" })).await {
@@ -136,7 +168,7 @@ async fn stop_sharing() -> Result<(), String> {
 }
 
 /// The machine's system in Node's names, which the room has always been sent.
-fn platform() -> &'static str {
+pub(crate) fn platform() -> &'static str {
     match std::env::consts::OS {
         "macos" => "darwin",
         "windows" => "win32",
