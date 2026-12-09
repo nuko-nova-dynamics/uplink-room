@@ -1,9 +1,14 @@
 //! Sample data in the room's own shapes, for headless renders (`--scene`) and tests. The people,
 //! agents and work are the mockup's.
 
+use jiff::Timestamp;
+use jiff::tz::TimeZone;
 use serde_json::{Value, json};
 
 use crate::shell::Team;
+
+/// Julio's member id in the sample teams, shaped like the room's ids so mentions of it read.
+pub const JULIO: &str = "mjulio0001";
 
 pub fn teams(names: &[&str]) -> Vec<Team> {
     names
@@ -12,6 +17,7 @@ pub fn teams(names: &[&str]) -> Vec<Team> {
         .map(|(i, name)| Team {
             id: format!("team-{i}"),
             name: (*name).into(),
+            me: Some(JULIO.into()),
         })
         .collect()
 }
@@ -85,4 +91,78 @@ pub fn inbox(now_ms: f64) -> Value {
         ],
         "proposals": [],
     })
+}
+
+/// Today, or `days_ago` days before, at a local time, in milliseconds.
+fn at(days_ago: i64, hour: i8, minute: i8) -> f64 {
+    let zone = TimeZone::system();
+    let today = Timestamp::now().to_zoned_datetime(zone.clone()).date();
+    today
+        .checked_sub(jiff::Span::new().days(days_ago))
+        .and_then(|date| date.at(hour, minute, 0, 0).to_zoned_datetime(zone))
+        .map_or(0.0, |at| at.timestamp().as_millisecond() as f64)
+}
+
+fn person(id: &str, name: &str) -> Value {
+    json!({ "memberId": id, "name": name, "kind": "person" })
+}
+
+/// A `channels.list` answer: the mockup's channels, then direct messages.
+pub fn channels() -> Value {
+    let (julio, maria, sam) = (person("mjulio0001", "Julio"), person("mmaria0001", "Maria"), person("msam00001", "Sam"));
+    json!([
+        { "channelId": "ch-reef", "kind": "channel", "name": "reef-runner", "unread": 0, "mentions": 0, "notify": "all", "readSeq": 4, "lastSeq": 4 },
+        { "channelId": "ch-general", "kind": "channel", "name": "general", "unread": 4, "mentions": 0, "notify": "all", "readSeq": 10, "lastSeq": 14 },
+        { "channelId": "ch-website", "kind": "channel", "name": "website", "unread": 2, "mentions": 0, "notify": "none", "readSeq": 3, "lastSeq": 5 },
+        { "channelId": "ch-maria", "kind": "direct", "name": "Maria", "members": [julio, maria], "unread": 2, "mentions": 2, "notify": "all", "readSeq": 2, "lastSeq": 4 },
+        { "channelId": "ch-sam", "kind": "direct", "name": "Sam", "members": [julio, sam], "unread": 0, "mentions": 0, "notify": "all", "readSeq": 7, "lastSeq": 7 },
+        { "channelId": "ch-priya", "kind": "direct", "name": "Priya", "members": [julio, person("mpriya0001", "Priya")], "unread": 0, "mentions": 0, "closed": true, "readSeq": 1, "lastSeq": 1 },
+    ])
+}
+
+fn message(id: &str, seq: u32, author: &Value, posted_at: f64, body: &str) -> Value {
+    json!({
+        "messageId": id, "seq": seq, "author": author, "format": "markdown", "body": body,
+        "replyCount": 0, "reactions": [], "postedAt": posted_at,
+    })
+}
+
+/// A `messages.list` answer for one of the sample conversations, oldest first.
+pub fn messages(channel_id: &str) -> Value {
+    let (julio, maria) = (person("mjulio0001", "Julio"), person("mmaria0001", "Maria"));
+    let codex = json!({ "memberId": "mcodex0001", "name": "Codex", "kind": "agent" });
+    match channel_id {
+        "ch-maria" => json!([
+            message("dm-1", 1, &maria, at(1, 16, 40), "Did the new tile set land?"),
+            message("dm-2", 2, &julio, at(1, 16, 42), "Yes, Codex swapped it in this afternoon."),
+            message("dm-3", 3, &maria, at(0, 9, 58), "<@mjulio0001> can you read the 1.4 release notes before lunch?"),
+            message("dm-4", 4, &maria, at(0, 9, 59), "The draft is in #general."),
+        ]),
+        _ => {
+            let mut question = message("msg-maria", 1, &maria, at(0, 10, 21), "Can someone ship the new level loader?");
+            question["replyCount"] = json!(2);
+            question["lastReplyAt"] = json!(at(0, 10, 24));
+            question["lastReplySeq"] = json!(3);
+            let mut run = message("msg-run", 3, &codex, at(0, 10, 24), "");
+            run["system"] = json!({ "kind": "run", "runId": "r-deploy", "tone": "info", "text": "Codex started a run in #reef-runner on build-linux" });
+            let mut done = message("msg-codex", 4, &codex, at(0, 10, 26), "Tests pass: 214 of 214. The build is ready to deploy.");
+            done["reactions"] = json!([{ "emoji": "👍", "count": 1, "mine": false, "names": ["Maria"] }]);
+            json!([
+                question,
+                message("msg-julio", 2, &julio, at(0, 10, 23), "Can you take this one? Ship it after the test run."),
+                run,
+                done,
+            ])
+        }
+    }
+}
+
+/// A `messages.replies` answer for the replies to Maria's question.
+pub fn replies() -> Value {
+    let julio = person("mjulio0001", "Julio");
+    let codex = json!({ "memberId": "mcodex0001", "name": "Codex", "kind": "agent" });
+    json!([
+        message("reply-1", 5, &julio, at(0, 10, 22), "<@mcodex0001> can you take this after the test run?"),
+        message("reply-2", 6, &codex, at(0, 10, 24), "On it. Starting a run on build-linux."),
+    ])
 }

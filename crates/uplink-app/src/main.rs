@@ -6,6 +6,7 @@
 #![forbid(unsafe_code)]
 
 mod account;
+mod chat;
 mod icons;
 mod inbox;
 mod look;
@@ -51,6 +52,20 @@ const SCENES: &[Scene] = &[
         s.teams = sample::teams(&["Nuko Nova", "Miami Web"]);
         inbox::show_sample(s);
         inbox::settle(s, "t-tiles");
+    }),
+    ("channel", |s| {
+        s.teams = sample::teams(&["Nuko Nova", "Miami Web"]);
+        chat::show_sample(s, "ch-reef");
+    }),
+    ("thread", |s| {
+        s.teams = sample::teams(&["Nuko Nova", "Miami Web"]);
+        chat::show_sample(s, "ch-reef");
+        chat::show_sample_thread(s);
+    }),
+    ("direct", |s| {
+        s.teams = sample::teams(&["Nuko Nova", "Miami Web"]);
+        chat::show_sample(s, "ch-maria");
+        chat::write_sample(s, "Reading them now.");
     }),
 ];
 

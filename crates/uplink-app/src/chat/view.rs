@@ -1,0 +1,638 @@
+//! How conversations look: the sidebar's rows, the open conversation's header, messages and
+//! composer, and a thread in the side panel, as the mockup's conversation view draws them.
+
+use std::collections::HashMap;
+
+use rune::{
+    Current, El, ScrollSpec, Span, auto_grow, col, edit_access, el, icon, rich, row, text,
+    text_input,
+};
+
+use super::{Channel, Chat, Message, send};
+use crate::icons;
+use crate::inbox::count;
+use crate::look::{
+    AUTHOR, BODY, COMPOSE, CURRENT, EVENT, FACES, FAINT, FIELD_FOCUS, HEAD_HEIGHT, HOVER, LINE,
+    LINK, LIVE, MESSAGE, MESSAGE_HOVER, MUTED, ON_PRIMARY, PANEL_WIDTH, PILL, PRIMARY, RAISED,
+    REACTED, SIDEBAR, SMALL, TAG, TEXT, TITLE, UNREAD, WAIT, color, COLUMN_WIDTH,
+};
+use crate::shell::{Place, Shell, icon_button, initials};
+
+/// The team's channels, under Channels. Private channels come with their own item.
+pub fn channel_rows(chat: &Chat, place: Place) -> Vec<El> {
+    conversations(chat, |c| c.kind == "channel")
+        .map(|channel| {
+            let on = place == Place::Conversation && chat.is_open(&channel.channel_id);
+            let tint = color(if on || channel.unread() { TEXT } else { MUTED });
+            let id = channel.channel_id.clone();
+            let mut row = row()
+                .key(format!("channel/{}", channel.channel_id))
+                .role("button")
+                .label(row_label(channel))
+                .focusable(true)
+                .w_full()
+                .min_h(32.0)
+                .px(8.0)
+                .py(6.0)
+                .gap(10.0)
+                .center_y()
+                .radius(8.0)
+                .hover_group()
+                .hover_fill(color(HOVER))
+                .on_press(move |s: &mut Shell| super::open(s, &id))
+                .child(icon(&icons::HASH, 18.0).color(tint).group_color(color(TEXT)))
+                .child(
+                    text(channel.name.as_str())
+                        .font(if channel.unread() { UNREAD } else { BODY })
+                        .color(tint)
+                        .group_color(color(TEXT))
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .truncate()
+                        .a11y_hidden(),
+                );
+            if channel.mentions > 0 {
+                row = row.child(count(channel.mentions));
+            }
+            if on {
+                row = row.current(Current::Page).fill(color(CURRENT));
+            }
+            row
+        })
+        .collect()
+}
+
+/// Your direct messages, under People, newest first: `.person-row`. One you closed stays out
+/// until something new is posted in it.
+pub fn dm_rows(chat: &Chat, place: Place) -> Vec<El> {
+    conversations(chat, |c| c.kind == "direct" && !c.closed)
+        .map(|dm| {
+            let on = place == Place::Conversation && chat.is_open(&dm.channel_id);
+            let id = dm.channel_id.clone();
+            let mut row = row()
+                .key(format!("direct/{}", dm.channel_id))
+                .role("button")
+                .label(row_label(dm))
+                .focusable(true)
+                .w_full()
+                .min_h(32.0)
+                .px(8.0)
+                .py(5.0)
+                .gap(10.0)
+                .center_y()
+                .radius(8.0)
+                .hover_fill(color(HOVER))
+                .on_press(move |s: &mut Shell| super::open(s, &id))
+                .child(face(dm.other(chat.me.as_deref()), &dm.name, 24.0))
+                .child(
+                    text(dm.name.as_str())
+                        .font(if dm.unread() { UNREAD } else { BODY })
+                        .color(color(TEXT))
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .truncate()
+                        .a11y_hidden(),
+                );
+            if dm.mentions > 0 {
+                row = row.child(count(dm.mentions));
+            }
+            if on {
+                row = row.current(Current::Page).fill(color(CURRENT));
+            }
+            row
+        })
+        .collect()
+}
+
+/// A row's name, with what's new in it for a screen reader (Shell.tsx, `UnreadBadges`).
+fn row_label(channel: &Channel) -> String {
+    match channel.mentions {
+        0 if channel.unread() => format!("{}, {} unread", channel.name, channel.unread),
+        0 => channel.name.clone(),
+        1 => format!("{}, 1 mention", channel.name),
+        n => format!("{}, {n} mentions", channel.name),
+    }
+}
+
+fn conversations(chat: &Chat, keep: impl Fn(&Channel) -> bool) -> impl Iterator<Item = &Channel> {
+    chat.channels.iter().flatten().filter(move |c| keep(c))
+}
+
+impl Chat {
+    fn is_open(&self, id: &str) -> bool {
+        self.open.as_ref().is_some_and(|open| open.channel_id == id)
+    }
+}
+
+/// The main view's header for the open conversation: a channel's name at the start, or the
+/// person a direct message is with as `.pill` in the middle.
+pub fn head(chat: &Chat) -> (Option<El>, Option<El>) {
+    let Some(channel) = chat.open_channel() else { return (None, None) };
+    if channel.kind == "direct" {
+        let pill = row()
+            .key("main/pill")
+            .gap(8.0)
+            .center_y()
+            .pl(6.0)
+            .pr(14.0)
+            .py(4.0)
+            .radius(99.0)
+            .fill(color(RAISED))
+            .border(1.0, color(LINE))
+            .child(face(channel.other(chat.me.as_deref()), &channel.name, 28.0))
+            .child(text(channel.name.as_str()).key("main/title").font(PILL).color(color(TEXT)));
+        return (None, Some(pill));
+    }
+    let name = row()
+        .gap(6.0)
+        .center_y()
+        .child(icon(&icons::HASH, 18.0).color(color(TEXT)))
+        .child(text(channel.name.as_str()).key("main/title").font(BODY).color(color(TEXT)).truncate());
+    (Some(name), None)
+}
+
+/// The open conversation: its messages over the composer.
+pub fn conversation(chat: &Chat) -> El {
+    let mut body = col().key("chat").w_full().grow(1.0).min_h(0.0);
+    let (Some(open), Some(channel)) = (&chat.open, chat.open_channel()) else { return body };
+    let mut column = col().key("chat/column").w_full().max_w(COLUMN_WIDTH);
+    if let Some(messages) = &open.messages {
+        // Older messages load once the oldest one loaded comes into view.
+        column = column.child(
+            el().key("chat/older")
+                .w_full()
+                .h(1.0)
+                .on_visible(|s: &mut Shell, seen, _| {
+                    if seen {
+                        super::load_older(s);
+                    }
+                }),
+        );
+        let new_at = new_divider(messages, open.read_at_open, chat.me.as_deref());
+        column = column.children(feed(chat, "chat", messages, None, new_at, open.read_at_open));
+    }
+    body = body.child(
+        col()
+            .key("chat/feed")
+            .w_full()
+            .grow(1.0)
+            .min_h(0.0)
+            .pt(20.0)
+            .px(24.0)
+            .pb(8.0)
+            .items_center()
+            .scroll(ScrollSpec { stick_bottom: true })
+            .child(column),
+    );
+    let placeholder = if channel.kind == "direct" {
+        format!("Message {}", channel.name)
+    } else {
+        format!("Message #{}", channel.name)
+    };
+    let warnings: Vec<&str> = channel.runs.iter().filter_map(|r| r.warning.as_deref()).collect();
+    body.child(composer(chat, "composer", &channel.channel_id, &placeholder, &warnings, false))
+}
+
+/// Where the "new" divider goes: before the first message after what you had read when you
+/// opened the conversation, unless you wrote it (lib/chat.ts, `unreadMark`).
+fn new_divider(messages: &[Message], read: Option<f64>, me: Option<&str>) -> Option<usize> {
+    let read = read?;
+    messages
+        .iter()
+        .position(|m| m.seq.is_some_and(|seq| seq > read) && !m.wrote(me))
+}
+
+/// Messages with their day dividers, under one name while one author keeps writing. `after` is
+/// the message they follow, if it's shown above them: a thread's first message.
+fn feed(
+    chat: &Chat,
+    scope: &str,
+    messages: &[Message],
+    after: Option<&Message>,
+    new_at: Option<usize>,
+    read: Option<f64>,
+) -> Vec<El> {
+    let mut items = Vec::new();
+    let mut day = after.map(|m| m.posted_at);
+    let mut prev: Option<&Message> = None;
+    for (i, message) in messages.iter().enumerate() {
+        if day.is_none_or(|day| !super::same_day(day, message.posted_at)) {
+            items.push(divider(format!("{scope}/day/{}", message.message_id), &day_label(message.posted_at), FAINT));
+            prev = None;
+        }
+        if new_at == Some(i) {
+            items.push(divider(format!("{scope}/new"), "New", LIVE));
+            prev = None;
+        }
+        let continues = prev.is_some_and(|p| message.continues(p));
+        items.push(message_view(chat, scope, message, continues, read));
+        day = Some(message.posted_at);
+        prev = Some(message);
+    }
+    items
+}
+
+/// `.day`: a label between two lines.
+fn divider(key: String, label: &str, tint: u32) -> El {
+    let line = || el().grow(1.0).h(1.0).fill(color(if tint == FAINT { LINE } else { tint }));
+    row()
+        .key(key)
+        .w_full()
+        .mt(8.0)
+        .mb(18.0)
+        .gap(12.0)
+        .center_y()
+        .child(line())
+        .child(text(label).font(SMALL).color(color(tint)))
+        .child(line())
+}
+
+/// "Today", "Yesterday", or "Monday, November 2" with the year when it isn't this one
+/// (lib/chat.ts, `dayLabel`).
+fn day_label(ms: f64) -> String {
+    let (Some(at), Some(now)) = (super::local(ms), super::local(super::now_ms())) else {
+        return String::new();
+    };
+    let days = (now.date() - at.date()).get_days();
+    if days == 0 {
+        "Today".into()
+    } else if days == 1 {
+        "Yesterday".into()
+    } else if at.year() == now.year() {
+        at.strftime("%A, %B %-d").to_string()
+    } else {
+        at.strftime("%A, %B %-d, %Y").to_string()
+    }
+}
+
+/// A message's time, as the mockup writes it: "10:23".
+fn time(ms: f64) -> String {
+    super::local(ms).map_or_else(String::new, |at| at.strftime("%-H:%M").to_string())
+}
+
+/// `.msg`, or a room line (`.event`) for a pin or a run.
+fn message_view(chat: &Chat, scope: &str, message: &Message, continues: bool, read: Option<f64>) -> El {
+    let key = format!("{scope}/message/{}", message.message_id);
+    if let Some(system) = &message.system {
+        let (glyph, said, tint) = if system.kind == "run" {
+            let warn = system.tone.as_deref() == Some("warn");
+            (&icons::TERMINAL, system.text.clone().unwrap_or_default(), if warn { WAIT } else { MUTED })
+        } else {
+            (&icons::PIN, format!("{} pinned a message", message.author.name), MUTED)
+        };
+        return row().key(key).w_full().my(14.0).justify_center().child(
+            row()
+                .px(12.0)
+                .py(4.0)
+                .gap(8.0)
+                .center_y()
+                .child(icon(glyph, 14.0).color(color(tint)))
+                .child(text(said).font(EVENT).color(color(tint)))
+                .child(text(time(message.posted_at)).font(EVENT).color(color(FAINT))),
+        );
+    }
+    let mut content = col().grow(1.0).min_w(0.0);
+    if !continues {
+        let mut meta = row()
+            .gap(8.0)
+            .center_y()
+            .child(text(message.speaker()).font(AUTHOR).color(color(TEXT)));
+        if message.as_run.is_some() {
+            meta = meta.child(tag(&format!("Run, {} answers for it", message.author.name)));
+        } else if message.author.kind == "agent" {
+            meta = meta.child(tag("Agent"));
+        }
+        if message.pinned.is_some() {
+            meta = meta.child(icon(&icons::PIN, 14.0).color(color(MUTED)));
+        }
+        content = content.child(meta.child(text(time(message.posted_at)).font(SMALL).color(color(FAINT))));
+    }
+    content = content.child(body_view(&format!("{key}/body"), chat, message));
+    if !message.reactions.is_empty() {
+        content = content.child(reactions(&key, message));
+    }
+    if message.reply_count > 0 && scope == "chat" {
+        content = content.child(replies_link(&key, message, read));
+    }
+    let face = if continues {
+        el().w(40.0).h(1.0)
+    } else {
+        face(&message.author.member_id, message.speaker(), 40.0)
+    };
+    let mut item = row()
+        .key(key.clone())
+        .w_full()
+        .mx(-8.0)
+        .px(8.0)
+        // A message under the same name sits close to the one before.
+        .py(if continues { 2.0 } else { 6.0 })
+        .gap(12.0)
+        .radius(10.0)
+        .hover_group()
+        .hover_fill(color(MESSAGE_HOVER))
+        .child(face)
+        .child(content);
+    if scope == "chat" && message.deleted_at.is_none() {
+        // Replying starts a thread, or adds to one; it shows while the pointer is on the message.
+        let root = message.message_id.clone();
+        item = item.child(
+            el().pin(None, Some(-12.0), Some(8.0), None)
+                .radius(8.0)
+                .fill(color(RAISED))
+                .border(1.0, color(LINE))
+                .group_opacity(0.0, 1.0)
+                .child(
+                    icon_button(&format!("{key}/reply"), "Reply in thread", &icons::MESSAGES_SQUARE, 28.0)
+                        .on_press(move |s: &mut Shell| super::open_thread(s, &root)),
+                ),
+        );
+    }
+    item
+}
+
+/// `.msg .tag`.
+fn tag(label: &str) -> El {
+    el().radius(4.0)
+        .fill(color(RAISED))
+        .px(6.0)
+        .py(1.0)
+        .child(text(label).font(TAG).color(color(MUTED)))
+}
+
+/// `.msg p`: the message's words, with its mentions as names in the link color.
+fn body_view(key: &str, chat: &Chat, message: &Message) -> El {
+    if message.deleted_at.is_some() {
+        return text("Message deleted").key(key.to_owned()).font(MESSAGE).color(color(FAINT)).mt(2.0);
+    }
+    let (mut said, mentions) = mentions(&message.body, &chat.names, &message.addressed_runs);
+    let mut spans: Vec<Span> = mentions
+        .into_iter()
+        .map(|(start, end)| Span { color: Some(color(LINK)), ..Span::new(start, end) })
+        .collect();
+    if message.edited_at.is_some() {
+        let start = said.len();
+        said.push_str(" (edited)");
+        spans.push(Span { color: Some(color(FAINT)), size: Some(12.0), ..Span::new(start, said.len()) });
+    }
+    rich(said, spans).key(key.to_owned()).font(MESSAGE).color(color(TEXT)).w_full().mt(2.0)
+}
+
+/// The body with each `<@memberId>` and `<@run:runId>` written as the name it stands for, and
+/// where each mention and `@everyone` is in it (lib/chat.ts, `TOKEN` and `encodeMentions`).
+fn mentions(body: &str, names: &HashMap<String, String>, runs: &[super::AddressedRun]) -> (String, Vec<(usize, usize)>) {
+    let mut out = String::with_capacity(body.len());
+    let mut ranges = Vec::new();
+    let mut rest = body;
+    while let Some(at) = rest.find("<@") {
+        out.push_str(&rest[..at]);
+        let after = &rest[at + 2..];
+        let (run, id_start) = match after.strip_prefix("run:") {
+            Some(id) => (true, id),
+            None => (false, after),
+        };
+        let len = id_start.bytes().take_while(|b| b.is_ascii_digit() || b.is_ascii_lowercase()).count();
+        let name = if (8..=64).contains(&len) && id_start[len..].starts_with('>') {
+            let id = &id_start[..len];
+            if run {
+                runs.iter().find(|r| r.run_id == id).map(|r| r.label.clone())
+            } else {
+                names.get(id).cloned()
+            }
+        } else {
+            None
+        };
+        match name {
+            Some(name) => {
+                let start = out.len();
+                out.push('@');
+                out.push_str(&name);
+                ranges.push((start, out.len()));
+                rest = &id_start[len + 1..];
+            }
+            None => {
+                out.push_str("<@");
+                rest = after;
+            }
+        }
+    }
+    out.push_str(rest);
+    let mut from = 0;
+    while let Some(found) = out[from..].to_ascii_lowercase().find("@everyone") {
+        let start = from + found;
+        let end = start + "@everyone".len();
+        let before = out[..start].chars().next_back();
+        let after = out[end..].chars().next();
+        let word = |c: char| c.is_alphanumeric() || c == '_';
+        if before.is_none_or(|c| !word(c) && c != '@') && after.is_none_or(|c| !word(c)) {
+            ranges.push((start, end));
+        }
+        from = end;
+    }
+    ranges.sort_unstable();
+    (out, ranges)
+}
+
+/// `.reacts`: each reaction with its count; yours is pressed, and pressing toggles it.
+fn reactions(key: &str, message: &Message) -> El {
+    let chips = message.reactions.iter().enumerate().map(|(i, reaction)| {
+        let (id, emoji) = (message.message_id.clone(), reaction.emoji.clone());
+        let tint = color(if reaction.mine { TEXT } else { MUTED });
+        row()
+            .key(format!("{key}/react/{i}"))
+            .role("button")
+            .label(format!("{} {}", reaction.emoji, reaction.count))
+            .focusable(true)
+            .checked(reaction.mine)
+            .px(10.0)
+            .py(2.0)
+            .gap(6.0)
+            .center_y()
+            .radius(99.0)
+            .fill(color(if reaction.mine { REACTED } else { RAISED }))
+            .on_press(move |s: &mut Shell| super::react(s, &id, &emoji))
+            .child(text(reaction.emoji.as_str()).font(EVENT).color(tint).a11y_hidden())
+            .child(text(reaction.count.to_string()).font(EVENT).color(tint).a11y_hidden())
+    });
+    row().w_full().mt(6.0).gap(6.0).children(chips)
+}
+
+/// "2 replies" under a message that has them, with "New" when one came after what you had read,
+/// and when the last one came (MessageItem.tsx, `repliesButton`).
+fn replies_link(key: &str, message: &Message, read: Option<f64>) -> El {
+    let said = if message.reply_count == 1 {
+        "1 reply".to_owned()
+    } else {
+        format!("{} replies", message.reply_count)
+    };
+    let root = message.message_id.clone();
+    let mut link = row()
+        .key(format!("{key}/replies"))
+        .role("button")
+        .label(said.as_str())
+        .focusable(true)
+        .mt(4.0)
+        .gap(8.0)
+        .center_y()
+        .on_press(move |s: &mut Shell| super::open_thread(s, &root))
+        .child(text(said.as_str()).font(EVENT).color(color(LINK)).a11y_hidden());
+    let new = matches!((message.last_reply_seq, read), (Some(last), Some(read)) if last > read);
+    if new {
+        link = link.child(tag("New"));
+    }
+    if let Some(at) = message.last_reply_at {
+        link = link.child(text(format!("Last reply {}", time(at))).font(SMALL).color(color(FAINT)));
+    }
+    link
+}
+
+/// A person's or agent's face: their initials on one of the mockup's backgrounds, picked by id
+/// so a face keeps its color.
+fn face(id: &str, name: &str, size: f32) -> El {
+    let shade = FACES[id.bytes().map(usize::from).sum::<usize>() % FACES.len()];
+    el().size(size, size)
+        .radius(size / 2.0)
+        .center()
+        .fill(color(shade))
+        .child(text(initials(name)).font(if size >= 40.0 { TITLE } else { TAG }).color(color(TEXT)))
+        .a11y_hidden()
+}
+
+/// `.composer`: the + button, then the field with its emoji and send buttons. The mic turns into
+/// send once something is written. `reply` sends to the open thread.
+fn composer(chat: &Chat, key: &str, draft: &str, placeholder: &str, notes: &[&str], reply: bool) -> El {
+    let edit = chat.drafts.get(draft);
+    let written = edit.is_some_and(|e| !e.text.trim().is_empty());
+    let focused = edit.is_some_and(|e| e.focused);
+    let owner = draft.to_owned();
+    let empty = rune::TextEdit::new("");
+    let field = text_input(edit.unwrap_or(&empty), COMPOSE)
+        .key(format!("{key}/field"))
+        .label(placeholder)
+        .w_full()
+        .py(5.0)
+        .color(color(TEXT))
+        .placeholder(placeholder, color(FAINT))
+        .caret(color(TEXT), color(REACTED))
+        .on_edit(edit_access(move |s: &mut Shell| s.chat.draft(&owner)))
+        .on_submit(move |s: &mut Shell, _| send(s, reply));
+    let send_button = if written {
+        el().key(format!("{key}/send"))
+            .role("button")
+            .label("Send")
+            .focusable(true)
+            .size(30.0, 30.0)
+            .center()
+            .radius(15.0)
+            .fill(color(PRIMARY))
+            .on_press(move |s: &mut Shell| send(s, reply))
+            .child(icon(&icons::ARROW_UP, 20.0).color(color(ON_PRIMARY)))
+    } else {
+        el().key(format!("{key}/mic"))
+            .role("button")
+            .label("Record a voice message")
+            .focusable(true)
+            .size(30.0, 30.0)
+            .center()
+            .radius(15.0)
+            .hover_group()
+            .hover_fill(color(HOVER))
+            .child(icon(&icons::MIC, 20.0).color(color(MUTED)).group_color(color(TEXT)))
+    };
+    let field_box = row()
+        .key(format!("{key}/box"))
+        .grow(1.0)
+        .min_w(0.0)
+        .min_h(40.0)
+        .pl(16.0)
+        .pr(5.0)
+        .py(4.0)
+        .gap(2.0)
+        .items_end()
+        .radius(20.0)
+        .fill(color(RAISED))
+        .border(1.0, color(if focused { FIELD_FOCUS } else { LINE }))
+        .child(col().grow(1.0).min_w(0.0).child(auto_grow(field, 1, 8)))
+        .child(icon_button(&format!("{key}/emoji"), "Add an emoji", &icons::SMILE, 30.0))
+        .child(send_button);
+    let plus = el()
+        .key(format!("{key}/plus"))
+        .role("button")
+        .label("Add")
+        .focusable(true)
+        .size(40.0, 40.0)
+        .center()
+        .radius(20.0)
+        .fill(color(RAISED))
+        .hover_group()
+        .hover_fill(color(HOVER))
+        .child(icon(&icons::PLUS, 20.0).color(color(MUTED)).group_color(color(TEXT)));
+    let mut lines = col().key(key.to_owned()).w_full().max_w(COLUMN_WIDTH).gap(6.0);
+    for note in notes {
+        lines = lines.child(text(*note).font(SMALL).color(color(WAIT)).wrap());
+    }
+    if let Some(problem) = &chat.problem {
+        lines = lines.child(text(problem.as_str()).key(format!("{key}/problem")).font(SMALL).color(color(FAINT)).wrap());
+    }
+    lines = lines.child(row().w_full().gap(10.0).items_end().child(plus).child(field_box));
+    row().w_full().px(24.0).pb(20.0).justify_center().child(lines)
+}
+
+/// The side panel while a thread is open: its first message, its replies, and a composer that
+/// replies to it.
+pub fn thread_panel(chat: &Chat) -> El {
+    let channel = chat.open_channel();
+    let where_ = channel.map(|c| if c.kind == "direct" { c.name.clone() } else { format!("#{}", c.name) });
+    let mut title = row()
+        .key("thread/title")
+        .grow(1.0)
+        .min_w(0.0)
+        .gap(8.0)
+        .center_y()
+        .child(icon(&icons::MESSAGES_SQUARE, 18.0).color(color(TEXT)))
+        .child(text("Thread").font(TITLE).color(color(TEXT)));
+    if let Some(where_) = where_ {
+        title = title.child(text(where_).font(SMALL).color(color(FAINT)).truncate());
+    }
+    let head = row()
+        .key("thread/head")
+        .w_full()
+        .h(HEAD_HEIGHT)
+        .pl(20.0)
+        .pr(12.0)
+        .gap(8.0)
+        .center_y()
+        .child(title)
+        .child(
+            icon_button("thread/close", "Close thread", &icons::X, 28.0)
+                .on_press(|s: &mut Shell| s.chat.close_thread()),
+        );
+    let mut panel = col()
+        .key("panel")
+        .role("complementary")
+        .label("Thread")
+        .w(PANEL_WIDTH)
+        .h_full()
+        .fill(color(SIDEBAR))
+        .border_sides([0.0, 0.0, 0.0, 1.0], color(LINE))
+        .child(head);
+    let (Some(thread), Some(root)) = (&chat.thread, chat.thread_root()) else { return panel };
+    let mut items = vec![message_view(chat, "thread", root, false, None)];
+    if let Some(replies) = &thread.replies {
+        let said = if replies.len() == 1 { "1 reply".to_owned() } else { format!("{} replies", replies.len()) };
+        items.push(divider("thread/count".into(), &said, FAINT));
+        items.extend(feed(chat, "thread", replies, Some(root), None, None));
+    }
+    panel = panel.child(
+        col()
+            .key("thread/feed")
+            .w_full()
+            .grow(1.0)
+            .min_h(0.0)
+            .pt(12.0)
+            .px(20.0)
+            .pb(8.0)
+            .scroll(ScrollSpec { stick_bottom: true })
+            .children(items),
+    );
+    panel.child(composer(chat, "thread/composer", &thread.root, "Reply", &[], true))
+}
