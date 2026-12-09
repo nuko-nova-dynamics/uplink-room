@@ -16,7 +16,7 @@ use serde_json::{Map, Value};
 use crate::room::{Answer, Room, Watch};
 use crate::shell::{Place, Shell};
 
-pub use view::{channel_rows, conversation, group_rows, head, thread_panel};
+pub use view::{approvals, channel_rows, conversation, group_rows, head, thread_panel};
 pub(crate) use view::{face, mentions};
 
 /// Messages a conversation opens with, and how many more each scroll to the top loads

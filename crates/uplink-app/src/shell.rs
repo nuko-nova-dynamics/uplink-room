@@ -6,6 +6,7 @@ use rune::{
     Current, Cx, El, Icon, ScrollSpec, Spring, col, el, icon, row, text,
 };
 
+use crate::approve::Approvals;
 use crate::runs::{self, Runs};
 use crate::chat::{self, Chat};
 use crate::icons;
@@ -38,6 +39,7 @@ pub struct Shell {
     pub chat: Chat,
     pub people: People,
     pub search: Search,
+    pub approvals: Approvals,
     /// The line to the room, once signed in.
     pub room: Option<Room>,
 }
@@ -465,9 +467,9 @@ fn main_view(s: &Shell) -> El {
     } else if s.place == Place::Terminal {
         body = body.child(runs::view(s));
     } else if s.place == Place::Inbox {
-        body = body.child(inbox::view(&s.inbox));
+        body = body.child(inbox::view(s));
     } else if s.place == Place::Conversation {
-        body = body.child(chat::conversation(&s.chat));
+        body = body.child(chat::conversation(&s.chat, chat::approvals(s)));
     } else if s.place == Place::Board {
         body = body.child(work::view(&s.work));
     } else if s.place == Place::Search {
