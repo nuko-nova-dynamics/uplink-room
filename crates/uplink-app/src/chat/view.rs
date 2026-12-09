@@ -280,16 +280,25 @@ fn message_view(chat: &Chat, scope: &str, message: &Message, continues: bool, re
         } else {
             (&icons::PIN, format!("{} pinned a message", message.author.name), MUTED)
         };
-        return row().key(key).w_full().my(14.0).justify_center().child(
-            row()
-                .px(12.0)
-                .py(4.0)
-                .gap(8.0)
-                .center_y()
-                .child(icon(glyph, 14.0).color(color(tint)))
-                .child(text(said).font(EVENT).color(color(tint)))
-                .child(text(time(message.posted_at)).font(EVENT).color(color(FAINT))),
-        );
+        let mut line = row()
+            .px(12.0)
+            .py(4.0)
+            .gap(8.0)
+            .center_y()
+            .child(icon(glyph, 14.0).color(color(tint)))
+            .child(text(said.as_str()).font(EVENT).color(color(tint)))
+            .child(text(time(message.posted_at)).font(EVENT).color(color(FAINT)));
+        if let Some(run) = system.run_id.clone().filter(|_| system.kind == "run") {
+            line = line
+                .key(format!("{key}/run"))
+                .role("button")
+                .label(said)
+                .focusable(true)
+                .radius(99.0)
+                .hover_fill(color(HOVER))
+                .on_press(move |s: &mut Shell| crate::runs::open_run(s, &run));
+        }
+        return row().key(key).w_full().my(14.0).justify_center().child(line);
     }
     let mut content = col().grow(1.0).min_w(0.0);
     if !continues {

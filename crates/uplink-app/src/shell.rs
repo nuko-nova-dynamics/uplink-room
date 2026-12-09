@@ -6,6 +6,7 @@ use rune::{
     Current, Cx, El, Icon, ScrollSpec, Spring, col, el, icon, row, text,
 };
 
+use crate::runs::{self, Runs};
 use crate::chat::{self, Chat};
 use crate::icons;
 use crate::inbox::{self, Inbox, count};
@@ -28,6 +29,7 @@ pub struct Shell {
     pub problem: Option<String>,
     /// The rail button under the pointer, which rounds its corners less (`.rail .team:hover`).
     rail_hover: Option<String>,
+    pub runs: Runs,
     pub inbox: Inbox,
     pub chat: Chat,
     /// The line to the room, once signed in.
@@ -50,6 +52,7 @@ impl Shell {
     /// Shows team `i`, and its Inbox.
     pub fn open_team(&mut self, i: usize) {
         self.team = i;
+        runs::leave_team(self);
         let team = self.team_id().map(str::to_owned);
         let me = self.teams.get(i).and_then(|team| team.me.clone());
         self.inbox.show_team(self.room.as_ref(), team.clone());
@@ -66,6 +69,8 @@ pub enum Place {
     /// The app opens to the Inbox, as the Electron app did (Shell.tsx).
     #[default]
     Inbox,
+    /// A run's shared terminal, opened from its panel.
+    Terminal,
     Threads,
     Mentions,
     DirectMessages,
@@ -77,6 +82,7 @@ impl Place {
     fn label(self) -> &'static str {
         match self {
             Place::Inbox => "Inbox",
+            Place::Terminal => "Terminal",
             Place::Threads => "Threads",
             Place::Mentions => "Mentions",
             Place::DirectMessages => "Direct messages",
@@ -87,6 +93,7 @@ impl Place {
     fn icon(self) -> &'static Icon {
         match self {
             Place::Inbox => &icons::INBOX,
+            Place::Terminal => &icons::TERMINAL,
             Place::Threads => &icons::MESSAGES_SQUARE,
             Place::Mentions => &icons::AT_SIGN,
             Place::DirectMessages => &icons::INBOX,
@@ -97,6 +104,7 @@ impl Place {
     fn key(self) -> &'static str {
         match self {
             Place::Inbox => "place/inbox",
+            Place::Terminal => "place/terminal",
             Place::Threads => "place/threads",
             Place::Mentions => "place/mentions",
             Place::DirectMessages => "place/direct-messages",
@@ -129,6 +137,11 @@ pub fn view(s: &Shell, cx: &mut Cx<Shell>) -> El {
         } else {
             panel.pin(None, Some(0.0), Some(0.0), Some(0.0))
         });
+    }
+    // A run and a terminal's suggestions take the panel when neither of the above wants it.
+    if !s.members_open && !s.chat.thread_open() && let Some(panel) = runs::panel(s) {
+        let docked = width - beside - PANEL_WIDTH >= PANEL_WIDTH;
+        shell = shell.child(if docked { panel } else { panel.pin(None, Some(0.0), Some(0.0), Some(0.0)) });
     }
     shell
 }
@@ -351,7 +364,9 @@ fn main_view(s: &Shell) -> El {
     } else {
         members
     };
-    let (start, middle) = if s.place == Place::Conversation {
+    let (start, middle) = if s.place == Place::Terminal {
+        runs::head(s)
+    } else if s.place == Place::Conversation {
         chat::head(&s.chat)
     } else {
         let title = text(s.place.label()).key("main/title").font(BODY).color(color(TEXT)).truncate();
@@ -393,6 +408,8 @@ fn main_view(s: &Shell) -> El {
                 .color(color(FAINT))
                 .wrap(),
         );
+    } else if s.place == Place::Terminal {
+        body = body.child(runs::view(s));
     } else if s.place == Place::Inbox {
         body = body.child(inbox::view(&s.inbox));
     } else if s.place == Place::Conversation {

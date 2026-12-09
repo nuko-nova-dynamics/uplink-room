@@ -157,6 +157,94 @@ pub fn messages(channel_id: &str) -> Value {
     }
 }
 
+/// A `machines.list` answer: Julio's build machine, which lets teammates take control.
+pub fn terminal_machines() -> Value {
+    json!([{
+        "machineId": "mc-1", "name": "build-linux", "online": true, "mostOpenAccess": "open",
+        "belongsTo": { "kind": "person", "member": person(JULIO, "Julio") },
+    }])
+}
+
+/// A `teams.members` answer, for whom the wheel can be handed to.
+pub fn terminal_members() -> Value {
+    json!([
+        person(JULIO, "Julio"),
+        person("mmaria0001", "Maria"),
+        person("msam00001", "Sam"),
+        { "memberId": "mcodex0001", "name": "Codex", "kind": "agent" },
+    ])
+}
+
+/// A `runs.get` answer: Codex's deploy, waiting on Julio's approval, or another of the inbox's runs.
+pub fn run(run_id: &str, now_ms: f64) -> Value {
+    let ago = |minutes: f64| now_ms - minutes * 60_000.0;
+    let mut run = json!({
+        "runId": run_id, "taskId": "t-deploy", "title": "Ship the level loader", "harness": "codex",
+        "repo": "reef-runner", "state": "waiting", "driver": person(JULIO, "Julio"),
+        "machine": { "machineId": "mc-1", "name": "build-linux" }, "terminalId": "term-deploy",
+        "startedAt": ago(6.0), "stateChangedAt": ago(2.0),
+        "prompt": { "kind": "approval", "text": "Codex wants to run deploy website --prod", "action": "deploy website --prod", "promptId": "p-1" },
+    });
+    if run_id == "r-tests" {
+        run["state"] = json!("working");
+        run["prompt"] = Value::Null;
+        run["title"] = json!("Write level tests");
+    }
+    run
+}
+
+/// A `terminals.get` answer for the deploy run's terminal, driven by `driver` at `access`.
+pub fn terminal(driver: &str, access: &str) -> Value {
+    let name = |id: &str| match id {
+        JULIO => "Julio",
+        "mmaria0001" => "Maria",
+        _ => "Sam",
+    };
+    json!({
+        "title": "Ship the level loader", "tool": "codex", "status": "live", "access": access,
+        "machine": { "machineId": "mc-1", "name": "build-linux", "mostOpenAccess": "open" },
+        "startedBy": { "memberId": JULIO },
+        "driver": person(driver, name(driver)),
+        "watching": [person(JULIO, "Julio"), person("mmaria0001", "Maria"), person("msam00001", "Sam")],
+    })
+}
+
+/// A `terminals.output` answer: the mockup's test, build and deploy, with the colors a shell sends.
+pub fn terminal_output() -> Value {
+    let data = concat!(
+        "\x1b[1m$\x1b[0m pnpm test --filter levels\r\n",
+        "\x1b[2m> reef-runner@1.3.2 test\x1b[0m\r\n",
+        "\x1b[32m✓\x1b[0m levels/loader.test.ts \x1b[2m(38 tests)\x1b[0m\r\n",
+        "\x1b[32m✓\x1b[0m levels/tiles.test.ts \x1b[2m(176 tests)\x1b[0m\r\n",
+        "\x1b[32m✓ 214 passed\x1b[0m (7.6s)\r\n",
+        "\x1b[1m$\x1b[0m pnpm build\r\n",
+        "\x1b[32m✓ built\x1b[0m in 3.2s\r\n",
+        "\x1b[1m$\x1b[0m deploy website --prod\r\n",
+        "\x1b[33mpaused: waiting for approval\x1b[0m\r\n",
+    );
+    json!({ "chunks": [{ "seq": 1, "data": data }] })
+}
+
+/// A `terminals.suggestions` answer: Maria's command, waiting for whoever drives.
+pub fn suggestions() -> Value {
+    json!([{ "suggestionId": "sg-1", "command": "pnpm test --filter levels --coverage", "from": person("mmaria0001", "Maria") }])
+}
+
+/// A `terminals.wheelRequests` answer: Sam asks for control.
+pub fn wheel_requests() -> Value {
+    json!([{ "requestId": "wr-1", "from": person("msam00001", "Sam") }])
+}
+
+/// A `terminals.inputLog` page, newest first.
+pub fn input_log(now_ms: f64) -> Value {
+    let ago = |minutes: f64| now_ms - minutes * 60_000.0;
+    json!({ "page": [
+        { "data": "deploy website --prod\r", "at": ago(2.0), "by": person(JULIO, "Julio") },
+        { "data": "pnpm build\r", "at": ago(4.0), "by": person(JULIO, "Julio") },
+        { "data": "pnpm test --filter levels\r", "at": ago(5.0), "by": person(JULIO, "Julio"), "suggestedBy": person("mmaria0001", "Maria") },
+    ]})
+}
+
 /// A `messages.replies` answer for the replies to Maria's question.
 pub fn replies() -> Value {
     let julio = person("mjulio0001", "Julio");

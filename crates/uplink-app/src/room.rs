@@ -3,6 +3,7 @@
 //! app's state. Live queries are the same `live:query` watches `uplink mcp` and `uplink wait` use.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use rune::{AppHandle, Tx};
 use serde_json::{Map, Value};
@@ -83,6 +84,16 @@ impl Room {
             }
         });
         Watch(task)
+    }
+
+    /// Hands `done` to the UI thread once `delay` has passed, for a view that keeps time while
+    /// it's open.
+    pub fn after(&self, delay: Duration, done: impl FnOnce(&mut Shell, &mut Tx) + Send + 'static) {
+        let app = self.app.clone();
+        self.runtime.spawn(async move {
+            tokio::time::sleep(delay).await;
+            app.update(done);
+        });
     }
 }
 

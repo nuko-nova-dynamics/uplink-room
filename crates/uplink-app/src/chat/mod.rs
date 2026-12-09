@@ -146,6 +146,9 @@ struct System {
     kind: String,
     text: Option<String>,
     tone: Option<String>,
+    /// The run a run line tells of, which pressing it opens.
+    #[serde(rename = "runId")]
+    run_id: Option<String>,
 }
 
 #[derive(Deserialize)]

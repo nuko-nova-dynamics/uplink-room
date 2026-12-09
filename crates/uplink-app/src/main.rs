@@ -11,6 +11,7 @@ mod icons;
 mod inbox;
 mod look;
 mod room;
+mod runs;
 mod sample;
 mod shell;
 
@@ -41,6 +42,19 @@ const SCENES: &[Scene] = &[
     ("inbox", |s| {
         s.teams = sample::teams(&["Nuko Nova", "Miami Web"]);
         inbox::show_sample(s);
+    }),
+    ("runs-panel", |s| {
+        s.teams = sample::teams(&["Nuko Nova", "Miami Web"]);
+        chat::show_sample(s, "ch-reef");
+        runs::show_sample_run(s, "r-deploy");
+    }),
+    ("runs-terminal", |s| {
+        s.teams = sample::teams(&["Nuko Nova", "Miami Web"]);
+        runs::show_sample_terminal(s, sample::JULIO, "suggest");
+    }),
+    ("runs-terminal-watching", |s| {
+        s.teams = sample::teams(&["Nuko Nova", "Miami Web"]);
+        runs::show_sample_terminal(s, "mmaria0001", "drive");
     }),
     ("inbox-open", |s| {
         s.teams = sample::teams(&["Nuko Nova", "Miami Web"]);
