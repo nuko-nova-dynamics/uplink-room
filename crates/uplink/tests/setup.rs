@@ -13,6 +13,8 @@ fn uplink(home: &Path, args: &[&str]) -> Command {
     }
     command
         .env("HOME", home)
+        // Where Windows finds the home folder.
+        .env("USERPROFILE", home)
         .env("UPLINK_HOME", home.join("uplink"))
         .args(args);
     command
@@ -29,7 +31,7 @@ fn succeeded(output: &Output) {
 #[test]
 fn skills_install_puts_the_skill_where_claude_code_and_codex_find_it() {
     let home = tempfile::tempdir().unwrap();
-    let claude = home.path().join(".claude/skills/uplink");
+    let claude = home.path().join(".claude").join("skills").join("uplink");
     std::fs::create_dir_all(&claude).unwrap();
     std::fs::write(claude.join("old.md"), "an earlier copy").unwrap();
 
@@ -38,7 +40,7 @@ fn skills_install_puts_the_skill_where_claude_code_and_codex_find_it() {
         .unwrap();
     succeeded(&output);
     let installed: Value = serde_json::from_slice(&output.stdout).unwrap();
-    let codex = home.path().join(".agents/skills/uplink");
+    let codex = home.path().join(".agents").join("skills").join("uplink");
     assert_eq!(
         installed,
         json!([{ "target": "claude", "path": claude }, { "target": "codex", "path": codex }])
@@ -58,11 +60,11 @@ fn skills_install_puts_the_skill_where_claude_code_and_codex_find_it() {
         .output()
         .unwrap();
     succeeded(&output);
-    assert!(config.join("skills/uplink/SKILL.md").exists());
+    assert!(config.join("skills").join("uplink").join("SKILL.md").exists());
     assert!(
         text(&output.stdout).starts_with(&format!(
             "Installed the uplink skill for Claude Code in {}\n",
-            config.join("skills/uplink").display()
+            config.join("skills").join("uplink").display()
         )),
         "{}",
         text(&output.stdout)
