@@ -357,6 +357,60 @@ pub fn replies() -> Value {
     ])
 }
 
+/// A `messages.search` answer for "test run", best match first: a reply in a thread, messages in
+/// #reef-runner, a direct message, and an older message in #general with a file.
+pub fn search_results() -> Value {
+    let (julio, sam) = (person("mjulio0001", "Julio"), person("msam00001", "Sam"));
+    let codex = json!({ "memberId": "mcodex0001", "name": "Codex", "kind": "agent" });
+    let place = |id: &str, kind: &str, name: &str| json!({ "channelId": id, "kind": kind, "name": name });
+    let found = |mut message: Value, channel: Value| {
+        message["channelId"] = channel["channelId"].clone();
+        message["channel"] = channel;
+        message
+    };
+    let reef = place("ch-reef", "channel", "reef-runner");
+    let mut reply = message("reply-1", 5, &julio, at(0, 10, 22), "<@mcodex0001> can you take this after the test run?");
+    reply["replyTo"] = json!("msg-maria");
+    let mut notes = message("msg-notes", 2, &person("mmaria0001", "Maria"), at(6, 15, 5), NOTES);
+    notes["attachments"] = json!([{ "attachmentId": "att-plan", "name": "planning.pdf", "contentType": "application/pdf", "size": 182_000 }]);
+    json!({
+        "results": [
+            found(reply, reef.clone()),
+            found(message("msg-julio", 2, &julio, at(0, 10, 23), "Can you take this one? Ship it after the test run."), reef.clone()),
+            found(message("msg-codex", 4, &codex, at(0, 10, 26), "Tests pass: 214 of 214. The build is ready to deploy."), reef),
+            found(message("dm-run", 8, &sam, at(1, 18, 12), "Is the test run on build-linux green yet? I want to tag 1.4 tonight."), place("ch-sam", "direct", "Sam")),
+            found(notes, place("ch-general", "channel", "general")),
+        ],
+        "cursor": "5",
+        "isDone": true,
+    })
+}
+
+const NOTES: &str = "Notes from Thursday's planning: we move the level editor to the new tile format and keep \
+    the old loader behind a flag for one more release. Before every merge to main we do a full test run on \
+    build-linux and build-mac, so nothing ships without both green. Sam owns the checklist and <@mjulio0001> \
+    owns the flag.";
+
+/// A `messages.around` answer for one of the sample search results: the top-level messages
+/// around it, or around the message it replies to.
+pub fn around(message_id: &str) -> Value {
+    let maria = person("mmaria0001", "Maria");
+    match message_id {
+        "msg-notes" => json!({
+            "messages": [
+                message("msg-plan", 1, &maria, at(6, 15, 1), "Planning starts in five minutes."),
+                message("msg-notes", 2, &maria, at(6, 15, 5), NOTES),
+                message("msg-thanks", 3, &person("msam00001", "Sam"), at(6, 15, 9), "Thanks, I'll start the checklist."),
+            ],
+            "anchorId": "msg-notes", "targetId": "msg-notes", "hasOlder": false, "hasNewer": true,
+        }),
+        _ => json!({
+            "messages": messages("ch-reef"),
+            "anchorId": "msg-maria", "targetId": message_id, "hasOlder": false, "hasNewer": false,
+        }),
+    }
+}
+
 /// A `projects.list` answer.
 pub fn projects() -> Value {
     json!([

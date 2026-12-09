@@ -169,20 +169,44 @@ pub fn conversation(chat: &Chat) -> El {
     let mut body = col().key("chat").w_full().grow(1.0).min_h(0.0);
     let (Some(open), Some(channel)) = (&chat.open, chat.open_channel()) else { return body };
     let mut column = col().key("chat/column").w_full().max_w(COLUMN_WIDTH);
-    if let Some(messages) = &open.messages {
-        // Older messages load once the oldest one loaded comes into view.
-        column = column.child(
-            el().key("chat/older")
-                .w_full()
-                .h(1.0)
-                .on_visible(|s: &mut Shell, seen, _| {
-                    if seen {
-                        super::load_older(s);
-                    }
-                }),
-        );
+    // Opened at an older message: the ones around it, until you jump to the newest.
+    let around = open.around_shown();
+    if let Some(messages) = open.shown() {
+        if !around {
+            // Older messages load once the oldest one loaded comes into view.
+            column = column.child(
+                el().key("chat/older")
+                    .w_full()
+                    .h(1.0)
+                    .on_visible(|s: &mut Shell, seen, _| {
+                        if seen {
+                            super::load_older(s);
+                        }
+                    }),
+            );
+        }
         let new_at = new_divider(messages, open.read_at_open, chat.me_here());
         column = column.children(feed(chat, "chat", messages, None, new_at, open.read_at_open));
+        if around {
+            column = column.child(
+                row().w_full().my(14.0).justify_center().child(
+                    row()
+                        .key("chat/newest")
+                        .role("button")
+                        .label("Jump to the newest messages")
+                        .focusable(true)
+                        .px(12.0)
+                        .py(4.0)
+                        .gap(8.0)
+                        .center_y()
+                        .radius(99.0)
+                        .hover_fill(color(HOVER))
+                        .on_press_tx(|s: &mut Shell, tx| super::jump_to_newest(s, tx))
+                        .child(icon(&icons::ARROW_DOWN, 14.0).color(color(LINK)))
+                        .child(text("Jump to the newest messages").font(EVENT).color(color(LINK)).a11y_hidden()),
+                ),
+            );
+        }
     }
     body = body.child(
         col()
@@ -368,6 +392,10 @@ fn message_view(chat: &Chat, scope: &str, message: &Message, continues: bool, re
         .hover_fill(color(MESSAGE_HOVER))
         .child(face)
         .child(content);
+    // The message the conversation was opened at, such as a search result.
+    if chat.target() == Some(message.message_id.as_str()) {
+        item = item.fill(color(REACTED));
+    }
     // A Pair has no threads.
     if scope == "chat" && message.deleted_at.is_none() && chat.open_pair().is_none() {
         // Replying starts a thread, or adds to one; it shows while the pointer is on the message.
@@ -416,7 +444,7 @@ fn body_view(key: &str, chat: &Chat, message: &Message) -> El {
 
 /// The body with each `<@memberId>` and `<@run:runId>` written as the name it stands for, and
 /// where each mention and `@everyone` is in it (lib/chat.ts, `TOKEN` and `encodeMentions`).
-fn mentions(body: &str, names: &HashMap<String, String>, runs: &[super::AddressedRun]) -> (String, Vec<(usize, usize)>) {
+pub(crate) fn mentions(body: &str, names: &HashMap<String, String>, runs: &[super::AddressedRun]) -> (String, Vec<(usize, usize)>) {
     let mut out = String::with_capacity(body.len());
     let mut ranges = Vec::new();
     let mut rest = body;

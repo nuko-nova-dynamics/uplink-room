@@ -42,7 +42,7 @@ pub struct Pairs {
 enum Start {
     /// With why a new Pair couldn't be made, once it couldn't.
     Menu { problem: Option<String> },
-    Join { field: TextEdit, busy: bool, problem: Option<String> },
+    Join { field: Box<TextEdit>, busy: bool, problem: Option<String> },
 }
 
 enum Code {
@@ -360,7 +360,7 @@ fn start_pop(start: &Start) -> [El; 2] {
                 item("pairs/join", &icons::LINK, "Join with a code").on_press(|s: &mut Shell| {
                     let mut field = TextEdit::new("");
                     field.focused = true;
-                    s.pairs.start = Some(Start::Join { field, busy: false, problem: None });
+                    s.pairs.start = Some(Start::Join { field: Box::new(field), busy: false, problem: None });
                 }),
             ];
             if let Some(problem) = problem {

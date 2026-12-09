@@ -17,7 +17,7 @@ use crate::room::{Answer, Room, Watch};
 use crate::shell::{Place, Shell};
 
 pub use view::{channel_rows, conversation, group_rows, head, thread_panel};
-pub(crate) use view::face;
+pub(crate) use view::{face, mentions};
 
 /// Messages a conversation opens with, and how many more each scroll to the top loads
 /// (apps/desktop/src/renderer/views/ChannelView.tsx, `PAGE`).
@@ -240,7 +240,7 @@ struct RunLabel {
 
 #[derive(Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct AddressedRun {
+pub(crate) struct AddressedRun {
     run_id: String,
     label: String,
 }
@@ -280,6 +280,25 @@ struct Open {
     /// after it.
     read_at_open: Option<f64>,
     watch: Option<Watch>,
+    /// The message it was opened at, such as a search result's.
+    target: Option<Target>,
+}
+
+/// A message a conversation was opened at, shown highlighted.
+struct Target {
+    message_id: String,
+    /// The top-level message it is, or replies to: the one the conversation shows.
+    anchor: Option<String>,
+    /// The messages around it (`messages.around`), shown in place of the newest ones while it
+    /// is older than they are.
+    around: Option<Vec<Message>>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Around {
+    messages: Vec<Message>,
+    anchor_id: String,
 }
 
 struct Thread {
@@ -470,7 +489,7 @@ impl Chat {
     }
 
     /// The private channel open in the main view: its id, name, members and who created it.
-    pub(crate) fn open_private(&self) -> Option<(&str, &str, Vec<(&str, &str)>, Option<&str>)> {
+    pub(crate) fn open_private(&self) -> Option<PrivateView<'_>> {
         let channel = self.open_channel().filter(|c| c.kind == "private")?;
         let members = channel.members.iter().map(|m| (m.member_id.as_str(), m.name.as_str())).collect();
         Some((&channel.channel_id, &channel.name, members, channel.created_by.as_deref()))
@@ -489,11 +508,6 @@ impl Chat {
         self.me.as_deref()
     }
 
-    /// Members' names by id.
-    pub fn names(&self) -> &HashMap<String, String> {
-        &self.names
-    }
-
     fn open_channel(&self) -> Option<&Channel> {
         self.channel(&self.open.as_ref()?.channel_id)
     }
@@ -501,7 +515,30 @@ impl Chat {
     /// The open thread's first message, from the open conversation.
     fn thread_root(&self) -> Option<&Message> {
         let root = &self.thread.as_ref()?.root;
-        self.open.as_ref()?.messages.as_ref()?.iter().find(|m| &m.message_id == root)
+        self.open.as_ref()?.shown()?.iter().find(|m| &m.message_id == root)
+    }
+
+    /// The message the open conversation was opened at, shown highlighted.
+    fn target(&self) -> Option<&str> {
+        Some(self.open.as_ref()?.target.as_ref()?.message_id.as_str())
+    }
+
+    /// Members' names by id, for `<@memberId>` mentions and for picking someone.
+    pub fn names(&self) -> &HashMap<String, String> {
+        &self.names
+    }
+
+    /// The team's conversations you can see, by id, as a picker names them: `#general`, or a
+    /// private channel's or direct message's own name.
+    pub fn places(&self) -> Vec<(String, String)> {
+        self.channels
+            .iter()
+            .flatten()
+            .map(|c| {
+                let label = if c.kind == "channel" { format!("#{}", c.name) } else { c.name.clone() };
+                (c.channel_id.clone(), label)
+            })
+            .collect()
     }
 
     /// A conversation's name, such as the channel a call is in.
@@ -548,9 +585,36 @@ impl Chat {
 
     /// Finds a message in the open conversation or its thread.
     fn message_mut(&mut self, id: &str) -> Option<&mut Message> {
-        let listed = self.open.as_mut().and_then(|o| o.messages.as_mut()).into_iter().flatten();
+        let listed = self.open.as_mut().and_then(Open::shown_mut).into_iter().flatten();
         let replies = self.thread.as_mut().and_then(|t| t.replies.as_mut()).into_iter().flatten();
         listed.chain(replies).find(|m| m.message_id == id)
+    }
+}
+
+impl Open {
+    /// The messages the conversation shows: the newest ones, or the ones around the message it
+    /// was opened at while that one is older than they are.
+    fn shown(&self) -> Option<&Vec<Message>> {
+        if self.around_shown() {
+            self.target.as_ref()?.around.as_ref()
+        } else {
+            self.messages.as_ref()
+        }
+    }
+
+    fn shown_mut(&mut self) -> Option<&mut Vec<Message>> {
+        if self.around_shown() {
+            self.target.as_mut()?.around.as_mut()
+        } else {
+            self.messages.as_mut()
+        }
+    }
+
+    /// Whether it shows the messages around the one it was opened at: the newest loaded don't
+    /// reach that one.
+    fn around_shown(&self) -> bool {
+        let Some(Target { anchor: Some(anchor), around: Some(_), .. }) = &self.target else { return false };
+        !self.messages.iter().flatten().any(|m| &m.message_id == anchor)
     }
 }
 
@@ -572,6 +636,7 @@ fn open(s: &mut Shell, channel_id: &str) {
         limit: PAGE,
         read_at_open,
         watch: None,
+        target: None,
     });
     watch_messages(s);
     mark_read(s);
@@ -593,6 +658,69 @@ pub(crate) fn pairs_changed(s: &mut Shell) {
     mark_read(s);
 }
 
+/// Opens a conversation at one of its messages, highlighted: among the messages around it when
+/// it's older than the newest ones, and a reply in its thread (`messages.around`).
+pub fn open_at(s: &mut Shell, channel_id: &str, message_id: &str) {
+    open(s, channel_id);
+    let Some(open) = s.chat.open.as_mut().filter(|o| o.channel_id == channel_id) else { return };
+    open.target = Some(Target { message_id: message_id.to_owned(), anchor: None, around: None });
+    let (Some(room), Some(team)) = (&s.room, &s.chat.team) else { return };
+    let mut args = team_args(team);
+    args.insert("messageId".into(), Value::String(message_id.to_owned()));
+    let target = message_id.to_owned();
+    room.call("messages.around", args, move |s, tx, answer| {
+        apply_around(s, &target, answer);
+        reveal(s, tx);
+    });
+}
+
+/// Shows the messages around the one a conversation was opened at, and its thread when it's a
+/// reply. The room answers null for a message you can no longer see.
+pub(crate) fn apply_around(s: &mut Shell, message_id: &str, answer: Answer) {
+    let around = match answer.and_then(|v| serde_json::from_value::<Option<Around>>(v).map_err(|e| e.to_string())) {
+        Ok(around) => around,
+        Err(problem) => {
+            s.chat.problem = Some(problem);
+            return;
+        }
+    };
+    let Some(target) = s.chat.open.as_mut().and_then(|o| o.target.as_mut()) else { return };
+    if target.message_id != message_id {
+        return;
+    }
+    let Some(around) = around else {
+        if let Some(open) = s.chat.open.as_mut() {
+            open.target = None;
+        }
+        return;
+    };
+    let reply = around.anchor_id != message_id;
+    target.anchor = Some(around.anchor_id.clone());
+    target.around = Some(around.messages);
+    if reply {
+        open_thread(s, &around.anchor_id);
+    }
+}
+
+/// Scrolls the message a conversation was opened at into view, in the thread when it's a reply.
+fn reveal(s: &Shell, tx: &mut rune::Tx) {
+    let Some(target) = s.chat.open.as_ref().and_then(|o| o.target.as_ref()) else { return };
+    let reply = target.anchor.as_ref().is_some_and(|anchor| anchor != &target.message_id);
+    let scope = if reply { "thread" } else { "chat" };
+    tx.scroll_into_view(format!("{scope}/message/{}", target.message_id));
+}
+
+/// Leaves the messages around the one a conversation was opened at for its newest ones.
+fn jump_to_newest(s: &mut Shell, tx: &mut rune::Tx) {
+    if let Some(open) = s.chat.open.as_mut() {
+        open.target = None;
+    }
+    tx.scroll_to_bottom("chat/feed");
+}
+
+/// An open private channel: its id, name, members (id and name) and who made it.
+pub(crate) type PrivateView<'a> = (&'a str, &'a str, Vec<(&'a str, &'a str)>, Option<&'a str>);
+
 fn watch_messages(s: &mut Shell) {
     let pair = s.chat.open_pair().is_some();
     let (Some(room), Some(open)) = (&s.room, &mut s.chat.open) else { return };
@@ -611,9 +739,13 @@ fn watch_messages(s: &mut Shell) {
     let mut args = team_args(team);
     args.insert("channelId".into(), Value::String(channel.clone()));
     args.insert("limit".into(), Value::from(open.limit));
-    open.watch = Some(room.watch("messages.list", args, move |s, _, answer| {
+    open.watch = Some(room.watch("messages.list", args, move |s, tx, answer| {
+        let first = s.chat.open.as_ref().is_some_and(|o| o.messages.is_none());
         s.chat.apply_messages(&channel, answer);
         mark_read(s);
+        if first {
+            reveal(s, tx);
+        }
     }));
 }
 
