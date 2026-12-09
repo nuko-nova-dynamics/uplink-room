@@ -252,6 +252,7 @@ pub fn run(run_id: &str, now_ms: f64) -> Value {
         run["state"] = json!("working");
         run["prompt"] = Value::Null;
         run["title"] = json!("Write level tests");
+        run["spaceId"] = json!("sp-qa");
     }
     run
 }

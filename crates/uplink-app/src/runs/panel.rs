@@ -16,7 +16,7 @@ use crate::shell::{Shell, icon_button};
 const NEEDS_YOU: rune::TextStyle = rune::TextStyle { weight: 600.0, ..SMALL };
 
 /// The mockup's red, for what failed (`.kv` Changes, "−37").
-pub(super) const FAILED: u32 = 0xf2868b;
+pub(crate) const FAILED: u32 = 0xf2868b;
 
 /// The side panel for the open run.
 pub fn panel(s: &Shell) -> Option<El> {
@@ -319,6 +319,14 @@ fn actions(open: &OpenRun, run: &Run, offline: bool) -> El {
                 .on_press(move |s: &mut Shell| open_terminal(s, &terminal)),
         );
     }
+    if let Some(space) = run.space_id.clone() {
+        actions = actions.child(
+            super::with_icon("run/open-space", "Open Space", &icons::COMPUTER, true)
+                .grow(1.0)
+                .justify_center()
+                .on_press(move |s: &mut Shell| crate::spaces::open_space(s, &space)),
+        );
+    }
     if !finished(run) && run.a2a.is_none() && run.harness != "a2a" && !stop_pending(run) {
         let (said, why) = if offline {
             let machine = run.machine.as_ref().map_or("Its machine", |m| m.name.as_str());
@@ -379,7 +387,7 @@ fn kv(name: &str, value: El) -> El {
 }
 
 /// `.btn.pri`.
-pub(super) fn primary(key: &str, label: &str) -> El {
+pub(crate) fn primary(key: &str, label: &str) -> El {
     row()
         .key(key.to_owned())
         .role("button")

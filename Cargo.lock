@@ -6137,6 +6137,7 @@ dependencies = [
  "serde_json",
  "tokio",
  "uplink-core",
+ "url",
  "vt100",
 ]
 
@@ -6150,7 +6151,7 @@ dependencies = [
  "jiff",
  "libc",
  "portable-pty",
- "reqwest",
+ "reqwest 0.13.5",
  "serde_json",
  "sha2",
  "tempfile",

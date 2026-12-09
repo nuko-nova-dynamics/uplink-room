@@ -16,6 +16,7 @@ mod room;
 mod runs;
 mod sample;
 mod shell;
+mod spaces;
 mod work;
 
 use rune::{App, AppSpec, Chrome};
@@ -71,6 +72,14 @@ const SCENES: &[Scene] = &[
     ("runs-terminal-watching", |s| {
         s.teams = sample::teams(&["Nuko Nova", "Miami Web"]);
         runs::show_sample_terminal(s, "mmaria0001", "drive");
+    }),
+    ("space", |s| {
+        s.teams = sample::teams(&["Nuko Nova", "Miami Web"]);
+        spaces::show_sample(s, sample::JULIO, "suggest");
+    }),
+    ("space-watching", |s| {
+        s.teams = sample::teams(&["Nuko Nova", "Miami Web"]);
+        spaces::show_sample(s, "mmaria0001", "drive");
     }),
     ("inbox-open", |s| {
         s.teams = sample::teams(&["Nuko Nova", "Miami Web"]);
