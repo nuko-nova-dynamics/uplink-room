@@ -220,6 +220,94 @@ pub fn messages(channel_id: &str) -> Value {
     }
 }
 
+/// A `machines.list` answer: Julio's build machine, which lets teammates take control.
+pub fn terminal_machines() -> Value {
+    json!([{
+        "machineId": "mc-1", "name": "build-linux", "online": true, "mostOpenAccess": "open",
+        "belongsTo": { "kind": "person", "member": person(JULIO, "Julio") },
+    }])
+}
+
+/// A `teams.members` answer, for whom the wheel can be handed to.
+pub fn terminal_members() -> Value {
+    json!([
+        person(JULIO, "Julio"),
+        person("mmaria0001", "Maria"),
+        person("msam00001", "Sam"),
+        { "memberId": "mcodex0001", "name": "Codex", "kind": "agent" },
+    ])
+}
+
+/// A `runs.get` answer: Codex's deploy, waiting on Julio's approval, or another of the inbox's runs.
+pub fn run(run_id: &str, now_ms: f64) -> Value {
+    let ago = |minutes: f64| now_ms - minutes * 60_000.0;
+    let mut run = json!({
+        "runId": run_id, "taskId": "t-deploy", "title": "Ship the level loader", "harness": "codex",
+        "repo": "reef-runner", "state": "waiting", "driver": person(JULIO, "Julio"),
+        "machine": { "machineId": "mc-1", "name": "build-linux" }, "terminalId": "term-deploy",
+        "startedAt": ago(6.0), "stateChangedAt": ago(2.0),
+        "prompt": { "kind": "approval", "text": "Codex wants to run deploy website --prod", "action": "deploy website --prod", "promptId": "p-1" },
+    });
+    if run_id == "r-tests" {
+        run["state"] = json!("working");
+        run["prompt"] = Value::Null;
+        run["title"] = json!("Write level tests");
+    }
+    run
+}
+
+/// A `terminals.get` answer for the deploy run's terminal, driven by `driver` at `access`.
+pub fn terminal(driver: &str, access: &str) -> Value {
+    let name = |id: &str| match id {
+        JULIO => "Julio",
+        "mmaria0001" => "Maria",
+        _ => "Sam",
+    };
+    json!({
+        "title": "Ship the level loader", "tool": "codex", "status": "live", "access": access,
+        "machine": { "machineId": "mc-1", "name": "build-linux", "mostOpenAccess": "open" },
+        "startedBy": { "memberId": JULIO },
+        "driver": person(driver, name(driver)),
+        "watching": [person(JULIO, "Julio"), person("mmaria0001", "Maria"), person("msam00001", "Sam")],
+    })
+}
+
+/// A `terminals.output` answer: the mockup's test, build and deploy, with the colors a shell sends.
+pub fn terminal_output() -> Value {
+    let data = concat!(
+        "\x1b[1m$\x1b[0m pnpm test --filter levels\r\n",
+        "\x1b[2m> reef-runner@1.3.2 test\x1b[0m\r\n",
+        "\x1b[32m✓\x1b[0m levels/loader.test.ts \x1b[2m(38 tests)\x1b[0m\r\n",
+        "\x1b[32m✓\x1b[0m levels/tiles.test.ts \x1b[2m(176 tests)\x1b[0m\r\n",
+        "\x1b[32m✓ 214 passed\x1b[0m (7.6s)\r\n",
+        "\x1b[1m$\x1b[0m pnpm build\r\n",
+        "\x1b[32m✓ built\x1b[0m in 3.2s\r\n",
+        "\x1b[1m$\x1b[0m deploy website --prod\r\n",
+        "\x1b[33mpaused: waiting for approval\x1b[0m\r\n",
+    );
+    json!({ "chunks": [{ "seq": 1, "data": data }] })
+}
+
+/// A `terminals.suggestions` answer: Maria's command, waiting for whoever drives.
+pub fn suggestions() -> Value {
+    json!([{ "suggestionId": "sg-1", "command": "pnpm test --filter levels --coverage", "from": person("mmaria0001", "Maria") }])
+}
+
+/// A `terminals.wheelRequests` answer: Sam asks for control.
+pub fn wheel_requests() -> Value {
+    json!([{ "requestId": "wr-1", "from": person("msam00001", "Sam") }])
+}
+
+/// A `terminals.inputLog` page, newest first.
+pub fn input_log(now_ms: f64) -> Value {
+    let ago = |minutes: f64| now_ms - minutes * 60_000.0;
+    json!({ "page": [
+        { "data": "deploy website --prod\r", "at": ago(2.0), "by": person(JULIO, "Julio") },
+        { "data": "pnpm build\r", "at": ago(4.0), "by": person(JULIO, "Julio") },
+        { "data": "pnpm test --filter levels\r", "at": ago(5.0), "by": person(JULIO, "Julio"), "suggestedBy": person("mmaria0001", "Maria") },
+    ]})
+}
+
 /// A `messages.replies` answer for the replies to Maria's question.
 pub fn replies() -> Value {
     let julio = person("mjulio0001", "Julio");
@@ -257,7 +345,7 @@ pub fn people() -> Value {
     ])
 }
 
-fn run(id: &str, harness: &str, state: &str, driver: &Value, machine: Option<(&str, &str)>) -> Value {
+fn task_run(id: &str, harness: &str, state: &str, driver: &Value, machine: Option<(&str, &str)>) -> Value {
     let mut run = json!({
         "runId": id, "harness": harness, "state": state, "private": false, "driver": driver,
         "startedAt": at(0, 9, 0), "stateChangedAt": at(0, 10, 0),
@@ -290,19 +378,19 @@ pub fn board(project: Option<&str>) -> Value {
     let studio = Some(("mc-studio", "studio-mac"));
     let reef = Some("p-reef");
     let mut deploy = card("t-deploy", reef, "Ship the level loader", &julio, "needs_someone", "waiting",
-        json!([run("r-deploy", "codex", "waiting", &julio, linux)]));
+        json!([task_run("r-deploy", "codex", "waiting", &julio, linux)]));
     deploy["waitingOn"] = json!([julio]);
     let mut release = card("t-release", reef, "Plan the 1.4 release", &maria, "needs_someone", "waiting",
-        json!([run("r-release", "hermes-agent", "waiting", &maria, linux)]));
+        json!([task_run("r-release", "hermes-agent", "waiting", &maria, linux)]));
     release["waitingOn"] = json!([maria]);
     let crash = card("t-crash", reef, "Fix the save crash", &julio, "needs_someone", "failed", json!([
-        run("r-crash-1", "codex", "failed", &julio, linux),
-        run("r-crash-2", "claude-code", "done", &julio, linux),
+        task_run("r-crash-1", "codex", "failed", &julio, linux),
+        task_run("r-crash-2", "claude-code", "done", &julio, linux),
     ]));
     let tests = card("t-tests", reef, "Write level tests", &julio, "working", "working",
-        json!([run("r-tests", "claude-code", "working", &claude, linux)]));
+        json!([task_run("r-tests", "claude-code", "working", &claude, linux)]));
     let ambience = card("t-ambience", reef, "Mix the reef ambience", &sam, "working", "working",
-        json!([run("r-ambience", "codex", "working", &sam, studio)]));
+        json!([task_run("r-ambience", "codex", "working", &sam, studio)]));
     let mut boss = card("t-boss", reef, "Design the boss fight", &priya, "not_started", "not_started", json!([]));
     boss["description"] = json!("A three-phase fight at the bottom of the trench. Start once the level tests pass.");
     boss["needs"] = json!([{ "taskId": "t-tests", "title": "Write level tests", "closed": false }]);
@@ -311,8 +399,8 @@ pub fn board(project: Option<&str>) -> Value {
         "via": "terminal", "queuedAt": at(0, 9, 30), "queuedBy": priya,
     });
     let mut tiles = card("t-tiles", reef, "Swap in the new tile set", &julio, "done", "done", json!([
-        run("r-tiles-1", "codex", "done", &julio, linux),
-        run("r-tiles-2", "claude-code", "done", &julio, linux),
+        task_run("r-tiles-1", "codex", "done", &julio, linux),
+        task_run("r-tiles-2", "claude-code", "done", &julio, linux),
     ]));
     tiles["description"] = json!("Two takes on the new tiles. Keep the one that reads better at small sizes.");
     tiles["pullRequests"] = json!([{
@@ -321,9 +409,9 @@ pub fn board(project: Option<&str>) -> Value {
         "review": "approved", "checks": "passing",
     }]);
     let mut splash = card("t-splash", reef, "Add splash sounds", &julio, "done", "stopped", json!([
-        run("r-splash-1", "codex", "stopped", &julio, linux),
-        run("r-splash-2", "codex", "stopped", &julio, linux),
-        run("r-splash-3", "claude-code", "done", &julio, linux),
+        task_run("r-splash-1", "codex", "stopped", &julio, linux),
+        task_run("r-splash-2", "codex", "stopped", &julio, linux),
+        task_run("r-splash-3", "claude-code", "done", &julio, linux),
     ]));
     splash["settled"] = json!(true);
     let domain = card("t-domain", None, "Renew the domain", &julio, "not_started", "not_started", json!([]));
@@ -337,7 +425,7 @@ pub fn closed_tasks() -> Value {
     let closed = |id: &str, title: &str, days_ago: i64| {
         let kept = format!("r-{id}");
         let mut task = card(id, Some("p-reef"), title, &julio, "done", "done",
-            json!([run(&kept, "codex", "done", &julio, Some(("mc-linux", "build-linux")))]));
+            json!([task_run(&kept, "codex", "done", &julio, Some(("mc-linux", "build-linux")))]));
         task["closedAt"] = json!(at(days_ago, 17, 0));
         task["keptRunId"] = json!(kept);
         task

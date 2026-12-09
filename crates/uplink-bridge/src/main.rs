@@ -9,6 +9,8 @@ mod bridge;
 mod claude;
 mod codex;
 mod config;
+#[cfg(unix)]
+mod hermes;
 mod limits;
 mod local;
 mod lock;

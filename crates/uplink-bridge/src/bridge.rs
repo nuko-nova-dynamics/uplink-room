@@ -718,7 +718,8 @@ impl Bridge {
         if access != start.access {
             self.out.emit(json!({ "v": 1, "type": "terminal_access", "terminalId": start.id, "access": access.name() }));
         }
-        let follower = tool.and_then(|tool| tool.follow(command, &cwd, key, self.runs.clone()));
+        let follower =
+            tool.and_then(|tool| tool.follow(command, &cwd, pty.tty(), key, self.runs.clone()));
         self.terminals.insert(
             key,
             Terminal {
