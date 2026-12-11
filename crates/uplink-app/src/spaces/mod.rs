@@ -52,6 +52,8 @@ struct OpenSpace {
     actions: Vec<ActionRow>,
     /// A view asked of the room and not answered yet.
     opening: bool,
+    /// Why the room refused the last view asked for: none is asked again until you try again.
+    view_refused: Option<String>,
     /// The view the room opened last, until your view shows it.
     requested: Option<String>,
     forward: Option<Forwarding>,
@@ -264,6 +266,7 @@ pub fn open_space(s: &mut Shell, space_id: &str) {
         suggestions: Vec::new(),
         actions: Vec::new(),
         opening: false,
+        view_refused: None,
         requested: None,
         forward: None,
         side: None,
@@ -280,6 +283,15 @@ fn close_space(s: &mut Shell) {
     close_view(s);
     if let Some(open) = s.spaces.open.take() {
         s.place = open.from;
+    }
+}
+
+/// Runs at the start of every frame: once another place is shown, the Space's view closes, here
+/// and in the browser, and its beats stop.
+pub fn poll(s: &mut Shell) {
+    if s.place != Place::Space && s.spaces.open.is_some() {
+        close_view(s);
+        s.spaces.open = None;
     }
 }
 
@@ -407,7 +419,7 @@ fn settle(s: &mut Shell) {
 fn needs_view(s: &Shell) -> bool {
     let Some(seat) = Seat::of(s) else { return false };
     let open = seat.open;
-    if !seat.live || !seat.running || seat.space.status != "live" || open.opening {
+    if !seat.live || !seat.running || seat.space.status != "live" || open.opening || open.view_refused.is_some() {
         return false;
     }
     let view = open.view.as_ref();
@@ -432,7 +444,7 @@ fn open_view(s: &mut Shell) {
         open.opening = false;
         match parse::<String>(answer) {
             Ok(view) => open.requested = Some(view),
-            Err(problem) => open.problem = Some(problem),
+            Err(problem) => open.view_refused = Some(problem),
         }
         settle(s);
     });
@@ -468,6 +480,7 @@ fn retry(s: &mut Shell) {
     if let Some(open) = &mut s.spaces.open {
         open.forward = None;
         open.problem = None;
+        open.view_refused = None;
     }
     open_view(s);
     settle(s);
