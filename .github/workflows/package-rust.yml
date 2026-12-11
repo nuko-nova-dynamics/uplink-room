@@ -1,0 +1,332 @@
+name: Package (Rust)
+
+# Packages the Rust app (crates/uplink-app) with the uplink, uplink-bridge and uplink-notetaker
+# programs for macOS (a dmg, and the zip updates use), Windows (an installer that updates run
+# silently) and Linux (a .deb and an AppImage), with the scripts in packaging/. On a version tag it
+# publishes them to the update channel the version names (v0.3.0 to latest, v0.3.0-test.1 to test)
+# with the release tool in crates/uplink-release, in the feed format and with the signatures that
+# docs/releases.md describes, so installed Electron apps update into the Rust app.
+#
+# The app's version is the workspace's (`[workspace.package] version` in Cargo.toml, which
+# crates/uplink-app takes). Until the cutover removes the Electron app and package.yml, a tag
+# belongs to the app whose version it names: this workflow publishes only a tag for the Rust app's
+# version, leaves one for apps/desktop/package.json's version to package.yml, and fails when both
+# apps have the tagged version, since both would publish to the same feeds.
+#
+# On a version tag the packaging job runs in the `release` environment, the only place the release
+# secrets live, and only for tags matching v* (docs/releases.md, "Release secrets"):
+#   MAC_CSC_LINK, MAC_CSC_KEY_PASSWORD   the Developer ID Application certificate and key (.p12, base64)
+#   APPLE_API_KEY_P8, APPLE_API_KEY_ID, APPLE_API_ISSUER   the App Store Connect key that notarizes
+#   UPDATES_BLOB_READ_WRITE_TOKEN        the uplink-room-updates Blob store's read-write token
+#   UPDATES_SIGNING_KEY                  the Ed25519 key (or keys) that signs each installer
+#   CONVEX_DEPLOY_KEY                    deploys the backend before anything is published
+# Pull requests that change the Rust code, packaging/ or this workflow, and manual runs, get no
+# secret: they build unsigned packages and publish nothing. Windows installers aren't
+# Authenticode-signed yet (packaging/windows/package.sh).
+
+on:
+  workflow_dispatch:
+  push:
+    tags: ["v*"]
+  pull_request:
+    paths:
+      - "crates/**"
+      - "packaging/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "packages/room-client/skills/**"
+      - ".github/workflows/package-rust.yml"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: package-rust-${{ (github.event_name == 'pull_request' || github.ref_type == 'tag') && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  RUSTUP_TOOLCHAIN: 1.99.1
+  # The AppImage type 2 runtime the Linux AppImage starts with. The release is a rolling one, so a
+  # changed file fails the build until its sha256 here is checked and updated.
+  APPIMAGE_RUNTIME_URL: https://github.com/AppImage/type2-runtime/releases/download/continuous/runtime-x86_64
+  APPIMAGE_RUNTIME_SHA256: 0000000000000000000000000000000000000000000000000000000000000000
+
+jobs:
+  version:
+    name: the app's version
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      build: ${{ steps.version.outputs.build }}
+      publish: ${{ steps.version.outputs.publish }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /*
+            !/concept/
+            !/design/
+            !/research/
+      - name: Install Rust
+        run: rustup toolchain install ${{ env.RUSTUP_TOOLCHAIN }} --profile minimal --no-self-update
+      - name: Read the version and whose tag this is
+        id: version
+        env:
+          TAG: ${{ github.ref_type == 'tag' && github.ref_name || '' }}
+        run: |
+          version=$(cargo run --quiet --locked -p uplink-release -- version)
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          build=true
+          publish=false
+          if [ -n "$TAG" ]; then
+            electron=""
+            if [ -f apps/desktop/package.json ]; then
+              electron=$(jq -r .version apps/desktop/package.json)
+            fi
+            if [ "$TAG" = "v$version" ] && [ "$TAG" = "v$electron" ]; then
+              echo "::error::Both the Rust app (Cargo.toml) and the Electron app (apps/desktop/package.json) are $version, and both would publish to the same feeds. Remove the Electron app's package.yml first."
+              exit 1
+            elif [ "$TAG" = "v$version" ]; then
+              publish=true
+            elif [ "$TAG" = "v$electron" ]; then
+              echo "::notice::$TAG is the Electron app's version; package.yml publishes it."
+              build=false
+            else
+              echo "::error::The tag $TAG doesn't match the app's version $version (Cargo.toml)."
+              exit 1
+            fi
+          fi
+          echo "build=$build" >> "$GITHUB_OUTPUT"
+          echo "publish=$publish" >> "$GITHUB_OUTPUT"
+
+  # A version tag deploys the backend to Convex prod before any installer is published (ADR 0046),
+  # as package.yml does: an app that calls a function prod doesn't have yet fails that query.
+  backend:
+    name: deploy the backend
+    needs: version
+    if: needs.version.outputs.publish == 'true'
+    environment: release
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /*
+            !/concept/
+            !/design/
+            !/research/
+      - uses: pnpm/action-setup@ea17c68df8912ef543352723c149a84f56e3d413 # v6.1.0
+        with:
+          dest: ${{ runner.temp }}/setup-pnpm
+          # A release installs from the registry, never from a cache another run could have written.
+          cache: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24
+      - run: pnpm --filter "@uplink-room/backend..." --fail-if-no-match install --frozen-lockfile
+      - name: Deploy to Convex prod
+        working-directory: packages/backend
+        env:
+          CONVEX_DEPLOY_KEY: ${{ secrets.CONVEX_DEPLOY_KEY }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          if [ -z "$CONVEX_DEPLOY_KEY" ]; then
+            echo "::error::A version tag needs CONVEX_DEPLOY_KEY in the release environment."
+            exit 1
+          fi
+          pnpm exec convex deploy --message "$TAG ($GITHUB_SHA)"
+
+  package:
+    name: package (${{ matrix.platform }})
+    needs: [version, backend]
+    # After the backend is deployed on a version tag; a failed deploy publishes nothing.
+    if: ${{ !cancelled() && needs.version.outputs.build == 'true' && (needs.backend.result == 'success' || needs.backend.result == 'skipped') }}
+    # The release secrets, for version tags only. Any other run names no environment and gets none.
+    environment: ${{ github.ref_type == 'tag' && 'release' || '' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: mac
+            scripts: macos
+            os: macos-latest
+          - platform: windows
+            scripts: windows
+            os: windows-latest
+          - platform: linux
+            scripts: linux
+            os: ubuntu-latest
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /*
+            !/concept/
+            !/design/
+            !/research/
+      - name: Install Rune's and WebRTC's Linux dependencies, and squashfs-tools
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libvulkan1 libxkbcommon-dev libwayland-dev libglib2.0-dev squashfs-tools
+      - name: Install Rust
+        run: rustup toolchain install ${{ env.RUSTUP_TOOLCHAIN }} --profile minimal --no-self-update
+      # The notetaker joins calls only with its livekit feature.
+      - name: Build the app, the programs and the release tool
+        run: cargo build --release --locked -p uplink-app -p uplink -p uplink-bridge -p uplink-notetaker -p uplink-release --features uplink-notetaker/livekit
+
+      - name: Set up macOS signing
+        if: runner.os == 'macOS'
+        env:
+          MAC_CSC_LINK: ${{ secrets.MAC_CSC_LINK }}
+          MAC_CSC_KEY_PASSWORD: ${{ secrets.MAC_CSC_KEY_PASSWORD }}
+          APPLE_API_KEY_P8: ${{ secrets.APPLE_API_KEY_P8 }}
+          APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
+          APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+          IS_TAG: ${{ github.ref_type == 'tag' }}
+        run: |
+          # A release Mac app must be signed and notarized: an unsigned one can't update itself.
+          if [ "$IS_TAG" = true ] && { [ -z "$MAC_CSC_LINK" ] || [ -z "$APPLE_API_KEY_P8" ]; }; then
+            echo "::error::A version tag needs MAC_CSC_LINK and APPLE_API_KEY_P8 in the release environment."
+            exit 1
+          fi
+          if [ -z "$MAC_CSC_LINK" ]; then
+            echo "::warning::MAC_CSC_LINK is not set, so the macOS app is signed ad hoc and not notarized."
+            exit 0
+          fi
+          # The certificate goes into a keychain of the job's own, on the search list until the
+          # runner ends.
+          kc="$RUNNER_TEMP/release-signing.keychain-db"
+          p12="$RUNNER_TEMP/developer-id.p12"
+          kc_pass=$(openssl rand -hex 24)
+          printf '%s' "$MAC_CSC_LINK" | base64 --decode > "$p12"
+          security create-keychain -p "$kc_pass" "$kc"
+          security set-keychain-settings -lut 21600 "$kc"
+          security unlock-keychain -p "$kc_pass" "$kc"
+          security import "$p12" -k "$kc" -P "$MAC_CSC_KEY_PASSWORD" -T /usr/bin/codesign
+          security set-key-partition-list -S apple-tool:,apple: -s -k "$kc_pass" "$kc" > /dev/null
+          rm -f "$p12"
+          # shellcheck disable=SC2046
+          security list-keychains -d user -s "$kc" $(security list-keychains -d user | tr -d '"')
+          identity=$(security find-identity -v -p codesigning "$kc" | awk '/"Developer ID Application: / { print $2; exit }')
+          if [ -z "$identity" ]; then
+            echo "::error::MAC_CSC_LINK holds no Developer ID Application identity."
+            exit 1
+          fi
+          echo "SIGN_IDENTITY=$identity" >> "$GITHUB_ENV"
+          echo "Signing with the Developer ID certificate."
+          if [ -n "$APPLE_API_KEY_P8" ]; then
+            key="$RUNNER_TEMP/AuthKey_$APPLE_API_KEY_ID.p8"
+            printf '%s' "$APPLE_API_KEY_P8" > "$key"
+            chmod 600 "$key"
+            {
+              echo "APPLE_API_KEY=$key"
+              echo "APPLE_API_KEY_ID=$APPLE_API_KEY_ID"
+              echo "APPLE_API_ISSUER=$APPLE_API_ISSUER"
+            } >> "$GITHUB_ENV"
+            echo "Notarizing with the App Store Connect API key."
+          fi
+
+      - name: Install NSIS
+        if: runner.os == 'Windows'
+        run: |
+          if ! command -v makensis > /dev/null; then
+            choco install nsis --no-progress -y
+            echo "C:\\Program Files (x86)\\NSIS" >> "$GITHUB_PATH"
+          fi
+
+      - name: Download the AppImage runtime
+        if: runner.os == 'Linux'
+        run: |
+          runtime="$RUNNER_TEMP/runtime-x86_64"
+          curl -fsSL --retry 3 -o "$runtime" "$APPIMAGE_RUNTIME_URL"
+          actual=$(sha256sum "$runtime" | cut -d' ' -f1)
+          if [ "$actual" != "$APPIMAGE_RUNTIME_SHA256" ]; then
+            echo "::error::The AppImage runtime's sha256 is $actual, not the pinned $APPIMAGE_RUNTIME_SHA256. Check the new runtime and update APPIMAGE_RUNTIME_SHA256."
+            exit 1
+          fi
+          echo "APPIMAGE_RUNTIME=$runtime" >> "$GITHUB_ENV"
+
+      - name: Package
+        id: package_installers
+        run: bash packaging/${{ matrix.scripts }}/package.sh "$VERSION" target/release dist
+      - name: Write the update feed
+        run: target/release/uplink-release feed --dist dist --platform ${{ matrix.platform }}
+
+      # The checks a release Mac app must pass: signed, accepted by Gatekeeper, stapled, and the
+      # update zip's app signed by the Developer ID team that signed the Electron app, with its
+      # bundle id, which is what Squirrel.Mac checks before it installs an update.
+      - name: Check the Mac app's signature and notarization
+        if: github.ref_type == 'tag' && runner.os == 'macOS'
+        run: |
+          check="$RUNNER_TEMP/zip-check"
+          mkdir -p "$check"
+          ditto -x -k "dist/Uplink-Room-$VERSION-mac-arm64.zip" "$check"
+          app="$check/Uplink Room.app"
+          codesign --verify --deep --strict --verbose=2 "$app"
+          codesign --verify --strict -R='identifier "com.nukonovadynamics.uplinkroom" and anchor apple generic and certificate leaf[subject.OU] = "8NTMP8848J"' "$app"
+          spctl --assess --type execute --verbose "$app"
+          xcrun stapler validate "$app"
+          xcrun stapler validate "dist/Uplink-Room-$VERSION-mac-arm64.dmg"
+
+      # What an update relies on: the installer runs silently into a folder, and the uninstaller
+      # removes what it put there.
+      - name: Install and uninstall silently
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $dir = Join-Path $env:RUNNER_TEMP 'uplink-room-install'
+          $setup = Resolve-Path "dist/Uplink-Room-Setup-$env:VERSION-x64.exe"
+          Start-Process -Wait -FilePath $setup -ArgumentList '/S', "/D=$dir"
+          foreach ($name in 'Uplink Room.exe', 'uplink.exe', 'uplink-bridge.exe', 'uplink-notetaker.exe', 'uninstall.exe') {
+            if (-not (Test-Path (Join-Path $dir $name))) { throw "The installer put no $name in $dir." }
+          }
+          Start-Process -Wait -FilePath (Join-Path $dir 'uninstall.exe') -ArgumentList '/S', "_?=$dir"
+          if (Test-Path (Join-Path $dir 'Uplink Room.exe')) { throw "The uninstaller left the app in $dir." }
+
+      - name: Check the AppImage's contents
+        if: runner.os == 'Linux'
+        run: |
+          check="$RUNNER_TEMP/appimage-check"
+          mkdir -p "$check"
+          cd "$check"
+          "$GITHUB_WORKSPACE/dist/Uplink-Room-$VERSION-linux-x86_64.AppImage" --appimage-extract > /dev/null
+          for name in uplink-room uplink uplink-bridge uplink-notetaker; do
+            test -x "squashfs-root/usr/bin/$name" || { echo "::error::The AppImage has no usr/bin/$name."; exit 1; }
+          done
+
+      - name: Publish to the update channel
+        id: publish_update
+        if: needs.version.outputs.publish == 'true'
+        env:
+          UPDATES_BLOB_READ_WRITE_TOKEN: ${{ secrets.UPDATES_BLOB_READ_WRITE_TOKEN }}
+          UPDATES_SIGNING_KEY: ${{ secrets.UPDATES_SIGNING_KEY }}
+          TAG: ${{ github.ref_name }}
+        run: target/release/uplink-release publish --dist dist --tag "$TAG"
+
+      # Kept only from version tags and manual runs, as package.yml keeps the Electron installers, so
+      # a build that couldn't publish can be published by hand from the same files
+      # (`uplink-release publish --dist <folder>`).
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ !cancelled() && github.event_name != 'pull_request' && steps.package_installers.outcome == 'success' && (success() || steps.publish_update.outcome == 'failure') }}
+        continue-on-error: true
+        with:
+          name: uplink-room-rust-${{ matrix.platform }}
+          if-no-files-found: error
+          path: |
+            dist/*.dmg
+            dist/*.zip
+            dist/*.exe
+            dist/*.AppImage
+            dist/*.deb
+            dist/latest*.yml
+            dist/test*.yml

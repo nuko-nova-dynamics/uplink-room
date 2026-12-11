@@ -1,0 +1,58 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+  <dict>
+    <!-- The Electron app's bundle id: Squirrel.Mac installs an update only when it meets the running
+         app's designated requirement, which names this id and the Developer ID team. -->
+    <key>CFBundleIdentifier</key>
+    <string>com.nukonovadynamics.uplinkroom</string>
+    <key>CFBundleName</key>
+    <string>Uplink Room</string>
+    <key>CFBundleDisplayName</key>
+    <string>Uplink Room</string>
+    <key>CFBundleExecutable</key>
+    <string>Uplink Room</string>
+    <key>CFBundleIconFile</key>
+    <string>icon.icns</string>
+    <key>CFBundlePackageType</key>
+    <string>APPL</string>
+    <key>CFBundleInfoDictionaryVersion</key>
+    <string>6.0</string>
+    <key>CFBundleDevelopmentRegion</key>
+    <string>en</string>
+    <key>CFBundleShortVersionString</key>
+    <string>@VERSION@</string>
+    <key>CFBundleVersion</key>
+    <string>@VERSION@</string>
+    <key>NSHumanReadableCopyright</key>
+    <string>Copyright © 2026 Nuko Nova Dynamics LLC</string>
+    <key>LSApplicationCategoryType</key>
+    <string>public.app-category.developer-tools</string>
+    <!-- The oldest macOS Rust's aarch64-apple-darwin target runs on. -->
+    <key>LSMinimumSystemVersion</key>
+    <string>11.0</string>
+    <key>NSHighResolutionCapable</key>
+    <true/>
+    <!-- Sign-in returns to uplink-room://app/. -->
+    <key>CFBundleURLTypes</key>
+    <array>
+      <dict>
+        <key>CFBundleURLName</key>
+        <string>Uplink Room</string>
+        <key>CFBundleURLSchemes</key>
+        <array>
+          <string>uplink-room</string>
+        </array>
+      </dict>
+    </array>
+    <!-- A notification's extra buttons show on macOS only when its alert style is "alert". -->
+    <key>NSUserNotificationAlertStyle</key>
+    <string>alert</string>
+    <key>NSMicrophoneUsageDescription</key>
+    <string>Uplink Room uses the microphone in calls.</string>
+    <key>NSCameraUsageDescription</key>
+    <string>Uplink Room uses the camera in calls when you turn it on.</string>
+    <key>NSAudioCaptureUsageDescription</key>
+    <string>Uplink Room shares a screen's sound when you choose to in a call.</string>
+  </dict>
+</plist>

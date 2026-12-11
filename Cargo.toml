@@ -5,6 +5,7 @@ members = [
     "crates/uplink-bridge",
     "crates/uplink-notetaker",
     "crates/uplink-app",
+    "crates/uplink-release",
 ]
 resolver = "3"
 
