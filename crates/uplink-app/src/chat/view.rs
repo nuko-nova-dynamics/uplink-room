@@ -1,7 +1,7 @@
 //! How conversations look: the sidebar's rows, the open conversation's header, messages and
 //! composer, and a thread in the side panel, as the mockup's conversation view draws them.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use rune::{
     Current, El, ScrollSpec, Span, auto_grow, col, edit_access, el, icon, rich, row, text,
@@ -165,8 +165,33 @@ pub fn head(s: &Shell) -> (Option<El>, Option<El>) {
     (Some(name), None)
 }
 
-/// The open conversation: its messages and calls over the composer.
-pub fn conversation(chat: &Chat, notes: &Notes) -> El {
+/// Each approval that waits on you in the open conversation, by the message it goes under: the
+/// newest of its run's line and its driver's messages after it, as the mockup has it under the
+/// agent's report.
+pub fn approvals(s: &Shell) -> HashMap<String, El> {
+    let mut under = HashMap::new();
+    let Some(messages) = s.chat.open.as_ref().and_then(|open| open.shown()) else { return under };
+    let mut seen = HashSet::new();
+    for (i, line) in messages.iter().enumerate().rev() {
+        let Some(run) = line.system.as_ref().filter(|system| system.kind == "run").and_then(|system| system.run_id.as_deref()) else {
+            continue;
+        };
+        if !seen.insert(run) {
+            continue;
+        }
+        let Some((card, driver)) = crate::inbox::approval_card(s, run, &format!("chat/approval/{run}")) else { continue };
+        let last = messages[i..]
+            .iter()
+            .rev()
+            .find(|m| m.system.is_none() && driver == Some(m.author.member_id.as_str()))
+            .unwrap_or(line);
+        under.insert(last.message_id.clone(), card);
+    }
+    under
+}
+
+/// The open conversation: its messages and calls over the composer, with `approvals` under theirs.
+pub fn conversation(chat: &Chat, notes: &Notes, approvals: HashMap<String, El>) -> El {
     let mut body = col().key("chat").w_full().grow(1.0).min_h(0.0);
     let (Some(open), Some(channel)) = (&chat.open, chat.open_channel()) else { return body };
     let mut column = col().key("chat/column").w_full().max_w(COLUMN_WIDTH);
@@ -190,7 +215,7 @@ pub fn conversation(chat: &Chat, notes: &Notes) -> El {
         let shown: Vec<(&str, f64)> = messages.iter().map(|m| (m.message_id.as_str(), m.posted_at)).collect();
         let all = open.messages.as_ref().is_some_and(|m| m.len() < open.limit);
         let calls = timeline(notes, &channel.channel_id, &shown, all, around, channel.project_id.as_deref());
-        column = column.children(feed(chat, "chat", messages, None, new_at, open.read_at_open, calls));
+        column = column.children(feed(chat, "chat", messages, None, new_at, open.read_at_open, Among { calls, approvals }));
         if around {
             column = column.child(
                 row().w_full().my(14.0).justify_center().child(
@@ -257,6 +282,13 @@ fn new_divider(messages: &[Message], read: Option<f64>, me: Option<&str>) -> Opt
         .position(|m| m.seq.is_some_and(|seq| seq > read) && !m.wrote(me))
 }
 
+/// What sits among a conversation's messages: its calls, and the approvals that wait on you under
+/// the messages they go with.
+struct Among {
+    calls: Timeline,
+    approvals: HashMap<String, El>,
+}
+
 /// Messages with their day dividers, under one name while one author keeps writing, and the
 /// conversation's calls among them. `after` is the message they follow, if it's shown above
 /// them: a thread's first message.
@@ -267,8 +299,9 @@ fn feed(
     after: Option<&Message>,
     new_at: Option<usize>,
     read: Option<f64>,
-    mut calls: Timeline,
+    among: Among,
 ) -> Vec<El> {
+    let Among { mut calls, mut approvals } = among;
     let mut items = Vec::new();
     let mut day = after.map(|m| m.posted_at);
     let mut prev: Option<&Message> = None;
@@ -296,6 +329,11 @@ fn feed(
         items.push(message_view(chat, scope, message, continues, read, calls.is_notes(&message.message_id)));
         day = Some(message.posted_at);
         prev = Some(message);
+        if let Some(card) = approvals.remove(&message.message_id) {
+            // `.decide` sits in the message's column, past its face.
+            items.push(col().w_full().pl(52.0).pb(6.0).child(card.mt(10.0).max_w(620.0)));
+            prev = None;
+        }
         // A call's proposed tasks sit under its notes, and what comes next starts its own group.
         if let Some(under) = calls.under(&message.message_id) {
             items.push(under);
@@ -715,7 +753,7 @@ pub fn thread_panel(chat: &Chat) -> El {
     if let Some(replies) = &thread.replies {
         let said = if replies.len() == 1 { "1 reply".to_owned() } else { format!("{} replies", replies.len()) };
         items.push(divider("thread/count".into(), &said, FAINT));
-        items.extend(feed(chat, "thread", replies, Some(root), None, None, Timeline::default()));
+        items.extend(feed(chat, "thread", replies, Some(root), None, None, Among { calls: Timeline::default(), approvals: HashMap::new() }));
     }
     panel = panel.child(
         col()

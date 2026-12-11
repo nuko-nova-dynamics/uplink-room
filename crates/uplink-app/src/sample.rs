@@ -25,8 +25,8 @@ pub fn teams(names: &[&str]) -> Vec<Team> {
 /// An `inbox.get` answer for Julio, with `now_ms` as the time it's read.
 pub fn inbox(now_ms: f64) -> Value {
     let ago = |minutes: f64| now_ms - minutes * 60_000.0;
-    let julio = json!({ "memberId": "m-julio", "name": "Julio", "kind": "person" });
-    let codex = json!({ "memberId": "m-codex", "name": "Codex", "kind": "agent" });
+    let julio = json!({ "memberId": JULIO, "name": "Julio", "kind": "person" });
+    let codex = json!({ "memberId": "mcodex0001", "name": "Codex", "kind": "agent" });
     let hermes = json!({ "memberId": "m-hermes", "name": "Hermes", "kind": "agent" });
     let claude = json!({ "memberId": "m-claude", "name": "Claude Code", "kind": "agent" });
     let machine = json!({ "machineId": "mc-1", "name": "build-linux" });
@@ -35,12 +35,12 @@ pub fn inbox(now_ms: f64) -> Value {
         "needsYou": [
             {
                 "taskId": "t-deploy", "title": "Ship the level loader", "unfiled": false,
-                "private": false, "state": "waiting", "waitingOn": [julio], "changedAt": ago(2.0),
+                "private": false, "owner": julio, "state": "waiting", "waitingOn": [julio], "changedAt": ago(2.0),
                 "reason": "Codex wants to run deploy website --prod", "action": "deploy website --prod",
                 "runs": [{
                     "runId": "r-deploy", "harness": "codex", "state": "waiting", "private": false,
                     "driver": codex, "machine": machine, "stateChangedAt": ago(2.0),
-                    "prompt": { "kind": "approval", "text": "Codex wants to run deploy website --prod", "action": "deploy website --prod" },
+                    "prompt": { "kind": "approval", "text": "Codex wants to run deploy website --prod", "action": "deploy website --prod", "promptId": "p-1" },
                 }],
             },
             {
