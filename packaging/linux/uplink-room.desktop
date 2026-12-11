@@ -1,0 +1,9 @@
+[Desktop Entry]
+Name=Uplink Room
+Comment=The team layer above your agents' tools
+Exec=uplink-room %U
+Icon=uplink-room
+Terminal=false
+Type=Application
+Categories=Development;
+MimeType=x-scheme-handler/uplink-room;

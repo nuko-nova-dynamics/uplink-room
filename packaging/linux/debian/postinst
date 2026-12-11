@@ -1,0 +1,27 @@
+#!/bin/sh
+# Links the uplink, uplink-bridge and uplink-mcp commands into /usr/bin (ADR 0042). Only a link to
+# some copy of Uplink Room is replaced, such as the Electron app's launchers under
+# "/opt/Uplink Room/resources/bin" or an AppImage's; anything else at /usr/bin/<name>, such as a
+# bridge installed with npm, stays as it is.
+set -e
+dir=/opt/uplink-room
+for name in uplink uplink-bridge uplink-mcp; do
+  link=/usr/bin/$name
+  target=$dir/$name
+  if [ ! -e "$link" ] && [ ! -L "$link" ]; then
+    ln -s "$target" "$link"
+  elif [ -L "$link" ]; then
+    case "$(readlink "$link")" in
+      "$target") ;;
+      */Uplink\ Room/resources/bin/"$name" | */.mount_Uplink*/resources/bin/"$name" | */.mount_Uplink*/usr/bin/"$name")
+        ln -sf "$target" "$link" ;;
+      *) echo "Left $link as it is: it isn't Uplink Room's. Uplink Room's is $target." ;;
+    esac
+  else
+    echo "Left $link as it is: it isn't Uplink Room's. Uplink Room's is $target."
+  fi
+done
+if command -v update-desktop-database > /dev/null 2>&1; then
+  update-desktop-database /usr/share/applications || true
+fi
+exit 0
