@@ -1,5 +1,5 @@
 {
-  "ignorePatterns": ["design/**", "concept/**", "research/**", "**/_generated/**", "**/out/**", "**/dist/**"],
+  "ignorePatterns": ["design/**", "concept/**", "research/**", "**/_generated/**", "**/out/**", "**/dist/**", "crates/uplink-app/src/browsers/hyperbeam.js"],
   "jsPlugins": ["./scripts/lint/oxlint-plugin.mjs"],
   "rules": {
     "room/entry-handles-closed-output": "error",

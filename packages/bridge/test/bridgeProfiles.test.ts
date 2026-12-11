@@ -1,5 +1,4 @@
 import { expect, test } from "vitest";
-import { rm } from "node:fs/promises";
 import { join } from "node:path";
 import type { BridgeMessage } from "@uplink-room/protocol";
 import { Bridge } from "../src/bridge.ts";
