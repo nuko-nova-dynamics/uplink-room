@@ -22,14 +22,14 @@ use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use super::{Share, Voice};
 
 /// lib/call.tsx, `FINAL_DISCONNECTS`: endings that joining again wouldn't undo.
-const FOR_GOOD: [DisconnectReason; 7] = [
-    DisconnectReason::ClientInitiated,
-    DisconnectReason::DuplicateIdentity,
-    DisconnectReason::ParticipantRemoved,
-    DisconnectReason::RoomDeleted,
-    DisconnectReason::RoomClosed,
-    DisconnectReason::UserRejected,
-    DisconnectReason::UserUnavailable,
+const FOR_GOOD: [livekit::DisconnectReason; 7] = [
+    livekit::DisconnectReason::ClientInitiated,
+    livekit::DisconnectReason::DuplicateIdentity,
+    livekit::DisconnectReason::ParticipantRemoved,
+    livekit::DisconnectReason::RoomDeleted,
+    livekit::DisconnectReason::RoomClosed,
+    livekit::DisconnectReason::UserRejected,
+    livekit::DisconnectReason::UserUnavailable,
 ];
 
 /// lib/callQuality.ts, `SHARE`: both shares are 1080p at most.
