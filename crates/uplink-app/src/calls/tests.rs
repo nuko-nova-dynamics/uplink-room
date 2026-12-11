@@ -351,6 +351,86 @@ fn pictures_come_and_go_with_their_tracks() {
     assert!(rt.state.calls.videos.is_empty());
 }
 
+/// A member on two devices may send their camera from both: when one track ends, the stage shows
+/// the other's picture rather than none.
+#[test]
+fn a_picture_sent_from_another_device_stays_when_one_track_ends() {
+    use super::tracks::Supplies;
+    let picture = |side: u32| rune::Pixels::from_rgba(side, side, vec![0; (side * side * 4) as usize]);
+    let size = |shown: Option<(String, Feed, Option<rune::Pixels>)>| {
+        shown.map(|(member, feed, pixels)| (member, feed, pixels.map(|p| p.size())))
+    };
+    let mut rt = shell(sample::show_cameras);
+    let mut supplies = Supplies::default();
+    let started = |rt: &mut Runtime<Shell>, supplies: &mut Supplies<&str>, track, side| {
+        let pixels = picture(side);
+        supplies.started(track, "msam00001", Feed::Camera, pixels.clone());
+        rt.update(|s, _| s.calls.set_video("msam00001", Feed::Camera, Some(pixels)));
+    };
+    started(&mut rt, &mut supplies, "phone", 2);
+    started(&mut rt, &mut supplies, "laptop", 4);
+    supplies.started("maria", "mmaria0001", Feed::Camera, picture(6));
+    supplies.started("sam-screen", "msam00001", Feed::Screen, picture(8));
+
+    // The laptop's camera ends: the phone's picture shows again.
+    let shown = supplies.ended(&"laptop");
+    assert_eq!(size(shown.clone()), Some(("msam00001".into(), Feed::Camera, Some((2, 2)))));
+    let (member, feed, pixels) = shown.unwrap();
+    rt.update(|s, _| s.calls.set_video(&member, feed, pixels));
+    assert_eq!(rt.state.calls.video("msam00001", Feed::Camera).map(|p| p.size()), Some((2, 2)));
+
+    // An older track ending while a newer one shows changes nothing, and neither does a track
+    // that never sent a picture.
+    started(&mut rt, &mut supplies, "laptop", 4);
+    assert!(supplies.ended(&"phone").is_none());
+    assert!(supplies.ended(&"tablet").is_none());
+
+    // The last one ending clears the picture, and only that member's camera.
+    assert_eq!(size(supplies.ended(&"laptop")), Some(("msam00001".into(), Feed::Camera, None)));
+    assert_eq!(size(supplies.ended(&"maria")), Some(("mmaria0001".into(), Feed::Camera, None)));
+    assert_eq!(size(supplies.ended(&"sam-screen")), Some(("msam00001".into(), Feed::Screen, None)));
+}
+
+/// Some cameras give themselves to one capture at a time, and a capture lets go of its camera a
+/// little after it's told to stop: the next capture opens only once it has.
+#[test]
+fn a_new_camera_capture_opens_once_the_one_before_lets_go() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::mpsc::channel;
+    use std::time::Duration;
+
+    use super::tracks::InTurn;
+
+    let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_time().build().unwrap();
+    let in_use = Arc::new(AtomicBool::new(false));
+    let mut cameras = InTurn::default();
+
+    // The first capture holds the camera until a while after it's stopped.
+    let stop = Arc::new(AtomicBool::new(false));
+    let (opened, is_open) = channel();
+    let (first_use, first_stop) = (in_use.clone(), stop.clone());
+    cameras.spawn(runtime.handle(), async move {
+        first_use.store(true, Ordering::SeqCst);
+        let _ = opened.send(());
+        while !first_stop.load(Ordering::SeqCst) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        first_use.store(false, Ordering::SeqCst);
+    });
+    is_open.recv_timeout(Duration::from_secs(5)).unwrap();
+
+    // Stopped, and the next one asked for at once (a lower quality, say).
+    stop.store(true, Ordering::SeqCst);
+    let second_use = in_use.clone();
+    let (got, result) = channel();
+    cameras.spawn(runtime.handle(), async move {
+        let _ = got.send(!second_use.swap(true, Ordering::SeqCst));
+    });
+    assert_eq!(result.recv_timeout(Duration::from_secs(5)), Ok(true), "the camera was still in use");
+}
+
 #[test]
 fn a_dropped_join_rejoins_a_few_times_then_ends() {
     let mut rt = shell(sample::show);

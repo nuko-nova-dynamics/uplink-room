@@ -12,7 +12,7 @@ pub(super) mod camera;
 mod sound;
 
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
@@ -35,6 +35,7 @@ use tokio::runtime::Handle;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio::task::JoinHandle;
 
+use super::tracks::{InTurn, Supplies};
 use super::{Camera, CameraQuality, Feed, Share, Voice};
 
 /// lib/call.tsx, `FINAL_DISCONNECTS`: endings that joining again wouldn't undo.
@@ -112,6 +113,8 @@ pub(super) struct Media {
     sharing: Option<Arc<AtomicBool>>,
     /// Stops the camera running now.
     filming: Option<Arc<AtomicBool>>,
+    /// The camera's captures, each opened once the one before has let go of the device.
+    cameras: InTurn,
 }
 
 /// Connects to the call's LiveKit room and publishes your microphone, as callQuality.ts
@@ -155,7 +158,7 @@ pub(super) async fn connect(
     let deaf = Arc::new(AtomicBool::new(settings.deafened));
     let (heard, receiver) = unbounded_channel();
     tokio::spawn(relay(events, deaf.clone(), heard.clone()));
-    let media = Media { room, audio, mic, deaf, heard, runtime: Handle::current(), sharing: None, filming: None };
+    let media = Media { room, audio, mic, deaf, heard, runtime: Handle::current(), sharing: None, filming: None, cameras: InTurn::default() };
     Ok((media, receiver))
 }
 
@@ -163,6 +166,7 @@ pub(super) async fn connect(
 /// and keeps a deafened call silent.
 async fn relay(mut events: UnboundedReceiver<RoomEvent>, deaf: Arc<AtomicBool>, heard: UnboundedSender<Heard>) {
     let mut watching: HashMap<TrackSid, JoinHandle<()>> = HashMap::new();
+    let supplies: Arc<Mutex<Supplies<TrackSid>>> = Arc::default();
     while let Some(event) = events.recv().await {
         let said = match event {
             RoomEvent::ActiveSpeakersChanged { speakers } => {
@@ -175,18 +179,22 @@ async fn relay(mut events: UnboundedReceiver<RoomEvent>, deaf: Arc<AtomicBool>, 
             RoomEvent::TrackSubscribed { track: RemoteTrack::Video(track), publication, participant } => {
                 let Some(feed) = feed(publication.source()) else { continue };
                 let who = member(&participant.identity());
-                let watch = tokio::spawn(watch(track, who, feed, heard.clone()));
+                let sid = publication.sid();
+                let watch = tokio::spawn(watch(track, sid, who, feed, supplies.clone(), heard.clone()));
                 if let Some(old) = watching.insert(publication.sid(), watch) {
                     old.abort();
                 }
                 continue;
             }
-            RoomEvent::TrackUnsubscribed { track: RemoteTrack::Video(_), publication, participant } => {
-                let Some(feed) = feed(publication.source()) else { continue };
+            RoomEvent::TrackUnsubscribed { track: RemoteTrack::Video(_), publication, .. } => {
                 if let Some(watch) = watching.remove(&publication.sid()) {
                     watch.abort();
                 }
-                Heard::Video { member: Some(member(&participant.identity())), feed, pixels: None }
+                // The member may still send the same feed from another device.
+                if !shown_instead(&supplies, &publication.sid(), &heard) {
+                    break;
+                }
+                continue;
             }
             RoomEvent::Disconnected { reason } => Heard::Ended { for_good: FOR_GOOD.contains(&reason) },
             _ => continue,
@@ -215,8 +223,25 @@ fn feed(source: TrackSource) -> Option<Feed> {
     }
 }
 
+/// Tells the app what the stage shows once `track` ends, if that changes; false once the app is
+/// gone.
+fn shown_instead(supplies: &Mutex<Supplies<TrackSid>>, track: &TrackSid, heard: &UnboundedSender<Heard>) -> bool {
+    let mut supplies = supplies.lock().unwrap_or_else(|e| e.into_inner());
+    match supplies.ended(track) {
+        Some((member, feed, pixels)) => heard.send(Heard::Video { member: Some(member), feed, pixels }).is_ok(),
+        None => true,
+    }
+}
+
 /// Turns someone's camera or screen into pixels for the stage, frame by frame, until it ends.
-async fn watch(track: RemoteVideoTrack, member: String, feed: Feed, heard: UnboundedSender<Heard>) {
+async fn watch(
+    track: RemoteVideoTrack,
+    sid: TrackSid,
+    member: String,
+    feed: Feed,
+    supplies: Arc<Mutex<Supplies<TrackSid>>>,
+    heard: UnboundedSender<Heard>,
+) {
     let mut stream = NativeVideoStream::new(track.rtc_track());
     let most = if feed == Feed::Camera { REMOTE_CAMERA } else { SHARE_SIZE };
     let mut pixels: Option<Pixels> = None;
@@ -228,6 +253,9 @@ async fn watch(track: RemoteVideoTrack, member: String, feed: Feed, heard: Unbou
             None => {
                 let shown = Pixels::from_rgba(width, height, rgba);
                 pixels = Some(shown.clone());
+                // Held while sending, so the app hears of tracks in the order they're kept.
+                let mut supplies = supplies.lock().unwrap_or_else(|e| e.into_inner());
+                supplies.started(sid.clone(), &member, feed, shown.clone());
                 let started = Heard::Video { member: Some(member.clone()), feed, pixels: Some(shown) };
                 if heard.send(started).is_err() {
                     return;
@@ -235,9 +263,7 @@ async fn watch(track: RemoteVideoTrack, member: String, feed: Feed, heard: Unbou
             }
         }
     }
-    if pixels.is_some() {
-        let _ = heard.send(Heard::Video { member: Some(member), feed, pixels: None });
-    }
+    shown_instead(&supplies, &sid, &heard);
 }
 
 /// A frame as RGBA pixels, scaled down to fit `most`, and mirrored if asked (your own camera, as a
@@ -319,7 +345,10 @@ impl Media {
         let Some(wanted) = wanted else { return };
         let stop = Arc::new(AtomicBool::new(false));
         self.filming = Some(stop.clone());
-        self.runtime.spawn(publish_camera(self.room.clone(), wanted, stop, self.heard.clone()));
+        // Another camera or quality opens once the one before has closed: a camera still in use
+        // may refuse a second capture, which would turn it off rather than change it.
+        let publishing = publish_camera(self.room.clone(), wanted, stop, self.heard.clone());
+        self.cameras.spawn(&self.runtime, publishing);
     }
 
     /// Lists the cameras on this computer, for the camera picker.
@@ -433,6 +462,10 @@ async fn publish_sound(room: Arc<Room>, stop: Arc<AtomicBool>, heard: UnboundedS
 /// Publishes your camera as callQuality.ts `cameraOptions` does (VP8, simulcast, LiveKit's preset
 /// for its quality, 30 fps) once it opens, and captures it until `stop`.
 async fn publish_camera(room: Arc<Room>, wanted: CameraWanted, stop: Arc<AtomicBool>, heard: UnboundedSender<Heard>) {
+    // Turned off again before the one before it closed.
+    if stop.load(Ordering::Relaxed) {
+        return;
+    }
     let quality = wanted.quality;
     let (width, height) = quality.size();
     let source = NativeVideoSource::new(VideoResolution { width, height }, false);

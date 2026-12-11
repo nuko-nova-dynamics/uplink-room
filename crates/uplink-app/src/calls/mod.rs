@@ -14,6 +14,7 @@ mod media;
 pub mod sample;
 #[cfg(test)]
 mod tests;
+mod tracks;
 mod view;
 
 use std::time::{Duration, Instant};
