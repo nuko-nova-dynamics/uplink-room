@@ -37,6 +37,8 @@ pub struct Pairs {
     people: Option<People>,
     /// The time the countdown last showed.
     now_ms: f64,
+    /// While the room makes a New Pair, so a second press makes no second Pair.
+    creating: bool,
 }
 
 enum Start {
@@ -339,7 +341,7 @@ pub fn actions(s: &Shell) -> Vec<El> {
 pub fn overlays(s: &Shell) -> Vec<El> {
     let mut shown = Vec::new();
     if let Some(start) = &s.pairs.start {
-        shown.extend(start_pop(start));
+        shown.extend(start_pop(start, s.pairs.creating));
     }
     if let (Some(code), Some(_)) = (&s.pairs.code, open(s)) {
         shown.extend(code_pop(code, s.pairs.now_ms.max(wall_ms())));
@@ -350,13 +352,13 @@ pub fn overlays(s: &Shell) -> Vec<El> {
     shown
 }
 
-fn start_pop(start: &Start) -> [El; 2] {
+fn start_pop(start: &Start, creating: bool) -> [El; 2] {
     let items = match start {
         Start::Menu { problem } => {
             let mut items = vec![
                 title("Pairs"),
                 note("pairs/intro", "Private conversation across teams. Each side sees only this Pair."),
-                item("pairs/new", &icons::PLUS, "New Pair").on_press(create),
+                item("pairs/new", &icons::PLUS, if creating { "Making a Pair\u{2026}" } else { "New Pair" }).on_press(create),
                 item("pairs/join", &icons::LINK, "Join with a code").on_press(|s: &mut Shell| {
                     let mut field = TextEdit::new("");
                     field.focused = true;
@@ -413,10 +415,15 @@ fn read_code(raw: &str) -> String {
 /// Makes a Pair with only you in it (`pairs.create`), and opens it with its first code showing.
 fn create(s: &mut Shell) {
     let Some(room) = &s.room else { return };
+    if s.pairs.creating {
+        return;
+    }
+    s.pairs.creating = true;
     room.call("pairs.create", Map::new(), |s, _, answer| created(s, answer));
 }
 
 fn created(s: &mut Shell, answer: Answer) {
+    s.pairs.creating = false;
     let pair = match answer.and_then(|v| serde_json::from_value::<Pair>(v).map_err(|e| e.to_string())) {
         Ok(pair) => pair,
         Err(problem) => {
@@ -703,7 +710,7 @@ mod tests {
     use rune::{Env, Key, KeyEvent, Mods, Runtime};
     use serde_json::json;
 
-    use super::{Ending, read_code, time_left};
+    use super::{Ending, Start, read_code, time_left};
     use crate::shell::{Place, Shell, view};
     use crate::{pairs, people, sample};
 
@@ -801,6 +808,22 @@ mod tests {
         settle(&mut rt);
         assert!(rt.presented("pairs/start").is_none());
         assert_eq!(shown_text(&rt, "main/title"), "Kim Ono");
+    }
+
+    #[test]
+    fn new_pair_makes_one_pair_however_often_it_is_pressed_while_the_room_answers() {
+        let mut rt = app();
+        rt.update(|s, _| {
+            s.pairs.start = Some(Start::Menu { problem: None });
+            s.pairs.creating = true;
+        });
+        settle(&mut rt);
+        assert_eq!(label(&rt, "pairs/new"), "Making a Pair\u{2026}");
+        let made = json!({ "pairId": "pair-mine", "people": [{ "id": "pm-me", "name": "Julio", "you": true }], "seq": 0 });
+        rt.update(move |s, _| pairs::created(s, Ok(made)));
+        settle(&mut rt);
+        assert!(!rt.state.pairs.creating);
+        assert_eq!(shown_text(&rt, "main/title"), "Waiting for someone to join");
     }
 
     #[test]
