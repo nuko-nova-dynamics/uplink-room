@@ -543,6 +543,7 @@ fn me_bar(s: &Shell) -> El {
     // Before the room has said who you are, a line under "You" says why it's only that.
     let status = match (known, &s.room) {
         (Some(_), _) => None,
+        (None, Some(_)) if s.inbox.unreachable() => Some("Can't connect"),
         (None, Some(_)) => Some("Connecting\u{2026}"),
         (None, None) => Some("Not signed in"),
     };

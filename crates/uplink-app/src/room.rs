@@ -17,6 +17,14 @@ use crate::shell::Shell;
 /// The room URL a desktop build ships with, as the `uplink` CLI takes it.
 const BUILT_IN_URL: Option<&str> = option_env!("UPLINK_BUILT_IN_URL");
 
+/// How long a live query waits for its first answer before saying it can't reach the room.
+const SLOW_TO_HEAR: Duration = Duration::from_secs(15);
+
+/// What a live query says when the room hasn't answered it in [`SLOW_TO_HEAR`]: the calls got
+/// through, so it's the live line that's blocked, most often by a firewall, VPN or network filter.
+pub const UNREACHABLE: &str = "Can't reach the room's live updates. Uplink Room keeps trying. If this \
+    stays, a firewall, VPN or network filter on this computer may be blocking it.";
+
 /// What a call or a live query answers: its result, or the room's message for why not.
 pub type Answer = Result<Value, String>;
 
@@ -106,14 +114,23 @@ impl Room {
         let (client, app) = (self.client.clone(), self.app.clone());
         let each = Arc::new(each);
         let task = self.runtime.spawn(async move {
-            let mut watch = match client.watch(function, args).await {
+            // Until the first answer, a watch that's slow to hear back says so once rather than
+            // leaving its screen loading with no word; it keeps waiting all the same.
+            let mut deadline = Some(tokio::time::Instant::now() + SLOW_TO_HEAR);
+            let late = || {
+                let each = each.clone();
+                app.update(move |s, tx| each(s, tx, Err(UNREACHABLE.into())));
+            };
+            let mut watch = match patiently(client.watch(function, args), &mut deadline, &late).await {
                 Ok(watch) => watch,
                 Err(e) => {
+                    let each = each.clone();
                     app.update(move |s, tx| each(s, tx, Err(e.to_string())));
                     return;
                 }
             };
-            while let Some(answer) = watch.next().await {
+            while let Some(answer) = patiently(watch.next(), &mut deadline, &late).await {
+                deadline = None;
                 let each = each.clone();
                 app.update(move |s, tx| each(s, tx, answer.map_err(|e| e.to_string())));
             }
@@ -171,5 +188,62 @@ pub struct Watch(JoinHandle<()>);
 impl Drop for Watch {
     fn drop(&mut self) {
         self.0.abort();
+    }
+}
+
+/// Awaits `work`. If `deadline` comes first, calls `late` once, clears `deadline`, and keeps
+/// awaiting.
+async fn patiently<T>(
+    work: impl Future<Output = T>,
+    deadline: &mut Option<tokio::time::Instant>,
+    late: impl FnOnce(),
+) -> T {
+    tokio::pin!(work);
+    if let Some(at) = *deadline {
+        tokio::select! {
+            done = &mut work => return done,
+            () = tokio::time::sleep_until(at) => {
+                *deadline = None;
+                late();
+            }
+        }
+    }
+    work.await
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::Cell;
+    use std::time::Duration;
+
+    use tokio::time::{sleep, Instant};
+
+    use super::patiently;
+
+    #[tokio::test]
+    async fn a_slow_answer_says_so_once_and_still_arrives() {
+        let told = Cell::new(0);
+        let mut deadline = Some(Instant::now() + Duration::from_millis(20));
+        let late = || told.set(told.get() + 1);
+        let slow = async {
+            sleep(Duration::from_millis(80)).await;
+            7
+        };
+        let answer = patiently(slow, &mut deadline, &late).await;
+        assert_eq!(answer, 7);
+        assert_eq!(told.get(), 1);
+        assert!(deadline.is_none());
+        // Once said, later waits stay quiet however long they take.
+        patiently(sleep(Duration::from_millis(40)), &mut deadline, &late).await;
+        assert_eq!(told.get(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_quick_answer_says_nothing() {
+        let told = Cell::new(0);
+        let mut deadline = Some(Instant::now() + Duration::from_secs(5));
+        let answer = patiently(async { 3 }, &mut deadline, || told.set(1)).await;
+        assert_eq!((answer, told.get()), (3, 0));
+        assert!(deadline.is_some());
     }
 }
