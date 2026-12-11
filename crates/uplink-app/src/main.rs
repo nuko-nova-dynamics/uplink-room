@@ -280,7 +280,24 @@ const SCENES: &[Scene] = &[
     ("settings-agents", |s| settings_scene(s, settings::Section::Agents)),
     ("settings-connectors", |s| settings_scene(s, settings::Section::Connectors)),
     ("settings-github", |s| settings_scene(s, settings::Section::GitHub)),
-    ("settings-machines", |s| settings_scene(s, settings::Section::Machines)),
+    ("settings-machines", |s| {
+        settings_scene(s, settings::Section::Machines);
+        s.settings.machines.open = None;
+    }),
+    ("settings-machines-open", |s| settings_scene(s, settings::Section::Machines)),
+    ("settings-machines-cloud", |s| {
+        settings_scene(s, settings::Section::Machines);
+        settings::show_sample_cloud(s);
+    }),
+    ("settings-machines-pairing", |s| {
+        settings_scene(s, settings::Section::Machines);
+        settings::show_sample_pairing(s);
+    }),
+    ("settings-profiles", |s| settings_scene(s, settings::Section::Profiles)),
+    ("settings-profiles-new", |s| {
+        settings_scene(s, settings::Section::Profiles);
+        settings::show_sample_new_profile(s);
+    }),
     ("settings-command-line", |s| settings_scene(s, settings::Section::CommandLine)),
     ("setup-sign-in", |s| setup::show_sample(s, setup::Step::SignIn)),
     ("setup-team", |s| setup::show_sample(s, setup::Step::Team)),

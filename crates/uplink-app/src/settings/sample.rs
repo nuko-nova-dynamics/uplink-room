@@ -21,6 +21,7 @@ pub fn show_sample(s: &mut Shell, section: Section) {
         team: s.team_id().map(str::to_owned),
         me: Some(JULIO.into()),
         address: Some("https://sample-room.convex.site/mcp".into()),
+        convex_url: Some("https://sample-room.convex.cloud".into()),
         now_ms: now,
         open: true,
         ..Settings::default()
@@ -99,7 +100,91 @@ pub fn show_sample(s: &mut Shell, section: Section) {
         { "signInId": "si-laptop", "name": "work laptop", "prefix": "uls_51d0", "createdAt": days(14.0), "lastUsedAt": minutes(3.0), "expiresAt": days(-76.0) },
         { "signInId": "si-ci", "name": "build server", "prefix": "uls_9b7e", "createdAt": days(2.0), "expiresAt": days(-88.0) },
     ])));
+    settings.machines.list = Some(take(machines(now)));
+    settings.machines.cloud = Some(take(json!({
+        "configured": true, "missing": [], "provider": "vercel", "region": "iad1", "os": "linux", "vcpus": 2,
+        "vcpuChoices": [1, 2, 4, 8], "idleMinutes": 15, "deleting": [], "notStopped": [],
+    })));
+    settings.machines.open = Some("mc-linux".into());
+    settings.machines.kept = Some(take(json!([
+        { "profileId": "pf-claude", "name": "My Claude login", "person": { "memberId": JULIO, "name": "Julio" }, "status": "ready", "expiresAt": days(-6.0) },
+        { "profileId": "pf-review", "name": "Review login", "person": { "memberId": "mmaria0001", "name": "Maria" }, "status": "ready", "expiresAt": days(-2.0) },
+    ])));
+    settings.profiles.mine = Some(take(json!([
+        { "profileId": "pf-claude", "name": "My Claude login", "status": "ready", "expiresAt": days(-6.0), "machine": { "machineId": "mc-linux", "name": "build-linux" } },
+        { "profileId": "pf-codex", "name": "Codex keys", "status": "creating", "expiresAt": days(-1.0), "machine": { "machineId": "mc-cloud", "name": "cloud-build" } },
+    ])));
     s.settings = settings;
+}
+
+/// Settings, Machines with a pairing code just made for another computer.
+pub fn show_sample_pairing(s: &mut Shell) {
+    show_sample(s, Section::Machines);
+    let now = s.settings.now_ms;
+    s.settings.machines.open = None;
+    s.settings.machines.linking = Some(super::machines::Linking {
+        code: Some(super::machines::Code { code: "K7Q2-PX9D".into(), expires_at: now + 9.5 * 60_000.0, name: "studio-mac".into() }),
+        ..Default::default()
+    });
+}
+
+/// Settings, Machines with the cloud machine opened and another being added.
+pub fn show_sample_cloud(s: &mut Shell) {
+    show_sample(s, Section::Machines);
+    s.settings.machines.open = Some("mc-cloud".into());
+    s.settings.machines.kept = Some(Vec::new());
+    s.settings.machines.adding_cloud = Some(super::machines::AddingCloud {
+        name: rune::TextEdit::new("cloud-tests"),
+        vcpus: 4.0,
+        ..Default::default()
+    });
+}
+
+/// Settings, Profiles with a new profile being made on Maria's machine.
+pub fn show_sample_new_profile(s: &mut Shell) {
+    show_sample(s, Section::Profiles);
+    s.settings.profiles.making = Some(super::profiles::Making {
+        machine: Some("mc-studio".into()),
+        name: rune::TextEdit::new("Work login"),
+        keep_ms: 7.0 * super::machines::DAY,
+        ..Default::default()
+    });
+}
+
+/// `machines.list`: Julio's build machine online, Maria's Mac offline, a stopped cloud machine
+/// and a team machine that never connected and keeps no profiles.
+fn machines(now: f64) -> Value {
+    let day = 24.0 * 60.0 * 60_000.0;
+    let julio = json!({ "memberId": JULIO, "name": "Julio", "kind": "person" });
+    let maria = json!({ "memberId": "mmaria0001", "name": "Maria", "kind": "person" });
+    json!([
+        {
+            "machineId": "mc-linux", "name": "build-linux", "belongsTo": { "kind": "person", "member": julio }, "online": true,
+            "lastSeenAt": now - 20_000.0, "os": "linux", "tools": ["claude", "tmux", "t3code"],
+            "mostOpenAccess": "drive", "mostPermissiveMode": "auto-accept-edits", "slots": 2, "slotsInUse": 1,
+            "longestProfileMs": 30.0 * day, "limits": { "mostOpenAccess": "open", "slots": 8, "longestProfileMs": 30.0 * day },
+            "sharingStopped": false, "liveTerminals": 2,
+        },
+        {
+            "machineId": "mc-studio", "name": "studio-mac", "belongsTo": { "kind": "person", "member": maria }, "online": false,
+            "lastSeenAt": now - 3.0 * 60.0 * 60_000.0, "os": "macos", "tools": ["claude"],
+            "mostOpenAccess": "suggest", "slots": 1, "slotsInUse": 0, "longestProfileMs": 7.0 * day,
+            "limits": { "mostOpenAccess": "drive", "slots": 4, "longestProfileMs": 7.0 * day },
+            "sharingStopped": false, "liveTerminals": 0,
+        },
+        {
+            "machineId": "mc-cloud", "name": "cloud-build", "belongsTo": { "kind": "team" }, "online": false,
+            "lastSeenAt": now - 2.0 * day, "os": "linux", "tools": ["claude", "tmux"],
+            "mostOpenAccess": "open", "mostPermissiveMode": "approval-required", "slots": 4, "slotsInUse": 0,
+            "longestProfileMs": 30.0 * day, "sharingStopped": false, "liveTerminals": 0,
+            "cloud": { "state": "stopped", "provider": "vercel", "region": "iad1", "vcpus": 2, "idleMinutes": 15 },
+        },
+        {
+            "machineId": "mc-old", "name": "lab-pi", "belongsTo": { "kind": "team" }, "online": false,
+            "mostOpenAccess": "watch", "slots": 0, "slotsInUse": 0, "longestProfileMs": 0, "sharingStopped": true,
+            "liveTerminals": 0, "tools": [],
+        },
+    ])
 }
 
 /// `teams.members` with Julio as admin, and the agents as people added them.
