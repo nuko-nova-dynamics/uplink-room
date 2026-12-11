@@ -525,8 +525,16 @@ impl Bridge {
     }
 
     fn terminal_message(&mut self, kind: &str, message: &Value) {
-        let Some(id) = message["terminalId"].as_str() else {
-            return;
+        // An answer to an approval names its run by `source` (packages/protocol, `answer_prompt`);
+        // the other terminal messages name it by `terminalId`.
+        let source = &message["source"];
+        let id = match message["terminalId"].as_str() {
+            Some(id) => id,
+            None if source["kind"] == "terminal" => match source["terminalId"].as_str() {
+                Some(id) => id,
+                None => return,
+            },
+            None => return,
         };
         let local = self.linked.get(id).map_or(id, String::as_str);
         let found = self

@@ -1342,7 +1342,8 @@ fn a_codex_approval_waits_for_the_drivers_answer_in_the_room() {
     assert_eq!(prompt["kind"], "approval");
     assert_eq!(prompt["text"], "Remove the build folder");
     assert_eq!(prompt["action"], "rm -rf build");
-    let answer = |from: &str| json!({ "v": 1, "type": "answer_prompt", "terminalId": codex.terminal,
+    let answer = |from: &str| json!({ "v": 1, "type": "answer_prompt",
+        "source": { "kind": "terminal", "terminalId": codex.terminal },
         "from": { "memberId": from, "name": from }, "promptId": prompt["promptId"], "answer": "allow" });
 
     room.push(answer("mem_b"));
