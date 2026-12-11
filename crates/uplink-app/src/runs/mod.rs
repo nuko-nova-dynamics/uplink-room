@@ -25,7 +25,9 @@ use crate::shell::{Place, Shell};
 use screen::Screen;
 
 pub use terminal::{head, view};
+pub(crate) use terminal::{Level, Surface, access_control, access_line, cap, field, title, watching, with_icon};
 pub(crate) use panel::{FAILED, primary};
+pub(crate) use screen::BACKGROUND;
 
 /// How often a watching screen tells the room it's still open (views/TerminalView.tsx,
 /// `WATCH_EVERY_MS`).
@@ -115,6 +117,7 @@ struct Run {
     driver: Option<Member>,
     machine: Option<MachineRef>,
     terminal_id: Option<String>,
+    space_id: Option<String>,
     thread_ref: Option<Value>,
     #[serde(default)]
     joined: bool,
@@ -280,10 +283,10 @@ pub enum Access {
 }
 
 impl Access {
-    const ALL: [Access; 4] = [Access::Watch, Access::Suggest, Access::Drive, Access::Open];
+    pub(crate) const ALL: [Access; 4] = [Access::Watch, Access::Suggest, Access::Drive, Access::Open];
 
     /// lib/format.ts, `ACCESS_META`.
-    fn label(self) -> &'static str {
+    pub(crate) fn label(self) -> &'static str {
         match self {
             Access::Watch => "View",
             Access::Suggest => "Suggest",
@@ -292,7 +295,7 @@ impl Access {
         }
     }
 
-    fn word(self) -> &'static str {
+    pub(crate) fn word(self) -> &'static str {
         match self {
             Access::Watch => "watch",
             Access::Suggest => "suggest",

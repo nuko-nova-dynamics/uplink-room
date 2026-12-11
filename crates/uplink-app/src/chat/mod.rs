@@ -51,6 +51,9 @@ pub struct Chat {
     opening: Option<String>,
     channels_watch: Option<Watch>,
     members_watch: Option<Watch>,
+    /// Your Pairs, as conversations to open (pairs.rs keeps them up to date). A Pair is outside
+    /// every team, so they stay when you switch teams.
+    pairs: Vec<Channel>,
 }
 
 /// A direct message with one other member, which the People section shows on that member's row.
@@ -71,7 +74,7 @@ pub struct Direct<'a> {
 #[serde(rename_all = "camelCase")]
 struct Channel {
     channel_id: String,
-    /// "channel", "private" or "direct".
+    /// "channel", "private" or "direct", or "pair" for one of your Pairs.
     kind: String,
     name: String,
     #[serde(default)]
@@ -94,6 +97,101 @@ struct Channel {
     /// A direct message's live runs.
     #[serde(default)]
     runs: Vec<DirectRun>,
+    /// Where tasks from its calls go.
+    project_id: Option<String>,
+    /// Who created a private channel.
+    created_by: Option<String>,
+    /// In a Pair: your id there, which is on what you write.
+    #[serde(skip)]
+    you: Option<String>,
+    /// In a Pair that ended: the line shown where you would write.
+    #[serde(skip)]
+    ended: Option<String>,
+}
+
+/// A Pair as a conversation: what pairs.rs hands over of each for the conversation view.
+pub(crate) struct PairRoom {
+    pub id: String,
+    pub title: String,
+    pub unread: usize,
+    /// Its newest message's number.
+    pub seq: f64,
+    /// Its people, by their id in it.
+    pub people: Vec<(String, String)>,
+    pub you: Option<String>,
+    pub ended: Option<String>,
+}
+
+/// One of a Pair's messages (`pairs.messages`).
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PairMessage {
+    message_id: String,
+    seq: f64,
+    #[serde(default)]
+    body: String,
+    at: f64,
+    from: PairAuthor,
+}
+
+#[derive(Deserialize)]
+struct PairAuthor {
+    /// "person", "run", "agent" or "deleted".
+    kind: String,
+    id: Option<String>,
+    name: String,
+    /// The person a run or agent answers for.
+    person: Option<PairPerson>,
+}
+
+#[derive(Deserialize)]
+struct PairPerson {
+    id: Option<String>,
+    name: String,
+}
+
+#[derive(Deserialize)]
+struct PairMessages {
+    messages: Vec<PairMessage>,
+}
+
+impl PairMessage {
+    /// The message as the conversation view shows a channel's: a run's under its label, with the
+    /// person who answers for it as its author, as a run posting in a channel is shown.
+    fn into_message(self) -> Message {
+        let from = self.from;
+        let (author, as_run) = match (from.kind.as_str(), from.person) {
+            ("run", Some(person)) => (
+                Author { member_id: person.id.unwrap_or_else(|| person.name.clone()), name: person.name, kind: "person".into() },
+                Some(RunLabel { label: from.name }),
+            ),
+            (kind, _) => (
+                Author {
+                    member_id: from.id.unwrap_or_else(|| from.name.clone()),
+                    name: from.name,
+                    kind: if kind == "agent" { "agent".into() } else { "person".into() },
+                },
+                None,
+            ),
+        };
+        Message {
+            message_id: self.message_id,
+            seq: Some(self.seq),
+            author,
+            body: self.body,
+            reply_count: 0,
+            last_reply_at: None,
+            last_reply_seq: None,
+            reactions: Vec::new(),
+            as_run,
+            addressed_runs: Vec::new(),
+            pinned: None,
+            system: None,
+            edited_at: None,
+            deleted_at: None,
+            posted_at: self.at,
+        }
+    }
 }
 
 #[derive(Clone, Deserialize)]
@@ -217,10 +315,16 @@ struct Outgoing {
     /// The composer it came from: a conversation's id, or a thread's first message's.
     draft: String,
     body: String,
+    /// `messages.post`, or `pairs.post` in a Pair.
+    function: &'static str,
     args: Map<String, Value>,
 }
 
 impl Channel {
+    fn is_pair(&self) -> bool {
+        self.kind == "pair"
+    }
+
     /// Whether the sidebar shows it as having something new.
     fn unread(&self) -> bool {
         self.unread > 0 && self.notify.as_deref() != Some("none")
@@ -288,6 +392,7 @@ impl Chat {
             drafts: std::mem::take(&mut self.drafts),
             outbox: std::mem::take(&mut self.outbox),
             sending: self.sending,
+            pairs: std::mem::take(&mut self.pairs),
             team: team.clone(),
             me,
             ..Chat::default()
@@ -321,8 +426,19 @@ impl Chat {
     }
 
     pub(crate) fn apply_messages(&mut self, channel_id: &str, answer: Answer) {
+        let messages = answer.and_then(|v| serde_json::from_value::<Vec<Message>>(v).map_err(|e| e.to_string()));
+        self.show_messages(channel_id, messages);
+    }
+
+    /// Shows a Pair's messages (`pairs.messages`) as a conversation's.
+    pub(crate) fn apply_pair_messages(&mut self, pair_id: &str, answer: Answer) {
+        let messages = answer.and_then(|v| serde_json::from_value::<PairMessages>(v).map_err(|e| e.to_string()));
+        self.show_messages(pair_id, messages.map(|page| page.messages.into_iter().map(PairMessage::into_message).collect()));
+    }
+
+    fn show_messages(&mut self, channel_id: &str, messages: Result<Vec<Message>, String>) {
         let Some(open) = self.open.as_mut().filter(|open| open.channel_id == channel_id) else { return };
-        match answer.and_then(|v| serde_json::from_value::<Vec<Message>>(v).map_err(|e| e.to_string())) {
+        match messages {
             Ok(messages) => open.messages = Some(messages),
             Err(problem) => self.problem = Some(problem),
         }
@@ -337,7 +453,62 @@ impl Chat {
     }
 
     fn channel(&self, id: &str) -> Option<&Channel> {
-        self.channels.as_ref()?.iter().find(|c| c.channel_id == id)
+        self.channels.iter().flatten().chain(&self.pairs).find(|c| c.channel_id == id)
+    }
+
+    /// How many messages are new in a conversation, counting those read here since the room last
+    /// said.
+    pub(crate) fn unread(&self, id: &str) -> usize {
+        self.channel(id).map_or(0, |c| c.unread)
+    }
+
+    /// Puts your Pairs where the conversation view finds them, with what's new in each.
+    pub(crate) fn set_pairs(&mut self, pairs: Vec<PairRoom>) {
+        self.pairs = pairs
+            .into_iter()
+            .map(|pair| Channel {
+                channel_id: pair.id,
+                kind: "pair".into(),
+                name: pair.title,
+                unread: pair.unread,
+                mentions: 0,
+                notify: None,
+                read_seq: pair.seq - pair.unread as f64,
+                last_seq: pair.seq,
+                closed: false,
+                members: pair.people.into_iter().map(|(id, name)| Author { member_id: id, name, kind: "person".into() }).collect(),
+                runs: Vec::new(),
+                created_by: None,
+                project_id: None,
+                you: pair.you,
+                ended: pair.ended,
+            })
+            .collect();
+    }
+
+    /// The Pair open in the main view, if a Pair is what's open.
+    pub fn open_pair(&self) -> Option<&str> {
+        self.open_channel().filter(|c| c.is_pair()).map(|c| c.channel_id.as_str())
+    }
+
+    /// The private channel open in the main view: its id, name, members and who created it.
+    pub(crate) fn open_private(&self) -> Option<PrivateView<'_>> {
+        let channel = self.open_channel().filter(|c| c.kind == "private")?;
+        let members = channel.members.iter().map(|m| (m.member_id.as_str(), m.name.as_str())).collect();
+        Some((&channel.channel_id, &channel.name, members, channel.created_by.as_deref()))
+    }
+
+    /// You, in the open conversation: your id in a Pair, else your member id in the team.
+    fn me_here(&self) -> Option<&str> {
+        match self.open_channel() {
+            Some(channel) if channel.is_pair() => channel.you.as_deref(),
+            _ => self.me.as_deref(),
+        }
+    }
+
+    /// You, in the team: your member id.
+    pub fn me(&self) -> Option<&str> {
+        self.me.as_deref()
     }
 
     fn open_channel(&self) -> Option<&Channel> {
@@ -457,7 +628,7 @@ fn team_args(team: &str) -> Map<String, Value> {
 }
 
 /// Opens a conversation in the main view, live.
-fn open(s: &mut Shell, channel_id: &str) {
+pub(crate) fn open(s: &mut Shell, channel_id: &str) {
     let Some(channel) = s.chat.channel(channel_id) else { return };
     let read_at_open = channel.unread().then_some(channel.read_seq);
     s.place = Place::Conversation;
@@ -471,6 +642,23 @@ fn open(s: &mut Shell, channel_id: &str) {
         target: None,
     });
     watch_messages(s);
+    mark_read(s);
+    crate::notes::watch_channel(s, channel_id);
+}
+
+/// Opens a conversation in the main view: a channel, a direct message or a Pair.
+pub fn open_conversation(s: &mut Shell, id: &str) {
+    open(s, id);
+}
+
+/// Opens a conversation the room just made, such as a new channel, once `channels.list` lists it.
+pub(crate) fn open_when_listed(s: &mut Shell, id: &str) {
+    s.chat.opening = Some(id.to_owned());
+    open_opening(s);
+}
+
+/// What's new in your Pairs changed: the one open is read as you see it.
+pub(crate) fn pairs_changed(s: &mut Shell) {
     mark_read(s);
 }
 
@@ -534,12 +722,27 @@ fn jump_to_newest(s: &mut Shell, tx: &mut rune::Tx) {
     tx.scroll_to_bottom("chat/feed");
 }
 
+/// An open private channel: its id, name, members (id and name) and who made it.
+pub(crate) type PrivateView<'a> = (&'a str, &'a str, Vec<(&'a str, &'a str)>, Option<&'a str>);
+
 fn watch_messages(s: &mut Shell) {
-    let (Some(room), Some(team), Some(open)) = (&s.room, &s.chat.team, &mut s.chat.open) else { return };
-    let mut args = team_args(team);
-    args.insert("channelId".into(), Value::String(open.channel_id.clone()));
-    args.insert("limit".into(), Value::from(open.limit));
+    let pair = s.chat.open_pair().is_some();
+    let (Some(room), Some(open)) = (&s.room, &mut s.chat.open) else { return };
     let channel = open.channel_id.clone();
+    if pair {
+        let mut args = Map::new();
+        args.insert("pairId".into(), Value::String(channel.clone()));
+        args.insert("limit".into(), Value::from(open.limit));
+        open.watch = Some(room.watch("pairs.messages", args, move |s, _, answer| {
+            s.chat.apply_pair_messages(&channel, answer);
+            mark_read(s);
+        }));
+        return;
+    }
+    let Some(team) = &s.chat.team else { return };
+    let mut args = team_args(team);
+    args.insert("channelId".into(), Value::String(channel.clone()));
+    args.insert("limit".into(), Value::from(open.limit));
     open.watch = Some(room.watch("messages.list", args, move |s, tx, answer| {
         let first = s.chat.open.as_ref().is_some_and(|o| o.messages.is_none());
         s.chat.apply_messages(&channel, answer);
@@ -603,25 +806,39 @@ fn mark_read(s: &mut Shell) {
         return;
     }
     let Some(id) = s.chat.open.as_ref().map(|o| o.channel_id.clone()) else { return };
-    let Some(channel) = s.chat.channels.iter_mut().flatten().find(|c| c.channel_id == id) else { return };
+    let chat = &mut s.chat;
+    let Some(channel) = chat.channels.iter_mut().flatten().chain(&mut chat.pairs).find(|c| c.channel_id == id) else {
+        return;
+    };
     if channel.unread == 0 && channel.mentions == 0 {
         return;
     }
     channel.unread = 0;
     channel.mentions = 0;
     channel.read_seq = channel.last_seq;
-    let (Some(room), Some(team)) = (&s.room, &s.chat.team) else { return };
-    let mut args = team_args(team);
-    args.insert("channelId".into(), Value::String(id));
-    room.call("channels.markRead", args, |s, _, answer| {
+    let (pair, seq) = (channel.is_pair(), channel.last_seq);
+    let Some(room) = &s.room else { return };
+    let done = |s: &mut Shell, _: &mut rune::Tx, answer: Answer| {
         if let Err(problem) = answer {
             s.chat.problem = Some(problem);
         }
-    });
+    };
+    if pair {
+        let mut args = Map::new();
+        args.insert("pairId".into(), Value::String(id));
+        args.insert("seq".into(), Value::from(seq));
+        room.call("pairs.markRead", args, done);
+        return;
+    }
+    let Some(team) = &s.chat.team else { return };
+    let mut args = team_args(team);
+    args.insert("channelId".into(), Value::String(id));
+    room.call("channels.markRead", args, done);
 }
 
 /// Opens the replies to `root` in the side panel, live.
 fn open_thread(s: &mut Shell, root: &str) {
+    s.notes.close_transcript();
     s.chat.thread = Some(Thread {
         root: root.to_owned(),
         replies: None,
@@ -668,7 +885,8 @@ fn react(s: &mut Shell, message_id: &str, emoji: &str) {
 /// The composer clears at once; a refused message goes back into it (Composer.tsx, `restore`).
 fn send(s: &mut Shell, reply: bool) {
     let chat = &mut s.chat;
-    let (Some(team), Some(open)) = (&chat.team, &chat.open) else { return };
+    let Some(open) = &chat.open else { return };
+    let pair = chat.open_pair().is_some();
     let reply_to = if reply {
         let Some(thread) = &chat.thread else { return };
         Some(thread.root.clone())
@@ -676,8 +894,14 @@ fn send(s: &mut Shell, reply: bool) {
         None
     };
     let key = reply_to.clone().unwrap_or_else(|| open.channel_id.clone());
-    let mut args = team_args(team);
-    args.insert("channelId".into(), Value::String(open.channel_id.clone()));
+    let mut args = Map::new();
+    if pair {
+        args.insert("pairId".into(), Value::String(open.channel_id.clone()));
+    } else {
+        let Some(team) = &chat.team else { return };
+        args = team_args(team);
+        args.insert("channelId".into(), Value::String(open.channel_id.clone()));
+    }
     // A direct message whose run's output others see says so above the composer, so what's sent
     // there was written knowing it (ADR 0039).
     if chat.open_channel().is_some_and(|c| c.runs.iter().any(|r| r.warning.is_some())) {
@@ -691,12 +915,13 @@ fn send(s: &mut Shell, reply: bool) {
     let focused = draft.focused;
     *draft = TextEdit::new("");
     draft.focused = focused;
-    args.insert("body".into(), Value::String(body.clone()));
+    args.insert(if pair { "text" } else { "body" }.into(), Value::String(body.clone()));
     if let Some(root) = reply_to {
         args.insert("replyTo".into(), Value::String(root));
     }
     chat.problem = None;
-    chat.outbox.push_back(Outgoing { draft: key, body, args });
+    let function = if pair { "pairs.post" } else { "messages.post" };
+    chat.outbox.push_back(Outgoing { draft: key, body, function, args });
     send_next(s);
 }
 
@@ -707,19 +932,33 @@ fn send_next(s: &mut Shell) {
     }
     let Some(next) = s.chat.outbox.front() else { return };
     s.chat.sending = true;
-    room.call("messages.post", next.args.clone(), |s, _, answer| {
+    room.call(next.function, next.args.clone(), |s, _, answer| {
         s.chat.sending = false;
-        if let (Some(sent), Err(problem)) = (s.chat.outbox.pop_front(), answer) {
-            let draft = s.chat.draft(&sent.draft);
-            draft.text = if draft.text.is_empty() {
-                sent.body
-            } else {
-                format!("{}\n{}", sent.body, draft.text)
-            };
-            s.chat.problem = Some(problem);
+        let sent = s.chat.outbox.pop_front();
+        match (sent, answer) {
+            (Some(sent), Err(problem)) => {
+                let draft = s.chat.draft(&sent.draft);
+                draft.text = if draft.text.is_empty() {
+                    sent.body
+                } else {
+                    format!("{}\n{}", sent.body, draft.text)
+                };
+                s.chat.problem = Some(problem);
+            }
+            (_, Ok(posted)) => s.chat.problem = not_delivered(&posted),
+            (None, Err(_)) => {}
         }
         send_next(s);
     });
+}
+
+/// What a Pair message's answer says of the runs whose inbox was full: they missed it, though
+/// it's posted (lib/pairs.ts, `notDeliveredLine`).
+fn not_delivered(posted: &Value) -> Option<String> {
+    let labels: Vec<&str> = posted["notDelivered"].as_array()?.iter().filter_map(Value::as_str).collect();
+    let (last, rest) = labels.split_last()?;
+    let names = if rest.is_empty() { (*last).to_owned() } else { format!("{} and {last}", rest.join(", ")) };
+    Some(format!("{names} missed this message (inbox full). Posted to the Pair."))
 }
 
 fn now_ms() -> f64 {
@@ -938,5 +1177,20 @@ mod tests {
         let sent = &rt.state.chat.outbox[0].args;
         assert_eq!(sent["replyTo"], "msg-julio");
         assert_eq!(sent["body"], "On it");
+    }
+
+    #[test]
+    fn writing_in_a_pair_posts_to_the_pair() {
+        let mut rt = chat();
+        rt.update(|s, _| crate::pairs::show_sample(s));
+        rt.click("pair/pair-ana");
+        settle(&mut rt);
+        rt.update(|s, _| s.chat.draft("pair-ana").focused = true);
+        type_text(&mut rt, "Looks good");
+        enter(&mut rt, false);
+        let sent = &rt.state.chat.outbox[0];
+        assert_eq!(sent.function, "pairs.post");
+        assert_eq!(sent.args["pairId"], "pair-ana");
+        assert_eq!(sent.args["text"], "Looks good");
     }
 }

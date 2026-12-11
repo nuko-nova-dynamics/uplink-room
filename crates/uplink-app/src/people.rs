@@ -846,7 +846,7 @@ fn status_editor(editing: &StatusEdit, current: Option<&str>) -> El {
 }
 
 /// `.btn.sec2`, or `.btn.pri` for the one that does what you came for.
-fn button(key: &str, label: &str, primary: bool) -> El {
+pub(crate) fn button(key: &str, label: &str, primary: bool) -> El {
     let (fill, hover, ink) = if primary {
         (PRIMARY, PRIMARY_HOVER, ON_PRIMARY)
     } else {

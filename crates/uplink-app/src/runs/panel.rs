@@ -228,6 +228,14 @@ fn actions(open: &OpenRun, run: &Run, offline: bool) -> El {
                 .on_press(move |s: &mut Shell| open_terminal(s, &terminal)),
         );
     }
+    if let Some(space) = run.space_id.clone() {
+        actions = actions.child(
+            super::with_icon("run/open-space", "Open Space", &icons::COMPUTER, true)
+                .grow(1.0)
+                .justify_center()
+                .on_press(move |s: &mut Shell| crate::spaces::open_space(s, &space)),
+        );
+    }
     if !finished(run) && run.a2a.is_none() && run.harness != "a2a" && !stop_pending(run) {
         let (said, why) = if offline {
             let machine = run.machine.as_ref().map_or("Its machine", |m| m.name.as_str());

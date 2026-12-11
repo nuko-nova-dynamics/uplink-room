@@ -17,6 +17,7 @@ use crate::look::{
     BUTTON_HOVER, COLUMN_WIDTH, CURRENT, EVENT, FAINT, HEAD_HEIGHT, HOVER, LINE, LIVE, MUTED, ON_PRIMARY,
     RAISED, SECTION, SMALL, SPEAK, STRONG, TAG, TEXT, WAIT, color,
 };
+use crate::notes::{self, Proposal};
 use crate::room::{Answer, Room, Watch};
 use crate::shell::Shell;
 
@@ -59,6 +60,9 @@ struct Data {
     needs_you: Vec<Row>,
     working: Vec<Row>,
     done: Vec<Row>,
+    /// Tasks proposed from calls, waiting for a yes or a no like any other decision.
+    #[serde(default)]
+    proposals: Vec<Proposal>,
 }
 
 #[derive(Deserialize)]
@@ -382,7 +386,7 @@ pub(crate) fn format_time(ms: f64, now_ms: f64) -> String {
     }
 }
 
-fn local(ms: f64) -> Option<jiff::ZonedDateTime> {
+pub(crate) fn local(ms: f64) -> Option<jiff::ZonedDateTime> {
     Some(Timestamp::from_millisecond(ms as i64).ok()?.to_zoned_datetime(TimeZone::system()))
 }
 
@@ -660,6 +664,7 @@ pub(crate) fn approval_card<'a>(s: &'a Shell, run_id: &str, key: &str) -> Option
 /// The main view's body while the Inbox is open.
 pub fn view(s: &Shell) -> El {
     let inbox = &s.inbox;
+    let calls = &s.notes;
     let mut body = col().key("inbox").w_full().grow(1.0).min_h(0.0);
     if let Some(problem) = &inbox.problem {
         return body.center().padding(24.0).child(
@@ -675,24 +680,28 @@ pub fn view(s: &Shell) -> El {
     let needs = inbox.shown(Section::NeedsYou);
     let working = inbox.shown(Section::Working);
     let done = inbox.shown(Section::Done);
+    let proposals = &data.proposals;
     let mut column = col()
         .key("inbox/column")
         .w_full()
         .max_w(COLUMN_WIDTH)
-        .child(summary(needs.len(), working.len(), done.len()));
-    if !needs.is_empty() {
-        column = column.child(section(s, Section::NeedsYou, &needs, me));
+        .child(summary(needs.len() + proposals.len(), working.len(), done.len()));
+    if !needs.is_empty() || !proposals.is_empty() {
+        column = column.child(
+            section(s, Section::NeedsYou, &needs, me, proposals.len())
+                .children(notes::from_calls(calls, proposals)),
+        );
     }
     if !working.is_empty() {
         column = column.child(if inbox.working_open {
-            section(s, Section::Working, &working, me)
+            section(s, Section::Working, &working, me, 0)
         } else {
             fold(Section::Working, &working, me)
         });
     }
     if !done.is_empty() {
         column = column.child(if inbox.done_open {
-            section(s, Section::Done, &done, me)
+            section(s, Section::Done, &done, me, 0)
         } else {
             fold(Section::Done, &done, me)
         });
@@ -795,8 +804,9 @@ fn icon_button(key: String, label: &str, glyph: &'static Icon, size: f32) -> El 
         .child(icon(glyph, 18.0).color(color(MUTED)).group_color(color(TEXT)))
 }
 
-/// A section's heading, as the sidebar's `.sec`, over its rows.
-fn section(s: &Shell, section: Section, rows: &[&Row], me: Option<&str>) -> El {
+/// A section's heading, as the sidebar's `.sec`, over its rows. `more` counts what's added under
+/// them: Needs you's proposed tasks.
+fn section(s: &Shell, section: Section, rows: &[&Row], me: Option<&str>, more: usize) -> El {
     let inbox = &s.inbox;
     let key = section.key();
     let mut head = row()
@@ -814,7 +824,7 @@ fn section(s: &Shell, section: Section, rows: &[&Row], me: Option<&str>) -> El {
     } else {
         head.child(text(section.label()).font(SECTION).color(color(FAINT)))
     };
-    head = head.child(count(rows.len())).child(el().grow(1.0));
+    head = head.child(count(rows.len() + more)).child(el().grow(1.0));
     if section == Section::Done && rows.len() > 1 {
         head = head.child(
             button("inbox/done/settle-all".into(), "Settle all").on_press(settle_all),
