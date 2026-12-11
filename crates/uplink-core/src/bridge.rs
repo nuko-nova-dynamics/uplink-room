@@ -2,6 +2,8 @@
 //! Room API, they take the bridge's own token, or for pairing a one-time code, never a room key.
 
 use std::collections::BTreeMap;
+use std::env;
+use std::path::PathBuf;
 
 use convex::{ConvexClient, QuerySubscription, Value};
 use futures_util::StreamExt;
@@ -10,6 +12,24 @@ use serde_json::Value as Json;
 
 use crate::live::render;
 use crate::room::RoomApiError;
+
+/// The bridge's private folder, where `bridge.json` keeps this machine's pairing:
+/// `UPLINK_BRIDGE_HOME` if set, else `~/.uplink-room`, or on Windows `%LOCALAPPDATA%\Uplink
+/// Room\bridge`, inside the person's profile, whose permissions already admit only them, SYSTEM
+/// and administrators.
+pub fn home() -> Result<PathBuf, String> {
+    if let Some(home) = env::var_os("UPLINK_BRIDGE_HOME").filter(|home| !home.is_empty()) {
+        return Ok(home.into());
+    }
+    let user = env::home_dir().ok_or("Could not find this account's home folder.")?;
+    if cfg!(windows) {
+        let local = env::var_os("LOCALAPPDATA")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| user.join("AppData").join("Local"));
+        return Ok(local.join("Uplink Room").join("bridge"));
+    }
+    Ok(user.join(".uplink-room"))
+}
 
 /// What the room gives a machine that pairs: the token the bridge acts with from then on, and
 /// whose machine it is.

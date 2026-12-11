@@ -1,0 +1,440 @@
+//! The setup's dialog (views/Setup.tsx): an agent's face on the left, the step on the right, and
+//! under it the dots, Back, Skip for now and the step's own button. It covers the window, so the
+//! shell behind it can't be used meanwhile.
+
+use rune::{El, Icon, TextStyle, col, el, icon, row, text};
+
+use super::{Link, Outcome, Permission, Setup, Shell, Status, Step, TOOLS, Tool};
+use crate::cat::{self, Cat, Eyes};
+use crate::icons;
+use crate::look::{BODY, FAINT, GROUND, LINE, MUTED, SIDEBAR, SMALL, SPEAK, STRONG, TEXT, WAIT, color};
+use crate::people::button;
+use crate::pop::field;
+
+/// `.ob-main h2`.
+const HEADING: TextStyle = TextStyle::new(20.0, 600.0).lh(28.0);
+/// `.ob-main > p`.
+const LEAD: TextStyle = TextStyle::new(15.0, 400.0).lh(22.0);
+
+/// The setup over the whole window, while it's open.
+pub fn overlay(s: &Shell) -> Option<El> {
+    let setup = &s.setup;
+    let step = setup.step?;
+    let team = s.teams.get(s.team).map_or("your team", |team| team.name.as_str());
+    let (heading, mut body) = match step {
+        Step::SignIn => sign_in(setup),
+        Step::Team => team_step(setup),
+        Step::Welcome => welcome(setup, team),
+        Step::Permissions => permissions(setup),
+        Step::Machine => machine(setup),
+        Step::Agents => agents(setup),
+        Step::Done => done(setup),
+    };
+    if let Some(problem) = &setup.problem {
+        body.push(note("setup/problem", &icons::ALERT, problem, WAIT));
+    }
+    let eyes = if setup.busy || setup.link == Link::Checking && step == Step::Machine { Eyes::Working } else { Eyes::Idle };
+    let face = col()
+        .key("setup/face")
+        .w(236.0)
+        .center()
+        .fill(color(SIDEBAR))
+        .border_sides([0.0, 1.0, 0.0, 0.0], color(LINE))
+        .child(cat::face(Cat::Note, eyes, 120.0));
+    let main = col()
+        .key("setup/main")
+        .grow(1.0)
+        .min_w(0.0)
+        .pt(30.0)
+        .px(30.0)
+        .pb(22.0)
+        .gap(12.0)
+        .child(text(heading.as_str()).key("setup/title").font(HEADING).color(color(TEXT)).wrap().w_full())
+        .children(body)
+        .child(nav(setup, step));
+    let mut dialog = row()
+        .key("setup/dialog")
+        .role("dialog")
+        .label(heading.as_str())
+        .w_full()
+        .max_w(820.0)
+        .min_h(384.0)
+        .radius(16.0)
+        .clip_rounded(16.0)
+        .fill(color(GROUND))
+        .border(1.0, color(LINE))
+        .child(face)
+        .child(main);
+    // Signing in and a team come before anything else can open; the first-run setup closes
+    // with Escape, as skipping the rest of it.
+    dialog = if matches!(step, Step::SignIn | Step::Team) {
+        dialog.modal_trap()
+    } else {
+        dialog.modal(false, super::finish)
+    };
+    Some(
+        el().key("setup")
+            .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+            .padding(24.0)
+            .center()
+            .fill(color(GROUND).alpha(0.7))
+            .child(dialog),
+    )
+}
+
+/// `.ob-main > p`.
+fn lead(key: &str, said: &str) -> El {
+    text(said).key(key.to_owned()).font(LEAD).color(color(MUTED)).wrap().w_full()
+}
+
+/// A line with an icon before it: a summary line, a warning, or a problem.
+fn note(key: &str, glyph: &'static Icon, said: &str, tint: u32) -> El {
+    row()
+        .w_full()
+        .gap(8.0)
+        .child(icon(glyph, 16.0).color(color(tint)).mt(2.0))
+        .child(text(said).key(key.to_owned()).font(BODY).color(color(TEXT)).wrap().grow(1.0).min_w(0.0))
+}
+
+/// `.label` over a field.
+fn label(said: &str) -> El {
+    text(said).font(STRONG).color(color(TEXT))
+}
+
+fn hint(said: &str) -> El {
+    text(said).font(SMALL).color(color(FAINT)).wrap().w_full()
+}
+
+/// One row of a list of things to allow or add: its icon, what it is and a line on it, its state,
+/// and the one thing to do about it (`.setup-perm`).
+fn item(key: &str, glyph: &'static Icon, name: &str, line: &str, state: Option<El>, act: Option<El>) -> El {
+    row()
+        .key(key.to_owned())
+        .w_full()
+        .py(10.0)
+        .gap(12.0)
+        .center_y()
+        .border_sides([0.0, 0.0, 1.0, 0.0], color(LINE))
+        .child(
+            el().size(32.0, 32.0)
+                .center()
+                .radius(8.0)
+                .fill(color(SIDEBAR))
+                .child(icon(glyph, 18.0).color(color(TEXT))),
+        )
+        .child(
+            col()
+                .grow(1.0)
+                .min_w(0.0)
+                .child(text(name).font(STRONG).color(color(TEXT)))
+                .child(text(line).key(format!("{key}/line")).font(SMALL).color(color(MUTED)).wrap().w_full()),
+        )
+        .children(state)
+        .children(act)
+}
+
+/// A state beside a row: a check or a cross for the plain answers, words for the rest.
+fn state(key: &str, said: &str, glyph: Option<&'static Icon>, tint: u32) -> El {
+    row()
+        .gap(4.0)
+        .center_y()
+        .children(glyph.map(|glyph| icon(glyph, 14.0).color(color(tint))))
+        .child(text(said).key(key.to_owned()).font(SMALL).color(color(tint)))
+}
+
+fn sign_in(setup: &Setup) -> (String, Vec<El>) {
+    let mut body = vec![lead(
+        "setup/lead",
+        "I'll open your browser to sign in. This computer keeps the sign-in, so the uplink command line uses it too.",
+    )];
+    if setup.busy {
+        body.push(hint("Finish signing in in your browser, then come back here."));
+    }
+    ("Sign in to Uplink Room".into(), body)
+}
+
+fn team_step(setup: &Setup) -> (String, Vec<El>) {
+    let ready = |edit: &rune::TextEdit| !edit.text.trim().is_empty() && !setup.busy;
+    let mut create = button("setup/team/create", "Create", true);
+    if ready(&setup.team_name) {
+        create = create.on_press(|s: &mut Shell| super::join_team(s, true));
+    }
+    let mut join = button("setup/team/join", "Join", false);
+    if ready(&setup.invite) {
+        join = join.on_press(|s: &mut Shell| super::join_team(s, false));
+    }
+    let body = vec![
+        lead("setup/lead", "Teams add channels, calls, projects and shared agents. Pairs work without a team."),
+        label("Create a team"),
+        row()
+            .w_full()
+            .gap(8.0)
+            .center_y()
+            .child(
+                el().grow(1.0).min_w(0.0).child(field(
+                    &setup.team_name,
+                    "setup/team/name",
+                    "Team name",
+                    "Team name",
+                    |s| &mut s.setup.team_name,
+                    Some(|s| super::join_team(s, true)),
+                )),
+            )
+            .child(create),
+        hint("You'll be its first admin."),
+        label("Join with an invite token"),
+        row()
+            .w_full()
+            .gap(8.0)
+            .center_y()
+            .child(
+                el().grow(1.0).min_w(0.0).child(field(
+                    &setup.invite,
+                    "setup/team/invite",
+                    "Invite token",
+                    "Paste invite token",
+                    |s| &mut s.setup.invite,
+                    Some(|s| super::join_team(s, false)),
+                )),
+            )
+            .child(join),
+    ];
+    ("No team yet".into(), body)
+}
+
+fn welcome(setup: &Setup, team: &str) -> (String, Vec<El>) {
+    let heading = match setup.first_name() {
+        "" => "Hi.".to_owned(),
+        first => format!("Hi {first}."),
+    };
+    let plan = setup.steps().into_iter().filter_map(|step| {
+        let (key, glyph, said) = match step {
+            Step::Permissions => ("permissions", &icons::LOCK, "Allow what calls use on this Mac"),
+            Step::Machine => ("machine", &icons::COMPUTER, "Link this computer"),
+            Step::Agents => ("agents", &icons::TERMINAL, "Add Uplink Room to your agents"),
+            _ => return None,
+        };
+        Some(note(&format!("setup/plan/{key}"), glyph, said, MUTED))
+    });
+    let mut body = vec![lead(
+        "setup/lead",
+        &format!(
+            "Welcome to {team}. I'll get this computer ready for your team's agents. You can change any of it later in Settings."
+        ),
+    )];
+    body.extend(plan);
+    (heading, body)
+}
+
+fn permissions(setup: &Setup) -> (String, Vec<El>) {
+    let rows = setup.permissions.iter().map(|&(permission, status)| {
+        let key = match permission {
+            Permission::Microphone => "setup/permission/microphone",
+            Permission::ScreenRecording => "setup/permission/screen",
+        };
+        let opened = setup.opened.contains(&permission);
+        let line = match (opened, permission) {
+            (true, Permission::ScreenRecording) => "Switch it on in the list, then reopen the app.",
+            (true, Permission::Microphone) => "Switch it on in System Settings, then reopen the app.",
+            (false, _) => permission.why(),
+        };
+        let shown = match status {
+            Status::Allowed => state(&format!("{key}/status"), "Allowed", Some(&icons::CHECK), SPEAK),
+            Status::Off => state(&format!("{key}/status"), "Off", Some(&icons::X), MUTED),
+            Status::NotAsked => state(&format!("{key}/status"), "Not requested", None, MUTED),
+            Status::Managed => state(&format!("{key}/status"), "Managed by your organization", None, MUTED),
+        };
+        let act = match (status, permission) {
+            (Status::Allowed | Status::Managed, _) => None,
+            (Status::NotAsked, Permission::Microphone) => Some(("Allow", format!("Allow the {}", permission.label()))),
+            _ => Some(("System Settings", format!("Open {} in System Settings", permission.label()))),
+        }
+        .map(|(said, label)| {
+            button(&format!("{key}/act"), said, false)
+                .label(label.as_str())
+                .on_press(move |s: &mut Shell| super::ask(s, permission))
+        });
+        let glyph = match permission {
+            Permission::Microphone => &icons::MIC,
+            Permission::ScreenRecording => &icons::COMPUTER,
+        };
+        item(key, glyph, permission.label(), line, Some(shown), act)
+    });
+    let mut body = vec![lead("setup/lead", "Calls use these. I'll never ask for anything else.")];
+    body.extend(rows);
+    ("What I need on this Mac".into(), body)
+}
+
+fn machine(setup: &Setup) -> (String, Vec<El>) {
+    let mut body = vec![lead(
+        "setup/lead",
+        "Then your team's agents can run terminals here, within limits you set. You can stop sharing any time in Settings, Machines.",
+    )];
+    match &setup.link {
+        Link::Checking => body.push(hint("Checking link status…")),
+        Link::Form => body.extend([
+            label("Machine name"),
+            field(&setup.machine, "setup/machine/name", "Machine name", "Machine name", |s| &mut s.setup.machine, Some(super::link)),
+            hint("Shown in the Roster and on terminals."),
+        ]),
+        Link::Paired(name) => body.extend([
+            note("setup/machine/linked", &icons::CHECK, &format!("Linked as {name}. The app shares it while it's open."), SPEAK),
+            row().child(button("setup/machine/replace", "Replace pairing…", false).on_press(|s: &mut Shell| {
+                if let Link::Paired(name) = &s.setup.link {
+                    s.setup.link = Link::ConfirmReplace(name.clone());
+                }
+            })),
+        ]),
+        Link::ConfirmReplace(name) => body.extend([
+            note(
+                "setup/machine/warning",
+                &icons::ALERT,
+                &format!("Replace pairing for {name}? This stops running terminals, deletes saved profiles and threads on this computer, and assigns a new identity. Teammates can't reach it until linked again."),
+                WAIT,
+            ),
+            row()
+                .gap(8.0)
+                .child(button("setup/machine/keep", "Keep pairing", false).on_press(|s: &mut Shell| {
+                    if let Link::ConfirmReplace(name) = &s.setup.link {
+                        s.setup.link = Link::Paired(name.clone());
+                    }
+                }))
+                .child(button("setup/machine/confirm", "Replace pairing", false).on_press(|s: &mut Shell| s.setup.link = Link::Form)),
+        ]),
+        Link::Linked(name) => body.push(note("setup/machine/linked", &icons::CHECK, &format!("{name} is linked and shared."), SPEAK)),
+        Link::Unknown(why) => body.extend([
+            note(
+                "setup/machine/unknown",
+                &icons::ALERT,
+                &format!("Couldn't check link status ({}). Retry before linking again, so an existing pairing isn't replaced.", why.trim_end_matches('.')),
+                WAIT,
+            ),
+            row().child(button("setup/machine/retry", "Retry", false).on_press(super::check_link)),
+        ]),
+    }
+    ("Can I link this computer?".into(), body)
+}
+
+fn agents(setup: &Setup) -> (String, Vec<El>) {
+    let rows = TOOLS.iter().zip(&setup.tools).map(|(&tool, outcome)| {
+        let (key, glyph, name, line, verb, past) = match tool {
+            Tool::Skill => ("skill", &icons::BULB, "The uplink skill", "Teaches Claude Code and Codex to join, pair and answer with uplink.", "Install", "Installed"),
+            Tool::Claude => ("claude", &icons::TERMINAL, "Claude Code", "Adds uplink mcp for every project.", "Add", "Added"),
+            Tool::Codex => ("codex", &icons::TERMINAL, "Codex", "Adds uplink mcp.", "Add", "Added"),
+            Tool::Hermes => ("hermes", &icons::TERMINAL, "Hermes", "Adds uplink mcp.", "Add", "Added"),
+        };
+        let key = format!("setup/tool/{key}");
+        let (line, shown, act) = match outcome {
+            Outcome::Not => (line, None, Some(verb)),
+            Outcome::Busy => (line, Some(state(&format!("{key}/status"), "Adding…", None, MUTED)), None),
+            Outcome::Done => (line, Some(state(&format!("{key}/status"), past, Some(&icons::CHECK), SPEAK)), None),
+            Outcome::Failed(why) => (why.as_str(), None, Some("Try again")),
+        };
+        let act = act.map(|said| {
+            button(&format!("{key}/act"), said, false)
+                .label(format!("{said}: {name}").as_str())
+                .on_press(move |s: &mut Shell| super::install(s, tool))
+        });
+        item(&key, glyph, name, line, shown, act)
+    });
+    let mut body = vec![lead(
+        "setup/lead",
+        "I can teach the agents on this computer to use Uplink Room, as uplink skills install and uplink mcp install do.",
+    )];
+    body.extend(rows);
+    ("Should your agents know Uplink Room?".into(), body)
+}
+
+fn done(setup: &Setup) -> (String, Vec<El>) {
+    let allowed = setup.permissions.iter().filter(|(_, status)| *status == Status::Allowed).count();
+    let all_allowed = allowed == setup.permissions.len();
+    let linked = match &setup.link {
+        Link::Paired(name) | Link::Linked(name) => Some(name.as_str()),
+        _ => None,
+    };
+    let added = setup.tools.iter().filter(|tool| **tool == Outcome::Done).count();
+    let mut body = Vec::new();
+    if !setup.permissions.is_empty() {
+        body.push(if all_allowed {
+            note("setup/done/permissions", &icons::CHECK, "Microphone and screen sharing allowed.", SPEAK)
+        } else {
+            let said = format!("{allowed} of {} call permissions allowed.", setup.permissions.len());
+            note("setup/done/permissions", &icons::CALENDAR_CLOCK, &said, MUTED)
+        });
+    }
+    body.push(match linked {
+        Some(name) => note("setup/done/machine", &icons::CHECK, &format!("Linked as {name}."), SPEAK),
+        None => note("setup/done/machine", &icons::CALENDAR_CLOCK, "Not linked. Link it any time in Settings, Machines.", MUTED),
+    });
+    body.push(match added {
+        0 => note(
+            "setup/done/agents",
+            &icons::CALENDAR_CLOCK,
+            "No agent tools added. uplink skills install and uplink mcp install add them any time.",
+            MUTED,
+        ),
+        n => note("setup/done/agents", &icons::CHECK, &format!("{n} of {} agent tools added.", TOOLS.len()), SPEAK),
+    });
+    body.extend([
+        label("How Uplink Room works"),
+        note("setup/idea/inbox", &icons::INBOX, "Your Inbox holds what needs you, what's working and what's done.", MUTED),
+        note("setup/idea/agents", &icons::USERS, "Agents and People show who's working, and on what.", MUTED),
+        note("setup/idea/wheel", &icons::WHEEL, "Control passes between teammates, one person at a time.", MUTED),
+    ]);
+    let heading = if all_allowed && linked.is_some() { "All set" } else { "Ready to start" };
+    (heading.into(), body)
+}
+
+/// `.ob-nav`: the dots, Back, Skip for now, and the step's own button.
+fn nav(setup: &Setup, step: Step) -> El {
+    let steps = setup.steps();
+    let at = steps.iter().position(|each| *each == step);
+    let mut nav = row().key("setup/nav").w_full().mt(10.0).gap(8.0).center_y();
+    nav = nav.child(match at {
+        Some(at) => row()
+            .key("setup/dots")
+            .label(format!("Step {} of {}", at + 1, steps.len()).as_str())
+            .grow(1.0)
+            .gap(6.0)
+            .children(steps.iter().enumerate().map(|(i, _)| {
+                el().size(7.0, 7.0).radius(4.0).fill(color(if i == at { TEXT } else { LINE }))
+            })),
+        None => el().grow(1.0),
+    });
+    if at.is_some_and(|at| at > 0) {
+        nav = nav.child(button("setup/back", "Back", false).on_press(super::back));
+    }
+    if setup.pending(step) {
+        nav = nav.child(button("setup/skip", "Skip for now", false).on_press(super::forward));
+    }
+    let primary = match step {
+        Step::SignIn if setup.busy => Some((button("setup/next", "Waiting for the browser", true), None)),
+        Step::SignIn => Some((button("setup/next", "Sign in", true), Some(super::start_sign_in as fn(&mut Shell)))),
+        Step::Team => Some((
+            button("setup/next", "Not now", false),
+            Some((|s: &mut Shell| s.setup.step = None) as fn(&mut Shell)),
+        )),
+        Step::Machine if setup.link == Link::Form => {
+            let said = if setup.busy {
+                "Linking"
+            } else if setup.problem.is_some() {
+                "Try again"
+            } else {
+                "Link this computer"
+            };
+            let ready = !setup.busy && !setup.machine.text.trim().is_empty();
+            Some((button("setup/next", said, true), ready.then_some(super::link as fn(&mut Shell))))
+        }
+        Step::Welcome => Some((button("setup/next", "Get started", true), Some(super::forward as fn(&mut Shell)))),
+        Step::Done => Some((button("setup/next", "Open my Inbox", true), Some(super::finish as fn(&mut Shell)))),
+        Step::Machine if matches!(setup.link, Link::ConfirmReplace(_) | Link::Unknown(_)) => None,
+        _ => Some((button("setup/next", "Continue", true), Some(super::forward as fn(&mut Shell)))),
+    };
+    if let Some((button, press)) = primary {
+        nav = nav.child(match press {
+            Some(press) => button.on_press(press),
+            None => button,
+        });
+    }
+    nav
+}
