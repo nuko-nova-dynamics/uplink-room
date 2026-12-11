@@ -86,6 +86,20 @@ impl Room {
         Watch(task)
     }
 
+    /// Runs `work` off the UI thread and hands its result to `done` on it. Dropping the returned
+    /// [`Watch`] stops the work.
+    pub fn spawn<T: Send + 'static>(
+        &self,
+        work: impl Future<Output = T> + Send + 'static,
+        done: impl FnOnce(&mut Shell, &mut Tx, T) + Send + 'static,
+    ) -> Watch {
+        let app = self.app.clone();
+        Watch(self.runtime.spawn(async move {
+            let result = work.await;
+            app.update(move |s, tx| done(s, tx, result));
+        }))
+    }
+
     /// Hands `done` to the UI thread once `delay` has passed, for a view that keeps time while
     /// it's open.
     pub fn after(&self, delay: Duration, done: impl FnOnce(&mut Shell, &mut Tx) + Send + 'static) {
@@ -97,7 +111,8 @@ impl Room {
     }
 }
 
-/// A live query in progress; dropping it ends the watch and its connection.
+/// A live query, or work started with [`Room::spawn`], in progress; dropping it ends the watch and
+/// its connection, or stops the work.
 pub struct Watch(JoinHandle<()>);
 
 impl Drop for Watch {
