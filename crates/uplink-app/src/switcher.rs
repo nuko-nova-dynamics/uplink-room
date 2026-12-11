@@ -176,10 +176,16 @@ pub(crate) fn go(s: &mut Shell, target: &Target) {
     }
 }
 
-/// Opens the match picked.
+/// The row picked among `shown` matches: the last one when the matches shrank under the pick.
+fn picked_of(s: &Shell, shown: usize) -> usize {
+    s.switcher.picked.min(shown.saturating_sub(1))
+}
+
+/// Opens the match picked, the one the list shows picked.
 fn open_picked(s: &mut Shell) {
-    let picked = s.switcher.picked;
-    if let Some(entry) = matches(s).into_iter().nth(picked) {
+    let shown = matches(s);
+    let picked = picked_of(s, shown.len());
+    if let Some(entry) = shown.into_iter().nth(picked) {
         go(s, &entry.target);
     }
 }
@@ -227,7 +233,7 @@ pub fn overlay(s: &Shell) -> Option<[El; 2]> {
         return None;
     }
     let shown = matches(s);
-    let picked = s.switcher.picked.min(shown.len().saturating_sub(1));
+    let picked = picked_of(s, shown.len());
     let field = row()
         .key("switcher/field-row")
         .w_full()
@@ -434,6 +440,21 @@ mod tests {
         press(&mut rt, Key::Enter);
         assert!(!rt.state.switcher.open);
         assert_eq!(rt.state.place, Place::Conversation);
+        assert_eq!(rt.state.chat.open_id(), Some("ch-general"));
+    }
+
+    #[test]
+    fn return_opens_the_row_shown_picked_after_the_matches_shrink() {
+        let mut rt = shell();
+        rt.update(|s, _| super::open(s));
+        settle(&mut rt);
+        rt.key(KeyEvent { key: Key::Text("gen".into()), mods: Mods::default() });
+        settle(&mut rt);
+        // A pick past the last match, as when a picked row's channel goes away while it's open.
+        rt.update(|s, _| s.switcher.picked = super::SHOWN - 1);
+        settle(&mut rt);
+        press(&mut rt, Key::Enter);
+        assert!(!rt.state.switcher.open);
         assert_eq!(rt.state.chat.open_id(), Some("ch-general"));
     }
 

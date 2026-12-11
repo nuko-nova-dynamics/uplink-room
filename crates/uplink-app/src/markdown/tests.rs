@@ -246,6 +246,8 @@ fn the_nesting_count_reads_no_shallower_than_html_parses() {
         "<ul><li><ul><li>",
         "<p><button><p>",
         "<p><table><p>",
+        "<form><div></form>",
+        "<div><form><div></form>",
     ];
     for trick in tricks {
         let page = trick.repeat(60);
