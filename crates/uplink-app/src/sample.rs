@@ -191,11 +191,43 @@ pub(crate) fn message(id: &str, seq: u32, author: &Value, posted_at: f64, body: 
     })
 }
 
+/// #website's sample messages: Markdown of every kind a message uses, and one HTML message.
+const WEBSITE_ASK: &str = "<@mcodex0001> can you check why the **pricing page** loads slowly on phones? It's *only* on the `/pricing` route.";
+const WEBSITE_REPORT: &str = r#"## Pricing page on phones
+
+Found it: the hero image ships at full size. Three fixes, in order:
+
+1. Serve the hero as **AVIF** at 1280 px wide
+2. Lazy load the plan cards below the fold
+   - the comparison table
+   - the FAQ
+3. Drop the unused font weights
+
+```ts
+export const hero = { src: "/img/hero-1280.avif", width: 1280, height: 720, loading: "eager", fetchPriority: "high" };
+```
+
+Details are in [the Lighthouse report](https://example.com/reports/pricing) and `docs/perf.md`."#;
+const WEBSITE_REPLY: &str = "Nice. Ship 1 and 3 today, leave 2 for Monday.\nAnd keep the <img> fallback for old browsers.";
+const WEBSITE_QUOTE: &str = "> Lazy load the plan cards below the fold\n\nThe cards jump when they load. Can we reserve their height first?";
+const WEBSITE_HTML: &str = r#"<h3>Deploy preview</h3><p>The preview is up with fixes <b>1</b> and <b>3</b>. <a href="https://example.com/preview/pricing">Open the preview</a>.</p><ul><li>Largest paint: 1.4 s (was 3.9 s)</li><li>Page weight: 610 KB</li></ul><script>alert("hi")</script>"#;
+
 /// A `messages.list` answer for one of the sample conversations, oldest first.
 pub fn messages(channel_id: &str) -> Value {
     let (julio, maria) = (person("mjulio0001", "Julio"), person("mmaria0001", "Maria"));
     let codex = json!({ "memberId": "mcodex0001", "name": "Codex", "kind": "agent" });
     match channel_id {
+        "ch-website" => {
+            let mut page = message("web-5", 5, &codex, at(0, 11, 2), WEBSITE_HTML);
+            page["format"] = json!("html");
+            json!([
+                message("web-1", 1, &maria, at(0, 10, 40), WEBSITE_ASK),
+                message("web-2", 2, &codex, at(0, 10, 52), WEBSITE_REPORT),
+                message("web-3", 3, &julio, at(0, 10, 55), WEBSITE_REPLY),
+                message("web-4", 4, &maria, at(0, 10, 58), WEBSITE_QUOTE),
+                page,
+            ])
+        }
         "ch-maria" => json!([
             message("dm-1", 1, &maria, at(1, 16, 40), "Did the new tile set land?"),
             message("dm-2", 2, &julio, at(1, 16, 42), "Yes, Codex swapped it in this afternoon."),

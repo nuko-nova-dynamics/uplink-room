@@ -18,6 +18,8 @@ publish = false
 [workspace.dependencies]
 uplink-core = { path = "crates/uplink-core" }
 rune = { git = "https://github.com/anomalyco/rune", rev = "87fd3cb1add983ce20ad984b27994f9ac1a8ee38" }
+# Rune's own Markdown view (pulldown-cmark underneath), for messages and docs.
+rune-kit = { git = "https://github.com/anomalyco/rune", rev = "87fd3cb1add983ce20ad984b27994f9ac1a8ee38", default-features = false, features = ["markdown"] }
 
 [patch.crates-io]
 winit = { git = "https://github.com/anomalyco/rune", rev = "87fd3cb1add983ce20ad984b27994f9ac1a8ee38" }
