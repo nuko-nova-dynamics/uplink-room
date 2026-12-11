@@ -215,6 +215,7 @@ pub(crate) fn with_icon(key: &str, label: &str, glyph: &'static rune::Icon, prim
 pub(crate) enum Surface {
     Terminal,
     Space,
+    Browser,
 }
 
 impl Surface {
@@ -222,6 +223,7 @@ impl Surface {
         match self {
             Surface::Terminal => "terminal",
             Surface::Space => "space",
+            Surface::Browser => "browser",
         }
     }
 
@@ -229,6 +231,7 @@ impl Surface {
         match self {
             Surface::Terminal => "the terminal",
             Surface::Space => "the screen",
+            Surface::Browser => "the page",
         }
     }
 
@@ -236,6 +239,7 @@ impl Surface {
         match self {
             Surface::Terminal => "type",
             Surface::Space => "click or type",
+            Surface::Browser => "click or type",
         }
     }
 
@@ -243,6 +247,7 @@ impl Surface {
         match self {
             Surface::Terminal => "suggest commands",
             Surface::Space => "suggest actions",
+            Surface::Browser => "suggest URLs",
         }
     }
 
@@ -250,6 +255,7 @@ impl Surface {
         match self {
             Surface::Terminal => "you decide which to run",
             Surface::Space => "you decide",
+            Surface::Browser => "you decide which to open",
         }
     }
 
@@ -257,6 +263,7 @@ impl Surface {
         match self {
             Surface::Terminal => "decides which to run",
             Surface::Space => "decides",
+            Surface::Browser => "decides which to open",
         }
     }
 
@@ -264,6 +271,23 @@ impl Surface {
         match self {
             Surface::Terminal => "Your keyboard stays on at every level.",
             Surface::Space => "Your mouse and keyboard stay on at every level.",
+            Surface::Browser => "Your mouse and keyboard stay on at every level.",
+        }
+    }
+
+    /// Who sets the most open level, and who else may lower it: a shared browser's are the team's
+    /// (views/browser/BrowserPanel.tsx, `AccessSeg`).
+    fn limit(self, machine: Option<&str>) -> String {
+        match self {
+            Surface::Browser => "This team allows shared browsers".into(),
+            _ => format!("{} allows", machine.unwrap_or("This machine")),
+        }
+    }
+
+    fn lowerer(self) -> &'static str {
+        match self {
+            Surface::Browser => "An admin",
+            _ => "Whoever the machine belongs to",
         }
     }
 
@@ -271,6 +295,7 @@ impl Surface {
         match self {
             Surface::Terminal => "whoever started this terminal",
             Surface::Space => "whoever shared this Space",
+            Surface::Browser => "whoever started this browser",
         }
     }
 }
@@ -322,15 +347,15 @@ pub(crate) fn access_control(level: &Level, set: fn(&mut Shell, Access)) -> El {
             .child(text(level.access.label()).key(format!("{key}/access/level")).font(STRONG).color(color(TEXT)))
             .children(lowered);
     }
-    let machine = level.machine.unwrap_or("This machine");
+    let limit = level.surface.limit(level.machine);
     let segments = Access::ALL.iter().map(|&choice| {
         let blocked = level.most_open.is_some_and(|most| choice > most);
         let allowed = level.open_up || (level.lower && choice <= level.access);
         let on = choice == level.access;
         let help = if blocked {
-            format!("{machine} allows at most {}.", level.most_open.map_or("", Access::label))
+            format!("{limit} at most {}.", level.most_open.map_or("", Access::label))
         } else if !allowed {
-            format!("Only {} can open it up. Whoever the machine belongs to can lower it.", level.surface.opener())
+            format!("Only {} can open it up. {} can lower it.", level.surface.opener(), level.surface.lowerer())
         } else {
             sentence(choice, level)
         };
