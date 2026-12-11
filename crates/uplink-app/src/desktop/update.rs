@@ -1,5 +1,5 @@
 //! When the app checks for updates and when it offers to restart, as the Electron app decided it
-//! (apps/desktop/src/main/updateSpec.ts; docs/releases.md has the release side).
+//! (docs/releases.md has the release side).
 //!
 //! - Installed builds check at launch, then whenever four hours have passed since the last check.
 //!   Debug builds, `UPLINK_NO_UPDATES=1`, and Linux installs other than the AppImage never check.

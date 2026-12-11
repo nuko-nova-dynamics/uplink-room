@@ -14,7 +14,7 @@ use super::command::{Action, Command, Parsed};
 use super::{Failure, out};
 
 /// The skill this tool carries: what an agent reads to join, pair and answer with it.
-const SKILL: &str = include_str!("../../../../packages/room-client/skills/uplink/SKILL.md");
+const SKILL: &str = include_str!("../../skills/uplink/SKILL.md");
 const SKILL_NAME: &str = "uplink";
 
 const HARNESSES: [(&str, &str); 3] = [

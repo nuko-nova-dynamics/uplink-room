@@ -1,8 +1,7 @@
 /**
  * Call quality (issue #87, ADR 0017): a channel's voice quality, the screen share choices, and the
  * team's limit on both. The room stores the channel's choice and the team's limit; each app
- * publishes with them. The desktop app imports this file too (`@uplink-room/backend/callQuality`),
- * so the rules about what a limit allows are written once.
+ * publishes with them.
  */
 import { v, type Infer } from "convex/values";
 

@@ -6,13 +6,6 @@ allowBuilds:
   esbuild: true
   node-pty: true
   tsc-rs: true
-  # Postinstall scripts that only print messages.
-  browser-tabs-lock: false
-  core-js: false
-  # Only electron-builder's Squirrel.Windows target uses it; the app ships NSIS.
-  electron-winstaller: false
-  # cbor-x's optional native decoder for Node. The shared-browser frame bundles cbor-x for the browser, which never loads it.
-  cbor-extract: false
 minimumReleaseAgeExclude:
   - "@oven/bun-darwin-aarch64@1.4.5-canary.20261205.1"
   - "@oven/bun-darwin-x64@1.4.5-canary.20261205.1"

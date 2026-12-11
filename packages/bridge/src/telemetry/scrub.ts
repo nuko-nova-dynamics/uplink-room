@@ -115,8 +115,8 @@ const FRAME_KEEP = new Set([
  * unknown are dropped. Messages of the kept ones are redacted like everything else.
  */
 const BREADCRUMB_CATEGORIES = new Set([
-  // The app's own diagnostic log lines (apps/desktop: main/log.ts, renderer/lib/log.ts), which
-  // are fixed texts with ids, counts and states, scrubbed before they're made.
+  // The Electron app's own diagnostic log lines, which are fixed texts with ids, counts and
+  // states, scrubbed before they're made.
   "uplink",
   "electron",
   "navigation",
@@ -167,7 +167,7 @@ export const SAFE_MESSAGES: readonly RegExp[] = [
   // LiveKit's connection, publishing and device errors.
   /^(could not establish (pc|signal) connection|Client initiated disconnect|connection timeout|room connection has been cancelled|Abort connection attempt|publishing rejected|cannot publish track when not connected|already connecting)\b.{0,80}$/i,
   /^(Permission denied|Permission dismissed|Requested device not found|Could not start (video|audio) source|Device in use|The request is not allowed by the user agent or the platform in the current context|Starting (videoinput|audioinput) failed)\b.{0,80}$/i,
-  // The app's own device and media messages (apps/desktop/src/renderer/lib/callMedia.ts).
+  // The Electron app's own device and media messages.
   /^The (microphone|camera|screen capture) didn't open within <n> seconds\.$/,
   /^No (microphone|camera) was opened\.$/,
   /^No picture came from the screen\.$/,

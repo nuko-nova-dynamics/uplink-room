@@ -12,8 +12,8 @@ use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use ring::signature::{ED25519, UnparsedPublicKey};
 use serde_json::Value;
 
-/// The keys the app trusts, by id, as `UPDATE_KEYS` in apps/desktop/src/main/updateSignature.ts
-/// lists them (public halves only). To rotate, add the new key here first and ship that.
+/// The keys the app trusts, by id, the same ones the Electron app trusted (public halves only). To
+/// rotate, add the new key here first and ship that.
 pub const UPDATE_KEYS: &[(&str, &str)] = &[
     // Created 2026-11-03. Private half: GitHub secret UPDATES_SIGNING_KEY and the release Mac's login keychain.
     ("40fad3ee746fa476", "uWWs5lcYnI2RO5VqKomstq-HfvKHcQoKG-dyvE2XIuU"),

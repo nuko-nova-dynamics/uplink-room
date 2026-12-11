@@ -5,7 +5,7 @@ import { getImageProps } from "next/image";
 type Crop = { x: number; w: number; h: number };
 
 /**
- * A screenshot of the app (apps/desktop/screenshots, taken with sample data), in the theme that
+ * A screenshot of the app (public/screens, taken with sample data), in the theme that
  * matches the visitor's: the dark capture under `prefers-color-scheme: dark`, the light one
  * otherwise. Next's docs use getImageProps with <picture> for this.
  */

@@ -32,7 +32,7 @@ use crate::room::{Answer, Room, Watch};
 use crate::shell::{Place, Shell, initials};
 
 /// Someone whose newest beat is older than this reads as offline: a beat a minute, with room for
-/// one late one (apps/desktop/src/renderer/lib/presence.ts, `ONLINE_MS`).
+/// one late one.
 const ONLINE_MS: f64 = 150_000.0;
 /// Input this recent keeps you active with the window behind another (`ACTIVE_INPUT_MS`).
 const ACTIVE_INPUT_MS: f64 = 5.0 * 60_000.0;
