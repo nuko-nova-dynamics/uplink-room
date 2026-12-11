@@ -26,10 +26,10 @@ use crate::inbox::{count, wall_ms};
 use crate::look::{
     BODY, BUTTON_HOVER, CURRENT, DOING, FACES, FAINT, HOVER, LINE, LIVE, LIVE_BADGE, MUTED, NAME, OFFLINE_OPACITY,
     ON_PRIMARY, PRIMARY, PRIMARY_HOVER, RAISED, SECTION, SIDEBAR, SMALL, SPEAK, STRONG, TAG, TEXT, UNREAD, WAIT, YOU,
-    color,
+    color, grouped, motion, press_row, pressable, steady_label,
 };
 use crate::room::{Answer, Room, Watch};
-use crate::shell::{Place, Shell, initials};
+use crate::shell::{self, Place, Shell, initials, nav};
 
 /// Someone whose newest beat is older than this reads as offline: a beat a minute, with room for
 /// one late one.
@@ -591,9 +591,9 @@ pub fn sidebar_rows(people: &People, chat: &Chat, place: Place) -> Vec<El> {
     );
     rows.extend(chat::group_rows(chat, place));
     // Before the member list answers, no count: "0 online" would read as everyone being away.
-    let said = if everyone.is_empty() { String::new() } else { format!("{online} online") };
+    let said = if everyone.is_empty() { String::new() } else { format!("{} online", grouped(online)) };
     // `.row`: All members opens the member list, as Discord's does.
-    rows.push(
+    rows.push(press_row(
         row()
             .key("people/all")
             .role("button")
@@ -608,10 +608,12 @@ pub fn sidebar_rows(people: &People, chat: &Chat, place: Place) -> Vec<El> {
             .radius(8.0)
             .hover_group()
             .hover_fill(color(HOVER))
-            .on_press(|s: &mut Shell| {
+            .on_press_tx(|s: &mut Shell, tx: &mut Tx| {
                 // The members take the panel from a thread, as the header's Members button does.
                 s.chat.close_thread();
                 s.members_open = true;
+                // The main view narrows at once; only the panel slides in.
+                tx.instant();
             })
             .child(icon(&icons::USERS, 18.0).color(color(MUTED)).group_color(color(TEXT)))
             .child(
@@ -623,7 +625,7 @@ pub fn sidebar_rows(people: &People, chat: &Chat, place: Place) -> Vec<El> {
                     .a11y_hidden(),
             )
             .children((!said.is_empty()).then(|| text(said).key("people/all/hint").font(SMALL).color(color(FAINT)).a11y_hidden())),
-    );
+    ));
     rows
 }
 
@@ -663,13 +665,16 @@ fn person_row(
         .center_y()
         .radius(8.0)
         .hover_fill(color(HOVER))
-        .on_press(move |s: &mut Shell| chat::message(s, &member))
+        .on_press_tx(nav(move |s: &mut Shell| chat::message(s, &member)))
         .child(face)
         .child(
             text(name)
                 .font(if unread { UNREAD } else { BODY })
                 .color(color(TEXT))
                 .truncate()
+                // A long name gives way to its hint and count instead of pushing them out.
+                .min_w(0.0)
+                .shrink()
                 .a11y_hidden(),
         );
     if let Some(hint) = hint {
@@ -686,14 +691,13 @@ fn person_row(
     if let Some(direct) = direct.filter(|d| d.mentions > 0) {
         row = row.child(el().grow(1.0)).child(count(direct.mentions));
     }
-    if on {
-        row = row.current(Current::Page).fill(color(CURRENT));
-    }
-    row
+    let row = press_row(row);
+    if on { row.current(Current::Page).fill(color(CURRENT)) } else { row }
 }
 
 /// `.pbody.mlist`: everyone, grouped Online, Away, Agents and Offline, each group with its count.
-pub fn member_list(people: &People, chat: &Chat) -> El {
+/// `saved` is true for a moment after your status saved, which your row shows with a check.
+pub fn member_list(people: &People, chat: &Chat, saved: bool) -> El {
     let mut list = col()
         .key("members")
         .w_full()
@@ -715,7 +719,7 @@ pub fn member_list(people: &People, chat: &Chat) -> El {
         }
         // `.mgroup`, whose first sits closer to the header.
         list = list.child(
-            text(format!("{}, {}", group.label(), members.len()))
+            text(format!("{}, {}", group.label(), grouped(members.len())))
                 .key(format!("members/{}", group.key()))
                 .font(SECTION)
                 .color(color(FAINT))
@@ -725,7 +729,7 @@ pub fn member_list(people: &People, chat: &Chat) -> El {
         );
         first = false;
         for person in members {
-            list = list.child(member_row(people, person));
+            list = list.child(member_row(people, person, saved));
             if person.me
                 && let Some(editing) = &people.editing
             {
@@ -738,15 +742,28 @@ pub fn member_list(people: &People, chat: &Chat) -> El {
 
 /// `.person`: face, name and what they're doing, and LIVE while they share a screen. Your own row
 /// opens your status.
-fn member_row(people: &People, person: &Person<'_>) -> El {
+fn member_row(people: &People, person: &Person<'_>, saved: bool) -> El {
     let id = &person.member.member_id;
     let doing = person.doing(people.now_ms);
     let mut name = row()
+        .w_full()
         .gap(4.0)
         .items_end()
-        .child(text(person.member.name.as_str()).font(NAME).color(color(TEXT)).truncate());
+        // A long name truncates and keeps "you" in view.
+        .child(text(person.member.name.as_str()).font(NAME).color(color(TEXT)).truncate().min_w(0.0).shrink());
     if person.me {
         name = name.child(text("you").font(YOU).color(color(FAINT)));
+        if saved {
+            // Your status saved: a check that stays a moment, so the save is seen to land.
+            name = name.child(
+                icon(&icons::CHECK, 14.0)
+                    .key(format!("members/person/{id}/saved"))
+                    .label("Status saved")
+                    .color(color(SPEAK))
+                    .transition(motion::chip())
+                    .transition_motion(motion::REVEAL_IN, motion::REVEAL_OUT),
+            );
+        }
     }
     let tint = if person.agent.is_some_and(|agent| agent.state == "waiting") && person.member.status.is_none() && person.call.is_none() {
         WAIT
@@ -803,6 +820,7 @@ fn member_row(people: &People, person: &Person<'_>) -> El {
             .focusable(true)
             .expanded(people.editing.is_some())
             .on_press_tx(|s: &mut Shell, tx: &mut Tx| open_status(s, tx));
+        row = press_row(row);
         if people.editing.is_some() {
             row = row.fill(color(CURRENT));
         }
@@ -841,9 +859,25 @@ fn save_status(s: &mut Shell, clear: bool) {
     args.insert("teamId".into(), Value::String(team));
     args.insert("text".into(), status.map_or(Value::Null, Value::String));
     if let Some(room) = &s.room {
-        room.call("members.setStatus", args, move |s, _, answer| s.people.status_saved(id, answer));
+        room.call("members.setStatus", args, move |s, tx, answer| status_answer(s, tx, id, answer));
     }
 }
+
+/// The room's answer to the save from editor `id`. Saved, your row shows a check for a moment.
+fn status_answer(s: &mut Shell, tx: &mut Tx, id: u64, answer: Answer) {
+    let mine = s.people.editing.as_ref().is_some_and(|editing| editing.id == id);
+    let saved = answer.is_ok();
+    s.people.status_saved(id, answer);
+    if mine && saved {
+        shell::confirm(s, tx, SAVED);
+    }
+    // The answer comes from the room, not a press: the editor still closes, or its problem
+    // still shows, the way it would have on a press.
+    tx.animated();
+}
+
+/// What `shell::confirm` holds after your status saved.
+pub(crate) const SAVED: &str = "members/status/saved";
 
 /// Your status, as you edit it under your row: a line your team sees beside your name.
 fn status_editor(editing: &StatusEdit, current: Option<&str>) -> El {
@@ -877,7 +911,10 @@ fn status_editor(editing: &StatusEdit, current: Option<&str>) -> El {
     buttons = buttons
         .child(button("members/status/cancel", "Cancel", false).on_press(|s: &mut Shell| s.people.editing = None))
         .child({
-            let save = button("members/status/save", "Save", true).disabled(sending || unchanged);
+            // Save and Saving share one width, so the row of buttons holds still while it sends.
+            let said = steady_label(&["Save", "Saving"], usize::from(sending), STRONG, color(ON_PRIMARY));
+            let save = button_with("members/status/save", if sending { "Saving" } else { "Save" }, true, said)
+                .disabled(sending || unchanged);
             if sending || unchanged {
                 save.opacity(0.5)
             } else {
@@ -891,6 +928,9 @@ fn status_editor(editing: &StatusEdit, current: Option<&str>) -> El {
         .pt(4.0)
         .pb(8.0)
         .gap(8.0)
+        // It opens under your row in place.
+        .transition(motion::reveal())
+        .transition_motion(motion::REVEAL_IN, motion::REVEAL_OUT)
         .on_escape(|s: &mut Shell, _| s.people.editing = None)
         .child(
             el().w_full()
@@ -902,19 +942,29 @@ fn status_editor(editing: &StatusEdit, current: Option<&str>) -> El {
                 .child(field),
         );
     if let Some(problem) = &editing.problem {
-        editor = editor.child(text(problem.as_str()).key("members/status/problem").font(SMALL).color(color(FAINT)).wrap());
+        editor = editor.child(
+            text(problem.as_str())
+                .key("members/status/problem")
+                .font(SMALL)
+                .color(color(FAINT))
+                .wrap()
+                .transition(motion::reveal())
+                .transition_motion(motion::REVEAL_IN, motion::REVEAL_OUT),
+        );
     }
     editor.child(buttons)
 }
 
 /// `.btn.sec2`, or `.btn.pri` for the one that does what you came for.
 pub(crate) fn button(key: &str, label: &str, primary: bool) -> El {
-    let (fill, hover, ink) = if primary {
-        (PRIMARY, PRIMARY_HOVER, ON_PRIMARY)
-    } else {
-        (HOVER, BUTTON_HOVER, TEXT)
-    };
-    row()
+    let ink = if primary { ON_PRIMARY } else { TEXT };
+    button_with(key, label, primary, text(label).font(STRONG).color(color(ink)))
+}
+
+/// A button whose face is given: a label that changes, for one.
+fn button_with(key: &str, label: &str, primary: bool, face: El) -> El {
+    let (fill, hover) = if primary { (PRIMARY, PRIMARY_HOVER) } else { (HOVER, BUTTON_HOVER) };
+    let button = row()
         .key(key.to_owned())
         .role("button")
         .label(label)
@@ -925,7 +975,9 @@ pub(crate) fn button(key: &str, label: &str, primary: bool) -> El {
         .radius(99.0)
         .fill(color(fill))
         .hover_fill(color(hover))
-        .child(text(label).font(STRONG).color(color(ink)).a11y_hidden())
+        .child(face.a11y_hidden());
+    // A disabled button never takes the press, so it never shrinks either.
+    pressable(button, false)
 }
 
 /// Fills the people with sample data, for headless renders and tests.
@@ -1167,6 +1219,27 @@ mod tests {
         settle(&mut rt);
         assert!(!shown(&rt, "members/status"));
         assert_eq!(shown_text(&rt, &format!("{me}/doing")), "In Build · Reviewing PRs");
+    }
+
+    #[test]
+    fn a_saved_status_shows_a_check_on_your_row_for_a_moment() {
+        let mut rt = people();
+        rt.poll = Some(crate::shell::poll_confirm);
+        let me = format!("members/person/{}", sample::JULIO);
+        let check = format!("{me}/saved");
+        rt.click(&me);
+        settle(&mut rt);
+        type_text(&mut rt, "Reviewing PRs");
+        press(&mut rt, Key::Enter);
+        let id = rt.state.people.editing.as_ref().expect("your status is open").id;
+        rt.update(move |s, tx| super::status_answer(s, tx, id, Ok(Value::Null)));
+        settle(&mut rt);
+        assert!(!shown(&rt, "members/status"));
+        assert!(shown(&rt, &check));
+        for _ in 0..120 {
+            rt.frame(1.0 / 60.0);
+        }
+        assert!(!shown(&rt, &check));
     }
 
     #[test]

@@ -1,15 +1,15 @@
 //! The side panel with a run open, as the mockup's `.panel`: where the run stands, what it waits
 //! on with Allow once and Deny, Open terminal and Stop, then what it is and who's in control.
 
-use rune::{El, ScrollSpec, col, icon, row, text};
+use rune::{El, ScrollSpec, Tx, col, icon, row, text};
 
 use super::{OpenRun, Run, close_run, me, open_terminal};
 use crate::approve::{self, Ask};
 use crate::icons;
-use crate::inbox::{button, format_time, harness_label, state_label, wall_ms};
+use crate::inbox::{button, button_with, format_time, harness_label, state_label, wall_ms};
 use crate::look::{
-    BODY, FAINT, HEAD_HEIGHT, HOVER, LINE, LIVE, MUTED, ON_PRIMARY, PANEL_WIDTH, PRIMARY,
-    SIDEBAR, SMALL, SPEAK, STRONG, TAG, TEXT, TITLE, WAIT, color,
+    BODY, BODY_NUM, FAINT, HEAD_HEIGHT, HOVER, LINE, LIVE, MUTED, ON_PRIMARY, PANEL_WIDTH, PRIMARY,
+    SIDEBAR, SMALL, SPEAK, STRONG, TAG, TEXT, TITLE, WAIT, color, pressable, steady_label,
 };
 use crate::shell::{Shell, icon_button};
 
@@ -30,7 +30,11 @@ pub fn panel(s: &Shell) -> Option<El> {
         .center_y()
         .child(icon(&icons::TERMINAL, 18.0).color(color(TEXT)))
         .child(text(title).key("run/title").font(TITLE).color(color(TEXT)).truncate().grow(1.0).min_w(0.0))
-        .child(icon_button("run/close", "Close run", &icons::X, 28.0).on_press(close_run));
+        .child(icon_button("run/close", "Close run", &icons::X, 28.0).on_press_tx(|s: &mut Shell, tx: &mut Tx| {
+            close_run(s);
+            // The main view takes back its width at once.
+            tx.instant();
+        }));
     let panel = col()
         .key("panel")
         .role("complementary")
@@ -129,7 +133,8 @@ fn state_line(run: &Run, offline: bool) -> El {
         .gap(8.0)
         .center_y()
         .child(text(said).key("run/state/said").font(STRONG).color(color(tint)))
-        .child(text(time).font(BODY).color(color(FAINT)));
+        // A clock that ticks keeps its width: tabular digits.
+        .child(text(time).font(BODY_NUM).color(color(FAINT)));
     if run.task_id.is_none() {
         line = line.child(tag("Unfiled"));
     }
@@ -237,13 +242,18 @@ fn actions(open: &OpenRun, run: &Run, offline: bool) -> El {
         );
     }
     if !finished(run) && run.a2a.is_none() && run.harness != "a2a" && !stop_pending(run) {
-        let (said, why) = if offline {
+        // Stop, Stopping and Mark stopped share one width, so Stop doesn't jump as it's pressed.
+        const SAID: [&str; 3] = ["Stop", "Stopping", "Mark stopped"];
+        let (shown, why) = if open.stopping {
+            (1, "Asking the machine to stop this run.".to_owned())
+        } else if offline {
             let machine = run.machine.as_ref().map_or("Its machine", |m| m.name.as_str());
-            ("Mark stopped", format!("{machine} is offline. The run is marked stopped here, and the machine gets the stop when its bridge is back."))
+            (2, format!("{machine} is offline. The run is marked stopped here, and the machine gets the stop when its bridge is back."))
         } else {
-            ("Stop", "Asks the machine to stop this run.".to_owned())
+            (0, "Asks the machine to stop this run.".to_owned())
         };
-        let mut stop = button("run/stop".into(), said).help(why);
+        let face = steady_label(&SAID, shown, STRONG, color(TEXT));
+        let mut stop = button_with("run/stop".into(), SAID[shown], face).help(why);
         if !open.stopping {
             stop = stop.on_press(super::stop);
         }
@@ -297,7 +307,7 @@ pub(crate) fn kv(name: &str, value: El) -> El {
 
 /// `.btn.pri`.
 pub(crate) fn primary(key: &str, label: &str) -> El {
-    row()
+    let button = row()
         .key(key.to_owned())
         .role("button")
         .label(label)
@@ -308,6 +318,7 @@ pub(crate) fn primary(key: &str, label: &str) -> El {
         .radius(99.0)
         .fill(color(PRIMARY))
         .hover_fill(color(0xffffff))
-        .child(text(label).font(STRONG).color(color(ON_PRIMARY)).a11y_hidden())
+        .child(text(label).font(STRONG).color(color(ON_PRIMARY)).a11y_hidden());
+    pressable(button, false)
 }
 

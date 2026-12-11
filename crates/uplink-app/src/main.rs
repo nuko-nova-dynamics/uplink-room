@@ -488,7 +488,8 @@ fn poll(s: &mut Shell, t: f64, tx: &mut rune::Tx) -> bool {
     spaces::poll(s);
     let agents = agents::poll(s, t, tx);
     let settings = settings::poll(s, tx);
-    people::poll(s, t, tx) || inbox || pairs || agents || settings
+    let confirm = shell::poll_confirm(s, t, tx);
+    people::poll(s, t, tx) || inbox || pairs || agents || settings || confirm
 }
 
 fn main() {

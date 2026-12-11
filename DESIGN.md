@@ -129,6 +129,7 @@ Curves and timing:
 Feedback:
 
 - Copy, Save and similar say so in place for 1.6 s ("Copied", a check), then go back.
+- The Inbox's toast drops in from above and its Undo waits while the pointer rests on it.
 - A message you send shows at once, faint until the room has it.
 - An approval you give shows "You allowed it" as soon as the room takes it.
 - A count you changed rolls its digits; a count the room changed just changes.

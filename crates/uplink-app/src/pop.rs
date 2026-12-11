@@ -2,9 +2,13 @@
 //! the ones for channels and Pairs are made of. Each is attached at the shell's root, so no
 //! scrolling list clips it, and pressing anywhere else closes it.
 
-use rune::{Align, El, Icon, ScrollSpec, Side, TextEdit, TextStyle, col, el, icon, row, text, text_input};
+use rune::{
+    Align, El, Icon, ScrollSpec, Side, TextEdit, TextStyle, Transition, Tx, col, el, icon, row, text, text_input,
+};
 
-use crate::look::{BODY, FAINT, FIELD_FOCUS, HOVER, LINE, MUTED, RAISED, REACTED, SECTION, SMALL, TEXT, color};
+use crate::look::{
+    BODY, FAINT, FIELD_FOCUS, HOVER, LINE, MUTED, RAISED, REACTED, SECTION, SMALL, TEXT, color, motion, press_row,
+};
 use crate::shell::Shell;
 
 /// A field's words in a popover, as `.input` sets them.
@@ -18,7 +22,15 @@ pub(crate) fn pop(key: &str, label: &str, anchor: &str, align: Align, close: fn(
         .w_full()
         .h_full()
         .anchored_backdrop(anchor)
+        // The catcher is invisible; only the panel moves.
+        .transition(Transition::none())
         .on_press(close);
+    // It grows out of its button: from the button's edge it lines up with, or its middle.
+    let from = match align {
+        Align::Start => 0.0,
+        Align::Center => 0.5,
+        Align::End => 1.0,
+    };
     let panel = col()
         .key(key.to_owned())
         .role("dialog")
@@ -29,8 +41,13 @@ pub(crate) fn pop(key: &str, label: &str, anchor: &str, align: Align, close: fn(
         .fill(color(RAISED))
         .border(1.0, color(LINE))
         .anchored_fit(anchor, Side::Bottom, align, 6.0)
-        // Escape closes it, as a press outside does.
-        .on_escape(move |s: &mut Shell, _| close(s))
+        .transition(motion::popover(from))
+        .transition_motion(motion::POP_IN, motion::POP_OUT)
+        // Escape closes it, as a press outside does. Keyboard dismissal is at once.
+        .on_escape(move |s: &mut Shell, tx: &mut Tx| {
+            close(s);
+            tx.instant();
+        })
         .child(
             col()
                 .w_full()
@@ -55,7 +72,7 @@ pub(crate) fn note(key: &str, said: &str) -> El {
 
 /// A row that does something when pressed: its icon and what it does.
 pub(crate) fn item(key: &str, glyph: &'static Icon, label: &str) -> El {
-    row()
+    let item = row()
         .key(key.to_owned())
         .role("button")
         .label(label)
@@ -69,7 +86,8 @@ pub(crate) fn item(key: &str, glyph: &'static Icon, label: &str) -> El {
         .hover_group()
         .hover_fill(color(HOVER))
         .child(icon(glyph, 18.0).color(color(MUTED)).group_color(color(TEXT)))
-        .child(text(label).font(BODY).color(color(TEXT)).grow(1.0).min_w(0.0).truncate().a11y_hidden())
+        .child(text(label).font(BODY).color(color(TEXT)).grow(1.0).min_w(0.0).truncate().a11y_hidden());
+    press_row(item)
 }
 
 /// Someone listed in a popover: their face, their name, and a word after it such as "You".

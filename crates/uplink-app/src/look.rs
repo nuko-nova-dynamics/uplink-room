@@ -215,7 +215,7 @@ pub(crate) fn pressable(e: El, icon: bool) -> El {
 /// A wide row that answers on pointer-down by darkening: a row scaled down would move its far
 /// edge by many points, which reads as a jump.
 pub(crate) fn press_row(e: El) -> El {
-    e.press_fill(color(CURRENT))
+    e.press_fill(color(CURRENT)).press_motion(motion::PRESS_DOWN, motion::PRESS_UP)
 }
 
 /// A count as a badge shows it: capped, so a big one doesn't push its row apart.

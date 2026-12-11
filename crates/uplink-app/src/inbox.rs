@@ -7,15 +7,16 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use jiff::Timestamp;
 use jiff::tz::TimeZone;
-use rune::{Current, El, Icon, Tx, WakeKey, col, el, icon, row, text};
+use rune::{Current, El, Icon, Transition, Tx, WakeKey, col, el, icon, row, text};
 use serde::Deserialize;
 use serde_json::{Map, Value};
 
 use crate::approve::{self, Ask, Attempt, LastAnswer, Prompt};
 use crate::icons;
 use crate::look::{
-    BUTTON_HOVER, COLUMN_WIDTH, CURRENT, EVENT, FAINT, HEAD_HEIGHT, HOVER, LINE, LIVE, MUTED, ON_PRIMARY,
-    RAISED, SECTION, SMALL, SPEAK, STRONG, TAG, TEXT, WAIT, color,
+    BUTTON_HOVER, COLUMN_WIDTH, CURRENT, EVENT, EVENT_NUM, FAINT, HEAD_HEIGHT, HOVER, LINE, LIVE, MUTED, ON_PRIMARY,
+    RAISED, SECTION, SMALL, SMALL_NUM, SPEAK, STRONG, TAG, TAG_NUM, TEXT, WAIT, badge_count, color, grouped, motion,
+    press_row, pressable, rolling,
 };
 use crate::notes::{self, Proposal};
 use crate::room::{Answer, Room, Watch};
@@ -175,6 +176,9 @@ struct Toast {
     /// What Undo takes back; none for a toast without Undo.
     undo: Vec<String>,
     until: f64,
+    /// When the pointer came to rest on the toast, on the frame clock. Its Undo waits while
+    /// someone is reading it or reaching for the button.
+    paused_at: Option<f64>,
 }
 
 impl Row {
@@ -249,6 +253,7 @@ impl Inbox {
                 text: format!("“{title}” changed, so it wasn't {verb}."),
                 undo: Vec::new(),
                 until: clock + PROBLEM,
+                paused_at: None,
             });
         }
         self.problem = None;
@@ -312,6 +317,7 @@ impl Inbox {
                 text: problem,
                 undo: Vec::new(),
                 until: self.clock + PROBLEM,
+                paused_at: None,
             });
         }
     }
@@ -336,14 +342,23 @@ pub fn poll(s: &mut Shell, t: f64, tx: &mut Tx) -> bool {
     let now_ms = wall_ms();
     let mut changed = (now_ms / 1000.0).floor() != (inbox.now_ms / 1000.0).floor();
     inbox.now_ms = now_ms;
-    if inbox.toast.as_ref().is_some_and(|toast| toast.until <= t) {
+    if inbox.toast.as_ref().is_some_and(|toast| toast.paused_at.is_none() && toast.until <= t) {
         inbox.toast = None;
         changed = true;
+        // Nobody pressed anything: the toast still leaves the way it came, not with a cut.
+        tx.animated();
     }
+    // What a toast under the pointer can still take back waits with it.
+    let paused: Vec<String> = inbox
+        .toast
+        .as_ref()
+        .filter(|toast| toast.paused_at.is_some())
+        .map(|toast| toast.undo.clone())
+        .unwrap_or_default();
     let due: Vec<_> = inbox
         .held
         .iter_mut()
-        .filter(|held| !held.sending && held.deadline <= t)
+        .filter(|held| !held.sending && held.deadline <= t && !paused.contains(&held.id))
         .map(|held| {
             held.sending = true;
             (held.id.clone(), held.function, held.args.clone())
@@ -353,9 +368,9 @@ pub fn poll(s: &mut Shell, t: f64, tx: &mut Tx) -> bool {
     let next = inbox
         .held
         .iter()
-        .filter(|held| !held.sending)
+        .filter(|held| !held.sending && !paused.contains(&held.id))
         .map(|held| held.deadline)
-        .chain(inbox.toast.as_ref().map(|toast| toast.until))
+        .chain(inbox.toast.as_ref().filter(|toast| toast.paused_at.is_none()).map(|toast| toast.until))
         .fold(f64::INFINITY, f64::min);
     if next.is_finite() {
         tx.wake_after_key(DUE, Duration::from_secs_f64((next - t).max(0.0)));
@@ -406,7 +421,8 @@ fn morning(now_ms: f64, next_week: bool) -> Option<f64> {
     Some(at.timestamp().as_millisecond() as f64)
 }
 
-/// "now", "3m", "2h", "5d" (lib/format.ts, `ago`).
+/// "now", "3m", "2h", "5d" (lib/format.ts, `ago`), and past a week the date itself: "40d" asks
+/// the reader to do sums.
 pub(crate) fn ago(ms: f64, now_ms: f64) -> String {
     const MINUTE: f64 = 60_000.0;
     const HOUR: f64 = 60.0 * MINUTE;
@@ -418,8 +434,10 @@ pub(crate) fn ago(ms: f64, now_ms: f64) -> String {
         format!("{}m", (diff / MINUTE).round().max(1.0))
     } else if diff < DAY {
         format!("{}h", (diff / HOUR).round())
-    } else {
+    } else if diff < 7.0 * DAY {
         format!("{}d", (diff / DAY).round())
+    } else {
+        format_time(ms, now_ms)
     }
 }
 
@@ -608,6 +626,7 @@ pub fn settle(s: &mut Shell, id: &str) {
             text: format!("Settled “{title}”"),
             undo: vec![id.into()],
             until: inbox.clock + UNDO,
+            paused_at: None,
         });
     }
 }
@@ -629,10 +648,33 @@ fn settle_all(s: &mut Shell) {
         return;
     }
     inbox.toast = Some(Toast {
-        text: format!("Settled {} finished tasks", held.len()),
+        text: settled_all(held.len()),
         undo: held,
         until: inbox.clock + UNDO,
+        paused_at: None,
     });
+}
+
+/// What the toast says after Settle all.
+fn settled_all(n: usize) -> String {
+    if n == 1 { "Settled 1 finished task".to_owned() } else { format!("Settled {} finished tasks", grouped(n)) }
+}
+
+/// The pointer resting on the toast holds its Undo; leaving gives back the time it rested.
+fn hover_toast(s: &mut Shell, inside: bool, tx: &mut Tx) {
+    let now = tx.clock();
+    let inbox = &mut s.inbox;
+    let Some(toast) = inbox.toast.as_mut() else { return };
+    if inside {
+        toast.paused_at.get_or_insert(now);
+    } else if let Some(at) = toast.paused_at.take() {
+        let rested = (now - at).max(0.0);
+        toast.until += rested;
+        for held in inbox.held.iter_mut().filter(|held| toast.undo.contains(&held.id)) {
+            held.deadline += rested;
+        }
+        tx.wake_at(toast.until);
+    }
 }
 
 fn snooze(s: &mut Shell, id: &str, until: f64) {
@@ -644,6 +686,7 @@ fn snooze(s: &mut Shell, id: &str, until: f64) {
             text: format!("Snoozed “{title}” until {}", format_time(until, inbox.now_ms)),
             undo: vec![id.into()],
             until: inbox.clock + UNDO,
+            paused_at: None,
         });
     }
 }
@@ -697,6 +740,8 @@ pub fn view(s: &Shell) -> El {
         .key("inbox/column")
         .w_full()
         .max_w(COLUMN_WIDTH)
+        // A row settled or snoozed closes up its space and the rows under it slide up.
+        .motion(motion::LAYOUT)
         .child(summary(needs.len() + proposals.len(), working.len(), done.len()));
     if !needs.is_empty() || !proposals.is_empty() {
         column = column.child(
@@ -739,6 +784,8 @@ pub fn view(s: &Shell) -> El {
                 // At the window's top center (lib/session.tsx), over the header's empty middle.
                 .pin(Some(0.0), Some(-(HEAD_HEIGHT + 32.0) / 2.0), Some(0.0), None)
                 .justify_center()
+                .transition(motion::toast())
+                .transition_motion(motion::TOAST_IN, motion::TOAST_OUT)
                 .child(toast_view(toast)),
         );
     }
@@ -754,12 +801,12 @@ fn summary(needs: usize, working: usize, done: usize) -> El {
             "You're all caught up.".to_owned()
         }
     } else if needs == 0 {
-        let tasks = if done == 1 { "1 task".to_owned() } else { format!("{done} tasks") };
+        let tasks = if done == 1 { "1 task".to_owned() } else { format!("{} tasks", grouped(done)) };
         format!("Nothing needs you. {tasks} ready to settle.")
     } else if needs == 1 {
         "1 thing needs you.".to_owned()
     } else {
-        format!("{needs} things need you.")
+        format!("{} things need you.", grouped(needs))
     };
     // `.event`: a quiet centered line.
     row()
@@ -770,25 +817,43 @@ fn summary(needs: usize, working: usize, done: usize) -> El {
         .child(
             text(said)
                 .key("inbox/summary/text")
-                .font(EVENT)
+                .font(EVENT_NUM)
                 .color(color(MUTED))
                 .px(12.0)
                 .py(4.0),
         )
 }
 
-/// `.row .count`.
+/// `.row .count`: capped at 99+, so a big count doesn't push its row apart, and at least round,
+/// so a single digit isn't a sliver. The real number is still what's read out.
 pub(crate) fn count(n: usize) -> El {
-    el().radius(99.0)
+    pill(n, text(badge_count(n)).font(TAG_NUM).color(color(ON_PRIMARY)))
+}
+
+/// A count the user changes by settling or snoozing: its digits roll, so the change is seen.
+fn rolling_count(key: String, n: usize) -> El {
+    pill(n, rolling(key, badge_count(n), TAG_NUM, color(ON_PRIMARY)))
+}
+
+fn pill(n: usize, said: El) -> El {
+    el().label(grouped(n))
+        .radius(99.0)
         .fill(color(TEXT))
-        .px(7.0)
+        .min_w(18.0)
+        .px(6.0)
         .py(1.0)
-        .child(text(n.to_string()).font(TAG).color(color(ON_PRIMARY)))
+        .center()
+        .child(said.a11y_hidden())
 }
 
 /// `.btn.sec2`.
 pub(crate) fn button(key: String, label: &str) -> El {
-    row()
+    button_with(key, label, text(label).font(STRONG).color(color(TEXT)))
+}
+
+/// `.btn.sec2` with the face given: a label that changes, for one.
+pub(crate) fn button_with(key: String, label: &str, face: El) -> El {
+    let button = row()
         .key(key)
         .role("button")
         .label(label)
@@ -799,12 +864,14 @@ pub(crate) fn button(key: String, label: &str) -> El {
         .radius(99.0)
         .fill(color(HOVER))
         .hover_fill(color(BUTTON_HOVER))
-        .child(text(label).font(STRONG).color(color(TEXT)).a11y_hidden())
+        .child(face.a11y_hidden());
+    pressable(button, false)
 }
 
 /// `.iconbtn`, at the size `.sec .iconbtn` gives it.
 fn icon_button(key: String, label: &str, glyph: &'static Icon, size: f32) -> El {
-    el().key(key)
+    let button = el()
+        .key(key)
         .role("button")
         .label(label)
         .focusable(true)
@@ -813,7 +880,8 @@ fn icon_button(key: String, label: &str, glyph: &'static Icon, size: f32) -> El 
         .radius(size / 2.0)
         .hover_group()
         .hover_fill(color(HOVER))
-        .child(icon(glyph, 18.0).color(color(MUTED)).group_color(color(TEXT)))
+        .child(icon(glyph, 18.0).color(color(MUTED)).group_color(color(TEXT)));
+    pressable(button, true)
 }
 
 /// A section's heading, as the sidebar's `.sec`, over its rows. `more` counts what's added under
@@ -836,7 +904,7 @@ fn section(s: &Shell, section: Section, rows: &[&Row], me: Option<&str>, more: u
     } else {
         head.child(text(section.label()).font(SECTION).color(color(FAINT)))
     };
-    head = head.child(count(rows.len() + more)).child(el().grow(1.0));
+    head = head.child(rolling_count(format!("inbox/{key}/count"), rows.len() + more)).child(el().grow(1.0));
     if section == Section::Done && rows.len() > 1 {
         head = head.child(
             button("inbox/done/settle-all".into(), "Settle all").on_press(settle_all),
@@ -845,9 +913,13 @@ fn section(s: &Shell, section: Section, rows: &[&Row], me: Option<&str>, more: u
     if section != Section::NeedsYou {
         head = head.child(
             icon_button(format!("inbox/{key}/fold"), "Fold", &icons::CHEVRON_DOWN, 22.0)
-                .on_press(move |s: &mut Shell| match section {
-                    Section::Done => s.inbox.done_open = false,
-                    _ => s.inbox.working_open = false,
+                // Folding is at once: the section going while its line comes back would show both.
+                .on_press_tx(move |s: &mut Shell, tx: &mut Tx| {
+                    match section {
+                        Section::Done => s.inbox.done_open = false,
+                        _ => s.inbox.working_open = false,
+                    }
+                    tx.instant();
                 }),
         );
     }
@@ -856,6 +928,9 @@ fn section(s: &Shell, section: Section, rows: &[&Row], me: Option<&str>, more: u
         .role("group")
         .label(section.label())
         .w_full()
+        // Opened from its folded line, it unfolds in place.
+        .transition(motion::reveal())
+        .transition_motion(motion::REVEAL_IN, motion::REVEAL_OUT)
         .child(head);
     for item in rows {
         list = list.child(row_view(s, section, item, me));
@@ -941,7 +1016,10 @@ fn row_view(s: &Shell, section: Section, item: &Row, me: Option<&str>) -> El {
                 .flatten()
                 .and_then(|ask| approve::row_buttons(&s.approvals, &key, &ask)),
         )
-        .child(text(state).font(SMALL).color(color(FAINT)));
+        .child(text(state).font(SMALL_NUM).color(color(FAINT)))
+        // Settled or snoozed, it fades as its space closes up.
+        .transition(motion::reveal())
+        .transition_motion(motion::REVEAL_IN, motion::REVEAL_OUT);
     if section == Section::NeedsYou {
         // On a decision the question is what to read; its task is the tooltip.
         line = line.help(item.title.as_str());
@@ -993,32 +1071,33 @@ fn snooze_choices(section: Section, item: &Row, now_ms: f64) -> El {
         // A narrow window puts the later choices on a second line.
         .flex_wrap()
         .center_y()
+        .transition(motion::reveal())
+        .transition_motion(motion::REVEAL_IN, motion::REVEAL_OUT)
         .child(text("Snooze until").font(SMALL).color(color(FAINT)));
     for (name, label, until) in choices {
         let Some(until) = until else { continue };
         let id = id.clone();
-        line = line.child(
-            row()
-                .key(format!("{key}/{name}"))
-                .role("button")
-                .label(label)
-                .focusable(true)
-                .h(32.0)
-                .px(16.0)
-                .gap(6.0)
-                .center_y()
-                .radius(99.0)
-                .fill(color(HOVER))
-                .hover_fill(color(BUTTON_HOVER))
-                .on_press(move |s: &mut Shell| snooze(s, &id, until))
-                .child(text(label).font(STRONG).color(color(TEXT)).a11y_hidden())
-                .child(
-                    text(format_time(until, now_ms))
-                        .font(SMALL)
-                        .color(color(MUTED))
-                        .a11y_hidden(),
-                ),
-        );
+        let choice = row()
+            .key(format!("{key}/{name}"))
+            .role("button")
+            .label(label)
+            .focusable(true)
+            .h(32.0)
+            .px(16.0)
+            .gap(6.0)
+            .center_y()
+            .radius(99.0)
+            .fill(color(HOVER))
+            .hover_fill(color(BUTTON_HOVER))
+            .on_press(move |s: &mut Shell| snooze(s, &id, until))
+            .child(text(label).font(STRONG).color(color(TEXT)).a11y_hidden())
+            .child(
+                text(format_time(until, now_ms))
+                    .font(SMALL_NUM)
+                    .color(color(MUTED))
+                    .a11y_hidden(),
+            );
+        line = line.child(pressable(choice, false));
     }
     line
 }
@@ -1037,7 +1116,7 @@ fn fold(section: Section, rows: &[&Row], me: Option<&str>) -> El {
             .map(|(n, word)| format!("{n} {word}"))
             .collect();
         let titles: Vec<&str> = rows.iter().map(|r| r.title.as_str()).collect();
-        (format!("{} {word}", rows.len()), unwell.join(", "), titles.join(", "))
+        (format!("{} {word}", grouped(rows.len())), unwell.join(", "), titles.join(", "))
     } else {
         let mut names: Vec<&str> = Vec::new();
         for item in rows {
@@ -1050,7 +1129,7 @@ fn fold(section: Section, rows: &[&Row], me: Option<&str>) -> El {
             0..=2 => names.join(" and "),
             n => format!("{} and {} more", names[..2].join(", "), n - 2),
         };
-        (format!("{} working", rows.len()), String::new(), names)
+        (format!("{} working", grouped(rows.len())), String::new(), names)
     };
     let opens = move |s: &mut Shell| match section {
         Section::Done => s.inbox.done_open = true,
@@ -1062,7 +1141,9 @@ fn fold(section: Section, rows: &[&Row], me: Option<&str>) -> El {
         .mt(8.0)
         .gap(8.0)
         .center_y()
-        .child(
+        // It gives way to its section at once; the section does the moving.
+        .transition(Transition::none())
+        .child(press_row(
             row()
                 .key(format!("inbox/{key}/open"))
                 .role("button")
@@ -1093,7 +1174,7 @@ fn fold(section: Section, rows: &[&Row], me: Option<&str>) -> El {
                         })),
                 )
                 .child(text(names).font(SMALL).color(color(MUTED)).truncate().grow(1.0).min_w(0.0)),
-        );
+        ));
     if section == Section::Done {
         line = line.child(button("inbox/done/settle-all".into(), "Settle all").on_press(settle_all));
     }
@@ -1114,9 +1195,10 @@ fn toast_view(toast: &Toast) -> El {
         .radius(99.0)
         .fill(color(RAISED))
         .border(1.0, color(LINE))
+        .on_hover_change(hover_toast)
         .child(text(toast.text.as_str()).key("inbox/toast/text").font(EVENT).color(color(TEXT)));
     if !toast.undo.is_empty() {
-        pill = pill.child(
+        pill = pill.child(pressable(
             row()
                 .key("inbox/toast/undo")
                 .role("button")
@@ -1130,7 +1212,8 @@ fn toast_view(toast: &Toast) -> El {
                 .hover_fill(color(BUTTON_HOVER))
                 .on_press(|s: &mut Shell| s.inbox.undo())
                 .child(text("Undo").font(STRONG).color(color(TEXT)).a11y_hidden()),
-        );
+            false,
+        ));
     }
     pill
 }
@@ -1143,6 +1226,21 @@ mod tests {
     use super::{poll, show_sample};
     use crate::sample;
     use crate::shell::{Shell, view};
+
+    #[test]
+    fn settle_all_counts_its_tasks_in_words_that_fit() {
+        assert_eq!(super::settled_all(1), "Settled 1 finished task");
+        assert_eq!(super::settled_all(2), "Settled 2 finished tasks");
+        assert_eq!(super::settled_all(1284), "Settled 1,284 finished tasks");
+    }
+
+    #[test]
+    fn ago_gives_the_date_past_a_week() {
+        const DAY: f64 = 24.0 * 60.0 * 60.0 * 1000.0;
+        let now = super::wall_ms();
+        assert_eq!(super::ago(now - 6.0 * DAY, now), "6d");
+        assert_eq!(super::ago(now - 40.0 * DAY, now), super::format_time(now - 40.0 * DAY, now));
+    }
 
     fn inbox() -> Runtime<Shell> {
         let mut state = Shell::default();
@@ -1218,6 +1316,27 @@ mod tests {
         // Past its Undo the settle is on its way: the toast is gone and the row stays hidden.
         assert!(!shown(&rt, "inbox/toast"));
         assert!(!shown(&rt, "inbox/done/t-tiles"));
+        assert!(rt.state.inbox.held.iter().all(|held| held.sending));
+    }
+
+    #[test]
+    fn a_toast_under_the_pointer_holds_its_undo() {
+        let mut rt = inbox();
+        rt.click("inbox/done/open");
+        wait(&mut rt, 0.5);
+        rt.click("inbox/done/t-tiles/settle");
+        wait(&mut rt, 0.5);
+        let ([x, y, w, h], _) = rt.presented("inbox/toast").expect("the toast is shown");
+        rt.pointer_move(x + w / 4.0, y + h / 2.0);
+        wait(&mut rt, 8.0);
+        // Long past its six seconds, it waits while someone reads it.
+        assert!(shown(&rt, "inbox/toast"));
+        assert!(rt.state.inbox.held.iter().all(|held| !held.sending));
+        rt.pointer_leave();
+        wait(&mut rt, 3.0);
+        assert!(shown(&rt, "inbox/toast"));
+        wait(&mut rt, 3.5);
+        assert!(!shown(&rt, "inbox/toast"));
         assert!(rt.state.inbox.held.iter().all(|held| held.sending));
     }
 
