@@ -1,0 +1,3 @@
+#!/bin/sh
+# `uplink-mcp`, the command agent configs written by earlier versions name: the CLI's MCP server.
+exec "$(dirname "$(readlink -f "$0")")/uplink" mcp "$@"

@@ -46,10 +46,14 @@ concurrency:
 
 env:
   RUSTUP_TOOLCHAIN: 1.99.1
+  # The room packaged builds talk to: the production deployment's site URL, the same public address
+  # the Electron release build takes from apps/desktop/.env.release. The app and the CLI read it at
+  # compile time (option_env!), so a fresh install can sign in without being told where.
+  UPLINK_BUILT_IN_URL: https://fleet-jaguar-632.convex.site
   # The AppImage type 2 runtime the Linux AppImage starts with. The release is a rolling one, so a
   # changed file fails the build until its sha256 here is checked and updated.
   APPIMAGE_RUNTIME_URL: https://github.com/AppImage/type2-runtime/releases/download/continuous/runtime-x86_64
-  APPIMAGE_RUNTIME_SHA256: 0000000000000000000000000000000000000000000000000000000000000000
+  APPIMAGE_RUNTIME_SHA256: 617aa77314d57c8b8e4fae9c3f0b35af7b30d5529cb69e98f64f92510ed98a46
 
 jobs:
   version:

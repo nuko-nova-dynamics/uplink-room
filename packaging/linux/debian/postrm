@@ -1,0 +1,13 @@
+#!/bin/sh
+# Takes away the /usr/bin links postinst made, and only those, when the package is removed.
+set -e
+case "$1" in
+  remove | purge)
+    for name in uplink uplink-bridge uplink-mcp; do
+      link=/usr/bin/$name
+      if [ -L "$link" ] && [ "$(readlink "$link")" = "/opt/uplink-room/$name" ]; then
+        rm -f "$link"
+      fi
+    done ;;
+esac
+exit 0
