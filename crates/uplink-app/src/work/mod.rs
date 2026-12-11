@@ -450,7 +450,20 @@ impl Work {
         going.peek().is_some() && going.all(|r| self.machine_offline(r))
     }
 
-    fn project_name(&self, id: &str) -> Option<&str> {
+    /// The project whose board is shown, if a project's is.
+    pub fn shown_project(&self) -> Option<&str> {
+        match &self.shown {
+            Some(Scope::Project(id)) => Some(id),
+            _ => None,
+        }
+    }
+
+    /// The team's projects, by id and name.
+    pub fn projects(&self) -> Vec<(String, String)> {
+        self.projects.iter().flatten().map(|p| (p.project_id.clone(), p.name.clone())).collect()
+    }
+
+    pub(crate) fn project_name(&self, id: &str) -> Option<&str> {
         self.projects.iter().flatten().find(|p| p.project_id == id).map(|p| p.name.as_str())
     }
 }

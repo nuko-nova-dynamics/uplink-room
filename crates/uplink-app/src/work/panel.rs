@@ -12,6 +12,7 @@ use super::{
 };
 use crate::icons;
 use crate::inbox::{button, format_time, state_label};
+use crate::runs::with_icon;
 use crate::look::{
     BODY, CURRENT, FAINT, FIELD_FOCUS, HEAD_HEIGHT, HOVER, LINE, LINK, LIVE, MUTED, PANEL_WIDTH,
     RAISED, SIDEBAR, SMALL, SPEAK, STRONG, TAG, TEXT, TITLE, WAIT, color,
@@ -553,6 +554,12 @@ fn runs(work: &Work, card: &Card) -> El {
                 button(format!("{key}/keep"), "Keep this run")
                     .help("Keep this run as the result and close the task.")
                     .on_press(move |s: &mut Shell| keep_run(s, id.clone())),
+            );
+        }
+        if let Some(space) = run.space_id.clone().filter(|_| !card.private) {
+            line = line.child(
+                with_icon(&format!("{key}/space"), "Open Space", &icons::COMPUTER, true)
+                    .on_press(move |s: &mut Shell| crate::spaces::open_space(s, &space)),
             );
         }
         list = list.child(line);

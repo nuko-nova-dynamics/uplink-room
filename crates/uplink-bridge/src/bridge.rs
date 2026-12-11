@@ -24,6 +24,7 @@ use crate::pty::{Pty, PtyEvent};
 use crate::rex::{self, Tabs};
 
 mod rex_tabs;
+mod spaces;
 use crate::shell::{expand_home, terminal_shell};
 use crate::t3_threads::{self, T3, Told};
 use crate::{claude, codex, config};
@@ -78,7 +79,7 @@ struct Approval {
 }
 
 #[derive(Clone)]
-struct Outbox(UnboundedSender<Out>);
+pub(crate) struct Outbox(UnboundedSender<Out>);
 
 impl Outbox {
     fn emit(&self, message: Value) {
@@ -236,6 +237,8 @@ struct Bridge {
     t3_told: UnboundedSender<Told>,
     t3_status: Option<Value>,
     rex: Tabs,
+    /// Cua Spaces on this machine, when Cua is here.
+    spaces: Option<spaces::Spaces>,
 }
 
 pub async fn run(home: &Path, socket: &str) -> Result<(), String> {
@@ -262,6 +265,7 @@ pub async fn run(home: &Path, socket: &str) -> Result<(), String> {
     let (runs_tx, mut runs) = unbounded_channel();
     let (t3_tx, mut t3_told) = unbounded_channel();
     let (news_tx, mut news) = unbounded_channel();
+    let (spaces_tx, mut spaces_told) = unbounded_channel();
     tokio::spawn(deliver(
         link.clone(),
         out_rx,
@@ -290,6 +294,7 @@ pub async fn run(home: &Path, socket: &str) -> Result<(), String> {
         t3_told: t3_tx,
         t3_status: None,
         rex: Tabs::new(socket, news_tx),
+        spaces: None,
     };
     let mut tools = Tool::installed();
     if bridge.rex.available() {
@@ -320,6 +325,8 @@ pub async fn run(home: &Path, socket: &str) -> Result<(), String> {
     let mut inbox = link.inbox(cursor_seq).await.map_err(|e| e.message)?;
     println!("Bridge running.");
     bridge.start_t3();
+    bridge.spaces =
+        spaces::Spaces::start(bridge.out.clone(), bridge.limits.most_open, spaces_tx).await;
 
     let stop = stopped();
     tokio::pin!(stop);
@@ -371,6 +378,7 @@ pub async fn run(home: &Path, socket: &str) -> Result<(), String> {
             Some((request, answer)) = asked.recv() => bridge.local(&request, answer),
             Some(host) = hosts.recv() => bridge.rex_connected(host),
             Some(news) = news.recv() => bridge.rex_news(news),
+            Some(event) = spaces_told.recv() => bridge.space_event(event),
             _ = discovery.tick() => bridge.rex.look(),
             _ = heartbeat.tick() => {
                 let mut link = link.clone();
@@ -500,6 +508,7 @@ impl Bridge {
             }
             "start_terminal" => self.start_from_room(message),
             "share_rex_tab" => self.share_rex_tab(message),
+            kind if spaces::is_space_message(kind) => self.space_message(message),
             _ if !self.sharing() => {}
             "terminal_linked" => {
                 if let (Some(local), Some(id)) = (
@@ -872,6 +881,9 @@ impl Bridge {
                 }
             }
         }
+        if let Some(spaces) = &mut self.spaces {
+            spaces.set_limits(limits.most_open);
+        }
         self.limits = limits;
         self.out
             .emit(json!({ "v": 1, "type": "limits_changed", "limits": shown }));
@@ -918,6 +930,9 @@ impl Bridge {
         }
         self.sharing.store(false, Ordering::SeqCst);
         self.t3 = None;
+        if let Some(spaces) = &mut self.spaces {
+            spaces.stop_all("stopped");
+        }
         let ended: Vec<u64> = self.terminals.keys().copied().collect();
         for key in ended {
             self.settle_approval(key, None);
@@ -950,6 +965,9 @@ impl Bridge {
         self.sharing.store(false, Ordering::SeqCst);
         self.resumable = false;
         self.t3 = None;
+        if let Some(mut spaces) = self.spaces.take() {
+            spaces.stop_all("bridge_stopped");
+        }
         let keys: Vec<u64> = self.terminals.keys().copied().collect();
         for key in keys {
             let terminal = self.terminals.remove(&key).expect("listed above");

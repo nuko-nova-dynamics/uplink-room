@@ -126,11 +126,12 @@ fn bar(s: &Shell, open: &OpenTerminal, seat: &Seat) -> El {
         }
     }
     controls = controls.child(side_toggle(s, open, seat));
+    let level = level(seat);
     let first = row()
         .w_full()
         .gap(10.0)
         .center_y()
-        .child(access_control(seat))
+        .child(access_control(&level, set_access))
         .child(el().grow(1.0))
         .child(controls);
     let machine = terminal.machine.as_ref().map(|m| m.name.as_str());
@@ -147,16 +148,18 @@ fn bar(s: &Shell, open: &OpenTerminal, seat: &Seat) -> El {
     .key("terminal/where")
     .font(SMALL)
     .color(color(MUTED));
-    if let Some(cap) = cap(seat) {
+    if let Some(cap) = cap(&level) {
         place = place.help(cap);
     }
     let mut second = row()
         .w_full()
         .gap(12.0)
         .center_y()
-        .child(text(access_line(terminal.access, seat)).key("terminal/access/line").font(SMALL).color(color(FAINT)).truncate().min_w(0.0).grow(1.0))
+        .child(text(access_line(&level)).key("terminal/access/line").font(SMALL).color(color(FAINT)).truncate().min_w(0.0).grow(1.0))
         .child(place);
-    if let Some(watching) = watching(seat) {
+    let watchers = terminal.watching.iter().map(|m| (m.member_id.as_str(), m.name.as_str()));
+    let driver = terminal.driver.as_ref().map(|d| d.member_id.as_str());
+    if let Some(watching) = watching(watchers, seat.me.as_deref(), driver, seat.driving) {
         second = second.child(text(watching).key("terminal/watching").font(SMALL).color(color(MUTED)));
     }
     col()
@@ -171,8 +174,24 @@ fn bar(s: &Shell, open: &OpenTerminal, seat: &Seat) -> El {
         .child(second)
 }
 
+/// The terminal's access level as you see it.
+fn level<'a>(seat: &Seat<'a>) -> Level<'a> {
+    let terminal = seat.terminal;
+    Level {
+        surface: Surface::Terminal,
+        access: terminal.access,
+        lowered_from: terminal.lowered_from,
+        most_open: terminal.machine.as_ref().and_then(|m| m.most_open_access),
+        machine: terminal.machine.as_ref().map(|m| m.name.as_str()),
+        open_up: seat.starter() && !seat.offline,
+        lower: seat.owns_machine() && !seat.offline,
+        driving: seat.driving,
+        driver: terminal.driver.as_ref().map(|d| d.name.as_str()),
+    }
+}
+
 /// `.btn` with its icon before the label: `.pri` for the one thing to do, else `.sec2`.
-fn with_icon(key: &str, label: &str, glyph: &'static rune::Icon, primary: bool) -> El {
+pub(crate) fn with_icon(key: &str, label: &str, glyph: &'static rune::Icon, primary: bool) -> El {
     let (fill, hover, ink) = if primary { (PRIMARY, 0xffffff, ON_PRIMARY) } else { (HOVER, BUTTON_HOVER, TEXT) };
     row()
         .key(key.to_owned())
@@ -191,59 +210,160 @@ fn with_icon(key: &str, label: &str, glyph: &'static rune::Icon, primary: bool) 
         .child(text(label).font(STRONG).color(color(ink)).a11y_hidden())
 }
 
-/// The machine's own limit, for whoever may open the terminal up.
-fn cap(seat: &Seat) -> Option<String> {
-    let most = seat.terminal.machine.as_ref()?.most_open_access?;
-    (seat.starter() && most != Access::Open).then(|| {
-        format!("{} allows up to {}.", seat.terminal.machine.as_ref().map_or("This machine", |m| m.name.as_str()), most.label())
-    })
+/// A shared screen, in the words its access levels use (components/WorkHead.tsx, `SURFACE`).
+#[derive(Clone, Copy)]
+pub(crate) enum Surface {
+    Terminal,
+    Space,
+    Browser,
 }
 
-/// "Teammates can" and the level: a choice for whoever started the terminal (up to the machine's
-/// limit) and whoever the machine belongs to (only lower), plain words for everyone else
+impl Surface {
+    fn key(self) -> &'static str {
+        match self {
+            Surface::Terminal => "terminal",
+            Surface::Space => "space",
+            Surface::Browser => "browser",
+        }
+    }
+
+    fn thing(self) -> &'static str {
+        match self {
+            Surface::Terminal => "the terminal",
+            Surface::Space => "the screen",
+            Surface::Browser => "the page",
+        }
+    }
+
+    fn touch(self) -> &'static str {
+        match self {
+            Surface::Terminal => "type",
+            Surface::Space => "click or type",
+            Surface::Browser => "click or type",
+        }
+    }
+
+    fn suggest(self) -> &'static str {
+        match self {
+            Surface::Terminal => "suggest commands",
+            Surface::Space => "suggest actions",
+            Surface::Browser => "suggest URLs",
+        }
+    }
+
+    fn you_pick(self) -> &'static str {
+        match self {
+            Surface::Terminal => "you decide which to run",
+            Surface::Space => "you decide",
+            Surface::Browser => "you decide which to open",
+        }
+    }
+
+    fn they_pick(self) -> &'static str {
+        match self {
+            Surface::Terminal => "decides which to run",
+            Surface::Space => "decides",
+            Surface::Browser => "decides which to open",
+        }
+    }
+
+    fn keeps(self) -> &'static str {
+        match self {
+            Surface::Terminal => "Your keyboard stays on at every level.",
+            Surface::Space => "Your mouse and keyboard stay on at every level.",
+            Surface::Browser => "Your mouse and keyboard stay on at every level.",
+        }
+    }
+
+    /// Who sets the most open level, and who else may lower it: a shared browser's are the team's
+    /// (views/browser/BrowserPanel.tsx, `AccessSeg`).
+    fn limit(self, machine: Option<&str>) -> String {
+        match self {
+            Surface::Browser => "This team allows shared browsers".into(),
+            _ => format!("{} allows", machine.unwrap_or("This machine")),
+        }
+    }
+
+    fn lowerer(self) -> &'static str {
+        match self {
+            Surface::Browser => "An admin",
+            _ => "Whoever the machine belongs to",
+        }
+    }
+
+    fn opener(self) -> &'static str {
+        match self {
+            Surface::Terminal => "whoever started this terminal",
+            Surface::Space => "whoever shared this Space",
+            Surface::Browser => "whoever started this browser",
+        }
+    }
+}
+
+/// A shared screen's access level, as one person sees it.
+pub(crate) struct Level<'a> {
+    pub surface: Surface,
+    pub access: Access,
+    pub lowered_from: Option<Access>,
+    pub most_open: Option<Access>,
+    pub machine: Option<&'a str>,
+    /// Whoever started or shared it can open it up, to the machine's limit.
+    pub open_up: bool,
+    /// Whoever the machine belongs to can lower it.
+    pub lower: bool,
+    pub driving: bool,
+    pub driver: Option<&'a str>,
+}
+
+/// The machine's own limit, for whoever may open the screen up.
+pub(crate) fn cap(level: &Level) -> Option<String> {
+    let most = level.most_open?;
+    (level.open_up && most != Access::Open)
+        .then(|| format!("{} allows up to {}.", level.machine.unwrap_or("This machine"), most.label()))
+}
+
+/// "Teammates can" and the level: a choice for whoever may open it up (up to the machine's limit)
+/// and whoever the machine belongs to (only lower), plain words for everyone else
 /// (components/WorkHead.tsx, `AccessControl`).
-fn access_control(seat: &Seat) -> El {
-    let terminal = seat.terminal;
-    let open_up = seat.starter() && !seat.offline;
-    let lower = seat.owns_machine() && !seat.offline;
+pub(crate) fn access_control(level: &Level, set: fn(&mut Shell, Access)) -> El {
+    let key = level.surface.key();
     let label = text("Teammates can").font(SMALL).color(color(MUTED));
-    let lowered = terminal.lowered_from.map(|was| {
+    let lowered = level.lowered_from.map(|was| {
         row()
-            .key("terminal/access/lowered")
+            .key(format!("{key}/access/lowered"))
             .px(8.0)
             .py(2.0)
             .radius(99.0)
             .fill(color(HOVER))
-            .child(text(format!("{}, was {}", terminal.access.label(), was.label())).font(SMALL).color(color(WAIT)))
+            .child(text(format!("{}, was {}", level.access.label(), was.label())).font(SMALL).color(color(WAIT)))
     });
-    if !open_up && !lower {
+    if !level.open_up && !level.lower {
         return row()
-            .key("terminal/access")
+            .key(format!("{key}/access"))
             .gap(6.0)
             .center_y()
             .child(label)
-            .child(icon(access_icon(terminal.access), 14.0).color(color(TEXT)))
-            .child(text(terminal.access.label()).key("terminal/access/level").font(STRONG).color(color(TEXT)))
+            .child(icon(access_icon(level.access), 14.0).color(color(TEXT)))
+            .child(text(level.access.label()).key(format!("{key}/access/level")).font(STRONG).color(color(TEXT)))
             .children(lowered);
     }
-    let most = terminal.machine.as_ref().and_then(|m| m.most_open_access);
-    let machine = terminal.machine.as_ref().map_or("This machine", |m| m.name.as_str());
-    let segments = Access::ALL.iter().map(|&level| {
-        let blocked = most.is_some_and(|most| level > most);
-        let allowed = open_up || (lower && level <= terminal.access);
-        let on = level == terminal.access;
+    let limit = level.surface.limit(level.machine);
+    let segments = Access::ALL.iter().map(|&choice| {
+        let blocked = level.most_open.is_some_and(|most| choice > most);
+        let allowed = level.open_up || (level.lower && choice <= level.access);
+        let on = choice == level.access;
         let help = if blocked {
-            format!("{machine} allows at most {}.", most.map_or("", Access::label))
+            format!("{limit} at most {}.", level.most_open.map_or("", Access::label))
         } else if !allowed {
-            "Only whoever started this terminal can open it up. Whoever the machine belongs to can lower it.".into()
+            format!("Only {} can open it up. {} can lower it.", level.surface.opener(), level.surface.lowerer())
         } else {
-            sentence(level, seat)
+            sentence(choice, level)
         };
         let tint = if on { TEXT } else if blocked || !allowed { FAINT } else { MUTED };
         let mut segment = row()
-            .key(format!("terminal/access/{}", level.word()))
+            .key(format!("{key}/access/{}", choice.word()))
             .role("radio")
-            .label(level.label())
+            .label(choice.label())
             .help(help)
             .checked(on)
             .gap(6.0)
@@ -251,19 +371,19 @@ fn access_control(seat: &Seat) -> El {
             .py(5.0)
             .center_y()
             .radius(99.0)
-            .child(icon(access_icon(level), 14.0).color(color(tint)))
-            .child(text(level.label()).font(SEGMENT).color(color(tint)).a11y_hidden());
+            .child(icon(access_icon(choice), 14.0).color(color(tint)))
+            .child(text(choice.label()).font(SEGMENT).color(color(tint)).a11y_hidden());
         if on {
             segment = segment.fill(color(CURRENT));
         } else if !blocked && allowed {
-            segment = segment.focusable(true).hover_fill(color(HOVER)).on_press(move |s: &mut Shell| set_access(s, level));
+            segment = segment.focusable(true).hover_fill(color(HOVER)).on_press(move |s: &mut Shell| set(s, choice));
         } else {
             segment = segment.disabled(true);
         }
         segment
     });
     row()
-        .key("terminal/access")
+        .key(format!("{key}/access"))
         .gap(8.0)
         .center_y()
         .child(label)
@@ -281,57 +401,60 @@ fn access_icon(level: Access) -> &'static rune::Icon {
     }
 }
 
-/// What a level lets teammates do, said to the driver or to a teammate
+/// What `choice` lets teammates do, said to the driver or to a teammate
 /// (components/WorkHead.tsx, `accessSentence`).
-fn sentence(level: Access, seat: &Seat) -> String {
-    if seat.driving {
-        return match level {
-            Access::Watch => "Teammates can view the terminal only.",
-            Access::Suggest => "Teammates can suggest commands, and you decide which to run.",
-            Access::Drive => "Teammates can ask for control.",
-            Access::Open => "Anyone can take control, one at a time.",
-        }
-        .into();
+fn sentence(choice: Access, level: &Level) -> String {
+    let surface = level.surface;
+    if level.driving {
+        return match choice {
+            Access::Watch => format!("Teammates can view {} only.", surface.thing()),
+            Access::Suggest => format!("Teammates can {}, and {}.", surface.suggest(), surface.you_pick()),
+            Access::Drive => "Teammates can ask for control.".into(),
+            Access::Open => "Anyone can take control, one at a time.".into(),
+        };
     }
-    let driver = seat.terminal.driver.as_ref().map_or("whoever is in control", |d| d.name.as_str());
-    match level {
-        Access::Watch => "View only. You can't type.".into(),
-        Access::Suggest => format!("You can suggest commands, and {driver} decides which to run."),
+    let driver = level.driver.unwrap_or("whoever is in control");
+    match choice {
+        Access::Watch => format!("View only. You can't {}.", surface.touch()),
+        Access::Suggest => format!("You can {}, and {driver} {}.", surface.suggest(), surface.they_pick()),
         Access::Drive => format!("You can ask {driver} for control."),
         Access::Open => "You can take control, one at a time.".into(),
     }
 }
 
-/// The line under the control: the driver also hears that no level turns their keyboard off
+/// The line under the control: the driver also hears that no level turns their own input off
 /// (components/WorkHead.tsx, `accessLine`).
-fn access_line(level: Access, seat: &Seat) -> String {
-    let said = sentence(level, seat);
-    if seat.driving { format!("{said} Your keyboard stays on at every level.") } else { said }
+pub(crate) fn access_line(level: &Level) -> String {
+    let said = sentence(level.access, level);
+    if level.driving { format!("{said} {}", level.surface.keeps()) } else { said }
 }
 
-/// Who else has the screen open (components/WorkHead.tsx, `watchingText`). Nobody else watching
-/// while you're in control isn't said.
-fn watching(seat: &Seat) -> Option<String> {
-    let driver = seat.terminal.driver.as_ref().map(|d| d.member_id.as_str());
+/// Who else has the screen open, from its watchers' ids and names (components/WorkHead.tsx,
+/// `watchingText`). Nobody else watching while you're in control isn't said.
+pub(crate) fn watching<'a>(
+    watchers: impl Iterator<Item = (&'a str, &'a str)>,
+    me: Option<&str>,
+    driver: Option<&str>,
+    driving: bool,
+) -> Option<String> {
     let mut others: Vec<&str> = Vec::new();
     let mut seen: Vec<&str> = Vec::new();
-    for member in &seat.terminal.watching {
-        let id = member.member_id.as_str();
-        if seat.is(id) || Some(id) == driver || seen.contains(&id) {
+    for (id, name) in watchers {
+        if me == Some(id) || Some(id) == driver || seen.contains(&id) {
             continue;
         }
         seen.push(id);
-        others.push(member.name.as_str());
+        others.push(name);
     }
     let Some(first) = others.first() else {
-        return (!seat.driving).then(|| "You're watching".into());
+        return (!driving).then(|| "You're watching".into());
     };
     let names = match others.len() {
         1 => (*first).to_owned(),
         2 => format!("{first} and {}", others[1]),
         n => format!("{first} and {} others", n - 1),
     };
-    Some(match (seat.driving, others.len()) {
+    Some(match (driving, others.len()) {
         (true, 1) => format!("{names} is watching"),
         (true, _) => format!("{names} are watching"),
         (false, 1) => format!("You and {names} are watching"),
@@ -578,7 +701,7 @@ pub fn side(s: &Shell) -> Option<El> {
 }
 
 /// `.ptitle`.
-fn title(said: &str) -> El {
+pub(crate) fn title(said: &str) -> El {
     text(said).font(STRONG).color(color(TEXT)).mt(22.0).mx(2.0).mb(8.0)
 }
 
@@ -641,7 +764,7 @@ fn suggestions(open: &OpenTerminal, seat: &Seat) -> El {
 }
 
 /// `.input`: a one-line field.
-fn field(edit: &rune::TextEdit, key: &str, label: &str, mono: bool) -> El {
+pub(crate) fn field(edit: &rune::TextEdit, key: &str, label: &str, mono: bool) -> El {
     text_input(edit, if mono { BODY.mono() } else { BODY })
         .key(key.to_owned())
         .label(label)

@@ -31,11 +31,44 @@ impl RoomClient {
         function: &str,
         args: Map<String, Json>,
     ) -> Result<LiveWatch, RoomApiError> {
-        let args = Value::try_from(Json::Object(args))
-            .map_err(|e| RoomApiError::new("invalid", e.to_string(), 0))?;
-        let mut client = ConvexClient::new(&deployment_url(&self.url)?)
+        self.live().await?.watch(function, args).await
+    }
+
+    /// The deployment's Convex address, which a machine's bridge pairs and runs against
+    /// (`uplink-bridge pair <code> --url <url>`).
+    pub fn deployment_url(&self) -> Result<String, RoomApiError> {
+        deployment_url(&self.url)
+    }
+
+    /// One connection to carry many watches, for a caller that keeps several open at once.
+    pub async fn live(&self) -> Result<LiveSession, RoomApiError> {
+        let client = ConvexClient::new(&deployment_url(&self.url)?)
             .await
             .map_err(|e| RoomApiError::new("network_error", e.to_string(), 0))?;
+        Ok(LiveSession {
+            client,
+            key: self.key.clone(),
+        })
+    }
+}
+
+/// A live connection to the room. The connection closes when the session and every watch made
+/// from it are dropped.
+#[derive(Clone)]
+pub struct LiveSession {
+    client: ConvexClient,
+    key: String,
+}
+
+impl LiveSession {
+    pub async fn watch(
+        &self,
+        function: &str,
+        args: Map<String, Json>,
+    ) -> Result<LiveWatch, RoomApiError> {
+        let args = Value::try_from(Json::Object(args))
+            .map_err(|e| RoomApiError::new("invalid", e.to_string(), 0))?;
+        let mut client = self.client.clone();
         let subscription = client
             .subscribe(
                 "live:query",

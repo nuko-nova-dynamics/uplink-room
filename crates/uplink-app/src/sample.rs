@@ -25,8 +25,8 @@ pub fn teams(names: &[&str]) -> Vec<Team> {
 /// An `inbox.get` answer for Julio, with `now_ms` as the time it's read.
 pub fn inbox(now_ms: f64) -> Value {
     let ago = |minutes: f64| now_ms - minutes * 60_000.0;
-    let julio = json!({ "memberId": "m-julio", "name": "Julio", "kind": "person" });
-    let codex = json!({ "memberId": "m-codex", "name": "Codex", "kind": "agent" });
+    let julio = json!({ "memberId": JULIO, "name": "Julio", "kind": "person" });
+    let codex = json!({ "memberId": "mcodex0001", "name": "Codex", "kind": "agent" });
     let hermes = json!({ "memberId": "m-hermes", "name": "Hermes", "kind": "agent" });
     let claude = json!({ "memberId": "m-claude", "name": "Claude Code", "kind": "agent" });
     let machine = json!({ "machineId": "mc-1", "name": "build-linux" });
@@ -35,12 +35,12 @@ pub fn inbox(now_ms: f64) -> Value {
         "needsYou": [
             {
                 "taskId": "t-deploy", "title": "Ship the level loader", "unfiled": false,
-                "private": false, "state": "waiting", "waitingOn": [julio], "changedAt": ago(2.0),
+                "private": false, "owner": julio, "state": "waiting", "waitingOn": [julio], "changedAt": ago(2.0),
                 "reason": "Codex wants to run deploy website --prod", "action": "deploy website --prod",
                 "runs": [{
                     "runId": "r-deploy", "harness": "codex", "state": "waiting", "private": false,
                     "driver": codex, "machine": machine, "stateChangedAt": ago(2.0),
-                    "prompt": { "kind": "approval", "text": "Codex wants to run deploy website --prod", "action": "deploy website --prod" },
+                    "prompt": { "kind": "approval", "text": "Codex wants to run deploy website --prod", "action": "deploy website --prod", "promptId": "p-1" },
                 }],
             },
             {
@@ -155,7 +155,7 @@ pub fn calls() -> Value {
 }
 
 /// Today, or `days_ago` days before, at a local time, in milliseconds.
-fn at(days_ago: i64, hour: i8, minute: i8) -> f64 {
+pub(crate) fn at(days_ago: i64, hour: i8, minute: i8) -> f64 {
     let zone = TimeZone::system();
     let today = Timestamp::now().to_zoned_datetime(zone.clone()).date();
     today
@@ -164,7 +164,7 @@ fn at(days_ago: i64, hour: i8, minute: i8) -> f64 {
         .map_or(0.0, |at| at.timestamp().as_millisecond() as f64)
 }
 
-fn person(id: &str, name: &str) -> Value {
+pub(crate) fn person(id: &str, name: &str) -> Value {
     json!({ "memberId": id, "name": name, "kind": "person" })
 }
 
@@ -177,13 +177,14 @@ pub fn channels() -> Value {
         { "channelId": "ch-general", "kind": "channel", "name": "general", "unread": 4, "mentions": 0, "notify": "all", "readSeq": 10, "lastSeq": 14 },
         { "channelId": "ch-website", "kind": "channel", "name": "website", "unread": 2, "mentions": 0, "notify": "none", "readSeq": 3, "lastSeq": 5 },
         { "channelId": "ch-build", "kind": "channel", "name": "Build", "unread": 0, "mentions": 0, "notify": "all", "readSeq": 9, "lastSeq": 9 },
+        { "channelId": "ch-design", "kind": "private", "name": "design-review", "members": [julio.clone(), maria.clone(), sam.clone()], "createdBy": "mmaria0001", "unread": 0, "mentions": 0, "notify": "all", "readSeq": 3, "lastSeq": 3 },
         { "channelId": "ch-maria", "kind": "direct", "name": "Maria", "members": [julio, maria], "unread": 2, "mentions": 2, "notify": "all", "readSeq": 2, "lastSeq": 4 },
         { "channelId": "ch-sam", "kind": "direct", "name": "Sam", "members": [julio, sam], "unread": 0, "mentions": 0, "notify": "all", "readSeq": 7, "lastSeq": 7 },
         { "channelId": "ch-priya", "kind": "direct", "name": "Priya", "members": [julio, person("mpriya0001", "Priya")], "unread": 0, "mentions": 0, "closed": true, "readSeq": 1, "lastSeq": 1 },
     ])
 }
 
-fn message(id: &str, seq: u32, author: &Value, posted_at: f64, body: &str) -> Value {
+pub(crate) fn message(id: &str, seq: u32, author: &Value, posted_at: f64, body: &str) -> Value {
     json!({
         "messageId": id, "seq": seq, "author": author, "format": "markdown", "body": body,
         "replyCount": 0, "reactions": [], "postedAt": posted_at,
@@ -220,6 +221,44 @@ pub fn messages(channel_id: &str) -> Value {
     }
 }
 
+/// A `pairs.list` answer: a live Pair with someone from another company, one with three others,
+/// one waiting for someone to join, and one that ended.
+pub fn pairs() -> Value {
+    let you = json!({ "id": "pp-julio", "name": "Julio", "you": true });
+    json!([
+        {
+            "pairId": "pair-ana", "createdAt": at(1, 9, 0), "lastMessageAt": at(0, 10, 12), "seq": 4, "unread": 2,
+            "people": [you, { "id": "pp-ana", "name": "Ana Ruiz" }],
+            "runs": [{ "id": "pr-ana", "label": "ana/reef-art", "harness": "claude", "person": "pp-ana" }],
+            "agents": [{ "id": "pa-ana", "name": "Ana's Claude", "person": "pp-ana" }],
+        },
+        {
+            "pairId": "pair-crew", "createdAt": at(2, 14, 0), "seq": 0, "unread": 0,
+            "people": [you, { "id": "pp-kim", "name": "Kim Ono" }, { "id": "pp-tom", "name": "Tom Berg" }, { "id": "pp-lea", "name": "Lea Moss" }],
+            "runs": [], "agents": [],
+        },
+        { "pairId": "pair-new", "createdAt": at(0, 9, 30), "seq": 0, "unread": 0, "people": [you], "runs": [], "agents": [] },
+        {
+            "pairId": "pair-ended", "createdAt": at(3, 11, 0), "seq": 2, "unread": 0, "endedAt": at(2, 17, 0), "endReason": "too_few_people",
+            "people": [you, { "id": "pp-sam", "name": "Sam Lee" }],
+            "runs": [], "agents": [],
+        },
+    ])
+}
+
+/// A `pairs.messages` answer for the live sample Pair, oldest first: a person, their run and you.
+pub fn pair_messages() -> Value {
+    let ana = json!({ "kind": "person", "id": "pp-ana", "name": "Ana Ruiz" });
+    let run = json!({ "kind": "run", "id": "pr-ana", "name": "ana/reef-art", "person": { "id": "pp-ana", "name": "Ana Ruiz" } });
+    let julio = json!({ "kind": "person", "id": "pp-julio", "name": "Julio" });
+    json!({ "pairId": "pair-ana", "seq": 4, "messages": [
+        { "messageId": "pm-1", "seq": 1, "at": at(1, 9, 5), "from": ana, "body": "Hi! Our art run can hand you the new tile sheets here." },
+        { "messageId": "pm-2", "seq": 2, "at": at(0, 10, 2), "from": run, "body": "Exported 48 tiles to tiles/reef-v2.png at 64 px. Want the 32 px set too?" },
+        { "messageId": "pm-3", "seq": 3, "at": at(0, 10, 9), "from": julio, "body": "64 is enough for now, thanks." },
+        { "messageId": "pm-4", "seq": 4, "at": at(0, 10, 12), "from": ana, "body": "Great. I'll leave the run in the Pair until Friday." },
+    ] })
+}
+
 /// A `machines.list` answer: Julio's build machine, which lets teammates take control.
 pub fn terminal_machines() -> Value {
     json!([{
@@ -252,6 +291,7 @@ pub fn run(run_id: &str, now_ms: f64) -> Value {
         run["state"] = json!("working");
         run["prompt"] = Value::Null;
         run["title"] = json!("Write level tests");
+        run["spaceId"] = json!("sp-qa");
     }
     run
 }
