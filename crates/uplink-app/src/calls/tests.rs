@@ -2,7 +2,10 @@ use rune::{Env, Runtime};
 use serde_json::{Value, json};
 use uplink_core::room::RoomApiError;
 
-use super::{MAX_REJOINS, REMOVED, Share, Status, beaten, joined, parse, sample};
+use super::{
+    CameraQuality, Feed, MAX_REJOINS, NO_SHARE_SOUND, Picker, REMOVED, SHARE_SOUND, Share, Status, beaten, joined,
+    limit_changed, parse, sample,
+};
 use crate::shell::{Place, Shell, view};
 
 fn shell(scene: impl FnOnce(&mut Shell)) -> Runtime<Shell> {
@@ -133,30 +136,219 @@ fn deafen_silences_you_too_and_unmuting_undeafens() {
     assert_eq!((said(&rt, "me/mute"), said(&rt, "me/deafen")), ("Mute".into(), "Deafen".into()));
 }
 
+/// Presses `key` and lets the view catch up.
+fn press(rt: &mut Runtime<Shell>, key: &str) {
+    rt.click(key);
+    settle(rt);
+}
+
+/// You in Build with its conversation open, so the stage shows, and the team's `limit`.
+fn in_build(limit: Option<&str>) -> Runtime<Shell> {
+    let limit = limit.map(str::to_owned);
+    shell(move |s| {
+        sample::show(s);
+        crate::chat::show_sample(s, "ch-build");
+        s.calls.live = parse(Ok(sample::live_cameras())).unwrap();
+        s.calls.limit = limit;
+    })
+}
+
+fn camera(rt: &Runtime<Shell>) -> Option<CameraQuality> {
+    rt.state.calls.call.as_ref().unwrap().camera
+}
+
+fn screen(rt: &Runtime<Shell>) -> (Option<Share>, bool) {
+    let call = rt.state.calls.call.as_ref().unwrap();
+    (call.screen, call.sound)
+}
+
 #[test]
 fn camera_and_screen_show_on_your_row_while_on() {
     let mut rt = shell(sample::show);
-    rt.click("call/camera");
-    settle(&mut rt);
-    rt.click("call/screen");
-    settle(&mut rt);
+    press(&mut rt, "call/camera");
+    press(&mut rt, "call/camera/on");
+    press(&mut rt, "call/screen");
+    press(&mut rt, "call/share/start");
     assert_eq!((said(&rt, "call/camera"), said(&rt, "call/screen")), ("Camera on".into(), "Stop sharing".into()));
     assert_eq!(said(&rt, "voice/ch-build/mjulio0001"), "Julio, camera on, sharing their screen, speaking");
 }
 
 #[test]
-fn a_screen_share_keeps_to_the_teams_quality_limit() {
-    let share = |limit: Option<&str>| {
-        let mut rt = shell(|s| {
-            sample::show(s);
-            s.calls.limit = limit.map(str::to_owned);
-        });
-        rt.click("call/screen");
-        rt.state.calls.call.as_ref().unwrap().screen
+fn the_camera_turns_on_from_its_picker_and_off_at_once() {
+    let mut rt = in_build(None);
+    press(&mut rt, "call/camera");
+    assert!(shown(&rt, "call/camera/picker"));
+    assert_eq!(camera(&rt), None);
+    // One camera, or none listed yet: no camera to choose, only its quality.
+    assert!(!shown(&rt, "call/camera/device/0"));
+    press(&mut rt, "call/camera/cancel");
+    assert!(!shown(&rt, "call/camera/picker"));
+    assert_eq!(camera(&rt), None);
+    press(&mut rt, "call/camera");
+    press(&mut rt, "call/camera/on");
+    assert!(!shown(&rt, "call/camera/picker"));
+    assert_eq!(camera(&rt), Some(CameraQuality::P720));
+    assert_eq!(said(&rt, "call/camera"), "Camera on");
+    assert_eq!(said(&rt, "stage/camera/mjulio0001"), "Julio, you, camera, speaking");
+    // Off needs no picker.
+    press(&mut rt, "call/camera");
+    assert!(!shown(&rt, "call/camera/picker"));
+    assert_eq!(camera(&rt), None);
+    assert!(!shown(&rt, "stage/camera/mjulio0001"));
+}
+
+#[test]
+fn several_cameras_are_listed_to_choose_from() {
+    let mut rt = shell(sample::show_camera_picker);
+    assert!(rt.state.calls.picker == Some(Picker::Camera));
+    assert_eq!(said(&rt, "call/camera/device/0"), "Built-in camera");
+    press(&mut rt, "call/camera/device/1");
+    assert_eq!(rt.state.calls.camera_id.as_deref(), Some("cam-usb"));
+    assert!(shown(&rt, "call/camera/picker"));
+}
+
+#[test]
+fn the_camera_keeps_to_the_teams_quality_limit() {
+    // Under Standard, 1080p stays listed but can't be picked, and says why.
+    let mut rt = in_build(Some("standard"));
+    press(&mut rt, "call/camera");
+    assert!(shown(&rt, "call/camera/limit"));
+    press(&mut rt, "call/camera/1080p");
+    press(&mut rt, "call/camera/on");
+    assert_eq!(camera(&rt), Some(CameraQuality::P720));
+
+    // With no limit, 1080p is yours to pick.
+    let mut rt = in_build(None);
+    press(&mut rt, "call/camera");
+    assert!(!shown(&rt, "call/camera/limit"));
+    press(&mut rt, "call/camera/1080p");
+    press(&mut rt, "call/camera/on");
+    assert_eq!(camera(&rt), Some(CameraQuality::P1080));
+
+    // An admin lowering the limit lowers the running camera at once, and the pick comes back
+    // when the limit goes up again.
+    rt.update(|s, _| {
+        s.calls.limit = Some("standard".into());
+        limit_changed(s);
+    });
+    assert_eq!(camera(&rt), Some(CameraQuality::P720));
+    assert_eq!(rt.state.calls.camera_quality, CameraQuality::P1080);
+    rt.update(|s, _| s.calls.limit = None);
+    press(&mut rt, "call/camera");
+    press(&mut rt, "call/camera");
+    press(&mut rt, "call/camera/on");
+    assert_eq!(camera(&rt), Some(CameraQuality::P1080));
+}
+
+#[test]
+fn a_screen_share_starts_from_its_picker_and_keeps_to_the_teams_quality_limit() {
+    let share = |limit: Option<&str>, pick: &str| {
+        let mut rt = in_build(limit);
+        press(&mut rt, "call/screen");
+        assert!(shown(&rt, "call/share/picker"));
+        press(&mut rt, pick);
+        press(&mut rt, "call/share/start");
+        assert!(!shown(&rt, "call/share/picker"));
+        screen(&rt).0
     };
-    assert_eq!(share(Some("standard")), Some(Share::Sharp));
-    assert_eq!(share(Some("high")), Some(Share::Balanced));
-    assert_eq!(share(None), Some(Share::Balanced));
+    assert_eq!(share(Some("standard"), "call/share/balanced"), Some(Share::Sharp));
+    assert_eq!(share(Some("high"), "call/share/balanced"), Some(Share::Balanced));
+    assert_eq!(share(None, "call/share/sharp"), Some(Share::Sharp));
+    assert_eq!(share(None, "call/share/balanced"), Some(Share::Balanced));
+
+    // Under Standard, Balanced says why it can't be picked.
+    let mut rt = in_build(Some("standard"));
+    press(&mut rt, "call/screen");
+    assert!(shown(&rt, "call/share/limit"));
+
+    // A running Balanced share drops to Sharp when the limit comes down to Standard.
+    let mut rt = in_build(None);
+    press(&mut rt, "call/screen");
+    press(&mut rt, "call/share/start");
+    rt.update(|s, _| {
+        s.calls.limit = Some("standard".into());
+        limit_changed(s);
+    });
+    assert_eq!(screen(&rt).0, Some(Share::Sharp));
+    // Stopping needs no picker.
+    press(&mut rt, "call/screen");
+    assert_eq!(screen(&rt), (None, false));
+    assert!(!shown(&rt, "call/share/picker"));
+}
+
+#[test]
+fn share_sound_is_picked_in_the_share_picker_where_the_computer_can_send_it() {
+    let mut rt = in_build(None);
+    press(&mut rt, "call/screen");
+    assert_eq!(said(&rt, "call/share/sound"), "Share sound");
+    press(&mut rt, "call/share/sound");
+    assert_eq!(rt.state.calls.share_sound, SHARE_SOUND);
+    press(&mut rt, "call/share/start");
+    assert_eq!(screen(&rt), (Some(Share::Balanced), SHARE_SOUND));
+    if !SHARE_SOUND {
+        press(&mut rt, "call/screen");
+        press(&mut rt, "call/screen");
+        assert_eq!(said(&rt, "call/share/sound/detail"), NO_SHARE_SOUND);
+    }
+    // The pick lasts to the next share, and off again means a share without it.
+    press(&mut rt, "call/screen");
+    assert_eq!(screen(&rt), (None, false));
+    press(&mut rt, "call/screen");
+    press(&mut rt, "call/share/sound");
+    press(&mut rt, "call/share/start");
+    assert_eq!(screen(&rt), (Some(Share::Balanced), false));
+}
+
+#[test]
+fn the_stage_shows_cameras_and_screens_only_while_there_are_some() {
+    // Voice alone takes no tiles.
+    let rt = shell(|s| {
+        sample::show(s);
+        crate::chat::show_sample(s, "ch-reef");
+    });
+    assert!(!shown(&rt, "stage"));
+    let mut rt = in_build(None);
+    rt.update(|s, _| {
+        for p in s.calls.live.iter_mut().flat_map(|live| live.participants.iter_mut()) {
+            p.camera = false;
+        }
+    });
+    settle(&mut rt);
+    assert!(!shown(&rt, "stage"));
+
+    // Cameras side by side, the one talking marked.
+    let rt = shell(sample::show_cameras);
+    assert_eq!(said(&rt, "stage/camera/mmaria0001"), "Maria, camera, speaking");
+    assert!(shown(&rt, "stage/camera/mmaria0001/speaking"));
+    assert_eq!(said(&rt, "stage/camera/msam00001"), "Sam, camera");
+    assert!(top(&rt, "stage/camera/mjulio0001") == top(&rt, "stage/camera/msam00001"));
+    assert!(!shown(&rt, "stage/camera/mnote00001"));
+
+    // A shared screen leads, with the cameras under it.
+    let mut rt = shell(sample::show_screen);
+    assert_eq!(said(&rt, "stage/screen/mmaria0001"), "Maria's screen");
+    assert!(top(&rt, "stage/screen/mmaria0001") < top(&rt, "stage/camera/mmaria0001"));
+    // The stage is only over the call's own conversation.
+    rt.update(|s, _| crate::chat::show_sample(s, "ch-reef"));
+    settle(&mut rt);
+    assert!(!shown(&rt, "stage"));
+}
+
+#[test]
+fn pictures_come_and_go_with_their_tracks() {
+    let mut rt = shell(sample::show_cameras);
+    assert!(rt.state.calls.video("msam00001", Feed::Camera).is_some());
+    rt.update(|s, _| s.calls.set_video("msam00001", Feed::Camera, None));
+    assert!(rt.state.calls.video("msam00001", Feed::Camera).is_none());
+    // A new track replaces the old picture rather than adding a second.
+    rt.update(|s, _| {
+        s.calls.set_video("mmaria0001", Feed::Camera, Some(sample::camera_frame(0, 0)));
+        s.calls.set_video("mmaria0001", Feed::Camera, Some(sample::camera_frame(0, 0)));
+    });
+    assert_eq!(rt.state.calls.videos.iter().filter(|v| v.member == "mmaria0001").count(), 1);
+    // Leaving the call clears them all.
+    press(&mut rt, "call/disconnect");
+    assert!(rt.state.calls.videos.is_empty());
 }
 
 #[test]
@@ -218,4 +410,33 @@ fn asking_to_join_lists_teammates_not_in_the_call() {
     assert!(shown(&rt, "call/invite/mcodex0001"));
     assert!(!shown(&rt, "call/invite/mmaria0001"));
     assert!(!shown(&rt, "call/invite/mjulio0001"));
+}
+
+/// A camera opens smooth first, then at the smallest size that fills the quality, then in the
+/// format that's least work.
+#[cfg(feature = "livekit")]
+#[test]
+fn a_camera_opens_in_the_mode_that_fits_its_quality_best() {
+    use super::media::camera::{Mode, Pixel, choose};
+    let mode = |width, height, fps, pixel| Mode { width, height, fps, pixel };
+    let modes = [
+        mode(640, 480, 30, Pixel::Yuyv),
+        mode(1280, 720, 10, Pixel::Yuyv),
+        mode(1280, 720, 30, Pixel::Mjpeg),
+        mode(1920, 1080, 5, Pixel::Yuyv),
+        mode(1920, 1080, 30, Pixel::Mjpeg),
+        mode(1920, 1080, 60, Pixel::Mjpeg),
+        mode(3840, 2160, 30, Pixel::Mjpeg),
+    ];
+    // 720p: the 30 fps MJPEG at that size, not the choppy YUYV nor anything bigger.
+    assert_eq!(choose(&modes, (1280, 720)), Some(mode(1280, 720, 30, Pixel::Mjpeg)));
+    // 1080p: 30 fps rather than 60, and not 4K.
+    assert_eq!(choose(&modes, (1920, 1080)), Some(mode(1920, 1080, 30, Pixel::Mjpeg)));
+    // A camera too small for the quality sends its biggest smooth picture.
+    let small = [mode(320, 240, 30, Pixel::Yuyv), mode(640, 480, 30, Pixel::Mjpeg), mode(640, 480, 30, Pixel::Nv12)];
+    assert_eq!(choose(&small, (1280, 720)), Some(mode(640, 480, 30, Pixel::Nv12)));
+    // A camera with only choppy modes still opens.
+    let choppy = [mode(1280, 720, 15, Pixel::Yuyv)];
+    assert_eq!(choose(&choppy, (1280, 720)), Some(mode(1280, 720, 15, Pixel::Yuyv)));
+    assert_eq!(choose(&[], (1280, 720)), None);
 }

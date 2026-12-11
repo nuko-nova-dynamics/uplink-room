@@ -1,7 +1,9 @@
 //! Calls: the team's voice rooms in the sidebar with who is in each, joining and leaving one, the
-//! Voice connected panel, your mute and deafen, and asking someone to join (`calls.invite`) or
-//! being asked (`calls.invitations`). This side is the room's: it works, and is tested, without
-//! sound. The sound and the screen go over LiveKit in `media`, built with the `livekit` feature.
+//! Voice connected panel, your mute and deafen, your camera and screen share with their pickers,
+//! the stage of cameras and shared screens, and asking someone to join (`calls.invite`) or being
+//! asked (`calls.invitations`). This side is the room's: it works, and is tested, without sound
+//! or pictures. The sound, the camera and the screen go over LiveKit in `media`, built with the
+//! `livekit` feature.
 //!
 //! A join is kept as apps/desktop/src/renderer/lib/callSession.ts keeps it: a heartbeat every
 //! 20 seconds, a failed beat tried again, a join the room dropped joined again (a few times), and
@@ -16,6 +18,7 @@ mod view;
 
 use std::time::{Duration, Instant};
 
+use rune::Pixels;
 use serde::Deserialize;
 use serde_json::{Map, Value};
 use uplink_core::room::RoomApiError;
@@ -23,7 +26,7 @@ use uplink_core::room::RoomApiError;
 use crate::room::{Answer, Watch};
 use crate::shell::Shell;
 
-pub use view::{connected_panel, overlays, user_buttons, voice_rooms};
+pub use view::{connected_panel, overlays, stage, user_buttons, voice_rooms};
 
 /// callSession.ts: `heartbeatMs ?? 20_000`; the room keeps a join 60 seconds without one.
 const HEARTBEAT: Duration = Duration::from_secs(20);
@@ -35,6 +38,12 @@ const MAX_REJOINS: usize = 4;
 const REJOIN_WINDOW: Duration = Duration::from_secs(5 * 60);
 /// lib/call.tsx: what the app says when the room ends your join for good.
 const REMOVED: &str = "You're no longer in this call.";
+/// Whether this computer can send a screen share's own sound (`media::share_sound`): Windows
+/// leaves the app's own sound out of what it captures, and Linux records each other app's sound
+/// on its own. macOS can't yet.
+pub(crate) const SHARE_SOUND: bool = cfg!(any(target_os = "windows", target_os = "linux"));
+/// What the share picker says when the share's sound can't be sent from this computer.
+const NO_SHARE_SOUND: &str = "Sharing your computer's sound isn't available on macOS yet.";
 
 #[derive(Default)]
 pub struct Calls {
@@ -63,6 +72,20 @@ pub struct Calls {
     failures: usize,
     /// Who's talking now, by member id, as LiveKit hears it.
     speaking: Vec<String>,
+    /// The cameras on this computer, as the system lists them (`media::cameras`).
+    cameras: Vec<Camera>,
+    /// The camera picked, kept from call to call; none is the system's first.
+    camera_id: Option<String>,
+    /// The camera quality picked on this computer (`uplink.cameraQuality`).
+    camera_quality: CameraQuality,
+    /// The screen share quality picked on this computer (`uplink.shareQuality`).
+    share_quality: Share,
+    /// Whether a share sends the computer's sound too, as picked in the share picker.
+    share_sound: bool,
+    /// The camera or share picker, open over the Voice connected panel.
+    picker: Option<Picker>,
+    /// The pictures on the stage: your camera's preview and what LiveKit sends of the others'.
+    videos: Vec<Video>,
     watches: Vec<Watch>,
     #[cfg(feature = "livekit")]
     media: Option<media::Media>,
@@ -78,8 +101,11 @@ struct InCall {
     call_id: Option<String>,
     participation_id: Option<String>,
     voice: Voice,
-    camera: bool,
+    /// Your camera, at the quality it was turned on with, while it's on.
+    camera: Option<CameraQuality>,
     screen: Option<Share>,
+    /// Whether the share running now sends the computer's sound.
+    sound: bool,
     /// Noise suppression, which a call at Music quality starts without (lib/callQuality.ts).
     noise: bool,
 }
@@ -101,12 +127,50 @@ enum Voice {
     Music,
 }
 
-/// A screen share's quality: Balanced, or Sharp where the team's limit is Standard
-/// (callQuality.ts, `effectiveShare` from the default). The other choices come with a picker.
-#[derive(Clone, Copy, PartialEq, Debug)]
+/// A screen share's quality (callQuality.ts, `ShareQuality`): Sharp fits the Standard limit,
+/// Balanced the High one. The share picker offers these two; the others need a capturer that
+/// sends a window or the source's own size, which this app doesn't have yet.
+#[derive(Clone, Copy, PartialEq, Debug, Default)]
 enum Share {
     Sharp,
+    #[default]
     Balanced,
+}
+
+/// A camera's quality (callQuality.ts, `CameraQuality`), 30 fps either way.
+#[derive(Clone, Copy, PartialEq, Debug, Default)]
+enum CameraQuality {
+    #[default]
+    P720,
+    P1080,
+}
+
+/// A camera on this computer.
+#[derive(Clone, PartialEq, Debug)]
+pub(crate) struct Camera {
+    id: String,
+    name: String,
+}
+
+/// Which picker is open over the Voice connected panel.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Picker {
+    Camera,
+    Share,
+}
+
+/// What a picture on the stage is of.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Feed {
+    Camera,
+    Screen,
+}
+
+/// Someone's camera or screen, as it arrives: LiveKit replaces the pixels with every frame.
+struct Video {
+    member: String,
+    feed: Feed,
+    pixels: Pixels,
 }
 
 #[derive(Clone, Deserialize)]
@@ -188,6 +252,49 @@ impl Calls {
         self.muted || self.deafened
     }
 
+    /// The team's limit, as callQuality.ts `limitOf` reads it: absent is none.
+    fn standard_limit(&self) -> bool {
+        self.limit.as_deref() == Some("standard")
+    }
+
+    /// callQuality.ts, `shareAllowed`: Balanced is above the Standard limit.
+    fn share_allowed(&self, share: Share) -> bool {
+        share == Share::Sharp || !self.standard_limit()
+    }
+
+    /// callQuality.ts, `effectiveShare`: the share picked, or Sharp when the limit is below it.
+    fn share_to_send(&self) -> Share {
+        if self.share_allowed(self.share_quality) { self.share_quality } else { Share::Sharp }
+    }
+
+    /// callQuality.ts, `cameraAllowed`: 1080p is above the Standard limit.
+    fn camera_allowed(&self, quality: CameraQuality) -> bool {
+        quality == CameraQuality::P720 || !self.standard_limit()
+    }
+
+    /// callQuality.ts, `effectiveCamera`: the quality picked, or 720p under the Standard limit.
+    fn camera_to_send(&self) -> CameraQuality {
+        if self.camera_allowed(self.camera_quality) { self.camera_quality } else { CameraQuality::P720 }
+    }
+
+    /// Whether `member` is muted in the call you're in, as the room says.
+    fn call_here_muted(&self, member: &str) -> bool {
+        let live = self.call.as_ref().and_then(|call| self.call_in(&call.channel_id));
+        live.and_then(|live| live.participants.iter().find(|p| p.member_id == member)).is_some_and(|p| p.muted)
+    }
+
+    /// The picture LiveKit sends for `member`'s camera or screen, once it arrives.
+    fn video(&self, member: &str, feed: Feed) -> Option<&Pixels> {
+        self.videos.iter().find(|v| v.member == member && v.feed == feed).map(|v| &v.pixels)
+    }
+
+    fn set_video(&mut self, member: &str, feed: Feed, pixels: Option<Pixels>) {
+        self.videos.retain(|v| !(v.member == member && v.feed == feed));
+        if let Some(pixels) = pixels {
+            self.videos.push(Video { member: member.to_owned(), feed, pixels });
+        }
+    }
+
     fn may_rejoin(&mut self) -> bool {
         self.rejoins.retain(|at| at.elapsed() <= REJOIN_WINDOW);
         self.rejoins.len() < MAX_REJOINS
@@ -235,6 +342,9 @@ pub fn show_team(s: &mut Shell) {
             // An answer already on its way when the team changed is the old team's.
             if s.calls.team.as_deref() == Some(team.as_str()) {
                 apply(&mut s.calls, answer);
+                if function == "teams.settings" {
+                    limit_changed(s);
+                }
             }
         }));
     }
@@ -280,8 +390,9 @@ fn start(s: &mut Shell, channel_id: &str, call_id: Option<String>, status: Statu
         call_id: None,
         participation_id: None,
         voice: Voice::Standard,
-        camera: false,
+        camera: None,
         screen: None,
+        sound: false,
         noise: true,
     });
     let (Some(room), Some(team)) = (&s.room, &calls.team) else { return };
@@ -317,7 +428,7 @@ fn joined(s: &mut Shell, generation: u64, answer: Answer) {
     call.voice = joined.call_quality;
     call.noise = joined.call_quality != Voice::Music;
     s.calls.failures = 0;
-    if s.calls.silent() {
+    if s.calls.silent() || s.calls.call.as_ref().is_some_and(|call| call.camera.is_some()) {
         report_media(s);
     }
     beat_after(s, HEARTBEAT);
@@ -348,11 +459,20 @@ fn connect(s: &mut Shell, joined: Joined) {
             return;
         }
         match connected {
-            Ok((media, heard)) => {
+            Ok((mut media, heard)) => {
                 // Mute or deafen pressed while joining reached only the room: the call's sound
                 // follows them now, since it started with what was set when joining began.
                 media.set_muted(s.calls.silent());
                 media.set_deafened(s.calls.deafened);
+                // A camera turned on while joining, or kept on through a rejoin, starts now.
+                if let Some(quality) = s.calls.call.as_ref().and_then(|call| call.camera) {
+                    media.camera(Some(media::CameraWanted { device: s.calls.camera_id.clone(), quality }));
+                }
+                if let Some(call) = s.calls.call.as_ref()
+                    && let Some(quality) = call.screen
+                {
+                    media.share(Some(media::ShareWanted { quality, sound: call.sound }));
+                }
                 s.calls.media = Some(media);
                 if let Some(call) = s.calls.call.as_mut() {
                     call.status = Status::Connected;
@@ -391,9 +511,41 @@ fn listen(s: &mut Shell, generation: u64, mut heard: tokio::sync::mpsc::Unbounde
             media::Heard::ShareEnded(problem) => {
                 if let Some(call) = s.calls.call.as_mut() {
                     call.screen = None;
+                    call.sound = false;
                 }
+                let me = s.calls.me.clone().unwrap_or_default();
+                s.calls.set_video(&me, Feed::Screen, None);
                 report_media(s);
                 s.calls.problem = Some(problem);
+            }
+            // The share goes on without its sound.
+            media::Heard::SoundEnded(problem) => {
+                if let Some(call) = s.calls.call.as_mut() {
+                    call.sound = false;
+                }
+                s.calls.problem = Some(problem);
+            }
+            media::Heard::CameraEnded(problem) => {
+                if let Some(call) = s.calls.call.as_mut() {
+                    call.camera = None;
+                }
+                let me = s.calls.me.clone().unwrap_or_default();
+                s.calls.set_video(&me, Feed::Camera, None);
+                report_media(s);
+                s.calls.problem = Some(problem);
+            }
+            media::Heard::Cameras(cameras) => s.calls.cameras = cameras,
+            media::Heard::Video { member, feed, pixels } => {
+                // Your own camera and screen come with no member, and a picture from one turned
+                // off since is late.
+                let on = s.calls.call.as_ref().is_some_and(|call| match feed {
+                    Feed::Camera => call.camera.is_some(),
+                    Feed::Screen => call.screen.is_some(),
+                });
+                if member.is_some() || on || pixels.is_none() {
+                    let member = member.or_else(|| s.calls.me.clone()).unwrap_or_default();
+                    s.calls.set_video(&member, feed, pixels);
+                }
             }
         }
         if generation == s.calls.generation {
@@ -409,6 +561,8 @@ fn hang_up(s: &mut Shell, leave: bool) {
     calls.generation += 1;
     calls.speaking.clear();
     calls.inviting = false;
+    calls.picker = None;
+    calls.videos.clear();
     #[cfg(feature = "livekit")]
     {
         calls.media = None;
@@ -426,10 +580,15 @@ fn leave_in_room(s: &Shell, participation_id: &str) {
     room.call("calls.leave", args(team, &[("participationId", Value::from(participation_id))]), |_, _, _| {});
 }
 
-/// Joins the same room again on its own, as reconnecting.
+/// Joins the same room again on its own, as reconnecting. A camera that was on comes back on;
+/// a screen share needs the picker again (docs/calls.md, "Joining again").
 fn rejoin(s: &mut Shell, channel_id: &str, leave: bool) {
     s.calls.rejoins.push(Instant::now());
+    let camera = s.calls.call.as_ref().and_then(|call| call.camera);
     start(s, channel_id, None, Status::Reconnecting, leave);
+    if let Some(call) = s.calls.call.as_mut() {
+        call.camera = camera;
+    }
 }
 
 fn beat_after(s: &Shell, delay: Duration) {
@@ -489,7 +648,7 @@ fn report_media(s: &Shell) {
     let pairs = [
         ("participationId", Value::from(participation.as_str())),
         ("muted", Value::from(s.calls.silent())),
-        ("camera", Value::from(call.camera)),
+        ("camera", Value::from(call.camera.is_some())),
         ("screen", Value::from(call.screen.is_some())),
     ];
     room.call("calls.updateMedia", args(team, &pairs), |_, _, _| {});
@@ -513,25 +672,131 @@ fn toggle_deafen(s: &mut Shell) {
     media_changed(s);
 }
 
+/// Camera, from the Voice connected panel: off at once, or the camera picker to turn it on.
 fn toggle_camera(s: &mut Shell) {
+    let Some(call) = s.calls.call.as_ref() else { return };
+    if call.camera.is_some() {
+        set_camera(s, None);
+    } else {
+        open_picker(s, Picker::Camera);
+    }
+}
+
+/// Share screen, from the Voice connected panel: stops the share, or opens the share picker.
+fn toggle_screen(s: &mut Shell) {
+    let Some(call) = s.calls.call.as_ref() else { return };
+    if call.screen.is_some() {
+        set_share(s, None);
+    } else {
+        open_picker(s, Picker::Share);
+    }
+}
+
+/// Opens a picker, or closes it when it's the one open. The camera picker lists the cameras
+/// again, since one may have been plugged in since.
+fn open_picker(s: &mut Shell, picker: Picker) {
+    let calls = &mut s.calls;
+    calls.inviting = false;
+    calls.picker = if calls.picker == Some(picker) { None } else { Some(picker) };
+    #[cfg(feature = "livekit")]
+    if calls.picker == Some(Picker::Camera)
+        && let Some(media) = calls.media.as_ref()
+    {
+        media.list_cameras();
+    }
+}
+
+fn close_picker(s: &mut Shell) {
+    s.calls.picker = None;
+}
+
+/// Picks the camera to use, and moves a camera that's on to it.
+fn pick_camera(s: &mut Shell, id: &str) {
+    s.calls.camera_id = Some(id.to_owned());
+    if let Some(quality) = s.calls.call.as_ref().and_then(|call| call.camera) {
+        set_camera(s, Some(quality));
+    }
+}
+
+/// Picks the camera quality on this computer. One above the team's limit stays unavailable.
+fn pick_camera_quality(s: &mut Shell, quality: CameraQuality) {
+    if s.calls.camera_allowed(quality) {
+        s.calls.camera_quality = quality;
+    }
+}
+
+/// "Turn on camera" in the camera picker.
+fn turn_on_camera(s: &mut Shell) {
+    s.calls.picker = None;
+    let quality = s.calls.camera_to_send();
+    set_camera(s, Some(quality));
+}
+
+/// Turns your camera on at `quality`, or off with none, here and for the room.
+fn set_camera(s: &mut Shell, quality: Option<CameraQuality>) {
     let Some(call) = s.calls.call.as_mut() else { return };
-    call.camera = !call.camera;
+    call.camera = quality;
+    if quality.is_none() {
+        let me = s.calls.me.clone().unwrap_or_default();
+        s.calls.set_video(&me, Feed::Camera, None);
+    }
+    #[cfg(feature = "livekit")]
+    if let Some(media) = s.calls.media.as_mut() {
+        let device = s.calls.camera_id.clone();
+        media.camera(quality.map(|quality| media::CameraWanted { device, quality }));
+    }
     report_media(s);
 }
 
-fn toggle_screen(s: &mut Shell) {
-    let limit = s.calls.limit.clone();
+/// Picks the share quality on this computer. One above the team's limit stays unavailable.
+fn pick_share(s: &mut Shell, share: Share) {
+    if s.calls.share_allowed(share) {
+        s.calls.share_quality = share;
+    }
+}
+
+/// "Share sound" in the share picker, where this computer can send it.
+fn toggle_share_sound(s: &mut Shell) {
+    if SHARE_SOUND {
+        s.calls.share_sound = !s.calls.share_sound;
+    }
+}
+
+/// "Share" in the share picker.
+fn start_share(s: &mut Shell) {
+    s.calls.picker = None;
+    let share = s.calls.share_to_send();
+    set_share(s, Some(share));
+}
+
+/// Shares your screen at `share`, with the computer's sound if picked, or stops with none.
+fn set_share(s: &mut Shell, share: Option<Share>) {
+    let sound = share.is_some() && SHARE_SOUND && s.calls.share_sound;
     let Some(call) = s.calls.call.as_mut() else { return };
-    call.screen = match call.screen {
-        Some(_) => None,
-        None if limit.as_deref() == Some("standard") => Some(Share::Sharp),
-        None => Some(Share::Balanced),
-    };
+    call.screen = share;
+    call.sound = sound;
+    if share.is_none() {
+        let me = s.calls.me.clone().unwrap_or_default();
+        s.calls.set_video(&me, Feed::Screen, None);
+    }
     #[cfg(feature = "livekit")]
     if let Some(media) = s.calls.media.as_mut() {
-        media.share(call.screen);
+        media.share(share.map(|quality| media::ShareWanted { quality, sound }));
     }
     report_media(s);
+}
+
+/// The team's limit changed: a camera or share above it comes down at once (docs/calls.md, "The
+/// team's limit"), and a picked quality above it stays picked for when the limit goes up.
+fn limit_changed(s: &mut Shell) {
+    let Some(call) = s.calls.call.as_ref() else { return };
+    let (camera, screen) = (call.camera, call.screen);
+    if camera.is_some_and(|quality| !s.calls.camera_allowed(quality)) {
+        set_camera(s, Some(CameraQuality::P720));
+    }
+    if screen.is_some_and(|share| !s.calls.share_allowed(share)) {
+        set_share(s, Some(Share::Sharp));
+    }
 }
 
 fn toggle_noise(s: &mut Shell) {

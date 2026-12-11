@@ -1,25 +1,41 @@
-//! The call's sound and screen over LiveKit, built with the `livekit` feature: your microphone and
-//! speakers through the computer's own audio, with its echo cancellation, noise suppression and
-//! gain control, and your screen. A camera's picture and a screen share's own sound need capture
-//! the livekit crate doesn't have yet.
+//! The call's sound and pictures over LiveKit, built with the `livekit` feature: your microphone
+//! and speakers through the computer's own audio, with its echo cancellation, noise suppression
+//! and gain control; your camera (`camera`); your screen, with its own sound where the computer
+//! can send it (`sound`); and everyone else's camera and screen, turned into pixels for the stage.
+//!
+//! Everyone else's sound, a share's included, plays through the computer's audio, which is also
+//! what its echo cancellation takes away from your microphone, so a share's sound doesn't go back
+//! out through it. Your own share's sound leaves out the app's own sound (`sound`), so the call
+//! doesn't go back out through it either.
 
+pub(super) mod camera;
+mod sound;
+
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
+use futures_util::StreamExt;
 use livekit::options::{AudioEncoding, DegradationPreference, VideoCodec, VideoEncoding};
 use livekit::prelude::*;
+use livekit::webrtc::audio_frame::AudioFrame;
+use livekit::webrtc::audio_source::native::NativeAudioSource;
+use livekit::webrtc::audio_source::{AudioSourceOptions, RtcAudioSource};
 use livekit::webrtc::desktop_capturer::{
     CaptureError, DesktopCaptureSourceType, DesktopCapturer, DesktopCapturerOptions, DesktopFrame,
 };
-use livekit::webrtc::native::yuv_helper::argb_to_i420;
-use livekit::webrtc::video_frame::{I420Buffer, VideoFrame, VideoRotation};
+use livekit::webrtc::native::yuv_helper::{argb_to_i420, i420_to_abgr};
+use livekit::webrtc::video_frame::{I420Buffer, VideoBuffer, VideoFrame, VideoRotation};
 use livekit::webrtc::video_source::native::NativeVideoSource;
 use livekit::webrtc::video_source::{RtcVideoSource, VideoResolution};
+use livekit::webrtc::video_stream::native::NativeVideoStream;
+use rune::Pixels;
 use tokio::runtime::Handle;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
+use tokio::task::JoinHandle;
 
-use super::{Share, Voice};
+use super::{Camera, CameraQuality, Feed, Share, Voice};
 
 /// lib/call.tsx, `FINAL_DISCONNECTS`: endings that joining again wouldn't undo.
 const FOR_GOOD: [livekit::DisconnectReason; 7] = [
@@ -38,6 +54,12 @@ const SHARE_SIZE: (u32, u32) = (1920, 1080);
 const CAPTURE_REFUSED: &str =
     "Couldn't capture your screen. Check that Uplink Room may record it in your system's privacy settings.";
 
+/// The most of someone else's camera turned into pixels: a tile is never bigger.
+const REMOTE_CAMERA: (u32, u32) = (640, 360);
+/// The most of your own screen shown back to you, and how often.
+const SCREEN_PREVIEW: (u32, u32) = (960, 540);
+const SCREEN_PREVIEW_EVERY: Duration = Duration::from_millis(200);
+
 /// What the call hears from LiveKit, for the app.
 pub(super) enum Heard {
     /// Who's talking now, by member id.
@@ -46,6 +68,29 @@ pub(super) enum Heard {
     Ended { for_good: bool },
     /// The screen share stopped on its own, and why.
     ShareEnded(String),
+    /// The share's sound stopped on its own, and why; the share goes on.
+    SoundEnded(String),
+    /// The camera stopped on its own, and why.
+    CameraEnded(String),
+    /// The cameras on this computer.
+    Cameras(Vec<Camera>),
+    /// Someone's camera or screen started (its pixels, which change with every frame) or ended
+    /// (none). Your own come with no member.
+    Video { member: Option<String>, feed: Feed, pixels: Option<Pixels> },
+}
+
+/// The camera to turn on.
+pub(super) struct CameraWanted {
+    /// The camera's id (`Camera::id`), or none for the first.
+    pub device: Option<String>,
+    pub quality: CameraQuality,
+}
+
+/// The screen share to start.
+pub(super) struct ShareWanted {
+    pub quality: Share,
+    /// With the computer's own sound.
+    pub sound: bool,
 }
 
 pub(super) struct Settings {
@@ -65,6 +110,8 @@ pub(super) struct Media {
     runtime: Handle,
     /// Stops the screen share running now.
     sharing: Option<Arc<AtomicBool>>,
+    /// Stops the camera running now.
+    filming: Option<Arc<AtomicBool>>,
 }
 
 /// Connects to the call's LiveKit room and publishes your microphone, as callQuality.ts
@@ -108,32 +155,123 @@ pub(super) async fn connect(
     let deaf = Arc::new(AtomicBool::new(settings.deafened));
     let (heard, receiver) = unbounded_channel();
     tokio::spawn(relay(events, deaf.clone(), heard.clone()));
-    let media = Media { room, audio, mic, deaf, heard, runtime: Handle::current(), sharing: None };
+    let media = Media { room, audio, mic, deaf, heard, runtime: Handle::current(), sharing: None, filming: None };
     Ok((media, receiver))
 }
 
-/// Passes on who's talking and how the connection ended, and keeps a deafened call silent.
+/// Passes on who's talking, everyone else's cameras and screens, and how the connection ended,
+/// and keeps a deafened call silent.
 async fn relay(mut events: UnboundedReceiver<RoomEvent>, deaf: Arc<AtomicBool>, heard: UnboundedSender<Heard>) {
+    let mut watching: HashMap<TrackSid, JoinHandle<()>> = HashMap::new();
     while let Some(event) = events.recv().await {
         let said = match event {
-            // A LiveKit identity is `<member>.<participation>` (convex/lib/livekit.ts).
-            RoomEvent::ActiveSpeakersChanged { speakers } => Heard::Speaking(
-                speakers
-                    .iter()
-                    .map(|p| p.identity().0.split('.').next().unwrap_or_default().to_owned())
-                    .collect(),
-            ),
+            RoomEvent::ActiveSpeakersChanged { speakers } => {
+                Heard::Speaking(speakers.iter().map(|p| member(&p.identity())).collect())
+            }
             RoomEvent::TrackSubscribed { track: RemoteTrack::Audio(track), .. } => {
                 track.rtc_track().set_enabled(!deaf.load(Ordering::Relaxed));
                 continue;
+            }
+            RoomEvent::TrackSubscribed { track: RemoteTrack::Video(track), publication, participant } => {
+                let Some(feed) = feed(publication.source()) else { continue };
+                let who = member(&participant.identity());
+                let watch = tokio::spawn(watch(track, who, feed, heard.clone()));
+                if let Some(old) = watching.insert(publication.sid(), watch) {
+                    old.abort();
+                }
+                continue;
+            }
+            RoomEvent::TrackUnsubscribed { track: RemoteTrack::Video(_), publication, participant } => {
+                let Some(feed) = feed(publication.source()) else { continue };
+                if let Some(watch) = watching.remove(&publication.sid()) {
+                    watch.abort();
+                }
+                Heard::Video { member: Some(member(&participant.identity())), feed, pixels: None }
             }
             RoomEvent::Disconnected { reason } => Heard::Ended { for_good: FOR_GOOD.contains(&reason) },
             _ => continue,
         };
         if heard.send(said).is_err() {
-            return;
+            break;
         }
     }
+    for (_, watch) in watching {
+        watch.abort();
+    }
+}
+
+/// The member a LiveKit identity is for: an identity is `<member>.<participation>`
+/// (convex/lib/livekit.ts).
+fn member(identity: &ParticipantIdentity) -> String {
+    identity.0.split('.').next().unwrap_or_default().to_owned()
+}
+
+/// Which of a person's pictures a track is.
+fn feed(source: TrackSource) -> Option<Feed> {
+    match source {
+        TrackSource::Camera => Some(Feed::Camera),
+        TrackSource::Screenshare => Some(Feed::Screen),
+        _ => None,
+    }
+}
+
+/// Turns someone's camera or screen into pixels for the stage, frame by frame, until it ends.
+async fn watch(track: RemoteVideoTrack, member: String, feed: Feed, heard: UnboundedSender<Heard>) {
+    let mut stream = NativeVideoStream::new(track.rtc_track());
+    let most = if feed == Feed::Camera { REMOTE_CAMERA } else { SHARE_SIZE };
+    let mut pixels: Option<Pixels> = None;
+    while let Some(frame) = stream.next().await {
+        let mut buffer = frame.buffer.to_i420();
+        let Some((width, height, rgba)) = rgba(&mut buffer, most, false) else { continue };
+        match &pixels {
+            Some(pixels) => pixels.set(width, height, rgba),
+            None => {
+                let shown = Pixels::from_rgba(width, height, rgba);
+                pixels = Some(shown.clone());
+                let started = Heard::Video { member: Some(member.clone()), feed, pixels: Some(shown) };
+                if heard.send(started).is_err() {
+                    return;
+                }
+            }
+        }
+    }
+    if pixels.is_some() {
+        let _ = heard.send(Heard::Video { member: Some(member), feed, pixels: None });
+    }
+}
+
+/// A frame as RGBA pixels, scaled down to fit `most`, and mirrored if asked (your own camera, as a
+/// mirror shows you).
+fn rgba(buffer: &mut I420Buffer, most: (u32, u32), mirror: bool) -> Option<(u32, u32, Vec<u8>)> {
+    let (width, height) = (buffer.width() as i32, buffer.height() as i32);
+    if width < 2 || height < 2 {
+        return None;
+    }
+    let (fit_width, fit_height) = fit(width, height, most);
+    let scaled;
+    let buffer: &I420Buffer = if (fit_width, fit_height) == (width, height) {
+        buffer
+    } else {
+        scaled = buffer.scale(fit_width, fit_height);
+        &scaled
+    };
+    let (width, height) = (buffer.width(), buffer.height());
+    let (stride_y, stride_u, stride_v) = buffer.strides();
+    let (y, u, v) = buffer.data();
+    let mut rgba = vec![0; (width * height * 4) as usize];
+    // libyuv's "ABGR" is R, G, B, A in memory.
+    i420_to_abgr(y, stride_y, u, stride_u, v, stride_v, &mut rgba, width * 4, width as i32, height as i32);
+    if mirror {
+        for row in rgba.chunks_exact_mut(width as usize * 4) {
+            let pixels = row.len() / 4;
+            for x in 0..pixels / 2 {
+                for byte in 0..4 {
+                    row.swap(x * 4 + byte, (pixels - 1 - x) * 4 + byte);
+                }
+            }
+        }
+    }
+    Some((width, height, rgba))
 }
 
 impl Media {
@@ -161,21 +299,44 @@ impl Media {
         self.audio.set_noise_suppression(on, false).map_err(|e| e.to_string())
     }
 
-    /// Starts sharing your screen at `share`, or stops with none.
-    pub(super) fn share(&mut self, share: Option<Share>) {
+    /// Starts sharing your screen as `wanted`, or stops with none.
+    pub(super) fn share(&mut self, wanted: Option<ShareWanted>) {
         if let Some(stop) = self.sharing.take() {
             stop.store(true, Ordering::Relaxed);
         }
-        let Some(share) = share else { return };
+        let Some(wanted) = wanted else { return };
         let stop = Arc::new(AtomicBool::new(false));
         self.sharing = Some(stop.clone());
-        self.runtime.spawn(publish_screen(self.room.clone(), share, stop, self.heard.clone()));
+        self.runtime.spawn(publish_screen(self.room.clone(), wanted, stop, self.heard.clone()));
+    }
+
+    /// Turns your camera on as `wanted`, or off with none. Another camera or quality is the old one
+    /// off and the new one on.
+    pub(super) fn camera(&mut self, wanted: Option<CameraWanted>) {
+        if let Some(stop) = self.filming.take() {
+            stop.store(true, Ordering::Relaxed);
+        }
+        let Some(wanted) = wanted else { return };
+        let stop = Arc::new(AtomicBool::new(false));
+        self.filming = Some(stop.clone());
+        self.runtime.spawn(publish_camera(self.room.clone(), wanted, stop, self.heard.clone()));
+    }
+
+    /// Lists the cameras on this computer, for the camera picker.
+    pub(super) fn list_cameras(&self) {
+        let heard = self.heard.clone();
+        self.runtime.spawn_blocking(move || {
+            // A list that fails is an empty one: the picker then turns on the first camera, and
+            // opening it says what went wrong.
+            let _ = heard.send(Heard::Cameras(camera::list().unwrap_or_default()));
+        });
     }
 }
 
 impl Drop for Media {
     fn drop(&mut self) {
         self.share(None);
+        self.camera(None);
         let room = self.room.clone();
         self.runtime.spawn(async move {
             let _ = room.close().await;
@@ -184,8 +345,9 @@ impl Drop for Media {
 }
 
 /// Publishes your screen as callQuality.ts `sharePublish` does (VP9, simulcast, the share's
-/// bitrate and what gives first), and captures it until `stop`.
-async fn publish_screen(room: Arc<Room>, share: Share, stop: Arc<AtomicBool>, heard: UnboundedSender<Heard>) {
+/// bitrate and what gives first), with its sound if wanted, and captures it until `stop`.
+async fn publish_screen(room: Arc<Room>, wanted: ShareWanted, stop: Arc<AtomicBool>, heard: UnboundedSender<Heard>) {
+    let share = wanted.quality;
     let (width, height) = SHARE_SIZE;
     let source = NativeVideoSource::new(VideoResolution { width, height }, true);
     let track = LocalVideoTrack::create_video_track("screen", RtcVideoSource::Native(source.clone()));
@@ -204,7 +366,15 @@ async fn publish_screen(room: Arc<Room>, share: Share, stop: Arc<AtomicBool>, he
             return;
         }
     };
-    let captured = tokio::task::spawn_blocking(move || capture(&source, share, &stop)).await;
+    let sound = wanted.sound.then(|| tokio::spawn(publish_sound(room.clone(), stop.clone(), heard.clone())));
+    let preview = heard.clone();
+    let capturing = stop.clone();
+    let captured = tokio::task::spawn_blocking(move || capture(&source, share, &capturing, &preview)).await;
+    // A share that failed stops its sound too.
+    stop.store(true, Ordering::Relaxed);
+    if let Some(sound) = sound {
+        let _ = sound.await;
+    }
     let _ = room.local_participant().unpublish_track(&publication.sid()).await;
     let problem = match captured {
         Ok(Ok(())) => return,
@@ -214,16 +384,115 @@ async fn publish_screen(room: Arc<Room>, share: Share, stop: Arc<AtomicBool>, he
     let _ = heard.send(Heard::ShareEnded(problem));
 }
 
-/// Captures the screen at the share's frame rate until `stop`. On macOS the system asks which
-/// screen, so none is picked here; elsewhere it's the first.
-fn capture(source: &NativeVideoSource, share: Share, stop: &AtomicBool) -> Result<(), String> {
+/// Publishes the computer's own sound alongside the share, as callQuality.ts `shareAudioPublish`
+/// does (Opus stereo at 128 kbps, no DTX or RED, as for music), until `stop`.
+async fn publish_sound(room: Arc<Room>, stop: Arc<AtomicBool>, heard: UnboundedSender<Heard>) {
+    // The sound is the computer's as it plays: no echo cancellation, noise suppression or gain.
+    let source = NativeAudioSource::new(AudioSourceOptions::default(), sound::RATE, sound::CHANNELS, 100);
+    let track = LocalAudioTrack::create_audio_track("screen-sound", RtcAudioSource::Native(source.clone()));
+    let options = TrackPublishOptions {
+        source: TrackSource::ScreenshareAudio,
+        audio_encoding: Some(AudioEncoding { max_bitrate: 128_000 }),
+        dtx: false,
+        red: false,
+        ..TrackPublishOptions::default()
+    };
+    let publication = match room.local_participant().publish_track(LocalTrack::Audio(track), options).await {
+        Ok(publication) => publication,
+        Err(e) => {
+            let _ = heard.send(Heard::SoundEnded(format!("Couldn't share your computer's sound: {e}")));
+            return;
+        }
+    };
+    let (chunks, mut heard_chunks) = unbounded_channel::<Vec<i16>>();
+    let capturing = stop.clone();
+    let captured = tokio::task::spawn_blocking(move || sound::capture(&chunks, &capturing));
+    while let Some(chunk) = heard_chunks.recv().await {
+        let frame = AudioFrame {
+            samples_per_channel: chunk.len() as u32 / sound::CHANNELS,
+            data: chunk.into(),
+            sample_rate: sound::RATE,
+            num_channels: sound::CHANNELS,
+        };
+        if source.capture_frame(&frame).await.is_err() {
+            break;
+        }
+    }
+    let captured = captured.await;
+    let _ = room.local_participant().unpublish_track(&publication.sid()).await;
+    let problem = match captured {
+        Ok(Ok(())) => return,
+        Ok(Err(problem)) => problem,
+        Err(e) => e.to_string(),
+    };
+    if !stop.load(Ordering::Relaxed) {
+        let _ = heard.send(Heard::SoundEnded(problem));
+    }
+}
+
+/// Publishes your camera as callQuality.ts `cameraOptions` does (VP8, simulcast, LiveKit's preset
+/// for its quality, 30 fps) once it opens, and captures it until `stop`.
+async fn publish_camera(room: Arc<Room>, wanted: CameraWanted, stop: Arc<AtomicBool>, heard: UnboundedSender<Heard>) {
+    let quality = wanted.quality;
+    let (width, height) = quality.size();
+    let source = NativeVideoSource::new(VideoResolution { width, height }, false);
+    let (opened, is_open) = tokio::sync::oneshot::channel();
+    let (frames, capturing, previews) = (source.clone(), stop.clone(), heard.clone());
+    let captured = tokio::task::spawn_blocking(move || {
+        camera::capture(wanted.device.as_deref(), quality, &frames, &capturing, opened, &previews)
+    });
+    // Published once it opens, so a camera the system refuses never shows as on in the room.
+    let publication = if is_open.await.is_ok() {
+        let track = LocalVideoTrack::create_video_track("camera", RtcVideoSource::Native(source));
+        let options = TrackPublishOptions {
+            source: TrackSource::Camera,
+            video_codec: VideoCodec::VP8,
+            video_encoding: Some(quality.encoding()),
+            simulcast: true,
+            ..TrackPublishOptions::default()
+        };
+        match room.local_participant().publish_track(LocalTrack::Video(track), options).await {
+            Ok(publication) => Some(publication),
+            Err(e) => {
+                stop.store(true, Ordering::Relaxed);
+                let _ = captured.await;
+                let _ = heard.send(Heard::CameraEnded(format!("Couldn't turn on your camera: {e}")));
+                return;
+            }
+        }
+    } else {
+        None
+    };
+    let captured = captured.await;
+    if let Some(publication) = publication {
+        let _ = room.local_participant().unpublish_track(&publication.sid()).await;
+    }
+    let problem = match captured {
+        Ok(Ok(())) => return,
+        Ok(Err(problem)) => problem,
+        Err(e) => e.to_string(),
+    };
+    if !stop.load(Ordering::Relaxed) {
+        let _ = heard.send(Heard::CameraEnded(problem));
+    }
+}
+
+/// Captures the screen at the share's frame rate until `stop`, and shows it back to you now and
+/// then. On macOS the system asks which screen, so none is picked here; elsewhere it's the first.
+fn capture(source: &NativeVideoSource, share: Share, stop: &AtomicBool, heard: &UnboundedSender<Heard>) -> Result<(), String> {
     let options = DesktopCapturerOptions::new(DesktopCaptureSourceType::Screen);
     let mut capturer = DesktopCapturer::new(options).ok_or(CAPTURE_REFUSED)?;
     let screen = capturer.get_source_list().into_iter().next();
     let failed = Arc::new(AtomicBool::new(false));
-    let (frames, failing) = (source.clone(), failed.clone());
+    let (frames, failing, previews) = (source.clone(), failed.clone(), heard.clone());
+    let mut preview = Preview::default();
     capturer.start_capture(screen, move |frame| match frame {
-        Ok(frame) => send(&frames, &frame),
+        Ok(frame) => {
+            let mut buffer = send(&frames, &frame);
+            if let Some(buffer) = buffer.as_mut() {
+                preview.show(buffer, &previews);
+            }
+        }
         Err(CaptureError::Permanent) => failing.store(true, Ordering::Relaxed),
         Err(CaptureError::Temporary) => {}
     });
@@ -238,24 +507,50 @@ fn capture(source: &NativeVideoSource, share: Share, stop: &AtomicBool) -> Resul
     Ok(())
 }
 
-/// One captured frame to the share, scaled down to fit it.
-fn send(source: &NativeVideoSource, frame: &DesktopFrame) {
+/// Your own screen as you share it, a few times a second.
+#[derive(Default)]
+struct Preview {
+    pixels: Option<Pixels>,
+    last: Option<Instant>,
+}
+
+impl Preview {
+    fn show(&mut self, buffer: &mut I420Buffer, heard: &UnboundedSender<Heard>) {
+        if self.last.is_some_and(|last| last.elapsed() < SCREEN_PREVIEW_EVERY) {
+            return;
+        }
+        self.last = Some(Instant::now());
+        let Some((width, height, rgba)) = rgba(buffer, SCREEN_PREVIEW, false) else { return };
+        match &self.pixels {
+            Some(pixels) => pixels.set(width, height, rgba),
+            None => {
+                let pixels = Pixels::from_rgba(width, height, rgba);
+                self.pixels = Some(pixels.clone());
+                let _ = heard.send(Heard::Video { member: None, feed: Feed::Screen, pixels: Some(pixels) });
+            }
+        }
+    }
+}
+
+/// One captured frame to the share, scaled down to fit it; the frame as sent.
+fn send(source: &NativeVideoSource, frame: &DesktopFrame) -> Option<I420Buffer> {
     let (width, height) = (frame.width(), frame.height());
     if width < 2 || height < 2 {
-        return;
+        return None;
     }
     let mut buffer = I420Buffer::new(width as u32, height as u32);
     let (stride_y, stride_u, stride_v) = buffer.strides();
     let (y, u, v) = buffer.data_mut();
     argb_to_i420(frame.data(), frame.stride(), y, stride_y, u, stride_u, v, stride_v, width, height);
-    let (fit_width, fit_height) = fit(width, height);
+    let (fit_width, fit_height) = fit(width, height, SHARE_SIZE);
     let buffer = if (fit_width, fit_height) == (width, height) { buffer } else { buffer.scale(fit_width, fit_height) };
-    source.capture_frame(&VideoFrame::new(VideoRotation::VideoRotation0, buffer));
+    source.capture_frame(&VideoFrame::new(VideoRotation::VideoRotation0, &buffer));
+    Some(buffer)
 }
 
-/// A frame's size scaled down, never up, to fit the share's, keeping its shape and even.
-fn fit(width: i32, height: i32) -> (i32, i32) {
-    let (most_width, most_height) = SHARE_SIZE;
+/// A frame's size scaled down, never up, to fit `most`, keeping its shape and even.
+fn fit(width: i32, height: i32, most: (u32, u32)) -> (i32, i32) {
+    let (most_width, most_height) = most;
     let scale = (most_width as f64 / width as f64).min(most_height as f64 / height as f64);
     if scale >= 1.0 {
         return (width, height);
@@ -290,6 +585,23 @@ impl Share {
         match self {
             Share::Sharp => DegradationPreference::MaintainResolution,
             Share::Balanced => DegradationPreference::Balanced,
+        }
+    }
+}
+
+impl CameraQuality {
+    /// callQuality.ts, `cameraOptions`: LiveKit's `VideoPresets.h720` and `h1080`.
+    fn size(self) -> (u32, u32) {
+        match self {
+            CameraQuality::P720 => (1280, 720),
+            CameraQuality::P1080 => (1920, 1080),
+        }
+    }
+
+    fn encoding(self) -> VideoEncoding {
+        match self {
+            CameraQuality::P720 => VideoEncoding { max_bitrate: 1_700_000, max_framerate: 30.0 },
+            CameraQuality::P1080 => VideoEncoding { max_bitrate: 3_000_000, max_framerate: 30.0 },
         }
     }
 }

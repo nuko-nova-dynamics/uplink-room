@@ -587,6 +587,7 @@ fn main_view(s: &Shell, docked: bool) -> El {
     } else if s.place == Place::Inbox {
         body = body.child(inbox::view(s));
     } else if s.place == Place::Conversation {
+        body = body.children(calls::stage(s));
         body = body.child(chat::conversation(&s.chat, &s.notes, chat::approvals(s), agents::look(s)));
     } else if s.place == Place::Board {
         body = body.child(work::view(&s.work));
