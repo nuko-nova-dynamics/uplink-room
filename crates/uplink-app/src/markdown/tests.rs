@@ -1,7 +1,7 @@
 use rune_kit::markdown::{Block, Inline, parse};
 
 use super::html::{PICTURE, TOO_MUCH, to_markdown};
-use super::{escape, opens};
+use super::{PAGES_KEPT, Pages, escape, opens};
 
 /// The blocks an HTML page reads as.
 fn page(html: &str) -> Vec<Block> {
@@ -249,6 +249,37 @@ fn a_pipe_in_a_table_cells_code_stays_in_the_cell() {
     assert_eq!(plain(&table.rows[0][0].text), "ls | wc");
     assert_eq!(table.rows[1][0].text, "a | b");
     assert_eq!(links(&blocks), ["https://example.com/a|b"]);
+}
+
+#[test]
+fn a_conversation_of_many_html_messages_converts_each_once() {
+    let mut pages = Pages::default();
+    let mut converted = 0;
+    // Every HTML message of a long conversation, drawn on one rebuild and again on the next.
+    for _ in 0..3 {
+        for hash in 0..200 {
+            pages.get_or_convert(hash, || {
+                converted += 1;
+                "page".into()
+            });
+        }
+    }
+    assert_eq!(converted, 200);
+}
+
+#[test]
+fn past_the_bound_the_page_used_longest_ago_goes() {
+    let mut pages = Pages::default();
+    let keep = |pages: &mut Pages, hash: u64| pages.get_or_convert(hash, || format!("{hash}").into());
+    for hash in 0..PAGES_KEPT as u64 {
+        keep(&mut pages, hash);
+    }
+    // Page 0 is used again, so page 1 is the one used longest ago.
+    keep(&mut pages, 0);
+    keep(&mut pages, 10_000);
+    assert_eq!(pages.pages.len(), PAGES_KEPT);
+    assert!(pages.pages.contains_key(&0));
+    assert!(!pages.pages.contains_key(&1));
 }
 
 /// Text without the thin spaces and direction marks a code span is drawn with.
