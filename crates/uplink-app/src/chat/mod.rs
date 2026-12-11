@@ -655,6 +655,7 @@ pub(crate) fn open(s: &mut Shell, channel_id: &str) {
     watch_messages(s);
     mark_read(s);
     crate::notes::watch_channel(s, channel_id);
+    crate::browsers::watch_channel(s, channel_id);
 }
 
 /// Opens a conversation in the main view: a channel, a direct message or a Pair.

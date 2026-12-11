@@ -8,6 +8,7 @@ use rune::{
 
 use crate::approve::Approvals;
 use crate::calls::{self, Calls};
+use crate::browsers::{self, Browsers};
 use crate::runs::{self, Runs};
 use crate::spaces::{self, Spaces};
 use crate::chat::{self, Chat};
@@ -50,6 +51,7 @@ pub struct Shell {
     pub approvals: Approvals,
     pub notes: Notes,
     pub calls: Calls,
+    pub browsers: Browsers,
     /// The line to the room, once signed in.
     pub room: Option<Room>,
 }
@@ -72,6 +74,7 @@ impl Shell {
         self.team = i;
         runs::leave_team(self);
         spaces::leave_team(self);
+        browsers::leave_team(self);
         let team = self.team_id().map(str::to_owned);
         let me = self.teams.get(i).and_then(|team| team.me.clone());
         self.inbox.show_team(self.room.as_ref(), team.clone());
@@ -180,7 +183,7 @@ pub fn view(s: &Shell, cx: &mut Cx<Shell>) -> El {
         shell = shell.child(team_rail(s));
     }
     shell = shell.child(sidebar(s)).child(main_view(s));
-    if s.members_open || s.chat.thread_open() || work::panel_open(s) || notes::panel_open(s) {
+    if s.members_open || s.chat.thread_open() || work::panel_open(s) || notes::panel_open(s) || browsers::panel_open(s) {
         // Beside the main view while that leaves it at least the panel's width; over it when the
         // window is narrower, so the conversation keeps its width at the smallest window size.
         let docked = width - beside - PANEL_WIDTH >= PANEL_WIDTH;
@@ -191,6 +194,8 @@ pub fn view(s: &Shell, cx: &mut Cx<Shell>) -> El {
             notes::transcript_panel(&s.notes)
         } else if work::panel_open(s) {
             work::panel(&s.work)
+        } else if browsers::panel_open(s) {
+            browsers::panel(s)
         } else {
             side_panel(s)
         };
@@ -202,7 +207,7 @@ pub fn view(s: &Shell, cx: &mut Cx<Shell>) -> El {
     }
     // A run and a terminal's suggestions take the panel when neither of the above wants it.
     let panel = if s.place == Place::Space { spaces::side(s) } else { runs::panel(s) };
-    if !s.members_open && !s.chat.thread_open() && !notes::panel_open(s) && let Some(panel) = panel {
+    if !s.members_open && !s.chat.thread_open() && !notes::panel_open(s) && !browsers::panel_open(s) && let Some(panel) = panel {
         let docked = width - beside - PANEL_WIDTH >= PANEL_WIDTH;
         shell = shell.child(if docked { panel } else { panel.pin(None, Some(0.0), Some(0.0), Some(0.0)) });
     }
@@ -446,6 +451,11 @@ pub(crate) fn icon_button(key: &str, label: &str, glyph: &'static Icon, size: f3
         .child(icon(glyph, 18.0).color(color(MUTED)).group_color(color(TEXT)))
 }
 
+/// Whether the members show in the side panel, with nothing else taking it.
+fn members_shown(s: &Shell) -> bool {
+    s.members_open && !s.chat.thread_open() && !work::panel_open(s) && !notes::panel_open(s) && !browsers::panel_open(s)
+}
+
 /// `.main`: its header row over what the place shows.
 fn main_view(s: &Shell) -> El {
     let members = icon_button(
@@ -454,11 +464,12 @@ fn main_view(s: &Shell) -> El {
         &icons::USERS,
         28.0,
     )
-    .checked(s.members_open && !s.chat.thread_open() && !work::panel_open(s) && !notes::panel_open(s))
+    .checked(members_shown(s))
     .on_press(|s: &mut Shell| {
-        // With a task in the panel, the members take its place too.
-        if work::panel_open(s) {
+        // With a task or a browser in the panel, the members take its place too.
+        if work::panel_open(s) || browsers::panel_open(s) {
             s.work.close_task();
+            browsers::close_panel(s);
             s.members_open = true;
             return;
         }
@@ -467,7 +478,7 @@ fn main_view(s: &Shell) -> El {
         s.chat.close_thread();
         s.notes.close_transcript();
     });
-    let members = if s.members_open && !s.chat.thread_open() && !work::panel_open(s) && !notes::panel_open(s) {
+    let members = if members_shown(s) {
         members.fill(color(CURRENT))
     } else {
         members
@@ -512,6 +523,7 @@ fn main_view(s: &Shell) -> El {
                 .center_y()
                 .justify_end()
                 .children((s.place == Place::Board).then(|| work::actions(&s.work)).into_iter().flatten())
+                .children(browsers::actions(s))
                 .children(pairs::actions(s))
                 // A Pair is outside the team, so the team's members don't belong beside it.
                 .children(pairs::actions(s).is_empty().then_some(members)),
