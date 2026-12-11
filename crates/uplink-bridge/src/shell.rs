@@ -80,16 +80,20 @@ fn windows_shell() -> String {
     env::var("ComSpec").unwrap_or_else(|_| format!(r"{root}\System32\cmd.exe"))
 }
 
-/// Finds a program on PATH the way Windows does: a bare name also tries each PATHEXT extension,
-/// and a name with a folder is taken as given.
+/// Finds a program on PATH the way this system does: on Windows a bare name also tries each
+/// PATHEXT extension, elsewhere it must be an executable file by that very name. A name with a
+/// folder is taken as given.
 pub fn on_path(name: &str) -> Option<String> {
     if name.contains(['\\', '/']) {
-        return Path::new(name).is_file().then(|| name.into());
+        return runnable(Path::new(name)).then(|| name.into());
+    }
+    let path = env::var_os("PATH")?;
+    if !cfg!(windows) {
+        return on_unix_path(name, &path);
     }
     let extensions = env::var("PATHEXT").unwrap_or_else(|_| ".COM;.EXE;.BAT;.CMD".into());
     // A name with no extension isn't runnable on Windows; it needs one from PATHEXT.
     let bare = Path::new(name).extension().map(|_| "");
-    let path = env::var_os("PATH")?;
     for dir in env::split_paths(&path) {
         if dir.as_os_str().is_empty() {
             continue;
@@ -103,6 +107,29 @@ pub fn on_path(name: &str) -> Option<String> {
         }
     }
     None
+}
+
+/// A bare name on a Unix PATH: the first executable file by that very name.
+fn on_unix_path(name: &str, path: &std::ffi::OsStr) -> Option<String> {
+    env::split_paths(path)
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .map(|dir| dir.join(name))
+        .find(|candidate| runnable(candidate))
+        .map(|found| found.to_string_lossy().into_owned())
+}
+
+/// A file this process could run: on Unix it also needs an execute bit.
+fn runnable(path: &Path) -> bool {
+    let Ok(meta) = path.metadata() else { return false };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        meta.is_file() && meta.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        meta.is_file()
+    }
 }
 
 fn windows_terminal_shell(command: Option<&str>) -> Shell {
@@ -193,5 +220,25 @@ pub fn expand_home(cwd: &str) -> PathBuf {
     match cwd.strip_prefix("~/").or_else(|| cwd.strip_prefix("~\\")) {
         Some(rest) => home().join(rest),
         None => cwd.into(),
+    }
+}
+
+#[cfg(all(test, unix))]
+mod unix_path_tests {
+    use std::os::unix::fs::PermissionsExt;
+
+    use super::on_unix_path;
+
+    #[test]
+    fn a_bare_name_finds_the_first_executable_file_by_that_name() {
+        let (first, second) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let plain = first.path().join("cua");
+        std::fs::write(&plain, "not runnable").unwrap();
+        let runnable = second.path().join("cua");
+        std::fs::write(&runnable, "#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&runnable, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let path = std::env::join_paths([first.path(), second.path()]).unwrap();
+        assert_eq!(on_unix_path("cua", &path), Some(runnable.to_string_lossy().into_owned()));
+        assert_eq!(on_unix_path("cua.exe", &path), None);
     }
 }
