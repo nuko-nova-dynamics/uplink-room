@@ -2,7 +2,7 @@ use rune::{Env, Runtime, TextEdit};
 use serde_json::json;
 
 use super::canvas::{self, ShapeKind};
-use super::sample::{self, CANVAS, DOC, PDF};
+use super::sample::{self, CANVAS, DOC, GUIDE, PAGE, PAGE_HTML, PDF};
 use super::{NewKind, Pin, full_name, show_sample};
 use crate::sample::teams;
 use crate::shell::{Place, Shell, view};
@@ -67,7 +67,13 @@ fn a_projects_files_list_by_name_with_their_open_comments_and_keep_their_place_b
     assert!(top(&rt, &format!("files/row/{DOC}")) < top(&rt, &format!("files/row/{CANVAS}")));
     assert!(says(&rt, &format!("files/row/{DOC}/comments"), "2"));
     assert!(!shown(&rt, &format!("files/row/{PDF}/comments")));
+    // A doc reads rendered, and shows its Markdown on Source.
+    assert!(says(&rt, "doc/rendered", "Launch plan"));
+    assert!(says(&rt, "doc/rendered", "Tiles render at 60 fps"));
+    assert!(!shown(&rt, "doc/text"));
+    press(&mut rt, "file/view/source");
     assert!(says(&rt, "doc/text", "# Launch plan\n\nShip the reef tiles on Friday.\n\n- Tiles render at 60 fps\n- Boss fight playtested (draft 4)\n"));
+    assert!(!shown(&rt, "doc/rendered"));
 
     // Tasks and back: the same file is still open.
     press(&mut rt, "project/tab/tasks");
@@ -75,6 +81,8 @@ fn a_projects_files_list_by_name_with_their_open_comments_and_keep_their_place_b
     press(&mut rt, "project/tab/files");
     assert!(rt.state.place == Place::Files);
     assert!(shown(&rt, "doc/text"));
+    press(&mut rt, "file/view/rendered");
+    assert!(shown(&rt, "doc/rendered"));
 }
 
 #[test]
@@ -233,4 +241,30 @@ fn a_new_files_name_ends_in_its_kinds_extension_once() {
     assert_eq!(full_name("sketch.MD", NewKind::Canvas).as_deref(), Some("sketch.excalidraw"));
     assert_eq!(full_name(" notes ", NewKind::Html).as_deref(), Some("notes.html"));
     assert_eq!(full_name(".md", NewKind::Doc), None);
+}
+
+#[test]
+fn a_doc_reads_rendered_with_its_links_code_and_table() {
+    let rt = showing(GUIDE);
+    let drawn = texts_in(&rt, "doc/rendered");
+    for said in ["Level guide", "Tiles", "Making a level", "Who reviews what", "Reviewer"] {
+        assert!(drawn.iter().any(|t| t == said), "{said:?} not in {drawn:?}");
+    }
+    assert!(!drawn.iter().any(|t| t.starts_with("# ") || t.starts_with("## ") || t.contains("```") || t.contains("**")), "{drawn:?}");
+    assert!(shown(&rt, "doc/rendered/code/0/copy"));
+}
+
+#[test]
+fn an_html_page_reads_as_text_and_nothing_in_it_runs() {
+    let mut rt = showing(PAGE);
+    let drawn = texts_in(&rt, "doc/rendered");
+    assert!(drawn.iter().any(|t| t == "Reef Runner press kit"), "{drawn:?}");
+    assert!(drawn.iter().any(|t| t == "The diver over the reef at dusk"), "the image shows its alt text: {drawn:?}");
+    for gone in ["stolen", "alert", "hotpink", "<"] {
+        assert!(!drawn.iter().any(|t| t.contains(gone)), "{gone:?} in {drawn:?}");
+    }
+    assert!(shown(&rt, "doc/note"));
+    press(&mut rt, "file/view/source");
+    assert!(says(&rt, "doc/text", PAGE_HTML));
+    assert!(!shown(&rt, "doc/note"));
 }

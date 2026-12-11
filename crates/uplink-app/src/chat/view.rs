@@ -4,7 +4,7 @@
 use std::collections::{HashMap, HashSet};
 
 use rune::{
-    Current, El, ScrollSpec, Span, auto_grow, col, edit_access, el, icon, rich, row, text,
+    Current, El, ScrollSpec, auto_grow, col, edit_access, el, icon, row, text,
     text_input,
 };
 
@@ -12,6 +12,7 @@ use super::{Channel, Chat, Delivery, Message, send};
 use crate::cat::{self, Cat, Eyes};
 use crate::icons;
 use crate::inbox::count;
+use crate::markdown;
 use crate::look::{
     AUTHOR, BODY, COMPOSE, CURRENT, EVENT, FACES, FAINT, FIELD_FOCUS, HEAD_HEIGHT, HOVER, LINE,
     LINK, LIVE, MESSAGE, MESSAGE_HOVER, MUTED, ON_PRIMARY, PANEL_WIDTH, PILL, PRIMARY, RAISED,
@@ -553,27 +554,32 @@ pub(crate) fn tag(label: &str) -> El {
         .child(text(label).font(TAG).color(color(MUTED)))
 }
 
-/// `.msg p`: the message's words, with its mentions as names in the link color.
+/// `.msg p`: the message's words as Markdown, with its mentions as names in the link color.
 fn body_view(key: &str, chat: &Chat, message: &Message) -> El {
     if message.deleted_at.is_some() {
         return text("Message deleted").key(key.to_owned()).font(MESSAGE).color(color(FAINT)).mt(2.0);
     }
-    let (mut said, mentions) = mentions(&message.body, &chat.names, &message.addressed_runs);
-    let mut spans: Vec<Span> = mentions
-        .into_iter()
-        .map(|(start, end)| Span { color: Some(color(LINK)), ..Span::new(start, end) })
-        .collect();
-    if message.edited_at.is_some() {
-        let start = said.len();
-        said.push_str(" (edited)");
-        spans.push(Span { color: Some(color(FAINT)), size: Some(12.0), ..Span::new(start, said.len()) });
+    if message.format.as_deref() == Some("html") {
+        return markdown::message(key, &markdown::from_html(&message.body), &[], message.edited_at.is_some()).mt(2.0);
     }
-    rich(said, spans).key(key.to_owned()).font(MESSAGE).color(color(TEXT)).w_full().mt(2.0)
+    let (source, mentions) = mentions_as(&message.body, &chat.names, &message.addressed_runs, markdown::escape);
+    let mentions: Vec<_> = mentions.into_iter().map(|(start, end)| start..end).collect();
+    markdown::message(key, &source, &mentions, message.edited_at.is_some()).mt(2.0)
 }
 
 /// The body with each `<@memberId>` and `<@run:runId>` written as the name it stands for, and
 /// where each mention and `@everyone` is in it (lib/chat.ts, `TOKEN` and `encodeMentions`).
 pub(crate) fn mentions(body: &str, names: &HashMap<String, String>, runs: &[super::AddressedRun]) -> (String, Vec<(usize, usize)>) {
+    mentions_as(body, names, runs, str::to_owned)
+}
+
+/// [`mentions`], with each name written by `write` (escaped, for Markdown).
+fn mentions_as(
+    body: &str,
+    names: &HashMap<String, String>,
+    runs: &[super::AddressedRun],
+    write: impl Fn(&str) -> String,
+) -> (String, Vec<(usize, usize)>) {
     let mut out = String::with_capacity(body.len());
     let mut ranges = Vec::new();
     let mut rest = body;
@@ -599,7 +605,7 @@ pub(crate) fn mentions(body: &str, names: &HashMap<String, String>, runs: &[supe
             Some(name) => {
                 let start = out.len();
                 out.push('@');
-                out.push_str(&name);
+                out.push_str(&write(&name));
                 ranges.push((start, out.len()));
                 rest = &id_start[len + 1..];
             }

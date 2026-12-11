@@ -17,6 +17,7 @@ mod files;
 mod icons;
 mod inbox;
 mod look;
+mod markdown;
 mod notes;
 mod pairs;
 mod pop;
@@ -163,6 +164,24 @@ const SCENES: &[Scene] = &[
     ("files-doc", |s| {
         s.teams = sample::teams(&["Nuko Nova", "Miami Web"]);
         files::show_sample(s, "f-plan");
+    }),
+    ("files-markdown", |s| {
+        s.teams = sample::teams(&["Nuko Nova", "Miami Web"]);
+        files::show_sample(s, "f-guide");
+    }),
+    ("files-markdown-source", |s| {
+        s.teams = sample::teams(&["Nuko Nova", "Miami Web"]);
+        files::show_sample(s, "f-guide");
+        files::show_sample_source(s);
+    }),
+    ("files-html", |s| {
+        s.teams = sample::teams(&["Nuko Nova", "Miami Web"]);
+        files::show_sample(s, "f-page");
+    }),
+    ("chat-markdown", |s| {
+        s.teams = sample::teams(&["Nuko Nova", "Miami Web"]);
+        people::show_sample(s);
+        chat::show_sample(s, "ch-website");
     }),
     ("files-canvas", |s| {
         s.teams = sample::teams(&["Nuko Nova", "Miami Web"]);

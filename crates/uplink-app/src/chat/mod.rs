@@ -179,6 +179,7 @@ impl PairMessage {
             seq: Some(self.seq),
             author,
             body: self.body,
+            format: None,
             reply_count: 0,
             last_reply_at: None,
             last_reply_seq: None,
@@ -209,6 +210,8 @@ struct Message {
     author: Author,
     #[serde(default)]
     body: String,
+    /// "markdown" (the default) or "html".
+    format: Option<String>,
     #[serde(default)]
     reply_count: usize,
     last_reply_at: Option<f64>,
@@ -1095,7 +1098,8 @@ mod tests {
             .unwrap_or_else(|| panic!("{key} has no label"))
     }
 
-    /// The texts drawn inside an element.
+    /// The texts drawn inside an element, without the direction isolates Markdown puts around
+    /// some runs (they draw nothing).
     fn texts_in(rt: &Runtime<Shell>, key: &str) -> Vec<String> {
         let ([x, y, w, h], _) = rt.presented(key).unwrap_or_else(|| panic!("{key} is not shown"));
         rt.elements()
@@ -1105,6 +1109,7 @@ mod tests {
                 ex >= x && ey >= y && ex + ew <= x + w && ey + eh <= y + h
             })
             .filter_map(|e| e.text)
+            .map(|text| text.chars().filter(|c| !matches!(c, '\u{2066}'..='\u{2069}')).collect())
             .collect()
     }
 
@@ -1152,6 +1157,23 @@ mod tests {
         open(&mut rt, "people/mmaria0001", "ch-maria");
         assert!(texts_in(&rt, "chat/message/dm-3").contains(&"Maria".to_owned()));
         assert_eq!(texts_in(&rt, "chat/message/dm-4"), ["The draft is in #general."]);
+    }
+
+    #[test]
+    fn messages_read_as_markdown_and_an_html_message_runs_nothing() {
+        let mut rt = chat();
+        open(&mut rt, "channel/ch-website", "ch-website");
+        let report = texts_in(&rt, "chat/message/web-2/body");
+        assert!(report.contains(&"Pricing page on phones".to_owned()), "{report:?}");
+        assert!(!report.iter().any(|t| t.contains("## ") || t.contains("```") || t.contains("**")), "{report:?}");
+        assert!(rt.presented("chat/message/web-2/body/code/0/copy").is_some(), "a code block has its Copy button");
+        let ask = texts_in(&rt, "chat/message/web-1/body");
+        assert!(ask.iter().any(|t| t.starts_with("@Codex can you check")), "{ask:?}");
+        // Raw HTML in Markdown reads as the text it is.
+        assert!(texts_in(&rt, "chat/message/web-3/body").iter().any(|t| t.contains("<img> fallback")));
+        let page = texts_in(&rt, "chat/message/web-5/body");
+        assert!(page.contains(&"Deploy preview".to_owned()), "{page:?}");
+        assert!(!page.iter().any(|t| t.contains("alert") || t.contains('<')), "{page:?}");
     }
 
     #[test]
