@@ -704,9 +704,7 @@ fn secret(s: &Shell, key: &str, said: &str, copy_label: &str) -> El {
 pub(crate) fn steady_button(key: &str, labels: &[&str], shown: &str, primary: bool) -> El {
     let at = labels.iter().position(|label| *label == shown).unwrap_or(0);
     let ink = color(if primary { ON_PRIMARY } else { TEXT });
-    // The words swap in place: without this the stacked labels' heights would spring and the
-    // shown one would drift up and down while it changes.
-    let face = steady_label(labels, at, STRONG, ink).motion(rune::Spring::NONE);
+    let face = steady_label(labels, at, STRONG, ink);
     crate::people::button_with(key, shown, primary, face)
 }
 

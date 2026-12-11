@@ -238,7 +238,7 @@ fn actions(open: &OpenRun, run: &Run, offline: bool) -> El {
             super::with_icon("run/open-space", "Open Space", &icons::COMPUTER, true)
                 .grow(1.0)
                 .justify_center()
-                .on_press(move |s: &mut Shell| crate::spaces::open_space(s, &space)),
+                .on_press_tx(crate::shell::nav(move |s: &mut Shell| crate::spaces::open_space(s, &space))),
         );
     }
     if !finished(run) && run.a2a.is_none() && run.harness != "a2a" && !stop_pending(run) {

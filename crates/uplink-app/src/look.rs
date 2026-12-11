@@ -244,7 +244,9 @@ pub(crate) fn steady_label(labels: &[&str], shown: usize, font: TextStyle, ink: 
         let line = text(*label).font(font).color(ink);
         cell = cell.child(if i == shown { line } else { line.h(0.0).opacity(0.0).a11y_hidden() });
     }
-    cell
+    // The words swap in place: if the stacked labels' heights sprang, the shown one would drift
+    // up and down while it changes.
+    cell.motion(rune::Spring::NONE)
 }
 
 /// A loading mark that turns. Under Reduce Motion Rune holds a rotation at its first pose.
