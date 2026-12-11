@@ -43,6 +43,9 @@ const REMOVED: &str = "You're no longer in this call.";
 /// leaves the app's own sound out of what it captures, and Linux records each other app's sound
 /// on its own. macOS can't yet.
 pub(crate) const SHARE_SOUND: bool = cfg!(any(target_os = "windows", target_os = "linux"));
+/// How long someone still counts as speaking after LiveKit hears them stop, so a breath between
+/// words fades their ring a little later instead of blinking it.
+const SPEAKING_HOLD: Duration = Duration::from_millis(300);
 /// What the share picker says when the share's sound can't be sent from this computer.
 const NO_SHARE_SOUND: &str = "Sharing your computer's sound isn't available on macOS yet.";
 
@@ -71,8 +74,13 @@ pub struct Calls {
     generation: u64,
     rejoins: Vec<Instant>,
     failures: usize,
-    /// Who's talking now, by member id, as LiveKit hears it.
+    /// Who the call shows talking, by member id: who LiveKit hears now, and who it heard stop less
+    /// than `SPEAKING_HOLD` ago.
     speaking: Vec<String>,
+    /// Who LiveKit hears talking now.
+    heard: Vec<String>,
+    /// Who LiveKit heard stop, and when.
+    quieted: Vec<(String, Instant)>,
     /// The cameras on this computer, as the system lists them (`media::cameras`).
     cameras: Vec<Camera>,
     /// The camera picked, kept from call to call; none is the system's first.
@@ -321,6 +329,31 @@ impl Calls {
         }
     }
 
+    /// LiveKit says who is talking now (`now` is when). Whoever stopped still shows talking for
+    /// `SPEAKING_HOLD`; says whether anyone did, so the caller lets them go after it.
+    #[cfg_attr(not(feature = "livekit"), allow(dead_code))]
+    fn hear_speaking(&mut self, members: Vec<String>, now: Instant) -> bool {
+        let stopped: Vec<String> = self.heard.iter().filter(|was| !members.contains(was)).cloned().collect();
+        self.quieted.retain(|(member, _)| !members.contains(member) && !stopped.contains(member));
+        self.quieted.extend(stopped.iter().map(|member| (member.clone(), now)));
+        self.heard = members;
+        self.settle_speaking(now);
+        !stopped.is_empty()
+    }
+
+    /// Lets go of whoever has been quiet for the whole of `SPEAKING_HOLD` by `now`.
+    #[cfg_attr(not(feature = "livekit"), allow(dead_code))]
+    fn settle_speaking(&mut self, now: Instant) {
+        self.quieted.retain(|(_, at)| now.saturating_duration_since(*at) < SPEAKING_HOLD);
+        let mut speaking = self.heard.clone();
+        for (member, _) in &self.quieted {
+            if !speaking.contains(member) {
+                speaking.push(member.clone());
+            }
+        }
+        self.speaking = speaking;
+    }
+
     fn may_rejoin(&mut self) -> bool {
         self.rejoins.retain(|at| at.elapsed() <= REJOIN_WINDOW);
         self.rejoins.len() < MAX_REJOINS
@@ -375,10 +408,16 @@ pub fn show_team(s: &mut Shell) {
     ];
     for (function, apply) in queries {
         let team = team.clone();
-        calls.watches.push(room.watch(function, args(&team, &[]), move |s, _, answer| {
+        calls.watches.push(room.watch(function, args(&team, &[]), move |s, tx, answer| {
             // An answer already on its way when the team changed is the old team's.
             if s.calls.team.as_deref() == Some(team.as_str()) {
+                let rang = s.calls.ringing().map(|i| i.invite_id.clone());
                 apply(&mut s.calls, answer);
+                // What the room brings lands still, but a person asking you to join is reaching
+                // you: their ask slides in.
+                if s.calls.ringing().is_some_and(|i| Some(&i.invite_id) != rang.as_ref()) {
+                    tx.animated();
+                }
                 if function == "teams.settings" {
                     limit_changed(s);
                 }
@@ -439,7 +478,14 @@ fn start(s: &mut Shell, channel_id: &str, call_id: Option<String>, status: Statu
         pairs.push(("callId", Value::from(call_id)));
     }
     let generation = calls.generation;
-    room.call("calls.join", args(team, &pairs), move |s, _, answer| joined(s, generation, answer));
+    room.call("calls.join", args(team, &pairs), move |s, tx, answer| {
+        // Your press asked for this join, so what it brings (the panel's word, or why not) moves;
+        // a rejoin the room caused lands still.
+        if status == Status::Joining {
+            tx.animated();
+        }
+        joined(s, generation, answer);
+    });
 }
 
 /// The room's answer to a join.
@@ -492,7 +538,7 @@ fn connect(s: &mut Shell, joined: Joined) {
     };
     let generation = s.calls.generation;
     let connecting = media::connect(joined.url, joined.token, settings);
-    s.calls.media_work = Some(room.spawn(connecting, move |s, _, connected| {
+    s.calls.media_work = Some(room.spawn(connecting, move |s, tx, connected| {
         if generation != s.calls.generation {
             return;
         }
@@ -513,6 +559,11 @@ fn connect(s: &mut Shell, joined: Joined) {
                 }
                 s.calls.media = Some(media);
                 if let Some(call) = s.calls.call.as_mut() {
+                    // Your join connected: Joining crosses over to Voice connected. A rejoin the
+                    // room caused lands still.
+                    if call.status == Status::Joining {
+                        tx.animated();
+                    }
                     call.status = Status::Connected;
                 }
                 listen(s, generation, heard);
@@ -536,7 +587,17 @@ fn listen(s: &mut Shell, generation: u64, mut heard: tokio::sync::mpsc::Unbounde
         }
         let Some(next) = next else { return };
         match next {
-            media::Heard::Speaking(members) => s.calls.speaking = members,
+            media::Heard::Speaking(members) => {
+                if s.calls.hear_speaking(members, Instant::now())
+                    && let Some(room) = &s.room
+                {
+                    room.after(SPEAKING_HOLD, move |s, _| {
+                        if generation == s.calls.generation {
+                            s.calls.settle_speaking(Instant::now());
+                        }
+                    });
+                }
+            }
             media::Heard::Ended { for_good } => {
                 let channel = s.calls.here().map(str::to_owned);
                 match channel {
@@ -589,6 +650,8 @@ fn hang_up(s: &mut Shell, leave: bool) {
     let calls = &mut s.calls;
     calls.generation += 1;
     calls.speaking.clear();
+    calls.heard.clear();
+    calls.quieted.clear();
     calls.inviting = false;
     calls.picker = None;
     calls.videos.clear();

@@ -3,8 +3,8 @@ use serde_json::{Value, json};
 use uplink_core::room::RoomApiError;
 
 use super::{
-    CameraQuality, Feed, MAX_REJOINS, NO_SHARE_SOUND, Picker, REMOVED, SHARE_SOUND, Share, Status, beaten, joined,
-    limit_changed, parse, sample,
+    CameraQuality, Feed, MAX_REJOINS, NO_SHARE_SOUND, Picker, REMOVED, SHARE_SOUND, SPEAKING_HOLD, Share, Status, beaten,
+    joined, limit_changed, parse, sample,
 };
 use crate::shell::{Place, Shell, view};
 
@@ -569,4 +569,123 @@ fn a_camera_opens_in_the_mode_that_fits_its_quality_best() {
     let choppy = [mode(1280, 720, 15, Pixel::Yuyv)];
     assert_eq!(choose(&choppy, (1280, 720)), Some(mode(1280, 720, 15, Pixel::Yuyv)));
     assert_eq!(choose(&[], (1280, 720)), None);
+}
+
+/// Speech that stops for a breath keeps its ring; it lets go only once the quiet lasts.
+#[test]
+fn someone_who_pauses_keeps_their_ring_until_the_quiet_lasts() {
+    use std::time::{Duration, Instant};
+    let mut calls = super::Calls::default();
+    let start = Instant::now();
+    let at = |ms: u64| start + Duration::from_millis(ms);
+    let maria = || vec!["mmaria0001".to_owned()];
+    assert!(!calls.hear_speaking(maria(), at(0)));
+    assert_eq!(calls.speaking, maria());
+    // LiveKit hears her stop: she still shows speaking, and the caller is told to check back.
+    assert!(calls.hear_speaking(vec![], at(100)));
+    assert_eq!(calls.speaking, maria());
+    // She goes on before the hold is up: nothing to let go.
+    assert!(!calls.hear_speaking(maria(), at(250)));
+    calls.settle_speaking(at(100) + SPEAKING_HOLD);
+    assert_eq!(calls.speaking, maria());
+    // She stops for good: once the hold is up, the ring goes.
+    assert!(calls.hear_speaking(vec![], at(400)));
+    calls.settle_speaking(at(400) + SPEAKING_HOLD / 2);
+    assert_eq!(calls.speaking, maria());
+    calls.settle_speaking(at(400) + SPEAKING_HOLD);
+    assert!(calls.speaking.is_empty());
+}
+
+#[test]
+fn motion_gate() {
+    use std::time::{Duration, Instant};
+
+    use rune::motion_gate::{self, AllowRow, Job, Recording, Run};
+
+    const ALLOW: &[AllowRow] = &[
+        // Joining opens the room's conversation, and going somewhere is a cut (R12): the header
+        // and the body change at once, and the sidebar's list gives the rising panel its room.
+        AllowRow::new("jump", "main%2Fhead", "call/join", "opening the call's conversation is navigation, a cut").max(12),
+        AllowRow::new("pop-in", "main%2F", "call/join", "opening the call's conversation is navigation, a cut").max(4),
+        AllowRow::new("pop-out", "main%2Fbody", "call/join", "opening the call's conversation is navigation, a cut").max(1),
+        AllowRow::new("text-swap", "main%2Ftitle", "call/join", "opening the call's conversation is navigation, a cut").max(1),
+        AllowRow::new("jump", "sidebar%2Fscroller", "call/join", "the list above the panel shortens at once; the panel itself rises").max(3),
+        // Joining crosses over to Voice connected in place: both words show for a moment.
+        AllowRow::new("ink-overlap", "call%2Fstatus", "call/join", "the status words cross over in place for 120 ms").max(1),
+    ];
+
+    fn app(scene: fn(&mut Shell)) -> Run<Shell> {
+        let mut state = Shell::default();
+        state.teams = crate::sample::teams(&["Nuko Nova"]);
+        scene(&mut state);
+        let mut r = Run::new(Runtime::new(state, view, (1320.0, 840.0), Env::new(true, 1.0)), 120.0);
+        r.idle(1.0);
+        r.step();
+        r
+    }
+
+    /// Maria talks, pauses, talks: three times within a second, as LiveKit reports it. Her ring
+    /// must not blink, and goes softly once she stops for good.
+    fn speaking() -> Recording {
+        let mut r = app(|s| {
+            sample::show(s);
+            s.calls.speaking.clear();
+            crate::chat::open(s, "ch-build");
+        });
+        let start = Instant::now();
+        let at = move |secs: f64| start + Duration::from_secs_f64(secs);
+        for i in 0..3 {
+            let t = i as f64 * 0.3;
+            r.rt.update(move |s, _| {
+                s.calls.hear_speaking(vec!["mmaria0001".into()], at(t));
+            });
+            r.play(0.15);
+            r.rt.update(move |s, _| {
+                s.calls.hear_speaking(Vec::new(), at(t + 0.15));
+            });
+            r.play(0.15);
+        }
+        r.play(0.2);
+        r.rt.update(move |s, _| s.calls.settle_speaking(at(0.75) + SPEAKING_HOLD));
+        r.play(0.8);
+        r.rec
+    }
+
+    /// Pressing a voice room: its conversation opens at once and the Voice connected panel rises
+    /// with Joining, then the room's answer turns it to Voice connected.
+    fn join() -> Recording {
+        let mut r = app(sample::show_team);
+        r.act("tap Build", |rt| Run::tap(rt, "voice/ch-build"));
+        r.play(0.4);
+        r.rt.update(|s, tx| {
+            tx.animated();
+            joined(s, s.calls.generation, Ok(sample::join_answer()));
+        });
+        r.play(0.6);
+        r.act("leave", |rt| Run::tap(rt, "call/disconnect"));
+        r.play(0.6);
+        r.rec
+    }
+
+    /// Maria asks you to join: her ask slides in, then you decline and it fades.
+    fn ring() -> Recording {
+        let mut r = app(sample::show_team);
+        r.rt.update(|s, tx| {
+            tx.animated();
+            sample::show_ring(s);
+        });
+        r.play(0.6);
+        r.act("decline", |rt| Run::tap(rt, "ring/decline"));
+        r.play(0.5);
+        r.rec
+    }
+
+    motion_gate::gate_rows(
+        vec![
+            ("call/speaking".into(), Box::new(speaking) as Job),
+            ("call/join".into(), Box::new(join) as Job),
+            ("call/ring".into(), Box::new(ring) as Job),
+        ],
+        ALLOW,
+    );
 }
