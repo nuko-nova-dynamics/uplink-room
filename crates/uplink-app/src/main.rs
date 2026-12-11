@@ -306,6 +306,7 @@ fn poll(s: &mut Shell, t: f64, tx: &mut rune::Tx) -> bool {
     let inbox = inbox::poll(s, t, tx);
     let pairs = pairs::poll(s, tx);
     desktop::poll(s);
+    spaces::poll(s);
     let agents = agents::poll(s, t, tx);
     let settings = settings::poll(s, tx);
     people::poll(s, t, tx) || inbox || pairs || agents || settings

@@ -223,3 +223,28 @@ fn the_forward_uses_the_first_link_that_serves_the_view_until_dropped() {
         assert!(forward::open(vec![format!("http://127.0.0.1:{other_bridge}/v/view-1/")]).await.is_none());
     });
 }
+
+#[test]
+fn a_view_the_room_refused_is_asked_for_again_only_when_you_try_again() {
+    let mut rt = space(JULIO, "drive");
+    edit(&mut rt, |open| open.view = None);
+    assert!(super::needs_view(&rt.state), "with no view, one is asked for");
+    edit(&mut rt, |open| open.view_refused = true);
+    assert!(!super::needs_view(&rt.state), "a refusal isn't asked again on every answer");
+    rt.update(|s, _| super::retry(s));
+    assert!(!rt.state.spaces.open.as_ref().expect("a Space is open").view_refused);
+}
+
+#[test]
+fn showing_another_place_closes_the_space() {
+    let mut rt = space(JULIO, "drive");
+    rt.update(|s, _| {
+        s.place = Place::Inbox;
+        super::poll(s);
+    });
+    assert!(rt.state.spaces.open.is_none());
+    // On the Space, it stays.
+    let mut rt = space(JULIO, "drive");
+    rt.update(|s, _| super::poll(s));
+    assert!(rt.state.spaces.open.is_some());
+}
