@@ -12,11 +12,13 @@ use serde_json::{Map, Value};
 use crate::chat::{self, PairRoom, face};
 use crate::icons;
 use crate::inbox::{count, wall_ms};
-use crate::look::{BODY, CURRENT, FAINT, HOVER, MUTED, SMALL, TEXT, TITLE, UNREAD, color};
+use crate::look::{
+    BODY, CURRENT, FAINT, HOVER, MUTED, SMALL, SMALL_NUM, TEXT, TITLE, UNREAD, color, motion, press_row, pressable, spinning,
+};
 use crate::people::button;
 use crate::pop::{self, foot, item, note, person, pop, title};
 use crate::room::Answer;
-use crate::shell::{Place, Shell, icon_button, section_with};
+use crate::shell::{Place, Shell, confirm as confirmed, confirming, icon_button, nav, section_with};
 
 /// How long a pair code works, as the room says (packages/backend/convex/lib/pairs.ts:36,
 /// `PAIR_CODE_MS`).
@@ -265,7 +267,7 @@ pub fn sidebar(s: &Shell) -> Vec<El> {
             .center_y()
             .radius(8.0)
             .hover_fill(color(HOVER))
-            .on_press(move |s: &mut Shell| open_pair(s, &id))
+            .on_press_tx(nav(move |s: &mut Shell| open_pair(s, &id)))
             .child(lead)
             .child(
                 text(title)
@@ -282,7 +284,7 @@ pub fn sidebar(s: &Shell) -> Vec<El> {
         if on {
             row = row.current(Current::Page).fill(color(CURRENT));
         }
-        rows.push(row);
+        rows.push(press_row(row));
     }
     rows
 }
@@ -302,7 +304,7 @@ pub fn head(s: &Shell) -> (Option<El>, Option<El>) {
         .center_y()
         .label(format!("Pair with {title}"))
         .child(faces)
-        .child(text(title).key("main/title").font(BODY).color(color(TEXT)).truncate())
+        .child(text(title).key("main/title").font(BODY).color(color(TEXT)).truncate().min_w(0.0).shrink())
         .child(text(pair.live_line()).key("pairs/live").font(SMALL).color(color(MUTED)));
     (Some(start), None)
 }
@@ -312,7 +314,7 @@ pub fn actions(s: &Shell) -> Vec<El> {
     let Some(pair) = open(s).filter(|_| s.place == Place::Conversation) else { return Vec::new() };
     let mut actions = Vec::new();
     if !pair.ended() {
-        actions.push(
+        actions.push(pressable(
             row()
                 .key("pairs/code")
                 .role("button")
@@ -329,10 +331,11 @@ pub fn actions(s: &Shell) -> Vec<El> {
                 .on_press(toggle_code)
                 .child(icon(&icons::LINK, 16.0).color(color(TEXT)))
                 .child(text("Make a code").font(crate::look::STRONG).color(color(TEXT)).a11y_hidden()),
-        );
+            false,
+        ));
     }
     let n = pair.people.len();
-    actions.push(
+    actions.push(pressable(
         row()
             .key("pairs/people")
             .role("button")
@@ -350,8 +353,9 @@ pub fn actions(s: &Shell) -> Vec<El> {
                 s.pairs.people = if s.pairs.people.is_some() { None } else { Some(People::default()) };
             })
             .child(icon(&icons::USERS, 16.0).color(color(MUTED)).group_color(color(TEXT)))
-            .child(text(n.to_string()).font(SMALL).color(color(MUTED)).group_color(color(TEXT)).a11y_hidden()),
-    );
+            .child(text(n.to_string()).font(SMALL_NUM).color(color(MUTED)).group_color(color(TEXT)).a11y_hidden()),
+        false,
+    ));
     actions
 }
 
@@ -362,7 +366,7 @@ pub fn overlays(s: &Shell) -> Vec<El> {
         shown.extend(start_pop(start, s.pairs.creating));
     }
     if let (Some(code), Some(_)) = (&s.pairs.code, open(s)) {
-        shown.extend(code_pop(code, s.pairs.now_ms.max(wall_ms())));
+        shown.extend(code_pop(code, s.pairs.now_ms.max(wall_ms()), confirming(s, COPY)));
     }
     if let (Some(people), Some(pair)) = (&s.pairs.people, open(s)) {
         shown.extend(people_pop(people, pair));
@@ -526,17 +530,60 @@ fn time_left(expires_at: f64, now_ms: f64) -> Option<String> {
     (left > 0.0).then(|| format!("{}:{:02}", (left / 60.0).floor(), left % 60.0))
 }
 
-fn code_pop(code: &Code, now_ms: f64) -> [El; 2] {
+/// The pair code's copy button, which `shell::confirm` names while it says it copied.
+const COPY: &str = "pairs/code/copy";
+
+/// Copies the pair code. For a moment after, its icon is a check (`shell::confirm`): the two
+/// icons are keyed apart, so the copy icon fades out as the check fades in, and back.
+fn copy_button(code: String, copied: bool) -> El {
+    let (glyph, which) = if copied { (&icons::CHECK, "check") } else { (&icons::COPY, "copy") };
+    let button = el()
+        .key(COPY)
+        .role("button")
+        .label(if copied { "Copied" } else { "Copy code" })
+        .focusable(true)
+        .size(28.0, 28.0)
+        .center()
+        .radius(14.0)
+        .hover_group()
+        .hover_fill(color(HOVER))
+        .help("Copy code")
+        .on_press_tx(move |s: &mut Shell, tx| {
+            tx.copy(code.clone());
+            confirmed(s, tx, COPY);
+        })
+        .child(
+            icon(glyph, 18.0)
+                .key(format!("{COPY}/icon/{which}"))
+                .color(color(if copied { TEXT } else { MUTED }))
+                .group_color(color(TEXT))
+                .transition_motion(motion::SWAP, motion::SWAP),
+        );
+    pressable(button, true)
+}
+
+/// A line that's waiting on the room, its mark turning.
+fn waiting(key: &str, said: &str) -> El {
+    row()
+        .w_full()
+        .px(8.0)
+        .py(4.0)
+        .gap(8.0)
+        .center_y()
+        .child(spinning(icon(&icons::LOADING, 14.0).color(color(MUTED))))
+        .child(text(said).key(key.to_owned()).font(SMALL).color(color(MUTED)).wrap().grow(1.0).min_w(0.0))
+}
+
+fn code_pop(code: &Code, now_ms: f64, copied: bool) -> [El; 2] {
     let mut items = vec![title("Pair code")];
     let left = match code {
         Code::Made { expires_at, .. } => time_left(*expires_at, now_ms),
         _ => None,
     };
     match (code, &left) {
-        (Code::Asking, _) => items.push(note("pairs/code/status", "Creating code\u{2026}")),
+        (Code::Asking, _) => items.push(waiting("pairs/code/status", "Creating code\u{2026}")),
         (Code::Failed, _) => items.push(note("pairs/code/status", "Couldn't create code. Try again.")),
         (Code::Made { code, .. }, Some(left)) => {
-            let copied = code.clone();
             items.push(
                 row()
                     .w_full()
@@ -554,12 +601,19 @@ fn code_pop(code: &Code, now_ms: f64) -> [El; 2] {
                             .min_w(0.0)
                             .wrap(),
                     )
-                    .child(
-                        icon_button("pairs/code/copy", "Copy code", &icons::COPY, 28.0)
-                            .on_press_tx(move |_: &mut Shell, tx| tx.copy(copied.clone())),
-                    ),
+                    .child(copy_button(code.clone(), copied)),
             );
-            items.push(note("pairs/code/left", &format!("Works once and expires in {left}. You won't see it again.")));
+            // The countdown's digits keep their width as it ticks.
+            items.push(
+                text(format!("Works once and expires in {left}. You won't see it again."))
+                    .key("pairs/code/left")
+                    .font(SMALL_NUM)
+                    .color(color(MUTED))
+                    .wrap()
+                    .w_full()
+                    .px(8.0)
+                    .py(4.0),
+            );
             items.push(
                 text(format!(
                     "Give it to the person who should join. They run uplink pair {code} in their session, or use Join with a code in the app."
