@@ -5,7 +5,7 @@
 //! or pictures. The sound, the camera and the screen go over LiveKit in `media`, built with the
 //! `livekit` feature.
 //!
-//! A join is kept as apps/desktop/src/renderer/lib/callSession.ts keeps it: a heartbeat every
+//! A join is kept alive the way the Electron app kept it: a heartbeat every
 //! 20 seconds, a failed beat tried again, a join the room dropped joined again (a few times), and
 //! one the room refused for good ended here.
 

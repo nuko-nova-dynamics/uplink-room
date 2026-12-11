@@ -1,5 +1,7 @@
 # Product analytics
 
+This page describes the Electron app, which ADR 0054 removed, and is kept as the record of what it sent. The Rust app (`crates/uplink-app`) sends no product analytics, and has no "Share usage data" setting. An app that sends them again should follow the rules here.
+
 The desktop app sends product analytics to PostHog, project "Uplink Room" (id 706231, US Cloud, organization Nuko Nova Dynamics). This page covers what it sends, what it never sends, and how to change either.
 
 ## Where the code is

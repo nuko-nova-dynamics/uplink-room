@@ -1,6 +1,6 @@
 /**
  * Message text and limits (spec #63): mention tokens, plain-text previews, reactions and
- * attachments. Pure, so the desktop app shares it (`@uplink-room/backend/messages`).
+ * attachments. Pure, with no database access.
  */
 
 /** A person or agent named in a message body: `<@memberId>`. The app shows it as @Name. */

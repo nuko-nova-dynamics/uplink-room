@@ -70,10 +70,9 @@ mod tests {
         (private, public)
     }
 
-    /// The `.sig` line is the one apps/desktop/scripts/release.ts writes for the same key and
-    /// update (`signUpdate` and `signatureFile` in src/main/updateSignature.ts, run under Node
-    /// 22): the same fields in the same order, the same key id and the same signature, so an
-    /// installed Electron app accepts it.
+    /// The `.sig` line is the one the Electron app's release script wrote for the same key and
+    /// update (run under Node 22): the same fields in the same order, the same key id and the same
+    /// signature, so an installed Electron app accepts it.
     #[test]
     fn signs_as_the_electron_release_script_does() {
         // The throwaway key's seed, as Node's `crypto` exports it (pkcs8 v1, as the real key in
