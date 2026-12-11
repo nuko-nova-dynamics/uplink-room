@@ -21,6 +21,7 @@ use crate::private::{self, Private};
 use crate::room::Room;
 use crate::search::{self, Search};
 use crate::settings::{self, Settings};
+use crate::setup::{self, Setup};
 use crate::work::{self, Work};
 use crate::look::{
     BODY, CURRENT, DOCK, FAINT, GROUND, HEAD_HEIGHT, HOVER, LINE, MUTED, PANEL_WIDTH, RAIL, RAIL_WIDTH,
@@ -50,6 +51,7 @@ pub struct Shell {
     pub pairs: Pairs,
     pub search: Search,
     pub settings: Settings,
+    pub setup: Setup,
     pub approvals: Approvals,
     pub notes: Notes,
     pub calls: Calls,
@@ -181,7 +183,13 @@ pub fn view(s: &Shell, cx: &mut Cx<Shell>) -> El {
         .w_full()
         .h_full()
         .fill(color(GROUND))
-        .on_window_focus(|s: &mut Shell, focused, _| s.people.window_focus(focused))
+        .on_window_focus(|s: &mut Shell, focused, _| {
+            s.people.window_focus(focused);
+            // Back from System Settings, where a permission may have been switched on.
+            if focused {
+                setup::refresh_permissions(s);
+            }
+        })
         .on_key_preview(|s: &mut Shell, _, _| {
             s.people.input();
             false
@@ -220,7 +228,7 @@ pub fn view(s: &Shell, cx: &mut Cx<Shell>) -> El {
         shell = shell.child(if docked { panel } else { panel.pin(None, Some(0.0), Some(0.0), Some(0.0)) });
     }
     // Popovers, at the root so no scrolling list clips them.
-    shell.children(private::overlays(s)).children(pairs::overlays(s)).children(calls::overlays(s))
+    shell.children(private::overlays(s)).children(pairs::overlays(s)).children(calls::overlays(s)).children(setup::overlay(s))
 }
 
 /// `.rail`: Direct messages, then each team by its initials, then Add a team.

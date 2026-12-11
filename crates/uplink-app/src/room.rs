@@ -30,23 +30,29 @@ pub struct Room {
 }
 
 impl Room {
-    /// Signs in with the CLI's saved sign-in (`uplink login`), until the app signs in itself.
-    pub fn connect(app: AppHandle<Shell>) -> Result<Room, String> {
-        let credentials = room_credentials(BUILT_IN_URL).map_err(|e| e.to_string())?;
+    /// Signs in with the sign-in this computer keeps for the CLI (`uplink login`, which the
+    /// setup runs). `Err(None)` when there is none; `Err(Some(why))` when it can't be used.
+    pub fn connect(app: AppHandle<Shell>) -> Result<Room, Option<String>> {
+        let credentials = room_credentials(BUILT_IN_URL).map_err(|e| Some(e.to_string()))?;
         let (Some(url), Some(key)) = (credentials.url, credentials.key) else {
-            return Err("Not signed in. Run `uplink login` to sign in as yourself.".into());
+            return Err(None);
         };
-        let client = RoomClient::new(&url, &key).map_err(|e| e.to_string())?;
+        let client = RoomClient::new(&url, &key).map_err(|e| Some(e.to_string()))?;
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .enable_all()
             .build()
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| Some(e.to_string()))?;
         Ok(Room {
             client: Arc::new(client),
             url: url.as_str().into(),
             runtime: Arc::new(runtime),
             app,
         })
+    }
+
+    /// The deployment's Convex address, which this computer's bridge pairs with.
+    pub fn deployment_url(&self) -> Result<String, String> {
+        self.client.deployment_url().map_err(|e| e.to_string())
     }
 
     /// The room's MCP address, which hosted assistants add as a connector (`<UPLINK_URL>/mcp`, as
@@ -117,11 +123,29 @@ impl Room {
         work: impl Future<Output = T> + Send + 'static,
         done: impl FnOnce(&mut Shell, &mut Tx, T) + Send + 'static,
     ) -> Watch {
+        Watch(self.start(work, done))
+    }
+
+    /// As [`Room::spawn`], for work that runs to its end whatever the view does meanwhile.
+    pub fn run<T: Send + 'static>(
+        &self,
+        work: impl Future<Output = T> + Send + 'static,
+        done: impl FnOnce(&mut Shell, &mut Tx, T) + Send + 'static,
+    ) {
+        // Dropping a task's handle leaves the task running.
+        drop(self.start(work, done));
+    }
+
+    fn start<T: Send + 'static>(
+        &self,
+        work: impl Future<Output = T> + Send + 'static,
+        done: impl FnOnce(&mut Shell, &mut Tx, T) + Send + 'static,
+    ) -> JoinHandle<()> {
         let app = self.app.clone();
-        Watch(self.runtime.spawn(async move {
+        self.runtime.spawn(async move {
             let result = work.await;
             app.update(move |s, tx| done(s, tx, result));
-        }))
+        })
     }
 
     /// Hands `done` to the UI thread once `delay` has passed, for a view that keeps time while
