@@ -12,6 +12,7 @@ use crate::browsers::{self, Browsers};
 use crate::runs::{self, Runs};
 use crate::spaces::{self, Spaces};
 use crate::chat::{self, Chat};
+use crate::files::{self, Files};
 use crate::icons;
 use crate::inbox::{self, Inbox, count};
 use crate::notes::{self, Notes};
@@ -45,6 +46,7 @@ pub struct Shell {
     pub spaces: Spaces,
     pub inbox: Inbox,
     pub work: Work,
+    pub files: Files,
     pub chat: Chat,
     pub people: People,
     pub private: Private,
@@ -92,12 +94,13 @@ impl Shell {
         if self.place == Place::Conversation {
             self.place = Place::Inbox;
         }
-        // A board is one team's: another team opens to its Inbox.
-        if self.place == Place::Board {
+        // A board and its files are one team's: another team opens to its Inbox.
+        if matches!(self.place, Place::Board | Place::Files) {
             self.place = Place::Inbox;
         }
         let me = self.teams.get(i).and_then(|team| team.me.clone());
-        self.work.show_team(self.room.as_ref(), self.team_id().map(str::to_owned), me);
+        self.work.show_team(self.room.as_ref(), self.team_id().map(str::to_owned), me.clone());
+        self.files.show_team(self.team_id().map(str::to_owned), me);
         settings::show_team(self);
         calls::show_team(self);
     }
@@ -120,6 +123,8 @@ pub enum Place {
     Conversation,
     /// A project's task board, or the tasks without a project, picked under Projects.
     Board,
+    /// A project's files, beside its board.
+    Files,
     /// Message search, opened from the sidebar's header.
     Search,
     /// The team's and your settings, opened from the user bar.
@@ -137,6 +142,7 @@ impl Place {
             Place::DirectMessages => "Direct messages",
             Place::Conversation => "Conversation",
             Place::Board => "Tasks",
+            Place::Files => "Files",
             Place::Search => "Search",
             Place::Settings => "Settings",
         }
@@ -152,6 +158,7 @@ impl Place {
             Place::DirectMessages => &icons::INBOX,
             Place::Conversation => &icons::MESSAGE_CIRCLE,
             Place::Board => &icons::FOLDER,
+            Place::Files => &icons::FOLDER,
             Place::Search => &icons::SEARCH,
             Place::Settings => &icons::SETTINGS,
         }
@@ -167,6 +174,7 @@ impl Place {
             Place::DirectMessages => "place/direct-messages",
             Place::Conversation => "place/conversation",
             Place::Board => "place/board",
+            Place::Files => "place/files",
             Place::Search => "place/search",
             Place::Settings => "place/settings",
         }
@@ -510,7 +518,10 @@ fn main_view(s: &Shell) -> El {
     } else if s.place == Place::Conversation {
         chat::head(s)
     } else if s.place == Place::Board {
-        work::head(&s.work)
+        let (start, _) = work::head(&s.work);
+        (start, files::tabs(s))
+    } else if s.place == Place::Files {
+        files::head(s)
     } else if s.place == Place::Search {
         search::head(&s.search)
     } else {
@@ -567,6 +578,8 @@ fn main_view(s: &Shell) -> El {
         body = body.child(chat::conversation(&s.chat, &s.notes, chat::approvals(s)));
     } else if s.place == Place::Board {
         body = body.child(work::view(&s.work));
+    } else if s.place == Place::Files {
+        body = body.child(files::view(s));
     } else if s.place == Place::Search {
         body = body.child(search::view(s));
     } else if s.place == Place::Settings {

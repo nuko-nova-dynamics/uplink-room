@@ -50,6 +50,11 @@ impl Room {
         })
     }
 
+    /// The client, for work that is more than one call, such as an upload.
+    pub fn client(&self) -> Arc<RoomClient> {
+        self.client.clone()
+    }
+
     /// The deployment's Convex address, which this computer's bridge pairs with.
     pub fn deployment_url(&self) -> Result<String, String> {
         self.client.deployment_url().map_err(|e| e.to_string())
