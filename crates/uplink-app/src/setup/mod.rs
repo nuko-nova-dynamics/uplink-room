@@ -317,7 +317,19 @@ fn create_team(s: &mut Shell) {
     setup.tried = Some(Tried::Create);
     let mut args = Map::new();
     args.insert("name".into(), Value::String(name));
-    room.call("teams.create", args, |s, _, answer| joined(s, answer));
+    let invite = setup.joining.as_ref().map(|j| j.token.clone());
+    room.call("teams.create", args, move |s, _, answer| made(s, invite.as_deref(), answer));
+}
+
+/// The room's answer to making a team, asked while `invite` (if any) was shown. Once another
+/// invite was opened in its place, the answer leaves that invite alone: a refusal is dropped,
+/// and a new team only loads your teams again, so it is listed.
+fn made(s: &mut Shell, invite: Option<&str>, answer: Answer) {
+    if s.setup.joining.as_ref().map(|j| j.token.as_str()) == invite {
+        joined(s, answer);
+    } else if let (Ok(_), Some(room)) = (answer, &s.room) {
+        account::load_teams(room);
+    }
 }
 
 /// A team was made or joined: your teams load again, and it opens.
