@@ -164,7 +164,7 @@ impl Drop for Spaces {
 }
 
 fn log(error: &SpaceError) {
-    eprintln!("Spaces: {}", error.message);
+    say_err!("Spaces: {}", error.message);
 }
 
 fn spawn<F>(tell: &UnboundedSender<Event>, work: F) -> AbortHandle
@@ -204,7 +204,7 @@ impl Spaces {
         let gateway = match Gateway::start(&hosts, port).await {
             Ok(gateway) => gateway,
             Err(reason) => {
-                eprintln!("Spaces: {reason}");
+                say_err!("Spaces: {reason}");
                 return None;
             }
         };

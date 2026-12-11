@@ -4,6 +4,25 @@
 //! Codex hooks of a shared terminal, stops sharing and unlinks; the rest is still in the
 //! TypeScript bridge.
 
+/// A line on the bridge's own output while it runs. The app that started the bridge may quit or
+/// die first, closing what these write to, and `println!` and `eprintln!` panic when a write
+/// fails: these drop the line instead, so the bridge keeps running (specs/BridgeQuit.tla,
+/// `HandlesClosedOutput`).
+macro_rules! say {
+    ($($arg:tt)*) => {{
+        use std::io::Write as _;
+        let _ = writeln!(std::io::stdout(), $($arg)*);
+    }};
+}
+
+/// [`say!`] for standard error.
+macro_rules! say_err {
+    ($($arg:tt)*) => {{
+        use std::io::Write as _;
+        let _ = writeln!(std::io::stderr(), $($arg)*);
+    }};
+}
+
 mod adapters;
 mod bridge;
 mod claude;
@@ -455,5 +474,46 @@ pub(crate) fn platform() -> &'static str {
         "macos" => "darwin",
         "windows" => "win32",
         os => os,
+    }
+}
+
+#[cfg(test)]
+mod output_tests {
+    use std::path::Path;
+
+    /// The files whose code runs inside `uplink-bridge run`, after the app that started it may be gone.
+    fn running(dir: &Path, out: &mut Vec<std::path::PathBuf>) {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                running(&path, out);
+            } else if path.extension().is_some_and(|e| e == "rs") {
+                out.push(path);
+            }
+        }
+    }
+
+    #[test]
+    fn the_running_bridge_never_panics_on_a_closed_output() {
+        // `println!` and `eprintln!` panic when what they write to is closed, which is how the
+        // bridge crashed during the app's shutdown (UPLINK-ROOM-BRIDGE-3, specs/BridgeQuit.tla).
+        let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut files = vec![src.join("bridge.rs"), src.join("t3.rs")];
+        running(&src.join("bridge"), &mut files);
+        for file in files {
+            let code = std::fs::read_to_string(&file).unwrap();
+            for (n, line) in code.lines().enumerate() {
+                let line = line.trim_start();
+                if line.starts_with("//") {
+                    continue;
+                }
+                assert!(
+                    !line.contains("println!(") && !line.contains("print!("),
+                    "{}:{}: use say! or say_err!, which drop a line they can't write",
+                    file.display(),
+                    n + 1
+                );
+            }
+        }
     }
 }
