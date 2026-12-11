@@ -495,3 +495,25 @@ fn motion_gate() {
 
     motion_gate::gate_rows(vec![("setup/steps".into(), Box::new(steps) as Job), ("setup/done".into(), Box::new(done) as Job)], ALLOW);
 }
+
+/// Opened from the Dock, the app has macOS's short PATH, so the programs it runs look where a
+/// terminal would: the login shell's folders first, then the app's own, the usual ones and the
+/// common installers' (Claude Code's ~/.local/bin, Homebrew's), each once.
+#[test]
+fn the_programs_the_app_runs_find_what_a_terminal_finds() {
+    let shell = ["/Users/sam/.local/bin".to_string(), "/opt/homebrew/bin".into(), "/usr/bin".into()];
+    let usual = ["/usr/local/bin".to_string(), "/usr/bin".into(), "/bin".into()];
+    let path = tools::merged_path(&shell, "/usr/bin:/bin:/usr/sbin:/sbin", &usual, Some("/Users/sam"));
+    let dirs: Vec<&str> = path.split(':').collect();
+    assert_eq!(&dirs[..3], ["/Users/sam/.local/bin", "/opt/homebrew/bin", "/usr/bin"]);
+    assert!(dirs.contains(&"/usr/local/bin") && dirs.contains(&"/Users/sam/.claude/local"));
+    let mut unique = dirs.clone();
+    unique.sort();
+    unique.dedup();
+    assert_eq!(unique.len(), dirs.len(), "each folder once: {path}");
+
+    // A login shell that didn't answer still leaves Claude Code's and Homebrew's folders.
+    let path = tools::merged_path(&[], "/usr/bin:/bin", &usual, Some("/Users/sam"));
+    assert!(path.split(':').any(|d| d == "/Users/sam/.local/bin"));
+    assert!(path.split(':').any(|d| d == "/opt/homebrew/bin"));
+}
