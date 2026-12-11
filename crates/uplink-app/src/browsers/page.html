@@ -1,0 +1,42 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Shared browser</title>
+    <style>
+      html,
+      body,
+      #browser {
+        height: 100%;
+        margin: 0;
+        background: #0b0c0d;
+        overflow: hidden;
+      }
+      #state {
+        position: fixed;
+        top: 16px;
+        left: 50%;
+        transform: translateX(-50%);
+        padding: 8px 14px;
+        border-radius: 99px;
+        background: #202024;
+        color: #ececef;
+        font: 13px/1.45 system-ui, sans-serif;
+      }
+      #state[hidden] {
+        display: none;
+      }
+    </style>
+  </head>
+  <body>
+    <!--
+      Served by the desktop app on loopback only, under a path of its own for this one join
+      (crates/uplink-app/src/browsers/page.rs). Hyperbeam's SDK runs code it downloads at runtime,
+      so it gets an origin that holds nothing of ours (spec #7, ADR 0006).
+    -->
+    <div id="browser"></div>
+    <div id="state" role="status">Connecting…</div>
+    <script type="module" src="./page.js"></script>
+  </body>
+</html>

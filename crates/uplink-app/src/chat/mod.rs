@@ -562,6 +562,17 @@ impl Chat {
         self.channel(id).map(|c| c.name.as_str())
     }
 
+    /// The team's places to talk, as the Voice section lists them: its channels, and a direct
+    /// message while `live` says it has a call. Each is its id, its name and whether it's direct.
+    pub(crate) fn voice_rooms(&self, live: impl Fn(&str) -> bool) -> Vec<(&str, &str, bool)> {
+        self.channels
+            .iter()
+            .flatten()
+            .filter(|c| c.kind == "channel" || c.kind == "private" || (c.kind == "direct" && live(&c.channel_id)))
+            .map(|c| (c.channel_id.as_str(), c.name.as_str(), c.kind == "direct"))
+            .collect()
+    }
+
     /// Your direct messages with one other member each, leaving out the ones you closed.
     pub fn directs(&self) -> impl Iterator<Item = Direct<'_>> {
         let me = self.me.as_deref();
@@ -678,6 +689,7 @@ pub(crate) fn open(s: &mut Shell, channel_id: &str) {
     watch_messages(s);
     mark_read(s);
     crate::notes::watch_channel(s, channel_id);
+    crate::browsers::watch_channel(s, channel_id);
 }
 
 /// Opens a conversation in the main view: a channel, a direct message or a Pair.

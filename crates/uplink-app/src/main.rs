@@ -8,8 +8,11 @@
 mod account;
 mod approve;
 mod agents;
+mod calls;
+mod browsers;
 mod cat;
 mod chat;
+mod files;
 mod icons;
 mod inbox;
 mod look;
@@ -22,13 +25,14 @@ mod room;
 mod runs;
 mod sample;
 mod search;
+mod settings;
+mod setup;
 mod shell;
 mod spaces;
 mod work;
 
 use rune::{App, AppSpec, Chrome};
 
-use room::Room;
 use shell::Shell;
 
 /// The window Electron opened, and the smallest it could be resized to
@@ -62,6 +66,14 @@ const SCENES: &[Scene] = &[
         s.members_open = true;
         people::show_sample(s);
         people::edit_sample_status(s, "Reviewing PRs");
+    }),
+    ("voice", |s| {
+        s.teams = sample::teams(&["Nuko Nova"]);
+        calls::sample::show(s);
+    }),
+    ("voice-ring", |s| {
+        s.teams = sample::teams(&["Nuko Nova"]);
+        calls::sample::show_ring(s);
     }),
     ("inbox", |s| {
         s.teams = sample::teams(&["Nuko Nova", "Miami Web"]);
@@ -100,6 +112,18 @@ const SCENES: &[Scene] = &[
         s.teams = sample::teams(&["Nuko Nova", "Miami Web"]);
         spaces::show_sample(s, "mmaria0001", "drive");
     }),
+    ("browser-start", |s| {
+        s.teams = sample::teams(&["Nuko Nova", "Miami Web"]);
+        browsers::show_sample(s, "", "");
+    }),
+    ("browser-live", |s| {
+        s.teams = sample::teams(&["Nuko Nova", "Miami Web"]);
+        browsers::show_sample(s, sample::JULIO, "drive");
+    }),
+    ("browser-watching", |s| {
+        s.teams = sample::teams(&["Nuko Nova", "Miami Web"]);
+        browsers::show_sample(s, "mmaria0001", "suggest");
+    }),
     ("inbox-open", |s| {
         s.teams = sample::teams(&["Nuko Nova", "Miami Web"]);
         inbox::show_sample(s);
@@ -134,6 +158,14 @@ const SCENES: &[Scene] = &[
     ("tasks-unfiled", |s| {
         s.teams = sample::teams(&["Nuko Nova", "Miami Web"]);
         work::show_sample(s, work::Scope::Unfiled);
+    }),
+    ("files-doc", |s| {
+        s.teams = sample::teams(&["Nuko Nova", "Miami Web"]);
+        files::show_sample(s, "f-plan");
+    }),
+    ("files-canvas", |s| {
+        s.teams = sample::teams(&["Nuko Nova", "Miami Web"]);
+        files::show_sample(s, "f-sketch");
     }),
     ("channel", |s| {
         s.teams = sample::teams(&["Nuko Nova", "Miami Web"]);
@@ -234,13 +266,37 @@ const SCENES: &[Scene] = &[
         pairs::show_sample_pair(s);
         pairs::show_sample_code(s);
     }),
+    ("settings-members", |s| settings_scene(s, settings::Section::Members)),
+    ("settings-agents", |s| settings_scene(s, settings::Section::Agents)),
+    ("settings-connectors", |s| settings_scene(s, settings::Section::Connectors)),
+    ("settings-github", |s| settings_scene(s, settings::Section::GitHub)),
+    ("settings-machines", |s| settings_scene(s, settings::Section::Machines)),
+    ("settings-command-line", |s| settings_scene(s, settings::Section::CommandLine)),
+    ("setup-sign-in", |s| setup::show_sample(s, setup::Step::SignIn)),
+    ("setup-team", |s| setup::show_sample(s, setup::Step::Team)),
+    ("setup-welcome", |s| {
+        s.teams = sample::teams(&["Nuko Nova"]);
+        setup::show_sample(s, setup::Step::Welcome);
+    }),
+    ("setup-permissions", |s| setup::show_sample(s, setup::Step::Permissions)),
+    ("setup-machine", |s| setup::show_sample(s, setup::Step::Machine)),
+    ("setup-agents", |s| setup::show_sample(s, setup::Step::Agents)),
+    ("setup-done", setup::show_sample_done),
 ];
+
+/// Settings open at `section`, over the sample team.
+fn settings_scene(s: &mut Shell, section: settings::Section) {
+    s.teams = sample::teams(&["Nuko Nova"]);
+    people::show_sample(s);
+    settings::show_sample(s, section);
+}
 
 /// Runs at the start of every frame, for each view that keeps time.
 fn poll(s: &mut Shell, t: f64, tx: &mut rune::Tx) -> bool {
     let inbox = inbox::poll(s, t, tx);
     let pairs = pairs::poll(s, tx);
     let agents = agents::poll(s, t, tx);
+    settings::leave(s);
     people::poll(s, t, tx) || inbox || pairs || agents
 }
 
@@ -258,13 +314,6 @@ fn main() {
         ..Chrome::DEFAULT
     });
     let handle = app.handle();
-    app.on_ready(move |_| match Room::connect(handle.clone()) {
-        Ok(room) => {
-            let kept = room.clone();
-            handle.update(move |s, _| s.room = Some(kept));
-            account::load_teams(&room);
-        }
-        Err(problem) => handle.update(move |s, _| s.problem = Some(problem)),
-    })
+    app.on_ready(move |_| account::connect(handle.clone()))
     .run();
 }
