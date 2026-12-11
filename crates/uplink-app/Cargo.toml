@@ -7,8 +7,9 @@ publish.workspace = true
 
 [features]
 # The call's sound and screen over LiveKit (src/calls/media.rs). It builds WebRTC, which needs
-# clang; without it, calls work in the room and make no sound.
-livekit = ["dep:livekit", "tokio/sync"]
+# clang; without it, calls work in the room and make no sound. On Linux, glib-main-loop links
+# GLib and GIO, which screen capture through the desktop portal calls and runs on.
+livekit = ["dep:livekit", "livekit/glib-main-loop", "tokio/sync"]
 
 [dependencies]
 uplink-core.workspace = true
