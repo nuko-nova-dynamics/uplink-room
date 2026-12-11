@@ -66,6 +66,8 @@ pub(crate) struct Page {
     /// The A2A address being written, to connect it.
     pub a2a_form: Option<TextEdit>,
     pub adding: Option<Adding>,
+    /// The agent the watches read, by agent id.
+    watching: Option<String>,
     watches: Vec<Watch>,
 }
 
@@ -200,12 +202,10 @@ pub(super) fn view(s: &Shell) -> El {
     page("Agents", Some(add), children)
 }
 
+/// The agent shown: the one picked, or the first when none was picked or the one picked has left.
 fn selected(settings: &Settings) -> Option<&Member> {
-    let mut agents = settings.agents();
-    match &settings.agents.selected {
-        Some(id) => agents.find(|a| &a.member_id == id),
-        None => agents.next(),
-    }
+    let picked = settings.agents.selected.as_ref().and_then(|id| settings.agents().find(|a| &a.member_id == id));
+    picked.or_else(|| settings.agents().next())
 }
 
 fn agent_row(agent: &Member, on: bool) -> El {
@@ -254,9 +254,12 @@ fn select(s: &mut Shell, member: &str) {
 /// Watches what the page shows of the agent picked: its keys, webhook, MCP Events and endpoint.
 pub(super) fn watch_selected(s: &mut Shell) {
     let settings = &mut s.settings;
-    let (Some(room), Some(team)) = (s.room.clone(), settings.team.clone()) else { return };
-    let Some(agent) = selected(settings).and_then(|a| a.agent_id.clone()) else { return };
-    let generation = settings.generation;
+    settings.pick += 1;
+    let shown = selected(settings).and_then(|a| a.agent_id.clone());
+    settings.agents.watching = shown.clone();
+    settings.agents.watches.clear();
+    let (Some(room), Some(team), Some(agent)) = (s.room.clone(), settings.team.clone(), shown) else { return };
+    let (generation, pick) = (settings.generation, settings.pick);
     let mut args = team_args(&team);
     args.insert("agentId".into(), Value::String(agent));
     let queries: [(&'static str, super::Apply); 4] = [
@@ -265,14 +268,30 @@ pub(super) fn watch_selected(s: &mut Shell) {
         ("connectors.subscriptions", |s, a| s.agents.subscriptions = s.take(a)),
         ("a2a.get", |s, a| s.agents.peer = s.take(a)),
     ];
-    settings.agents.watches = queries.into_iter().map(|(f, apply)| super::watch(&room, generation, f, args.clone(), apply)).collect();
+    let watch = |function: &'static str, apply: super::Apply| {
+        room.watch(function, args.clone(), move |s, _, answer| {
+            if s.settings.generation == generation && s.settings.pick == pick {
+                apply(&mut s.settings, answer);
+            }
+        })
+    };
+    settings.agents.watches = queries.into_iter().map(|(f, apply)| watch(f, apply)).collect();
 }
 
-/// Once the members are read, the first agent's details are watched.
+/// Once the members are read, the agent shown is watched: the first, once there is one, and
+/// another when the one shown leaves the team, with nothing kept of the one before.
 pub(super) fn members_read(s: &mut Shell) {
-    if s.settings.section == super::Section::Agents && s.settings.agents.watches.is_empty() {
-        watch_selected(s);
+    let settings = &mut s.settings;
+    if settings.section != super::Section::Agents {
+        return;
     }
+    let shown = selected(settings).and_then(|a| a.agent_id.clone());
+    if shown == settings.agents.watching {
+        return;
+    }
+    let picked = settings.agents.selected.take().filter(|id| settings.agents().any(|a| &a.member_id == id));
+    settings.agents = Page { selected: picked, adding: settings.agents.adding.take(), ..Page::default() };
+    watch_selected(s);
 }
 
 fn agent_panel(settings: &Settings, agent: &Member) -> El {
@@ -530,7 +549,13 @@ fn create_key(s: &mut Shell) {
     let mut args = arg("agentId", agent.as_str());
     args.insert("name".into(), Value::String(name));
     args.insert("scopes".into(), Value::Array(new_key.scopes.iter().cloned().map(Value::String).collect()));
-    call(s, "agents.createKey", args, |s, made| key_made(s, &made));
+    // The secret is for the agent it was made for, so it isn't shown once another one is.
+    let pick = s.settings.pick;
+    call(s, "agents.createKey", args, move |s, made| {
+        if s.settings.pick == pick {
+            key_made(s, &made);
+        }
+    });
 }
 
 pub(super) fn key_made(s: &mut Shell, made: &Value) {
@@ -890,6 +915,31 @@ mod tests {
         settle(&mut rt);
         assert!(rt.presented("settings/agent/new-key/secret").is_none());
         assert!(rt.state.settings.agents.new_key.is_none());
+    }
+
+    #[test]
+    fn when_the_agent_shown_leaves_the_team_the_first_one_left_shows_with_nothing_of_it() {
+        let mut rt = app(Section::Agents);
+        rt.update(|s, _| super::members_read(s));
+        rt.click("settings/agent/keys/new");
+        settle(&mut rt);
+        assert!(rt.state.settings.agents.new_key.is_some());
+        let pick = rt.state.settings.pick;
+        // The members are read again without Codex.
+        rt.update(|s, _| {
+            s.settings.members.as_mut().expect("the members are read").retain(|m| m.member_id != "mcodex0001");
+            super::members_read(s);
+        });
+        settle(&mut rt);
+        let shown = super::selected(&rt.state.settings).map(|a| a.member_id.clone());
+        assert_ne!(shown.as_deref(), Some("mcodex0001"));
+        assert_eq!(rt.state.settings.agents.watching, super::selected(&rt.state.settings).and_then(|a| a.agent_id.clone()));
+        assert!(rt.state.settings.agents.new_key.is_none(), "the form was for Codex");
+        assert!(rt.state.settings.pick > pick, "answers about Codex are dropped");
+        // The same members read again change nothing.
+        let pick = rt.state.settings.pick;
+        rt.update(|s, _| super::members_read(s));
+        assert_eq!(rt.state.settings.pick, pick);
     }
 
     #[test]

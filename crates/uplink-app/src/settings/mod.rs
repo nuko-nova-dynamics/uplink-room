@@ -136,6 +136,9 @@ pub struct Settings {
     open: bool,
     /// Counts the times the page's watches started, so an answer for one before is dropped.
     generation: u64,
+    /// Counts the times the Agents page started watching an agent, so an answer about the agent
+    /// shown before is dropped.
+    pick: u64,
     watches: Vec<Watch>,
 }
 
@@ -205,6 +208,7 @@ pub fn go(s: &mut Shell, section: Section) {
         open: true,
         now_ms: wall_ms(),
         generation: settings.generation + 1,
+        pick: settings.pick,
         ..Settings::default()
     };
     start(s);
@@ -225,7 +229,8 @@ pub fn show_team(s: &mut Shell) {
 pub fn leave(s: &mut Shell) {
     if s.place != Place::Settings && s.settings.open {
         let section = s.settings.section;
-        s.settings = Settings { section, generation: s.settings.generation + 1, ..Settings::default() };
+        let (generation, pick) = (s.settings.generation + 1, s.settings.pick);
+        s.settings = Settings { section, generation, pick, ..Settings::default() };
     }
 }
 
@@ -320,7 +325,8 @@ fn team_args(team: &str) -> Map<String, Value> {
 }
 
 /// Calls a team function with `args`, and hands its answer to `done`, or shows why the room
-/// refused. Nothing happens without a sign-in.
+/// refused. Nothing happens without a sign-in, and an answer that comes once Settings shows
+/// another team, or is closed, is dropped.
 fn call(
     s: &mut Shell,
     function: &'static str,
@@ -341,9 +347,15 @@ fn call_tx(
     let mut args = team_args(team);
     args.extend(extra);
     s.settings.problem = None;
-    room.call(function, args, move |s, tx, answer| match answer {
-        Ok(value) => done(s, tx, value),
-        Err(problem) => s.settings.refused(problem),
+    let team = team.clone();
+    room.call(function, args, move |s, tx, answer| {
+        if s.settings.team.as_ref() != Some(&team) {
+            return;
+        }
+        match answer {
+            Ok(value) => done(s, tx, value),
+            Err(problem) => s.settings.refused(problem),
+        }
     });
 }
 
