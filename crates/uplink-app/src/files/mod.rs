@@ -21,7 +21,7 @@ use serde_json::{Map, Value};
 use crate::room::{Answer, Watch};
 use crate::shell::{Place, Shell};
 
-pub use sample::show_sample;
+pub use sample::{show_sample, show_sample_source};
 pub use view::{head, tabs, view};
 
 use canvas::{Element, ShapeKind};
@@ -202,6 +202,8 @@ struct Open {
     reply: TextEdit,
     /// A doc or HTML page being edited.
     doc: Option<DocEdit>,
+    /// A doc or HTML page shows its source, not how it reads.
+    source: bool,
     /// A shape being added to the canvas.
     adding: Option<Adding>,
     /// Delete was pressed, and waits for Delete file or Keep it.
@@ -457,6 +459,13 @@ fn follow_list(s: &mut Shell) {
     }
 }
 
+/// Shows the open doc's or HTML page's source, or how it reads.
+fn show_source(s: &mut Shell, source: bool) {
+    if let Some(open) = &mut s.files.open {
+        open.source = source;
+    }
+}
+
 /// Opens a file in the viewer, with its comments.
 fn open(s: &mut Shell, file_id: &str) {
     let Some(format) = s.files.row(file_id).map(|row| row.format) else { return };
@@ -471,6 +480,7 @@ fn open(s: &mut Shell, file_id: &str) {
         draft: None,
         reply: TextEdit::new(""),
         doc: None,
+        source: false,
         adding: None,
         deleting: false,
         problem: None,

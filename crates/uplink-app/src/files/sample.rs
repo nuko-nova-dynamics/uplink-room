@@ -11,6 +11,8 @@ const PROJECT: &str = "p-reef";
 pub(super) const DOC: &str = "f-plan";
 pub(super) const CANVAS: &str = "f-sketch";
 pub(super) const PDF: &str = "f-brief";
+pub(super) const GUIDE: &str = "f-guide";
+pub(super) const PAGE: &str = "f-page";
 const MARIA: &str = "mmaria0001";
 const AGENT: &str = "mreefbot01";
 
@@ -29,8 +31,89 @@ pub(super) fn rows() -> Value {
         { "fileId": PDF, "name": "brief.pdf", "format": "pdf", "size": 1_572_864, "updatedAt": 0, "openComments": 0 },
         { "fileId": DOC, "name": "launch-plan.md", "format": "markdown", "size": 412, "version": 4, "updatedAt": 0, "openComments": 2 },
         { "fileId": CANVAS, "name": "reef-map.excalidraw", "format": "canvas", "size": 2048, "updatedAt": 0, "openComments": 1 },
+        { "fileId": GUIDE, "name": "level-guide.md", "format": "markdown", "size": GUIDE_MD.len(), "version": 2, "updatedAt": 0, "openComments": 0 },
+        { "fileId": PAGE, "name": "press-kit.html", "format": "html", "size": PAGE_HTML.len(), "version": 1, "updatedAt": 0, "openComments": 0 },
     ])
 }
+
+/// A doc with every block a doc uses.
+const GUIDE_MD: &str = r#"# Level guide
+
+How a reef level is put together, from the first tile to the boss room. Read it before you add a level, and *keep it short* when you change it.
+
+## Tiles
+
+Every tile is **32 by 32 px** and lives in `assets/tiles/`. A level names its tiles in one sheet:
+
+```json
+{ "sheet": "reef-01", "tiles": ["sand", "coral", "kelp", "rock"], "collide": ["rock", "coral"], "animated": { "kelp": { "frames": 4, "fps": 6 } } }
+```
+
+## Making a level
+
+1. Copy `levels/template.json`
+2. Draw the map in the editor
+   - keep the spawn on sand
+   - leave two tiles of water around the edge
+3. Run the checks:
+   ```sh
+   cargo run -p reef-tools -- check levels/reef-07.json
+   ```
+
+> A level that fails the checks never ships, even behind a flag.
+
+## Who reviews what
+
+| Part | Reviewer | When |
+| --- | --- | --- |
+| Map | Maria | Before playtest |
+| Boss fight | Julio | After playtest |
+| Music | Sam | Any time |
+
+---
+
+Questions go to [#reef-runner](uplink-room://open/team/team-0/channel/ch-reef) or the [design notes](https://example.com/reef/design).
+"#;
+
+/// An HTML page with what a page has: a title, text, links, a list, a table, an image, and the
+/// script and handlers that must never run.
+pub(super) const PAGE_HTML: &str = r#"<!doctype html>
+<html>
+<head>
+  <title>Reef Runner press kit</title>
+  <style>body { background: hotpink; }</style>
+  <script>document.title = "stolen";</script>
+</head>
+<body onload="alert('loaded')">
+  <h1>Reef Runner press kit</h1>
+  <p>Reef Runner is a <strong>side-scrolling</strong> game about a diver racing the tide. It comes out on <em>March 3</em>.</p>
+  <img src="https://example.com/tracker.png" alt="The diver over the reef at dusk" onerror="alert('img')">
+  <h2>Facts</h2>
+  <ul>
+    <li>Made by a team of four</li>
+    <li>Platforms:
+      <ol>
+        <li>Windows</li>
+        <li>macOS</li>
+        <li>Linux</li>
+      </ol>
+    </li>
+  </ul>
+  <h2>Prices</h2>
+  <table>
+    <thead><tr><th>Edition</th><th>Price</th></tr></thead>
+    <tbody>
+      <tr><td>Standard</td><td>$14.99</td></tr>
+      <tr><td>Deluxe, with the soundtrack</td><td>$19.99</td></tr>
+    </tbody>
+  </table>
+  <h2>Contact</h2>
+  <p>Write to <a href="mailto:press@example.com">press@example.com</a>, or see <a href="javascript:alert('x')" onclick="alert('y')">the trailer</a>.</p>
+  <pre><code class="language-sh">curl -O https://example.com/press/reef-runner-kit.zip</code></pre>
+  <blockquote>"A calm game with a fast heart." <cite>Example Weekly</cite></blockquote>
+</body>
+</html>
+"#;
 
 /// A `files.get` answer for one of the sample's files, read at `version` for the doc.
 pub(super) fn file(file_id: &str, version: u64, by: Value, now_ms: f64) -> Value {
@@ -40,6 +123,14 @@ pub(super) fn file(file_id: &str, version: u64, by: Value, now_ms: f64) -> Value
             "fileId": DOC, "name": "launch-plan.md", "format": "markdown", "version": version,
             "updatedAt": updated_at, "updatedBy": by,
             "content": format!("# Launch plan\n\nShip the reef tiles on Friday.\n\n- Tiles render at 60 fps\n- Boss fight playtested (draft {version})\n"),
+        }),
+        GUIDE => json!({
+            "fileId": GUIDE, "name": "level-guide.md", "format": "markdown", "version": 2,
+            "updatedAt": updated_at, "updatedBy": by, "content": GUIDE_MD,
+        }),
+        PAGE => json!({
+            "fileId": PAGE, "name": "press-kit.html", "format": "html", "version": 1,
+            "updatedAt": updated_at, "updatedBy": by, "content": PAGE_HTML,
         }),
         CANVAS => json!({
             "fileId": CANVAS, "name": "reef-map.excalidraw", "format": "canvas", "size": 2048, "elementCount": 6,
@@ -106,4 +197,9 @@ pub fn show_sample(s: &mut Shell, file_id: &str) {
         s.files.apply_scene(file_id, Ok(scene()));
     }
     s.files.apply_threads(file_id, false, Ok(threads(file_id, now_ms)));
+}
+
+/// Shows the open doc's source, for headless renders.
+pub fn show_sample_source(s: &mut Shell) {
+    super::show_source(s, true);
 }
