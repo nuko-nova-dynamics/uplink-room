@@ -29,6 +29,9 @@ pub struct Pairs {
     /// Your Pairs, newest first (`pairs.list`), none before the first answer.
     list: Option<Vec<Pair>>,
     watch: Option<crate::room::Watch>,
+    /// Which sign-in the watch is for, counted from the app's start, so what the last sign-in's
+    /// watch sent just before it stopped is dropped.
+    sign_in: u32,
     /// The section's +: starting a Pair or joining one.
     start: Option<Start>,
     /// The open Pair's newest code, while it shows.
@@ -166,7 +169,22 @@ pub fn watch(s: &mut Shell) {
         return;
     }
     let Some(room) = &s.room else { return };
-    s.pairs.watch = Some(room.watch("pairs.list", Map::new(), |s, _, answer| apply_list(s, answer)));
+    let sign_in = s.pairs.sign_in;
+    s.pairs.watch = Some(room.watch("pairs.list", Map::new(), move |s, _, answer| listed(s, sign_in, answer)));
+}
+
+/// What the watch for sign-in `sign_in` sent: dropped once you've signed in again since.
+fn listed(s: &mut Shell, sign_in: u32, answer: Answer) {
+    if s.pairs.sign_in == sign_in {
+        apply_list(s, answer);
+    }
+}
+
+/// Signed in again, maybe as someone else: your Pairs are forgotten and their watch stops, and the
+/// next team opened watches them again with the new sign-in.
+pub fn forget(s: &mut Shell) {
+    s.pairs = Pairs { sign_in: s.pairs.sign_in.wrapping_add(1), ..Pairs::default() };
+    sync(s);
 }
 
 /// The room's list of your Pairs.
@@ -856,5 +874,28 @@ mod tests {
         settle(&mut rt);
         assert!(rt.presented("pair/pair-ana").is_none());
         assert!(rt.state.place == Place::Inbox);
+    }
+
+    #[test]
+    fn signing_in_again_forgets_your_pairs_and_drops_what_the_last_watch_sent() {
+        let mut rt = app();
+        assert!(rt.presented("pair/pair-ana").is_some());
+        let mut before = 0;
+        rt.update(|s, _| {
+            before = s.pairs.sign_in;
+            pairs::forget(s);
+        });
+        settle(&mut rt);
+        assert!(rt.presented("pair/pair-ana").is_none(), "the last sign-in's Pairs aren't shown");
+        rt.update(|s, _| {
+            assert!(s.pairs.watch.is_none(), "the next team opened watches them again");
+            assert!(s.chat.open_pair().is_none());
+            super::listed(s, before, Ok(sample::pairs()));
+        });
+        settle(&mut rt);
+        assert!(rt.presented("pair/pair-ana").is_none(), "an answer from the last sign-in's watch is dropped");
+        rt.update(|s, _| super::listed(s, before + 1, Ok(sample::pairs())));
+        settle(&mut rt);
+        assert!(rt.presented("pair/pair-ana").is_some());
     }
 }
