@@ -5,7 +5,7 @@
  * the messages, puts them in, and only then tells the room they were delivered.
  */
 import { afterEach, expect, test } from "vitest";
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
@@ -20,7 +20,7 @@ import { relayRequest, relayedRequests } from "../src/codexRelay.ts";
 import { FakeCodexServer } from "./tools/fakeCodexServer.ts";
 import { FileServer } from "./tools/fileServer.ts";
 import { CodexAdapter } from "../src/adapters/codex.ts";
-import { codexRunsOwnServer } from "../src/codexSession.ts";
+import { codexRunsOwnServer, serverReady } from "../src/codexSession.ts";
 
 const term = (...args: string[]) => quoteCommand([process.execPath, join(import.meta.dirname, "tools/term.mjs"), ...args]);
 
@@ -573,6 +573,27 @@ test.skipIf(process.platform === "win32")(
     await expect.poll(alive, { timeout: 5000 }).toBe(false);
     // The wrapper ends as the hangup would have ended it.
     expect(await exited).toBe(129);
+  },
+);
+
+test.skipIf(process.platform === "win32")(
+  "Codex's app server is ready only once it takes connections, not when its socket's file appears before it listens",
+  async () => {
+    const dir = await mkdtemp(join(tmpdir(), "uplink-ready-"));
+    cleanups.push(() => rm(dir, { recursive: true, force: true }));
+    const socket = join(dir, "server.sock");
+    // A socket's file that nothing listens on, as one is between a server's bind and its listen.
+    const left = spawnSync(process.execPath, ["-e", `require("node:net").createServer().listen(${JSON.stringify(socket)}, () => process.exit(0))`]);
+    expect(left.status).toBe(0);
+    const waiting = spawn(process.execPath, ["-e", "setTimeout(() => {}, 5000)"]);
+    cleanups.push(async () => waiting.kill());
+    expect(await serverReady(socket, waiting, 400)).toBe(false);
+    // Once something listens there, it's ready.
+    await rm(socket);
+    const server = createServer();
+    await new Promise<void>((resolve) => server.listen(socket, resolve));
+    cleanups.push(() => new Promise((resolve) => server.close(resolve)));
+    expect(await serverReady(socket, waiting, 2000)).toBe(true);
   },
 );
 

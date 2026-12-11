@@ -530,11 +530,13 @@ mod unix {
             Ok((pid, trust(&self.socket, &keys).await))
         }
 
-        /// Whether the server opened its socket before it exited or the wait ran out.
+        /// Whether the server takes connections on its socket before it exited or the wait ran
+        /// out. The socket's file comes a moment before the server listens on it, and a connection
+        /// in between is refused, so only an accepted one counts.
         async fn ready(&mut self) -> bool {
             let deadline = Instant::now() + START_WAIT;
             while Instant::now() < deadline {
-                if self.socket.exists() {
+                if self.socket.exists() && UnixStream::connect(&self.socket).await.is_ok() {
                     return true;
                 }
                 let exited = self
