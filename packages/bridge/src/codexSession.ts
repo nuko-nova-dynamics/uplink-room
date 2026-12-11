@@ -25,6 +25,7 @@ import { spawn, type ChildProcess } from "node:child_process";
 import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
 import { lstat, mkdir, rm } from "node:fs/promises";
+import { connect } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { CodexAppServer } from "@uplink-room/protocol/codexAppServer";
@@ -139,12 +140,34 @@ function endOnSignal(cleanUp: () => Promise<void>): () => void {
   };
 }
 
-/** Waits for the server's socket, or for the server to exit first. */
-async function serverReady(socket: string, server: ChildProcess, waitMs: number): Promise<boolean> {
-  const exited = new Promise<false>((resolve) => server.once("exit", () => resolve(false)));
+/** Whether a connection to `socket` is accepted now. */
+function accepts(socket: string): Promise<boolean> {
+  return new Promise((resolve) => {
+    const connection = connect(socket);
+    connection.once("connect", () => {
+      connection.destroy();
+      resolve(true);
+    });
+    connection.once("error", () => resolve(false));
+  });
+}
+
+/**
+ * Waits for the server to take connections on its socket, or for it to exit first. The socket's file
+ * comes a moment before the server listens on it, and a connection in between is refused, so only an
+ * accepted one counts.
+ */
+export async function serverReady(socket: string, server: ChildProcess, waitMs: number): Promise<boolean> {
+  let gone = false;
+  const exited = new Promise<false>((resolve) =>
+    server.once("exit", () => {
+      gone = true;
+      resolve(false);
+    }),
+  );
   const started = (async () => {
-    for (const end = Date.now() + waitMs; Date.now() < end; ) {
-      if (existsSync(socket)) return true;
+    for (const end = Date.now() + waitMs; Date.now() < end && !gone; ) {
+      if (existsSync(socket) && (await accepts(socket))) return true;
       await new Promise((resolve) => setTimeout(resolve, 50));
     }
     return false;
