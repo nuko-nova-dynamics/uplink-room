@@ -1,17 +1,21 @@
 //! What calls draw: the voice rooms with who is in them (`.voice`, `.vp`), the Voice connected
-//! panel (`.vc`), mute and deafen in the user bar (`.me`), the list of who to ask to join, and an
-//! ask to join you got.
+//! panel (`.vc`) with the camera and share pickers, the stage of cameras and shared screens over
+//! the call's conversation, mute and deafen in the user bar (`.me`), the list of who to ask to
+//! join, and an ask to join you got.
 
-use rune::{Align, El, Icon, col, el, icon, row, text};
+use rune::{Align, El, Icon, SurfaceFit, col, el, icon, row, text};
 
-use super::{Calls, InCall, LiveCall, Participant, Status};
+use super::{
+    CameraQuality, Calls, Feed, InCall, LiveCall, NO_SHARE_SOUND, Participant, Picker, SHARE_SOUND, Share, Status,
+};
 use crate::cat::{self, Cat, Eyes};
 use crate::icons;
 use crate::look::{
-    BODY, CURRENT, DOCK, FAINT, HOVER, LINE, LIVE, LIVE_BADGE, MUTED, ON_PRIMARY, RAISED, SIDEBAR, SMALL, SPEAK, STRONG,
-    TEXT, WAIT, color,
+    BODY, CURRENT, DOCK, FAINT, HOVER, LINE, LIVE, LIVE_BADGE, MUTED, ON_PRIMARY, PRIMARY, RAISED, SIDEBAR, SMALL, SPEAK,
+    STRONG, TEXT, WAIT, color,
 };
 use crate::pop;
+use crate::people::button;
 use crate::shell::{Place, Shell, icon_button};
 
 /// VoiceRooms.tsx: how many rooms show before "All voice rooms". The live ones, the one you're
@@ -129,7 +133,7 @@ fn person(calls: &Calls, channel_id: &str, p: &Participant, here: Option<&InCall
     // Your own row shows what you just pressed, and deafened, which the room doesn't know.
     let me = here.filter(|_| calls.me.as_deref() == Some(p.member_id.as_str()));
     let (camera, muted, deafened, screen) = match me {
-        Some(call) => (call.camera, calls.silent(), calls.deafened, call.screen.is_some()),
+        Some(call) => (call.camera.is_some(), calls.silent(), calls.deafened, call.screen.is_some()),
         None => (p.camera, p.muted, false, p.screen),
     };
     // Muting yourself stops your ring at once, before LiveKit hears the quiet (the mockup's `flags`).
@@ -224,7 +228,7 @@ pub fn connected_panel(s: &Shell) -> Option<El> {
         .hover_fill(color(LIVE))
         .on_press(super::disconnect);
     let top = row().w_full().gap(8.0).center_y().child(words).children([noise, invite, disconnect]);
-    let camera = act("call/camera", call.camera, ("Camera", &icons::VIDEO), ("Camera on", &icons::VIDEO_OFF))
+    let camera = act("call/camera", call.camera.is_some(), ("Camera", &icons::VIDEO), ("Camera on", &icons::VIDEO_OFF))
         .on_press(super::toggle_camera);
     let screen = act(
         "call/screen",
@@ -301,6 +305,13 @@ pub fn overlays(s: &Shell) -> Vec<El> {
     let mut over = Vec::new();
     if s.calls.inviting && s.calls.call.is_some() {
         over.extend(invite_list(s));
+    }
+    if s.calls.call.is_some() {
+        match s.calls.picker {
+            Some(Picker::Camera) => over.extend(camera_picker(&s.calls)),
+            Some(Picker::Share) => over.extend(share_picker(&s.calls)),
+            None => {}
+        }
     }
     if let Some(ring) = ring(s) {
         over.push(ring);
@@ -390,4 +401,307 @@ fn ring(s: &Shell) -> Option<El> {
             .child(decline)
             .child(join),
     )
+}
+
+/// What the team's limit leaves out, and who can change it (DESIGN.md, Call quality).
+const ABOVE_LIMIT: &str = "Your team allows Standard call quality at most. An admin can change it in Settings, Calls.";
+
+/// The camera picker: which camera when there are several, its quality, then Turn on camera.
+fn camera_picker(calls: &Calls) -> [El; 2] {
+    let mut children = Vec::new();
+    if calls.cameras.len() > 1 {
+        children.push(pop::title("Camera"));
+        let picked = calls.camera_id.as_deref().or(calls.cameras.first().map(|c| c.id.as_str()));
+        for (i, camera) in calls.cameras.iter().enumerate() {
+            let id = camera.id.clone();
+            children.push(
+                choice(&format!("call/camera/device/{i}"), &camera.name, None, picked == Some(camera.id.as_str()), true)
+                    .on_press(move |s: &mut Shell| super::pick_camera(s, &id)),
+            );
+        }
+    }
+    children.push(pop::title("Quality"));
+    let picked = calls.camera_to_send();
+    for (quality, key, said, detail) in [
+        (CameraQuality::P720, "720p", "720p", "1280 by 720 at 30 fps"),
+        (CameraQuality::P1080, "1080p", "1080p", "1920 by 1080 at 30 fps"),
+    ] {
+        let allowed = calls.camera_allowed(quality);
+        children.push(
+            choice(&format!("call/camera/{key}"), said, Some(detail), picked == quality, allowed)
+                .on_press(move |s: &mut Shell| super::pick_camera_quality(s, quality)),
+        );
+    }
+    if !calls.camera_allowed(CameraQuality::P1080) {
+        children.push(pop::note("call/camera/limit", ABOVE_LIMIT));
+    }
+    children.push(
+        row()
+            .w_full()
+            .px(8.0)
+            .pt(10.0)
+            .pb(4.0)
+            .gap(8.0)
+            .justify_end()
+            .child(button("call/camera/cancel", "Cancel", false).on_press(super::close_picker))
+            .child(button("call/camera/on", "Turn on camera", true).on_press(super::turn_on_camera)),
+    );
+    pop::pop("call/camera/picker", "Turn on camera", "call/camera", Align::Start, super::close_picker, children)
+}
+
+/// The share picker: the share's quality, whether it sends the computer's sound, then Share.
+fn share_picker(calls: &Calls) -> [El; 2] {
+    let mut children = vec![pop::title("Quality")];
+    let picked = calls.share_to_send();
+    for (share, key, said, detail) in [
+        (Share::Sharp, "sharp", "Sharp", "1080p at 15 fps, for text and detail"),
+        (Share::Balanced, "balanced", "Balanced", "1080p at 30 fps"),
+    ] {
+        let allowed = calls.share_allowed(share);
+        children.push(
+            choice(&format!("call/share/{key}"), said, Some(detail), picked == share, allowed)
+                .on_press(move |s: &mut Shell| super::pick_share(s, share)),
+        );
+    }
+    if !calls.share_allowed(Share::Balanced) {
+        children.push(pop::note("call/share/limit", ABOVE_LIMIT));
+    }
+    let detail = if SHARE_SOUND { "What your computer plays, without this call" } else { NO_SHARE_SOUND };
+    children.push(pop::title("Sound"));
+    children.push(
+        tick("call/share/sound", "Share sound", detail, SHARE_SOUND && calls.share_sound, SHARE_SOUND)
+            .on_press(super::toggle_share_sound),
+    );
+    children.push(
+        row()
+            .w_full()
+            .px(8.0)
+            .pt(10.0)
+            .pb(4.0)
+            .gap(8.0)
+            .justify_end()
+            .child(button("call/share/cancel", "Cancel", false).on_press(super::close_picker))
+            .child(button("call/share/start", "Share", true).on_press(super::start_share)),
+    );
+    pop::pop("call/share/picker", "Share your screen", "call/screen", Align::End, super::close_picker, children)
+}
+
+/// One of a picker's choices: a round mark, its name and what it means. One the team's limit
+/// leaves out stays in the list, unavailable.
+fn choice(key: &str, said: &str, detail: Option<&str>, picked: bool, allowed: bool) -> El {
+    let mut mark = el().size(16.0, 16.0).center().radius(8.0).border(1.5, color(if picked { PRIMARY } else { FAINT }));
+    if picked {
+        mark = mark.child(el().size(8.0, 8.0).radius(4.0).fill(color(PRIMARY)));
+    }
+    let mut words = col().grow(1.0).min_w(0.0).child(text(said).font(BODY).color(color(TEXT)).a11y_hidden());
+    if let Some(detail) = detail {
+        words = words.child(text(detail).font(SMALL).color(color(MUTED)).truncate().a11y_hidden());
+    }
+    let label = detail.map_or_else(|| said.to_owned(), |detail| format!("{said}, {detail}"));
+    let line = row()
+        .key(key.to_owned())
+        .role("radio")
+        .label(label)
+        .checked(picked)
+        .w_full()
+        .min_h(36.0)
+        .px(8.0)
+        .py(4.0)
+        .gap(10.0)
+        .center_y()
+        .radius(8.0)
+        .child(mark)
+        .child(words);
+    if allowed { line.focusable(true).hover_fill(color(HOVER)) } else { line.disabled(true).opacity(0.45) }
+}
+
+/// A box to tick in a picker, with what ticking it means.
+fn tick(key: &str, said: &str, detail: &str, on: bool, allowed: bool) -> El {
+    let mut mark = el().size(16.0, 16.0).center().radius(4.0).border(1.5, color(if on { PRIMARY } else { FAINT }));
+    if on {
+        mark = mark.fill(color(PRIMARY)).child(icon(&icons::CHECK, 12.0).color(color(ON_PRIMARY)));
+    }
+    let line = row()
+        .key(key.to_owned())
+        .role("checkbox")
+        .label(said)
+        .checked(on)
+        .w_full()
+        .min_h(36.0)
+        .px(8.0)
+        .py(4.0)
+        .gap(10.0)
+        .center_y()
+        .radius(8.0)
+        .child(mark)
+        .child(
+            col()
+                .grow(1.0)
+                .min_w(0.0)
+                .child(text(said).font(BODY).color(color(TEXT)).a11y_hidden())
+                .child(text(detail).key(format!("{key}/detail")).font(SMALL).color(color(MUTED)).wrap()),
+        );
+    if allowed { line.focusable(true).hover_fill(color(HOVER)) } else { line.disabled(true) }
+}
+
+/// Camera tiles past this many get smaller (DESIGN.md, Calls: "More than six cameras make the
+/// tiles compact, up to twelve and then one +N tile").
+const ROOMY: usize = 6;
+const MOST_CAMERAS: usize = 12;
+
+/// Someone on the stage: their camera or their screen.
+#[derive(Clone, Copy)]
+struct Tile<'a> {
+    member: &'a str,
+    name: &'a str,
+    agent: bool,
+    you: bool,
+}
+
+impl<'a> Tile<'a> {
+    fn of(p: &'a Participant) -> Self {
+        Tile { member: &p.member_id, name: &p.name, agent: p.kind == "agent", you: false }
+    }
+}
+
+/// The stage over the call's conversation (DESIGN.md, Calls): shared screens first and largest,
+/// then a tile for each camera that's on, soft gray with no edge, the one speaking with an inset
+/// green line. A call with no camera and no screen has no stage, so the conversation stays in view.
+pub fn stage(s: &Shell) -> Option<El> {
+    let calls = &s.calls;
+    let call = calls.call.as_ref()?;
+    if s.place != Place::Conversation || !s.chat.is_open(&call.channel_id) {
+        return None;
+    }
+    let me = calls.me.as_deref().unwrap_or_default();
+    let others: Vec<&Participant> = calls
+        .call_in(&call.channel_id)
+        .map(|live| live.participants.iter().filter(|p| p.member_id != me).collect())
+        .unwrap_or_default();
+    let my_name = calls
+        .call_in(&call.channel_id)
+        .and_then(|live| live.participants.iter().find(|p| p.member_id == me))
+        .map_or("You", |p| p.name.as_str());
+    let mine = Tile { member: me, name: my_name, agent: false, you: true };
+    let mut screens: Vec<Tile> = others.iter().filter(|p| p.screen).map(|p| Tile::of(p)).collect();
+    if call.screen.is_some() {
+        screens.push(mine);
+    }
+    let mut cameras: Vec<Tile> = Vec::new();
+    if call.camera.is_some() {
+        cameras.push(mine);
+    }
+    cameras.extend(others.iter().filter(|p| p.camera).map(|p| Tile::of(p)));
+    if screens.is_empty() && cameras.is_empty() {
+        return None;
+    }
+    let mut stage = col().key("stage").role("region").label("Call stage").w_full().px(16.0).pt(4.0).pb(12.0).gap(8.0);
+    for screen in &screens {
+        stage = stage.child(screen_tile(calls, screen));
+    }
+    if !cameras.is_empty() {
+        // Beside a screen the cameras are a strip under it; alone they're the stage.
+        let (width, gap) = match (screens.is_empty(), cameras.len() > ROOMY) {
+            (true, false) => (248.0, 8.0),
+            (true, true) | (false, false) => (176.0, 8.0),
+            (false, true) => (132.0, 6.0),
+        };
+        let more = cameras.len().saturating_sub(MOST_CAMERAS);
+        let shown = if more > 0 { MOST_CAMERAS - 1 } else { cameras.len() };
+        let mut strip = row().key("stage/cameras").w_full().gap(gap).flex_wrap().justify_center();
+        for camera in &cameras[..shown] {
+            strip = strip.child(camera_tile(calls, camera, width));
+        }
+        if more > 0 {
+            let more = cameras.len() - shown;
+            strip = strip.child(
+                el().key("stage/more")
+                    .label(format!("{more} more cameras"))
+                    .size(width, width * 9.0 / 16.0)
+                    .center()
+                    .radius(10.0)
+                    .fill(color(RAISED))
+                    .child(text(format!("+{more}")).font(STRONG).color(color(MUTED)).a11y_hidden()),
+            );
+        }
+        stage = stage.child(strip);
+    }
+    Some(stage)
+}
+
+/// A shared screen, letterboxed so nothing of it is cut.
+fn screen_tile(calls: &Calls, tile: &Tile) -> El {
+    let whose = if tile.you { "Your screen".to_owned() } else { format!("{}'s screen", tile.name) };
+    let mut screen = el()
+        .key(format!("stage/screen/{}", tile.member))
+        .role("img")
+        .label(whose.clone())
+        .w_full()
+        .h(320.0)
+        .radius(10.0)
+        .fill(color(DOCK));
+    match calls.video(tile.member, Feed::Screen) {
+        Some(pixels) => screen = screen.pixels_fit(pixels, SurfaceFit::Fit),
+        None => screen = screen.center().child(text("Connecting to the screen…").font(SMALL).color(color(FAINT)).a11y_hidden()),
+    }
+    screen.child(plate(&whose, None))
+}
+
+/// A camera, filling its tile; a face until its picture arrives.
+fn camera_tile(calls: &Calls, tile: &Tile, width: f32) -> El {
+    let height = width * 9.0 / 16.0;
+    let speaking = calls.speaking.iter().any(|m| m == tile.member) && !(tile.you && calls.silent());
+    let mut said = vec![if tile.you { format!("{}, you", tile.name) } else { tile.name.to_owned() }, "camera".into()];
+    if speaking {
+        said.push("speaking".into());
+    }
+    let mut camera = el()
+        .key(format!("stage/camera/{}", tile.member))
+        .role("img")
+        .label(said.join(", "))
+        .size(width, height)
+        .radius(10.0)
+        .fill(color(RAISED));
+    match calls.video(tile.member, Feed::Camera) {
+        Some(pixels) => camera = camera.pixels_fit(pixels, SurfaceFit::Fill),
+        None => {
+            let size = (height * 0.42).round();
+            let face = if tile.agent {
+                cat::face(Cat::of(tile.member, tile.name), Eyes::Idle, size)
+            } else {
+                crate::chat::face(tile.member, tile.name, size)
+            };
+            camera = camera.center().child(face.a11y_hidden());
+        }
+    }
+    if speaking {
+        // `.tile.speaking`: an inset line in --speak.
+        camera = camera.child(
+            el().key(format!("stage/camera/{}/speaking", tile.member))
+                .absolute(0.0, 0.0)
+                .size(width, height)
+                .radius(10.0)
+                .border(2.0, color(SPEAK)),
+        );
+    }
+    let muted = !tile.you && calls.call_here_muted(tile.member);
+    camera.child(plate(tile.name, muted.then_some(&icons::MIC_OFF)))
+}
+
+/// A tile's name, on a dark plate at its bottom left.
+fn plate(said: &str, glyph: Option<&'static Icon>) -> El {
+    let mut plate = row()
+        .pin(Some(8.0), None, None, Some(8.0))
+        .max_w(220.0)
+        .px(6.0)
+        .py(2.0)
+        .gap(4.0)
+        .center_y()
+        .radius(6.0)
+        .fill(color(0x000000).alpha(0.55))
+        .a11y_hidden();
+    if let Some(glyph) = glyph {
+        plate = plate.child(icon(glyph, 12.0).color(color(TEXT)));
+    }
+    plate.child(text(said).font(SMALL).color(color(TEXT)).truncate())
 }
