@@ -46,7 +46,7 @@ const BEAT_WAKE: WakeKey = WakeKey::new(3);
 const TICK_WAKE: WakeKey = WakeKey::new(4);
 
 /// Takes one live query's answer into the people.
-type Apply = fn(&mut People, Answer);
+type Apply = fn(&mut People, &'static str, Answer);
 
 pub struct People {
     team: Option<String>,
@@ -57,8 +57,8 @@ pub struct People {
     seen: Vec<Seen>,
     roster: Vec<Rostered>,
     calls: Vec<Call>,
-    /// Why the member list can't be shown: the room refused one of its queries.
-    problem: Option<String>,
+    /// Why the member list can't be shown: the queries the room refused, each until it answers.
+    problems: Vec<(&'static str, String)>,
     /// The wall clock in milliseconds, for presence and "Last seen".
     now_ms: f64,
     /// Whether this window is the one in use.
@@ -71,10 +71,14 @@ pub struct People {
     session: String,
     /// Your status, while you edit it.
     pub editing: Option<StatusEdit>,
+    /// Counts the times your status was opened, so a save's answer reaches only the editor it
+    /// was sent from.
+    edits: u64,
     watches: Vec<Watch>,
 }
 
 pub struct StatusEdit {
+    id: u64,
     edit: TextEdit,
     /// The status on its way to the room (`None` to clear it).
     pub sending: Option<Option<String>>,
@@ -194,7 +198,7 @@ impl Default for People {
             seen: Vec::new(),
             roster: Vec::new(),
             calls: Vec::new(),
-            problem: None,
+            problems: Vec::new(),
             now_ms: 0.0,
             focused: true,
             last_input_ms: 0.0,
@@ -202,6 +206,7 @@ impl Default for People {
             sent_at: 0.0,
             session: format!("{:016x}{:016x}", random.hash_one(1u8), random.hash_one(2u8)),
             editing: None,
+            edits: 0,
             watches: Vec::new(),
         }
     }
@@ -214,7 +219,7 @@ impl People {
         self.seen.clear();
         self.roster.clear();
         self.calls.clear();
-        self.problem = None;
+        self.problems.clear();
         self.editing = None;
         self.watches.clear();
         self.sent = None;
@@ -226,38 +231,52 @@ impl People {
         args.insert("teamId".into(), Value::String(team.clone()));
         // The call's channel is named from the chat's own `channels.list` (Chat::channel_name).
         let queries: [(&'static str, Apply); 4] = [
-            ("teams.members", |p, a| p.members = p.take(a).or(p.members.take())),
-            ("members.presence", |p, a| p.seen = p.take(a).unwrap_or_default()),
-            ("teams.roster", |p, a| p.roster = p.take(a).unwrap_or_default()),
-            ("calls.live", |p, a| p.calls = p.take(a).unwrap_or_default()),
+            ("teams.members", |p, f, a| p.members = p.take(f, a).or(p.members.take())),
+            ("members.presence", |p, f, a| p.seen = p.take(f, a).unwrap_or_default()),
+            ("teams.roster", |p, f, a| p.roster = p.take(f, a).unwrap_or_default()),
+            ("calls.live", |p, f, a| p.calls = p.take(f, a).unwrap_or_default()),
         ];
         for (function, apply) in queries {
             let team = team.clone();
             self.watches.push(room.watch(function, args.clone(), move |s, _, answer| {
                 // An answer already on its way when the team changed is the old team's.
                 if s.team_id() == Some(team.as_str()) {
-                    apply(&mut s.people, answer);
+                    apply(&mut s.people, function, answer);
                 }
             }));
         }
     }
 
-    fn take<T: DeserializeOwned>(&mut self, answer: Answer) -> Option<T> {
+    /// Takes `function`'s answer as `T`, keeping the room's reason when it refused until the
+    /// same query answers again.
+    fn take<T: DeserializeOwned>(&mut self, function: &'static str, answer: Answer) -> Option<T> {
+        self.problems.retain(|(f, _)| *f != function);
         match answer.and_then(|value| serde_json::from_value(value).map_err(|e| e.to_string())) {
             Ok(value) => Some(value),
             Err(problem) => {
-                self.problem = Some(problem);
+                self.problems.push((function, problem));
                 None
             }
         }
     }
 
+    /// Why the member list can't be shown, while a query is refused.
+    fn problem(&self) -> Option<&str> {
+        self.problems.first().map(|(_, problem)| problem.as_str())
+    }
+
+    /// Opens your status with `text` written in it.
+    fn new_edit(&mut self, text: &str) -> StatusEdit {
+        self.edits += 1;
+        StatusEdit { id: self.edits, edit: TextEdit::new(text), sending: None, problem: None }
+    }
+
     /// Fills in the team's people from the room's answers, for headless renders and tests.
     pub fn apply(&mut self, members: Value, seen: Value, roster: Value, calls: Value) {
-        self.members = self.take(Ok(members));
-        self.seen = self.take(Ok(seen)).unwrap_or_default();
-        self.roster = self.take(Ok(roster)).unwrap_or_default();
-        self.calls = self.take(Ok(calls)).unwrap_or_default();
+        self.members = self.take("teams.members", Ok(members));
+        self.seen = self.take("members.presence", Ok(seen)).unwrap_or_default();
+        self.roster = self.take("teams.roster", Ok(roster)).unwrap_or_default();
+        self.calls = self.take("calls.live", Ok(calls)).unwrap_or_default();
     }
 
     /// The window came to the front or went behind another.
@@ -338,8 +357,12 @@ impl People {
         self.members.iter().flatten().find(|m| m.member_id == me)?.status.as_deref()
     }
 
-    /// Takes the room's answer to `members.setStatus`: done, or why not.
-    pub fn status_saved(&mut self, answer: Answer) {
+    /// Takes the room's answer to `members.setStatus` from the editor `id`: done, or why not.
+    /// It's dropped once that editor is closed, a new one open in its place included.
+    pub fn status_saved(&mut self, id: u64, answer: Answer) {
+        if self.editing.as_ref().is_none_or(|editing| editing.id != id) {
+            return;
+        }
         match answer {
             Ok(_) => self.editing = None,
             Err(problem) => {
@@ -663,8 +686,8 @@ pub fn member_list(people: &People, chat: &Chat) -> El {
         .pt(4.0)
         .pb(20.0)
         .scroll(ScrollSpec { stick_bottom: false });
-    if let Some(problem) = &people.problem {
-        return list.child(text(problem.as_str()).key("members/problem").font(SMALL).color(color(FAINT)).wrap().px(8.0));
+    if let Some(problem) = people.problem() {
+        return list.child(text(problem).key("members/problem").font(SMALL).color(color(FAINT)).wrap().px(8.0));
     }
     let everyone = people.everyone(chat);
     let mut first = true;
@@ -776,11 +799,8 @@ fn open_status(s: &mut Shell, tx: &mut Tx) {
         people.editing = None;
         return;
     }
-    people.editing = Some(StatusEdit {
-        edit: TextEdit::new(people.my_status().unwrap_or("")),
-        sending: None,
-        problem: None,
-    });
+    let current = people.my_status().unwrap_or("").to_owned();
+    people.editing = Some(people.new_edit(&current));
     tx.focus_when_shown("members/status/field", false);
 }
 
@@ -799,11 +819,12 @@ fn save_status(s: &mut Shell, clear: bool) {
     let status = (!clear && !written.is_empty()).then(|| written.to_owned());
     editing.sending = Some(status.clone());
     editing.problem = None;
+    let id = editing.id;
     let mut args = Map::new();
     args.insert("teamId".into(), Value::String(team));
     args.insert("text".into(), status.map_or(Value::Null, Value::String));
     if let Some(room) = &s.room {
-        room.call("members.setStatus", args, |s, _, answer| s.people.status_saved(answer));
+        room.call("members.setStatus", args, move |s, _, answer| s.people.status_saved(id, answer));
     }
 }
 
@@ -821,11 +842,11 @@ fn status_editor(editing: &StatusEdit, current: Option<&str>) -> El {
         .placeholder("What are you working on?", color(FAINT))
         .caret(color(TEXT), color(CURRENT))
         .on_edit(edit_access(|s: &mut Shell| {
-            &mut s.people.editing.get_or_insert_with(|| StatusEdit {
-                edit: TextEdit::new(""),
-                sending: None,
-                problem: None,
-            }).edit
+            let people = &mut s.people;
+            if people.editing.is_none() {
+                people.editing = Some(people.new_edit(""));
+            }
+            &mut people.editing.as_mut().expect("your status is open").edit
         }))
         .on_submit(|s: &mut Shell, _| save_status(s, false));
     let mut buttons = row().w_full().gap(8.0).justify_end();
@@ -905,11 +926,7 @@ pub fn show_sample(s: &mut Shell) {
 
 /// Opens your status with `text` written in it, for headless renders.
 pub fn edit_sample_status(s: &mut Shell, text: &str) {
-    s.people.editing = Some(StatusEdit {
-        edit: TextEdit::new(text),
-        sending: None,
-        problem: None,
-    });
+    s.people.editing = Some(s.people.new_edit(text));
 }
 
 #[cfg(test)]
@@ -1039,7 +1056,7 @@ mod tests {
             { "memberId": "msam00001", "lastSeenAt": now, "active": true },
             { "memberId": "mmaria0001", "lastSeenAt": now - 200_000.0, "active": true },
         ]);
-        rt.update(move |s, _| s.people.seen = s.people.take(Ok(seen)).unwrap());
+        rt.update(move |s, _| s.people.seen = s.people.take("members.presence", Ok(seen)).unwrap());
         settle(&mut rt);
         assert!(!shown(&rt, "members/away"));
         // Maria is still in the call, so still here.
@@ -1120,13 +1137,51 @@ mod tests {
         let sending = rt.state.people.editing.as_ref().and_then(|e| e.sending.clone());
         assert_eq!(sending, Some(Some("Reviewing PRs".into())));
         // As the room answers the call, then its live member list.
-        rt.update(|s, _| s.people.status_saved(Ok(Value::Null)));
+        let id = rt.state.people.editing.as_ref().expect("your status is open").id;
+        rt.update(move |s, _| s.people.status_saved(id, Ok(Value::Null)));
         let mut members = sample::members();
         members[0]["status"] = json!("Reviewing PRs");
-        rt.update(move |s, _| s.people.members = s.people.take(Ok(members)));
+        rt.update(move |s, _| s.people.members = s.people.take("teams.members", Ok(members)));
         settle(&mut rt);
         assert!(!shown(&rt, "members/status"));
         assert_eq!(shown_text(&rt, &format!("{me}/doing")), "In Build · Reviewing PRs");
+    }
+
+    #[test]
+    fn a_refused_query_shows_why_until_it_answers_again() {
+        let mut rt = people();
+        rt.update(|s, _| {
+            let _: Option<Vec<super::Seen>> = s.people.take("members.presence", Err("Too many requests".into()));
+        });
+        settle(&mut rt);
+        assert_eq!(shown_text(&rt, "members/problem"), "Too many requests");
+        // Another query answering leaves it; the same one answering clears it.
+        rt.update(|s, _| s.people.members = s.people.take("teams.members", Ok(sample::members())));
+        assert_eq!(rt.state.people.problem(), Some("Too many requests"));
+        rt.update(|s, _| s.people.seen = s.people.take("members.presence", Ok(json!([]))).unwrap_or_default());
+        settle(&mut rt);
+        assert!(!shown(&rt, "members/problem"));
+    }
+
+    #[test]
+    fn a_save_answered_after_your_status_was_closed_leaves_the_one_opened_since() {
+        let mut rt = people();
+        let me = format!("members/person/{}", sample::JULIO);
+        rt.click(&me);
+        settle(&mut rt);
+        type_text(&mut rt, "Lunch");
+        press(&mut rt, Key::Enter);
+        let sent = rt.state.people.editing.as_ref().expect("your status is open").id;
+        // Closed and opened again before the room answers.
+        rt.update(|s, _| s.people.editing = None);
+        rt.click(&me);
+        settle(&mut rt);
+        rt.update(move |s, _| s.people.status_saved(sent, Err("You can't post here.".into())));
+        settle(&mut rt);
+        assert!(shown(&rt, "members/status"));
+        assert!(!shown(&rt, "members/status/problem"));
+        rt.update(move |s, _| s.people.status_saved(sent, Ok(Value::Null)));
+        assert!(rt.state.people.editing.is_some(), "the save was the closed editor's");
     }
 
     #[test]
@@ -1134,14 +1189,15 @@ mod tests {
         let mut rt = people();
         let mut members = sample::members();
         members[0]["status"] = json!("Heads down until 3");
-        rt.update(move |s, _| s.people.members = s.people.take(Ok(members)));
+        rt.update(move |s, _| s.people.members = s.people.take("teams.members", Ok(members)));
         rt.click(&format!("members/person/{}", sample::JULIO));
         settle(&mut rt);
         rt.click("members/status/clear");
         settle(&mut rt);
         let sending = rt.state.people.editing.as_ref().and_then(|e| e.sending.clone());
         assert_eq!(sending, Some(None));
-        rt.update(|s, _| s.people.status_saved(Err("You can't post here.".into())));
+        let id = rt.state.people.editing.as_ref().expect("your status is open").id;
+        rt.update(move |s, _| s.people.status_saved(id, Err("You can't post here.".into())));
         settle(&mut rt);
         assert_eq!(shown_text(&rt, "members/status/problem"), "You can't post here.");
         // Escape leaves it as it was.
