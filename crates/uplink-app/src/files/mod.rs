@@ -321,7 +321,9 @@ impl Files {
         let file = parse::<File>(answer);
         if let (Ok(file), Some(doc)) = (&file, &mut open.doc)
             && let (Some(version), Some(content)) = (file.version, &file.content)
-            && version != doc.base
+            // A version at or before the base is one this editor has (its own saves can be
+            // answered before the watch catches up).
+            && version > doc.base
             && !doc.saving
         {
             if doc.edit.text == doc.original {

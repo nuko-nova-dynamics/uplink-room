@@ -137,9 +137,14 @@ fn words_written_while_a_doc_saves_stay_for_the_next_save() {
     assert_eq!(doc.edit.text, "# Launch plan\n\nShip on Friday. Tell the team.\n");
     assert_eq!((doc.base, doc.saving, doc.original.as_str()), (5, false, sent));
 
-    // The room's own copy of that save is no conflict.
+    // The room's own copy of that save is no conflict, nor is an older one the watch was late
+    // with.
     let me = json!({ "memberId": "m", "name": "Julio" });
-    rt.update(move |s, _| s.files.apply_file(DOC, Ok(sample::file(DOC, 5, me, now_ms()))));
+    let late = me.clone();
+    rt.update(move |s, _| {
+        s.files.apply_file(DOC, Ok(sample::file(DOC, 4, late, now_ms())));
+        s.files.apply_file(DOC, Ok(sample::file(DOC, 5, me, now_ms())));
+    });
     settle(&mut rt);
     assert!(!shown(&rt, "doc/conflict"));
 

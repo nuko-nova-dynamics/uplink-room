@@ -601,15 +601,15 @@ fn choose(s: &mut Shell, choice: Choice) {
 /// Calls a task function with the team and the open task, and shows the room's answer if it
 /// refuses.
 fn act(s: &mut Shell, function: &'static str, fields: Map<String, Value>) {
-    act_then(s, function, fields, |_| {});
+    act_then(s, function, fields, |_, _| {});
 }
 
-/// [`act`], and `done` gets the open task once the room takes the call.
+/// [`act`], and `done` gets the open task and whether the room took the call, once it answers.
 fn act_then(
     s: &mut Shell,
     function: &'static str,
     fields: Map<String, Value>,
-    done: impl FnOnce(&mut Open) + Send + 'static,
+    done: impl FnOnce(&mut Open, bool) + Send + 'static,
 ) {
     let (Some(room), Some(team)) = (&s.room, &s.work.team) else { return };
     let Some(open) = &s.work.task else { return };
@@ -619,13 +619,10 @@ fn act_then(
     let id = open.task_id.clone();
     room.call(function, args, move |s, _, answer| {
         let Some(open) = s.work.task.as_mut().filter(|open| open.task_id == id) else { return };
-        match answer {
-            Ok(_) => done(open),
-            Err(problem) => {
-                open.problem = Some(problem);
-                open.saving = false;
-            }
+        if let Err(problem) = &answer {
+            open.problem = Some(problem.clone());
         }
+        done(open, answer.is_ok());
     });
 }
 
@@ -670,7 +667,13 @@ fn save_edit(s: &mut Shell) {
         ("title".into(), Value::String(title)),
         ("description".into(), Value::String(description.text.trim().to_owned())),
     ]);
-    act_then(s, "tasks.update", fields, move |open| open.saved_edit(&sent));
+    act_then(s, "tasks.update", fields, move |open, taken| {
+        if taken {
+            open.saved_edit(&sent);
+        } else {
+            open.saving = false;
+        }
+    });
 }
 
 fn keep_run(s: &mut Shell, run_id: String) {
