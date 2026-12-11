@@ -7,6 +7,7 @@ use rune::{
 };
 
 use crate::approve::Approvals;
+use crate::calls::{self, Calls};
 use crate::browsers::{self, Browsers};
 use crate::runs::{self, Runs};
 use crate::spaces::{self, Spaces};
@@ -21,8 +22,8 @@ use crate::room::Room;
 use crate::search::{self, Search};
 use crate::work::{self, Work};
 use crate::look::{
-    BODY, CURRENT, FAINT, GROUND, HEAD_HEIGHT, HOVER, LINE, MUTED, PANEL_WIDTH, RAIL, RAIL_WIDTH,
-    RAISED, SECTION, SIDEBAR, SIDEBAR_WIDTH, TEAM_ON, TEXT, TITLE, color,
+    BODY, CURRENT, DOCK, FAINT, GROUND, HEAD_HEIGHT, HOVER, LINE, MUTED, PANEL_WIDTH, RAIL, RAIL_WIDTH,
+    RAISED, SECTION, SIDEBAR, SIDEBAR_WIDTH, STRONG, TEAM_ON, TEXT, TITLE, color,
 };
 
 #[derive(Default)]
@@ -49,6 +50,7 @@ pub struct Shell {
     pub search: Search,
     pub approvals: Approvals,
     pub notes: Notes,
+    pub calls: Calls,
     pub browsers: Browsers,
     /// The line to the room, once signed in.
     pub room: Option<Room>,
@@ -92,6 +94,7 @@ impl Shell {
         }
         let me = self.teams.get(i).and_then(|team| team.me.clone());
         self.work.show_team(self.room.as_ref(), self.team_id().map(str::to_owned), me);
+        calls::show_team(self);
     }
 }
 
@@ -209,7 +212,7 @@ pub fn view(s: &Shell, cx: &mut Cx<Shell>) -> El {
         shell = shell.child(if docked { panel } else { panel.pin(None, Some(0.0), Some(0.0), Some(0.0)) });
     }
     // Popovers, at the root so no scrolling list clips them.
-    shell.children(private::overlays(s)).children(pairs::overlays(s))
+    shell.children(private::overlays(s)).children(pairs::overlays(s)).children(calls::overlays(s))
 }
 
 /// `.rail`: Direct messages, then each team by its initials, then Add a team.
@@ -348,7 +351,8 @@ fn sidebar(s: &Shell) -> El {
         .children(chat::channel_rows(&s.chat, s.place))
         .children(pairs::sidebar(s))
         .children(work::sidebar(&s.work, s.place))
-        .child(section("voice", "Voice", "Add a voice room"));
+        .child(section("voice", "Voice", "Add a voice room"))
+        .children(calls::voice_rooms(s));
     col()
         .key("sidebar")
         .w(SIDEBAR_WIDTH)
@@ -356,6 +360,26 @@ fn sidebar(s: &Shell) -> El {
         .fill(color(SIDEBAR))
         .child(head)
         .child(list)
+        .children(calls::connected_panel(s))
+        .child(me_bar(s))
+}
+
+/// `.me`: you, at the sidebar's foot, with your mute and deafen.
+fn me_bar(s: &Shell) -> El {
+    let me = s.teams.get(s.team).and_then(|team| team.me.as_deref()).unwrap_or("");
+    let name = s.chat.names().get(me).map_or("You", String::as_str);
+    row()
+        .key("me")
+        .w_full()
+        .px(10.0)
+        .py(8.0)
+        .gap(8.0)
+        .center_y()
+        .fill(color(DOCK))
+        .border_sides([1.0, 0.0, 0.0, 0.0], color(LINE))
+        .child(chat::face(me, name, 32.0))
+        .child(text(name).key("me/name").font(STRONG).color(color(TEXT)).truncate().grow(1.0).min_w(0.0))
+        .children(calls::user_buttons(s))
 }
 
 /// `.row`, and `.row.on` for the place the main view shows.

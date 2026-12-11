@@ -475,7 +475,11 @@ fn site_and_socket() -> (TcpListener, TcpListener) {
 fn serve_http(stream: TcpStream, shared: &Shared, is_board: bool) {
     let mut reader = BufReader::new(stream.try_clone().unwrap());
     let mut line = String::new();
-    reader.read_line(&mut line).unwrap();
+    // A bridge killed mid-connect can open a connection and close it unsent:
+    // that is no request, so answer nothing rather than read it as one.
+    if reader.read_line(&mut line).unwrap_or(0) == 0 || line.trim().is_empty() {
+        return;
+    }
     let mut words = line.split_whitespace();
     let (method, path) = (
         words.next().unwrap_or("").to_owned(),
