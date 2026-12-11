@@ -217,7 +217,7 @@ impl Inbox {
         let (Some(room), Some(team)) = (room, team) else { return };
         let mut args = Map::new();
         args.insert("teamId".into(), Value::String(team.clone()));
-        self.watch = Some(room.watch("inbox.get", args, move |s, _, answer| {
+        self.watch = Some(room.watch_saying_late("inbox.get", args, move |s, _, answer| {
             // An answer already on its way when the team changed is the old team's.
             if s.team_id() == Some(team.as_str()) {
                 s.inbox.apply(answer);

@@ -119,10 +119,12 @@ impl Shell {
     }
 }
 
-/// Try again, after the room couldn't be reached: watches the shown team's Inbox, conversations
-/// and members anew.
+/// Try again, after the room couldn't be reached: watches the Inbox and the members anew,
+/// leaving the view, conversation and call as they are.
 pub(crate) fn reconnect(s: &mut Shell) {
-    s.open_team(s.team);
+    let Some(room) = s.room.clone() else { return };
+    s.inbox.show_team(Some(&room), s.team_id().map(str::to_owned));
+    s.chat.watch_members(&room);
 }
 
 /// Shows the confirmation `key` for `motion::CONFIRM_HOLD`, then lets it go: one at a time,
