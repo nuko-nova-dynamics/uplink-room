@@ -211,6 +211,40 @@ pub fn from_html(page: &str) -> Rc<str> {
     PAGES.with(|pages| pages.borrow_mut().get_or_convert(hash, || html::to_markdown(page).into()))
 }
 
+/// A mention at the start of `text`, `<@memberId>` or `<@run:runId>` (lib/chat.ts, `TOKEN`): its
+/// id, whether it names a run, and its length. Markdown reads one as plain text, so an HTML
+/// page's text keeps it as written (see `html`) for the chat to name.
+pub fn mention_token(text: &str) -> Option<(&str, bool, usize)> {
+    let after = text.strip_prefix("<@")?;
+    let (run, id) = match after.strip_prefix("run:") {
+        Some(id) => (true, id),
+        None => (false, after),
+    };
+    let len = id.bytes().take_while(|b| b.is_ascii_digit() || b.is_ascii_lowercase()).count();
+    if !(8..=64).contains(&len) || !id[len..].starts_with('>') {
+        return None;
+    }
+    Some((&id[..len], run, text.len() - id.len() + len + 1))
+}
+
+/// Where Markdown shows `source` as written, so an escape there would show: its code spans and
+/// code blocks, and raw HTML (which the views draw as text).
+pub fn verbatim(source: &str) -> Vec<Range<usize>> {
+    use pulldown_cmark::{Event, Options, Parser, Tag};
+    // Rune's Markdown view parses with these.
+    let options = Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TABLES | Options::ENABLE_TASKLISTS;
+    Parser::new_ext(source, options)
+        .into_offset_iter()
+        .filter(|(event, _)| {
+            matches!(
+                event,
+                Event::Code(_) | Event::Html(_) | Event::InlineHtml(_) | Event::Start(Tag::CodeBlock(_) | Tag::HtmlBlock)
+            )
+        })
+        .map(|(_, range)| range)
+        .collect()
+}
+
 /// Writes `text` into Markdown as itself: its ASCII punctuation escaped.
 pub fn escape(text: &str) -> String {
     let mut out = String::with_capacity(text.len());

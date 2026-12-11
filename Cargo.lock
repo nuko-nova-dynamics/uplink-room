@@ -6972,6 +6972,7 @@ dependencies = [
  "livekit",
  "nokhwa",
  "objc2-core-graphics",
+ "pulldown-cmark",
  "pulseaudio",
  "reqwest 0.13.5",
  "ring",

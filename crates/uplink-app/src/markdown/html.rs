@@ -742,14 +742,22 @@ struct Inline {
 }
 
 impl Inline {
-    /// Page text, escaped, with its runs of white space as one space (HTML's own rule).
+    /// Page text, escaped, with its runs of white space as one space (HTML's own rule). A
+    /// mention stays as written, for the chat to show as the name it stands for.
     fn text(&mut self, text: &str) {
-        for c in text.chars() {
+        let mut rest = text;
+        while let Some(c) = rest.chars().next() {
+            if let Some((_, _, len)) = super::mention_token(rest) {
+                self.out.push_str(&rest[..len]);
+                rest = &rest[len..];
+                continue;
+            }
             if c.is_ascii_whitespace() {
                 self.space();
             } else {
                 push_escaped(&mut self.out, c);
             }
+            rest = &rest[c.len_utf8()..];
         }
     }
 
