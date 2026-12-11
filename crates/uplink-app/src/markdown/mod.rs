@@ -166,13 +166,41 @@ pub fn doc(key: &str, source: &str) -> El {
     DOC_STYLE.with(|style| view.render(style)).key(key.to_owned()).w_full()
 }
 
-/// How many converted pages are kept: the HTML messages and the page on screen.
-const PAGES_KEPT: usize = 64;
+/// How many converted pages are kept: every HTML message a conversation loads (it loads at most
+/// 200, `chat::MOST`) and the page open in a project's files, with room to spare.
+const PAGES_KEPT: usize = 256;
+
+/// Converted pages, by a hash of their HTML, each with when it was last used, so a page on
+/// screen converts once and not every frame. Past [`PAGES_KEPT`] the page used longest ago goes.
+#[derive(Default)]
+struct Pages {
+    pages: HashMap<u64, (Rc<str>, u64)>,
+    /// Counts each use, to order them.
+    uses: u64,
+}
+
+impl Pages {
+    fn get_or_convert(&mut self, hash: u64, convert: impl FnOnce() -> Rc<str>) -> Rc<str> {
+        self.uses += 1;
+        let now = self.uses;
+        if let Some((markdown, used)) = self.pages.get_mut(&hash) {
+            *used = now;
+            return markdown.clone();
+        }
+        if self.pages.len() >= PAGES_KEPT {
+            let oldest = self.pages.iter().min_by_key(|(_, (_, used))| *used).map(|(hash, _)| *hash);
+            if let Some(oldest) = oldest {
+                self.pages.remove(&oldest);
+            }
+        }
+        let markdown = convert();
+        self.pages.insert(hash, (markdown.clone(), now));
+        markdown
+    }
+}
 
 thread_local! {
-    /// Pages already converted, by a hash of their HTML, so a page on screen converts once and
-    /// not every frame.
-    static PAGES: RefCell<HashMap<u64, Rc<str>>> = RefCell::new(HashMap::new());
+    static PAGES: RefCell<Pages> = RefCell::new(Pages::default());
 }
 
 /// An HTML page as Markdown (see `html`), converted once while it's on screen.
@@ -180,18 +208,41 @@ pub fn from_html(page: &str) -> Rc<str> {
     let mut hash = DefaultHasher::new();
     page.hash(&mut hash);
     let hash = hash.finish();
-    PAGES.with(|pages| {
-        let mut pages = pages.borrow_mut();
-        if let Some(markdown) = pages.get(&hash) {
-            return markdown.clone();
-        }
-        if pages.len() >= PAGES_KEPT {
-            pages.clear();
-        }
-        let markdown: Rc<str> = html::to_markdown(page).into();
-        pages.insert(hash, markdown.clone());
-        markdown
-    })
+    PAGES.with(|pages| pages.borrow_mut().get_or_convert(hash, || html::to_markdown(page).into()))
+}
+
+/// A mention at the start of `text`, `<@memberId>` or `<@run:runId>` (lib/chat.ts, `TOKEN`): its
+/// id, whether it names a run, and its length. Markdown reads one as plain text, so an HTML
+/// page's text keeps it as written (see `html`) for the chat to name.
+pub fn mention_token(text: &str) -> Option<(&str, bool, usize)> {
+    let after = text.strip_prefix("<@")?;
+    let (run, id) = match after.strip_prefix("run:") {
+        Some(id) => (true, id),
+        None => (false, after),
+    };
+    let len = id.bytes().take_while(|b| b.is_ascii_digit() || b.is_ascii_lowercase()).count();
+    if !(8..=64).contains(&len) || !id[len..].starts_with('>') {
+        return None;
+    }
+    Some((&id[..len], run, text.len() - id.len() + len + 1))
+}
+
+/// Where Markdown shows `source` as written, so an escape there would show: its code spans and
+/// code blocks, and raw HTML (which the views draw as text).
+pub fn verbatim(source: &str) -> Vec<Range<usize>> {
+    use pulldown_cmark::{Event, Options, Parser, Tag};
+    // Rune's Markdown view parses with these.
+    let options = Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TABLES | Options::ENABLE_TASKLISTS;
+    Parser::new_ext(source, options)
+        .into_offset_iter()
+        .filter(|(event, _)| {
+            matches!(
+                event,
+                Event::Code(_) | Event::Html(_) | Event::InlineHtml(_) | Event::Start(Tag::CodeBlock(_) | Tag::HtmlBlock)
+            )
+        })
+        .map(|(_, range)| range)
+        .collect()
 }
 
 /// Writes `text` into Markdown as itself: its ASCII punctuation escaped.

@@ -554,64 +554,75 @@ pub(crate) fn tag(label: &str) -> El {
         .child(text(label).font(TAG).color(color(MUTED)))
 }
 
-/// `.msg p`: the message's words as Markdown, with its mentions as names in the link color.
+/// `.msg p`: the message's words as Markdown, with its mentions as names in the link color. An
+/// HTML message reads as the Markdown it converts to, its mentions kept as written.
 fn body_view(key: &str, chat: &Chat, message: &Message) -> El {
     if message.deleted_at.is_some() {
         return text("Message deleted").key(key.to_owned()).font(MESSAGE).color(color(FAINT)).mt(2.0);
     }
-    if message.format.as_deref() == Some("html") {
-        return markdown::message(key, &markdown::from_html(&message.body), &[], message.edited_at.is_some()).mt(2.0);
-    }
-    let (source, mentions) = mentions_as(&message.body, &chat.names, &message.addressed_runs, markdown::escape);
+    let page;
+    let body = if message.format.as_deref() == Some("html") {
+        page = markdown::from_html(&message.body);
+        &*page
+    } else {
+        message.body.as_str()
+    };
+    let (source, mentions) = markdown_mentions(body, &chat.names, &message.addressed_runs);
     let mentions: Vec<_> = mentions.into_iter().map(|(start, end)| start..end).collect();
     markdown::message(key, &source, &mentions, message.edited_at.is_some()).mt(2.0)
+}
+
+/// [`mentions`] in Markdown: each name escaped where Markdown reads it, and written as is in
+/// code and raw HTML, which show it as written.
+fn markdown_mentions(
+    body: &str,
+    names: &HashMap<String, String>,
+    runs: &[super::AddressedRun],
+) -> (String, Vec<(usize, usize)>) {
+    let verbatim = if body.contains("<@") { markdown::verbatim(body) } else { Vec::new() };
+    mentions_as(body, names, runs, |at, name| {
+        if verbatim.iter().any(|range| range.contains(&at)) { name.to_owned() } else { markdown::escape(name) }
+    })
 }
 
 /// The body with each `<@memberId>` and `<@run:runId>` written as the name it stands for, and
 /// where each mention and `@everyone` is in it (lib/chat.ts, `TOKEN` and `encodeMentions`).
 pub(crate) fn mentions(body: &str, names: &HashMap<String, String>, runs: &[super::AddressedRun]) -> (String, Vec<(usize, usize)>) {
-    mentions_as(body, names, runs, str::to_owned)
+    mentions_as(body, names, runs, |_, name| name.to_owned())
 }
 
-/// [`mentions`], with each name written by `write` (escaped, for Markdown).
+/// [`mentions`], with each name written by `write`, given where its mention starts in `body`.
 fn mentions_as(
     body: &str,
     names: &HashMap<String, String>,
     runs: &[super::AddressedRun],
-    write: impl Fn(&str) -> String,
+    write: impl Fn(usize, &str) -> String,
 ) -> (String, Vec<(usize, usize)>) {
     let mut out = String::with_capacity(body.len());
     let mut ranges = Vec::new();
     let mut rest = body;
     while let Some(at) = rest.find("<@") {
         out.push_str(&rest[..at]);
-        let after = &rest[at + 2..];
-        let (run, id_start) = match after.strip_prefix("run:") {
-            Some(id) => (true, id),
-            None => (false, after),
-        };
-        let len = id_start.bytes().take_while(|b| b.is_ascii_digit() || b.is_ascii_lowercase()).count();
-        let name = if (8..=64).contains(&len) && id_start[len..].starts_with('>') {
-            let id = &id_start[..len];
-            if run {
+        let token = &rest[at..];
+        let named = markdown::mention_token(token).and_then(|(id, run, len)| {
+            let name = if run {
                 runs.iter().find(|r| r.run_id == id).map(|r| r.label.clone())
             } else {
                 names.get(id).cloned()
-            }
-        } else {
-            None
-        };
-        match name {
-            Some(name) => {
+            };
+            name.map(|name| (name, len))
+        });
+        match named {
+            Some((name, len)) => {
                 let start = out.len();
                 out.push('@');
-                out.push_str(&write(&name));
+                out.push_str(&write(body.len() - token.len(), &name));
                 ranges.push((start, out.len()));
-                rest = &id_start[len + 1..];
+                rest = &token[len..];
             }
             None => {
                 out.push_str("<@");
-                rest = after;
+                rest = &token[2..];
             }
         }
     }
@@ -836,4 +847,75 @@ pub fn thread_panel(chat: &Chat) -> El {
             .children(items),
     );
     panel.child(composer(chat, "thread/composer", &thread.root, "Reply", &[], true, PRIMARY))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+
+    use rune_kit::markdown::{Block, parse};
+
+    use super::markdown_mentions;
+    use crate::chat::AddressedRun;
+    use crate::markdown;
+
+    const MEMBER: &str = "mreef00001";
+    const RUN: &str = "rrun000001";
+
+    fn names() -> HashMap<String, String> {
+        HashMap::from([(MEMBER.to_owned(), "Reef_bot".to_owned())])
+    }
+
+    fn runs() -> Vec<AddressedRun> {
+        vec![AddressedRun { run_id: RUN.to_owned(), label: "Deploy *fix*".to_owned() }]
+    }
+
+    /// The source with each mention, and what it reads as, a line per block.
+    fn read(body: &str) -> (String, Vec<String>, Vec<String>) {
+        let (source, ranges) = markdown_mentions(body, &names(), &runs());
+        let marked = ranges.iter().map(|&(start, end)| source[start..end].to_owned()).collect();
+        let shown = parse(&source)
+            .iter()
+            .map(|block| match block {
+                Block::Para(inline) | Block::Heading(_, inline) => inline.text.clone(),
+                Block::Code(code) => code.trim_end().to_owned(),
+                other => format!("{other:?}"),
+            })
+            .collect();
+        (source, marked, shown)
+    }
+
+    /// Text without the thin spaces and direction marks a code span is drawn with.
+    fn plain(text: &str) -> String {
+        text.chars().filter(|c| !matches!(c, '\u{202f}' | '\u{2066}' | '\u{2069}')).collect()
+    }
+
+    #[test]
+    fn a_mention_reads_as_its_name_in_text_code_spans_and_code_blocks() {
+        let body = format!("Ask <@{MEMBER}> about `<@{MEMBER}>`\n\n```\nping <@{MEMBER}> and <@run:{RUN}>\n```");
+        let (source, marked, shown) = read(&body);
+        assert_eq!(marked, ["@Reef\\_bot", "@Reef_bot", "@Reef_bot", "@Deploy *fix*"], "{source}");
+        assert_eq!(plain(&shown[0]), "Ask @Reef_bot about @Reef_bot");
+        assert_eq!(shown[1], "ping @Reef_bot and @Deploy *fix*");
+    }
+
+    #[test]
+    fn a_mention_in_raw_html_reads_as_its_name() {
+        // A message's raw HTML draws as the text it is, so the name isn't escaped there.
+        let (source, marked, _) = read(&format!("<div>\nfrom <@{MEMBER}>\n</div>\n\nand <span><@{MEMBER}></span>"));
+        assert_eq!(source, "<div>\nfrom @Reef_bot\n</div>\n\nand <span>@Reef\\_bot</span>");
+        assert_eq!(marked, ["@Reef_bot", "@Reef\\_bot"]);
+    }
+
+    #[test]
+    fn an_html_messages_mentions_read_as_names_in_the_link_color() {
+        let page = format!(
+            "<p>Hi <@{MEMBER}> &amp; &lt;@run:{RUN}&gt;, <b>see</b> <code>&lt;@{MEMBER}&gt;</code></p>\
+             <p>Not one: <@nobody0001> and @everyone</p>"
+        );
+        let (source, marked, shown) = read(&markdown::from_html(&page));
+        assert_eq!(marked, ["@Reef\\_bot", "@Deploy \\*fix\\*", "@Reef_bot", "@everyone"], "{source}");
+        assert_eq!(plain(&shown[0]), "Hi @Reef_bot & @Deploy *fix*, see @Reef_bot");
+        assert_eq!(shown[1], "Not one: <@nobody0001> and @everyone");
+    }
 }

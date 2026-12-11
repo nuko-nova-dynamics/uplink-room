@@ -302,6 +302,28 @@ fn joining_with_an_invite_since_replaced_or_put_away_leaves_the_one_shown_alone(
 }
 
 #[test]
+fn making_a_team_leaves_an_invite_opened_meanwhile_alone() {
+    let mut rt = at(Step::Team);
+    rt.update(|s, _| {
+        s.setup.busy = true;
+        super::open_invite(s, "uri_fedcba9876543210".into());
+        super::made(s, None, Ok(json!("t-new")));
+    });
+    settle(&mut rt);
+    let mut shown_now = (None, None);
+    rt.update(|s, _| shown_now = (s.setup.joining.as_ref().map(|j| j.token.clone()), s.setup.joined.clone()));
+    assert_eq!(shown_now, (Some("uri_fedcba9876543210".to_owned()), None), "the invite stays, and the new team doesn't open over it");
+    rt.update(|s, _| super::made(s, None, Err("Couldn't make the team.".into())));
+    settle(&mut rt);
+    assert!(!shown(&rt, "setup/problem"), "making the team's refusal isn't the invite's");
+
+    let mut rt = at(Step::Team);
+    rt.update(|s, _| super::made(s, None, Err("Couldn't make the team.".into())));
+    settle(&mut rt);
+    assert_eq!(said(&rt, "setup/problem"), "Couldn't make the team.");
+}
+
+#[test]
 fn an_invite_for_another_account_offers_signing_in_again() {
     let mut preview = sample_preview();
     preview["account"] = json!("other");

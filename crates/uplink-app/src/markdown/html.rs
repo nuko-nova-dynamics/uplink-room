@@ -6,6 +6,8 @@
 //! block's language is ignored, and a link stays a link only to a web page or a mail address.
 //! The page's own text is escaped, so it reads as written and never as Markdown or HTML.
 
+use std::collections::HashMap;
+
 use ego_tree::NodeRef;
 use scraper::{Html, Node};
 
@@ -42,7 +44,44 @@ pub(super) const TOO_MUCH: &str = "This page is too large or nests too deeply to
 
 /// Void elements, which never nest.
 const VOID: &[&str] = &[
-    "area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param", "source", "track", "wbr",
+    "area", "base", "basefont", "bgsound", "br", "col", "embed", "frame", "hr", "img", "input", "keygen", "link", "meta",
+    "param", "source", "track", "wbr",
+];
+
+/// HTML's "special" elements: an end tag for any other element can't close past one of them.
+const SPECIAL: &[&str] = &[
+    "address", "applet", "area", "article", "aside", "base", "basefont", "bgsound", "blockquote", "body", "br", "button",
+    "caption", "center", "col", "colgroup", "dd", "details", "dir", "div", "dl", "dt", "embed", "fieldset",
+    "figcaption", "figure", "footer", "form", "frame", "frameset", "h1", "h2", "h3", "h4", "h5", "h6", "head", "header",
+    "hgroup", "hr", "html", "iframe", "img", "input", "keygen", "li", "link", "listing", "main", "marquee", "menu",
+    "meta", "nav", "noembed", "noframes", "noscript", "object", "ol", "p", "param", "plaintext", "pre", "script",
+    "search", "section", "select", "source", "style", "summary", "table", "tbody", "td", "template", "textarea",
+    "tfoot", "th", "thead", "title", "tr", "track", "ul", "wbr", "xmp",
+];
+
+/// Where HTML's "in scope" search for an open element stops.
+const SCOPE: &[&str] = &["applet", "caption", "html", "table", "td", "th", "marquee", "object", "template"];
+
+/// Start tags that close an open `p` first (HTML leaves `table` out in quirks mode, so it's
+/// left out here: the count then reads deeper, never shallower).
+const CLOSES_P: &[&str] = &[
+    "address", "article", "aside", "blockquote", "center", "details", "dialog", "dir", "div", "dl", "fieldset",
+    "figcaption", "figure", "footer", "header", "hgroup", "main", "menu", "nav", "ol", "p", "search", "section",
+    "summary", "ul", "h1", "h2", "h3", "h4", "h5", "h6", "pre", "listing", "form", "plaintext", "hr", "xmp", "li", "dd",
+    "dt",
+];
+
+/// Elements whose content is text up to their own end tag (outside SVG and MathML).
+const RAW_TEXT: &[&str] = &["script", "style", "xmp", "iframe", "noembed", "noframes", "textarea", "title"];
+
+/// Elements that start HTML again inside SVG or MathML.
+const INTEGRATION: &[&str] = &["foreignobject", "desc", "title", "mi", "mo", "mn", "ms", "mtext", "annotation-xml"];
+
+/// HTML elements that end SVG or MathML when they start in it, so `/>` doesn't close them.
+const BREAKOUT: &[&str] = &[
+    "b", "big", "blockquote", "body", "br", "center", "code", "dd", "div", "dl", "dt", "em", "embed", "font", "h1",
+    "h2", "h3", "h4", "h5", "h6", "head", "hr", "i", "img", "li", "listing", "menu", "meta", "nobr", "ol", "p", "pre",
+    "ruby", "s", "small", "span", "strong", "strike", "sub", "sup", "table", "tt", "u", "ul", "var",
 ];
 
 /// The page `source` as Markdown.
@@ -57,31 +96,398 @@ pub fn to_markdown(source: &str) -> String {
     out
 }
 
-/// About how deep the page's tags nest, from its text alone: each start tag opens a level and
-/// each end tag closes one. It can only read deeper than the page is (an unclosed `<p>`), never
-/// shallower, so a page under the limit really is.
-fn nesting(source: &str) -> usize {
+/// About how deep the page's elements nest, from its text alone, in time that grows with the
+/// page's length only. It reads the tags as HTML's tokenizer does (comments, quoted attributes,
+/// and the text of `script`, `style` and `textarea` hold no tags) and keeps the open elements
+/// as HTML's tree builder does: an end tag closes its element and those open inside it, and the
+/// end tags HTML lets a page leave out are implied (a `<li>` closes the item before it, a `<p>`
+/// or a `<div>` closes an open paragraph, a `<td>` the cell before it, and so on).
+///
+/// Where it can't follow HTML exactly it keeps an element open that HTML might close, so it
+/// reads deeper than the page, not shallower, but for the `html` and `body` HTML adds itself.
+/// It stops counting past [`MOST_NESTING`].
+pub(super) fn nesting(source: &str) -> usize {
     let bytes = source.as_bytes();
-    let (mut depth, mut most) = (0usize, 0usize);
+    let mut open = Open::default();
+    let mut most = 0;
     let mut i = 0;
     while let Some(at) = bytes[i..].iter().position(|b| *b == b'<') {
         i += at + 1;
+        let foreign = open.in_foreign();
         match bytes.get(i) {
-            Some(b'/') => depth = depth.saturating_sub(1),
+            Some(b'!') => i = after_declaration(bytes, i + 1, foreign),
+            Some(b'?') => i = after(bytes, i, b">"),
+            Some(b'/') => match bytes.get(i + 1) {
+                Some(b) if b.is_ascii_alphabetic() => {
+                    let Some((name, end, _)) = tag(source, i + 1) else { break };
+                    i = end;
+                    end_tag(&mut open, &name);
+                }
+                Some(b'>') => i += 2,
+                Some(_) => i = after(bytes, i, b">"),
+                None => break,
+            },
             Some(b) if b.is_ascii_alphabetic() => {
-                let name_end = bytes[i..].iter().position(|b| !b.is_ascii_alphanumeric()).map_or(bytes.len(), |n| i + n);
-                let name = source[i..name_end].to_ascii_lowercase();
-                let tag_end = bytes[name_end..].iter().position(|b| *b == b'>').map_or(bytes.len(), |n| name_end + n);
-                let closes_itself = tag_end > 0 && bytes.get(tag_end - 1) == Some(&b'/');
-                if !VOID.contains(&name.as_str()) && !closes_itself {
-                    depth += 1;
-                    most = most.max(depth);
+                let Some((name, end, closes_itself)) = tag(source, i) else { break };
+                i = end;
+                if foreign {
+                    if !closes_itself || BREAKOUT.contains(&name.as_str()) {
+                        open.push(name);
+                    }
+                } else {
+                    start_tag(&mut open, &name, closes_itself);
+                    if name == "plaintext" {
+                        // The rest of the page is its text.
+                        return most.max(open.len());
+                    }
+                    if open.last() == Some(name.as_str()) && RAW_TEXT.contains(&name.as_str()) {
+                        let Some(end) = raw_text_end(bytes, i, &name) else { break };
+                        i = end;
+                    }
+                }
+                most = most.max(open.len());
+                if most > MOST_NESTING {
+                    return most;
                 }
             }
             _ => {}
         }
     }
     most
+}
+
+/// The kinds of element the tree builder's searches for an open element stop at.
+#[derive(Clone, Copy)]
+enum Stop {
+    /// [`SCOPE`]: "in scope".
+    Scope,
+    /// In button scope: [`SCOPE`] and `button`.
+    Button,
+    /// In list item scope: [`SCOPE`], `ol` and `ul`.
+    ListItem,
+    /// In table scope: `html`, `table` and `template`.
+    Table,
+    /// Any element of [`SPECIAL`].
+    Special,
+    /// A special element but `address`, `div` and `p` (where looking for an item to close stops).
+    Item,
+}
+
+const STOPS: usize = 6;
+
+/// The open elements, innermost last, kept so each search for one takes about the same time
+/// however many are open.
+#[derive(Default)]
+struct Open {
+    names: Vec<String>,
+    /// For each open element, the index of the innermost of each [`Stop`] at or under it.
+    stops: Vec<[Option<usize>; STOPS]>,
+    /// For each open element, whether what opens in it is SVG or MathML.
+    foreign: Vec<bool>,
+    /// Where each name is open, innermost last.
+    at: HashMap<String, Vec<usize>>,
+}
+
+impl Open {
+    fn len(&self) -> usize {
+        self.names.len()
+    }
+
+    fn last(&self) -> Option<&str> {
+        self.names.last().map(String::as_str)
+    }
+
+    fn in_foreign(&self) -> bool {
+        self.foreign.last().copied().unwrap_or(false)
+    }
+
+    fn push(&mut self, name: String) {
+        let index = self.names.len();
+        let mut stops = self.stops.last().copied().unwrap_or([None; STOPS]);
+        let n = name.as_str();
+        let scope = SCOPE.contains(&n);
+        let special = SPECIAL.contains(&n);
+        for (stop, kind) in [
+            (Stop::Scope, scope),
+            (Stop::Button, scope || n == "button"),
+            (Stop::ListItem, scope || matches!(n, "ol" | "ul")),
+            (Stop::Table, matches!(n, "html" | "table" | "template")),
+            (Stop::Special, special),
+            (Stop::Item, special && !matches!(n, "address" | "div" | "p")),
+        ] {
+            if kind {
+                stops[stop as usize] = Some(index);
+            }
+        }
+        let foreign = match n {
+            "svg" | "math" => true,
+            n if INTEGRATION.contains(&n) => false,
+            _ => self.in_foreign(),
+        };
+        self.stops.push(stops);
+        self.foreign.push(foreign);
+        self.at.entry(name.clone()).or_default().push(index);
+        self.names.push(name);
+    }
+
+    /// Closes the elements open from `len` in.
+    fn truncate(&mut self, len: usize) {
+        while self.names.len() > len {
+            let Some(name) = self.names.pop() else { break };
+            if let Some(at) = self.at.get_mut(&name) {
+                at.pop();
+            }
+        }
+        self.stops.truncate(len);
+        self.foreign.truncate(len);
+    }
+
+    /// Closes the innermost element named one of `names` and those open inside it, if no
+    /// element of the kind `stop` is open inside it.
+    fn close(&mut self, names: &[&str], stop: Stop) {
+        let target = names.iter().filter_map(|name| self.at.get(*name).and_then(|at| at.last().copied())).max();
+        let Some(target) = target else { return };
+        let stopped_at = self.stops.last().and_then(|stops| stops[stop as usize]);
+        if stopped_at.is_none_or(|at| at <= target) {
+            self.truncate(target);
+        }
+    }
+
+    fn close_if_current(&mut self, names: &[&str]) {
+        if self.last().is_some_and(|name| names.contains(&name)) {
+            self.truncate(self.len() - 1);
+        }
+    }
+}
+
+/// A start tag `name` (lowercase) opening, after the end tags it implies.
+fn start_tag(open: &mut Open, name: &str, closes_itself: bool) {
+    const HEADINGS: &[&str] = &["h1", "h2", "h3", "h4", "h5", "h6"];
+    match name {
+        "li" => open.close(&["li"], Stop::Item),
+        "dd" | "dt" => open.close(&["dd", "dt"], Stop::Item),
+        "td" | "th" => {
+            open.close(&["td", "th"], Stop::Table);
+            implied_row(open, true);
+        }
+        "tr" => {
+            open.close(&["tr"], Stop::Table);
+            implied_row(open, false);
+        }
+        "tbody" | "thead" | "tfoot" => open.close(&["tbody", "thead", "tfoot"], Stop::Table),
+        "option" => open.close_if_current(&["option"]),
+        "optgroup" => {
+            open.close_if_current(&["option"]);
+            open.close_if_current(&["optgroup"]);
+        }
+        "rb" | "rp" | "rt" | "rtc" => open.close_if_current(&["rb", "rp", "rt", "rtc"]),
+        // A link or `nobr` inside another closes it, when nothing special sits between them.
+        "a" | "nobr" => open.close(&[name], Stop::Special),
+        "button" => open.close(&["button"], Stop::Scope),
+        _ => {}
+    }
+    if CLOSES_P.contains(&name) {
+        open.close(&["p"], Stop::Button);
+    }
+    if HEADINGS.contains(&name) {
+        open.close_if_current(HEADINGS);
+    }
+    // `<html>`, `<head>` and `<body>` add nothing: HTML makes one of each whatever the page says.
+    // `/>` closes no HTML element (a void one never opens), only `<svg/>` and `<math/>`.
+    let closed = closes_itself && matches!(name, "svg" | "math");
+    if !closed && !VOID.contains(&name) && !matches!(name, "html" | "head" | "body") {
+        open.push(name.to_owned());
+    }
+}
+
+/// An end tag `name` (lowercase): it closes its element and those open inside it, where HTML
+/// would find it open, and is ignored where it wouldn't.
+fn end_tag(open: &mut Open, name: &str) {
+    match name {
+        "html" | "head" | "body" | "br" => {}
+        "p" => open.close(&["p"], Stop::Button),
+        "li" => open.close(&["li"], Stop::ListItem),
+        "td" | "th" | "tr" | "tbody" | "thead" | "tfoot" | "table" => open.close(&[name], Stop::Table),
+        "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => open.close(&["h1", "h2", "h3", "h4", "h5", "h6"], Stop::Scope),
+        name if SPECIAL.contains(&name) => open.close(&[name], Stop::Scope),
+        // Any other element, a link or `b` among them: not past a special element.
+        name => open.close(&[name], Stop::Special),
+    }
+}
+
+/// A cell or row straight in a table gets the `tbody` (and a cell the `tr`) HTML adds for it.
+fn implied_row(open: &mut Open, cell: bool) {
+    if open.last() == Some("table") {
+        open.push("tbody".to_owned());
+    }
+    if cell && open.last().is_some_and(|name| matches!(name, "tbody" | "thead" | "tfoot")) {
+        open.push("tr".to_owned());
+    }
+}
+
+/// HTML's white space between a tag's parts.
+fn tag_space(b: u8) -> bool {
+    matches!(b, b'\t' | b'\n' | b'\x0c' | b'\r' | b' ')
+}
+
+/// The tag whose name starts at `from`: its name in lowercase, where it ends, and whether it
+/// ends in `/>`. `None` when the page ends inside it (HTML drops such a tag).
+fn tag(source: &str, from: usize) -> Option<(String, usize, bool)> {
+    let bytes = source.as_bytes();
+    let name_end = bytes[from..].iter().position(|b| tag_space(*b) || matches!(b, b'/' | b'>')).map_or(bytes.len(), |n| from + n);
+    let name = source[from..name_end].to_ascii_lowercase();
+    let mut j = name_end;
+    let skip_space = |j: &mut usize| {
+        while bytes.get(*j).is_some_and(|b| tag_space(*b)) {
+            *j += 1;
+        }
+    };
+    loop {
+        skip_space(&mut j);
+        match *bytes.get(j)? {
+            b'>' => return Some((name, j + 1, false)),
+            b'/' => {
+                if bytes.get(j + 1) == Some(&b'>') {
+                    return Some((name, j + 2, true));
+                }
+                j += 1;
+            }
+            _ => {
+                // An attribute's name (its first character may be anything, `=` too), then
+                // perhaps `=` and its value, quoted or not.
+                j += 1;
+                while bytes.get(j).is_some_and(|b| !tag_space(*b) && !matches!(b, b'/' | b'>' | b'=')) {
+                    j += 1;
+                }
+                skip_space(&mut j);
+                if bytes.get(j) == Some(&b'=') {
+                    j += 1;
+                    skip_space(&mut j);
+                    match *bytes.get(j)? {
+                        quote @ (b'"' | b'\'') => j += 2 + bytes[j + 1..].iter().position(|b| *b == quote)?,
+                        b'>' => return Some((name, j + 1, false)),
+                        _ => {
+                            while bytes.get(j).is_some_and(|b| !tag_space(*b) && *b != b'>') {
+                                j += 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Where the text after `from` continues past the first `end`, or the page's end.
+fn after(bytes: &[u8], from: usize, end: &[u8]) -> usize {
+    find(bytes, from, end).map_or(bytes.len(), |at| at + end.len())
+}
+
+fn find(bytes: &[u8], from: usize, what: &[u8]) -> Option<usize> {
+    bytes.get(from..)?.windows(what.len()).position(|w| w == what).map(|at| from + at)
+}
+
+/// Where a `<!` declaration whose body starts at `from` ends: a comment at its `-->` (or
+/// `--!>`, or at once for `<!-->`), CDATA in SVG or MathML at its `]]>`, anything else at `>`.
+fn after_declaration(bytes: &[u8], from: usize, foreign: bool) -> usize {
+    let rest = &bytes[from.min(bytes.len())..];
+    if let Some(body) = rest.strip_prefix(b"--") {
+        if body.starts_with(b">") {
+            return from + 3;
+        }
+        if body.starts_with(b"->") {
+            return from + 4;
+        }
+        // The first `--` followed by `>` or `!>`.
+        let mut j = from + 2;
+        while let Some(at) = find(bytes, j, b"--") {
+            match bytes.get(at + 2) {
+                Some(b'>') => return at + 3,
+                Some(b'!') if bytes.get(at + 3) == Some(&b'>') => return at + 4,
+                _ => j = at + 1,
+            }
+        }
+        return bytes.len();
+    }
+    if foreign && rest.starts_with(b"[CDATA[") {
+        return after(bytes, from, b"]]>");
+    }
+    after(bytes, from, b">")
+}
+
+/// Where the text of a raw text element `name` that starts at `from` ends: at its end tag,
+/// which the next round reads. `None` if it runs to the page's end. A script's text follows
+/// HTML's rules for `<!--` and `<script>` inside it, which can hide a `</script>`.
+fn raw_text_end(bytes: &[u8], from: usize, name: &str) -> Option<usize> {
+    if name != "script" {
+        return end_tag_at(bytes, from, name);
+    }
+    #[derive(PartialEq)]
+    enum State {
+        Data,
+        Escaped,
+        DoubleEscaped,
+    }
+    let mut state = State::Data;
+    let mut i = from;
+    loop {
+        let at = i + bytes.get(i..)?.iter().position(|b| matches!(b, b'<' | b'-'))?;
+        let rest = &bytes[at..];
+        let next = match state {
+            State::Data if rest.starts_with(b"<!--") => {
+                state = State::Escaped;
+                // `<!--` also begins the `-->` that may end it at once.
+                at + 2
+            }
+            State::Data | State::Escaped if is_end_tag(rest, "script") => return Some(at),
+            State::Escaped if rest.starts_with(b"-->") => {
+                state = State::Data;
+                at + 3
+            }
+            State::Escaped if is_start_tag(rest, "script") => {
+                state = State::DoubleEscaped;
+                at + 7
+            }
+            State::DoubleEscaped if rest.starts_with(b"-->") => {
+                state = State::Data;
+                at + 3
+            }
+            State::DoubleEscaped if is_end_tag(rest, "script") => {
+                state = State::Escaped;
+                at + 8
+            }
+            _ => at + 1,
+        };
+        i = next;
+    }
+}
+
+/// Where the next end tag `name` after `from` starts.
+fn end_tag_at(bytes: &[u8], from: usize, name: &str) -> Option<usize> {
+    let mut i = from;
+    loop {
+        let at = i + bytes.get(i..)?.iter().position(|b| *b == b'<')?;
+        if is_end_tag(&bytes[at..], name) {
+            return Some(at);
+        }
+        i = at + 1;
+    }
+}
+
+/// Whether `rest` starts with `</name` and then white space, `/` or `>`, in any case.
+fn is_end_tag(rest: &[u8], name: &str) -> bool {
+    rest.starts_with(b"</") && names_tag(&rest[2..], name)
+}
+
+/// Whether `rest` starts with `<name` and then white space, `/` or `>`, in any case.
+fn is_start_tag(rest: &[u8], name: &str) -> bool {
+    rest.starts_with(b"<") && names_tag(&rest[1..], name)
+}
+
+fn names_tag(rest: &[u8], name: &str) -> bool {
+    rest.len() > name.len()
+        && rest[..name.len()].eq_ignore_ascii_case(name.as_bytes())
+        && (tag_space(rest[name.len()]) || matches!(rest[name.len()], b'/' | b'>'))
 }
 
 /// A block of the page, its inline text already Markdown.
@@ -336,14 +742,22 @@ struct Inline {
 }
 
 impl Inline {
-    /// Page text, escaped, with its runs of white space as one space (HTML's own rule).
+    /// Page text, escaped, with its runs of white space as one space (HTML's own rule). A
+    /// mention stays as written, for the chat to show as the name it stands for.
     fn text(&mut self, text: &str) {
-        for c in text.chars() {
+        let mut rest = text;
+        while let Some(c) = rest.chars().next() {
+            if let Some((_, _, len)) = super::mention_token(rest) {
+                self.out.push_str(&rest[..len]);
+                rest = &rest[len..];
+                continue;
+            }
             if c.is_ascii_whitespace() {
                 self.space();
             } else {
                 push_escaped(&mut self.out, c);
             }
+            rest = &rest[c.len_utf8()..];
         }
     }
 

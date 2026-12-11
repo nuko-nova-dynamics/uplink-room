@@ -1,7 +1,7 @@
 use rune_kit::markdown::{Block, Inline, parse};
 
-use super::html::{PICTURE, TOO_MUCH, to_markdown};
-use super::{escape, opens};
+use super::html::{PICTURE, TOO_MUCH, nesting, to_markdown};
+use super::{PAGES_KEPT, Pages, escape, opens};
 
 /// The blocks an HTML page reads as.
 fn page(html: &str) -> Vec<Block> {
@@ -185,6 +185,96 @@ fn a_deeply_nested_page_converts_or_says_it_cant() {
     assert!(started.elapsed().as_secs_f32() < 1.0);
 }
 
+/// How deep the elements of `html` nest once HTML has parsed it.
+fn parsed_depth(html: &str) -> usize {
+    let page = scraper::Html::parse_document(html);
+    let (mut depth, mut most) = (0, 0);
+    for edge in page.tree.root().traverse() {
+        match edge {
+            ego_tree::iter::Edge::Open(node) if node.value().is_element() => {
+                depth += 1;
+                most = most.max(depth);
+            }
+            ego_tree::iter::Edge::Close(node) if node.value().is_element() => depth -= 1,
+            _ => {}
+        }
+    }
+    most
+}
+
+#[test]
+fn end_tags_html_lets_a_page_leave_out_dont_count_as_nesting() {
+    let pages = [
+        format!("<ul>{}</ul>", "<li>An item".repeat(2_000)),
+        format!("<dl>{}</dl>", "<dt>Term<dd>Meaning".repeat(1_000)),
+        format!("<div>{}</div>", "<p>A paragraph".repeat(2_000)),
+        "<p>Before a list<ul><li>One<li>Two</ul>".repeat(1_000),
+        format!("<table>{}</table>", "<tr><td>A<td>B<th>C".repeat(1_000)),
+        format!("<table><thead><tr><th>A{}</table>", "<tbody><tr><td>B".repeat(1_000)),
+        format!("<select>{}</select>", "<optgroup label=x><option>A<option>B".repeat(1_000)),
+        "<h1>One<h2>Two<h3>Three".repeat(1_000),
+        "<p><a href=\"https://example.com\">a link<a href=\"https://example.com\">another</a>".repeat(1_000),
+        format!("<svg>{}</svg>", "<path d=\"M0 0\"/><circle r=\"1\"/>".repeat(1_000)),
+    ];
+    for page in &pages {
+        assert!(nesting(page) <= 8, "{} deep: {}", nesting(page), &page[..60]);
+        assert_ne!(to_markdown(page), TOO_MUCH, "{}", &page[..60]);
+    }
+}
+
+#[test]
+fn the_nesting_count_reads_no_shallower_than_html_parses() {
+    // Pages made to look shallow to a count that only matches `<` and `</`, each as deep as
+    // HTML parses it.
+    let tricks = [
+        "<div></span>",
+        "<div><!-- </div> -->",
+        "<div><!-- </div> --!>",
+        "<div title=\"</div>\">",
+        "<div title='</div>'>",
+        "<div/>",
+        "<div><style></div></style>",
+        "<div><textarea></div></textarea>",
+        "<div><title></div></title>",
+        "<div><script><!--<script></script></div></script>",
+        "<span><div></span>",
+        "<b><div></b>",
+        "<li><div></li>",
+        "<table><tr><td><table><tr><td>",
+        "<svg><foreignObject><x-a/>",
+        "<svg><desc><x-a/>",
+        "<ul><li><ul><li>",
+        "<p><button><p>",
+        "<p><table><p>",
+    ];
+    for trick in tricks {
+        let page = trick.repeat(60);
+        let (counted, parsed) = (nesting(&page), parsed_depth(&page));
+        // HTML adds `html` and `body` itself.
+        assert!(counted + 2 >= parsed, "{trick}: counted {counted}, parsed {parsed}");
+        if parsed >= 60 {
+            assert_eq!(to_markdown(&trick.repeat(1_000)), TOO_MUCH, "{trick}");
+        }
+    }
+}
+
+#[test]
+fn counting_a_large_page_takes_little_time() {
+    // 500 open elements, then a tag that looks among them, again and again.
+    let pages = [
+        format!("{}{}", "<span>".repeat(500), "</x>".repeat(400_000)),
+        format!("{}{}", "<i>".repeat(500), "<br>".repeat(400_000)),
+        format!("{}{}", "<div>".repeat(500), "<li>".repeat(400_000)),
+        format!("<svg>{}", "<g>".repeat(500) + &"<!---->".repeat(250_000)),
+    ];
+    for page in &pages {
+        let started = std::time::Instant::now();
+        nesting(page);
+        // Without optimizations: one that walked the open elements for each tag took minutes.
+        assert!(started.elapsed().as_secs_f32() < 5.0, "took {:?}", started.elapsed());
+    }
+}
+
 #[test]
 fn a_messages_markdown_reads_as_blocks() {
     let blocks = parse(
@@ -249,6 +339,37 @@ fn a_pipe_in_a_table_cells_code_stays_in_the_cell() {
     assert_eq!(plain(&table.rows[0][0].text), "ls | wc");
     assert_eq!(table.rows[1][0].text, "a | b");
     assert_eq!(links(&blocks), ["https://example.com/a|b"]);
+}
+
+#[test]
+fn a_conversation_of_many_html_messages_converts_each_once() {
+    let mut pages = Pages::default();
+    let mut converted = 0;
+    // Every HTML message of a long conversation, drawn on one rebuild and again on the next.
+    for _ in 0..3 {
+        for hash in 0..200 {
+            pages.get_or_convert(hash, || {
+                converted += 1;
+                "page".into()
+            });
+        }
+    }
+    assert_eq!(converted, 200);
+}
+
+#[test]
+fn past_the_bound_the_page_used_longest_ago_goes() {
+    let mut pages = Pages::default();
+    let keep = |pages: &mut Pages, hash: u64| pages.get_or_convert(hash, || format!("{hash}").into());
+    for hash in 0..PAGES_KEPT as u64 {
+        keep(&mut pages, hash);
+    }
+    // Page 0 is used again, so page 1 is the one used longest ago.
+    keep(&mut pages, 0);
+    keep(&mut pages, 10_000);
+    assert_eq!(pages.pages.len(), PAGES_KEPT);
+    assert!(pages.pages.contains_key(&0));
+    assert!(!pages.pages.contains_key(&1));
 }
 
 /// Text without the thin spaces and direction marks a code span is drawn with.
