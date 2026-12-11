@@ -18,6 +18,8 @@ dist=$3
 here=$(cd "$(dirname "$0")" && pwd)
 stage=$(mktemp -d)
 mkdir -p "$dist"
+# makensis runs from the script's folder, so the installer's path has to be absolute.
+dist=$(cd "$dist" && pwd)
 
 authenticode() {
   if [ -z "${SIGNTOOL:-}" ]; then
