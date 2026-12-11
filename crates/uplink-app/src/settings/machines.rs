@@ -10,7 +10,7 @@ use serde::Deserialize;
 use serde_json::{Map, Value};
 
 use super::members::Named;
-use super::{Settings, actions, arg, block, call_answer, field, hint, label, page, panel, secret, tag, warn};
+use super::{Asked, Settings, actions, arg, block, call_answer, field, hint, label, page, panel, secret, tag, warn};
 use crate::icons;
 use crate::look::{BODY, FAINT, MUTED, SMALL, SPEAK, STRONG, TEXT, color};
 use crate::people::button;
@@ -137,6 +137,26 @@ pub(crate) struct Kept {
     expires_at: f64,
 }
 
+/// A row of `terminals.list` on the machine opened: who controls it, for what lowering its
+/// access would hand over.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct Terminal {
+    terminal_id: String,
+    title: Option<String>,
+    tool: String,
+    driver: Option<Driver>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Driver {
+    member_id: String,
+    name: String,
+    /// For an agent: the person who added it.
+    added_by: Option<Named>,
+}
+
 #[derive(Default)]
 pub(crate) struct Page {
     pub list: Option<Vec<Machine>>,
@@ -145,6 +165,8 @@ pub(crate) struct Page {
     pub open: Option<String>,
     /// The profiles kept on the machine opened.
     pub kept: Option<Vec<Kept>>,
+    /// The live terminals on the machine opened.
+    pub terminals: Option<Vec<Terminal>>,
     /// Linking another machine, or the code just made for it.
     pub linking: Option<Linking>,
     pub adding_cloud: Option<AddingCloud>,
@@ -157,6 +179,7 @@ pub(crate) struct Page {
     /// Counts the machines opened, so an answer about the one before is dropped.
     pick: u64,
     watch: Option<Watch>,
+    terminals_watch: Option<Watch>,
 }
 
 /// Something done to one machine.
@@ -237,6 +260,8 @@ pub(crate) struct Linking {
     /// Whether it belongs to the team rather than to you (admins only).
     pub team: bool,
     pub busy: bool,
+    /// The code request it waits on.
+    pub asked: Option<Asked>,
     pub failed: Option<String>,
     pub code: Option<Code>,
 }
@@ -253,6 +278,8 @@ pub(crate) struct AddingCloud {
     pub name: TextEdit,
     pub vcpus: f64,
     pub busy: bool,
+    /// The request it waits on.
+    pub asked: Option<Asked>,
     pub failed: Option<String>,
 }
 
@@ -448,7 +475,6 @@ fn details(settings: &Settings, m: &Machine) -> El {
 
     // Most open access: the levels above the machine's own limit can't be picked.
     let limit = m.limits.as_ref().map_or(ACCESS.len(), |l| rank(&ACCESS, &l.most_open_access) + 1);
-    let at = rank(&ACCESS, &m.most_open_access);
     body = body.child(choices(
         &format!("{key}/access"),
         "Most open access allowed",
@@ -456,8 +482,13 @@ fn details(settings: &Settings, m: &Machine) -> El {
         &m.most_open_access,
         &m.machine_id,
         "mostOpenAccess",
-        ACCESS.get(at).map_or("", |(_, _, line)| line),
+        &access_line(settings, m, &m.most_open_access),
     ));
+    if let Some((id, Act::Set("mostOpenAccess", Value::String(level)))) = &settings.machines.asking
+        && *id == m.machine_id
+    {
+        body = body.child(handover_ask(settings, m, &key, level));
+    }
     let mode = m.most_permissive_mode.as_deref().unwrap_or("approval-required");
     body = body.child(choices(
         &format!("{key}/mode"),
@@ -487,6 +518,109 @@ fn details(settings: &Settings, m: &Machine) -> El {
     body.child(machine_actions(settings, m, &key, change, busy))
 }
 
+/// What an access level lets teammates do on `m`. On a personal machine, View and Suggest also
+/// mean only its person starts runs there (ADR 0025), as `levelLines` says.
+fn access_line(settings: &Settings, m: &Machine, level: &str) -> String {
+    let BelongsTo::Person { member } = &m.belongs_to else {
+        return ACCESS.iter().find(|(value, ..)| *value == level).map_or("", |(_, _, line)| line).to_owned();
+    };
+    let shares = if settings.me.as_deref() == Some(member.member_id.as_str()) {
+        "you share".to_owned()
+    } else {
+        format!("{} shares", member.name.split(' ').next().unwrap_or(&member.name))
+    };
+    match level {
+        "watch" => format!("Teammates can watch the terminals and threads {shares}. They can't start runs here."),
+        "suggest" => format!("Teammates can suggest what to send in the terminals and threads {shares}. They can't start runs here."),
+        "drive" => "Teammates can start runs here in a free slot, and ask for control.".into(),
+        "open" => "Teammates can start runs here in a free slot, and take control without asking.".into(),
+        _ => String::new(),
+    }
+}
+
+/// The live terminals on a personal machine that someone other than its person, or an agent of
+/// theirs, controls: lowering its access to View or Suggest hands them to its person
+/// (`handWheelsToOwner`). None while they're being read.
+fn handed<'a>(settings: &'a Settings, m: &Machine) -> Option<Vec<&'a Terminal>> {
+    let BelongsTo::Person { member } = &m.belongs_to else { return Some(Vec::new()) };
+    let person = member.member_id.as_str();
+    let terminals = settings.machines.terminals.as_ref()?;
+    Some(
+        terminals
+            .iter()
+            .filter(|t| {
+                t.driver.as_ref().is_some_and(|d| d.member_id != person && d.added_by.as_ref().is_none_or(|by| by.member_id != person))
+            })
+            .collect(),
+    )
+}
+
+/// Whether setting `m`'s access to `level` hands a teammate's control to its person, so it asks
+/// once more first.
+fn hands_over(settings: &Settings, m: &Machine, level: &str) -> bool {
+    if !matches!(m.belongs_to, BelongsTo::Person { .. }) || rank(&ACCESS, level) >= rank(&ACCESS, "drive") {
+        return false;
+    }
+    match handed(settings, m) {
+        Some(terminals) => !terminals.is_empty(),
+        // Not read yet: ask when anything is live there, rather than hand it over unseen.
+        None => m.live_terminals > 0.0,
+    }
+}
+
+/// Asks once more before lowering a personal machine's access hands teammates' terminals to its
+/// person, naming each, as the Electron app's `MachinePanel` does.
+fn handover_ask(settings: &Settings, m: &Machine, key: &str, level: &str) -> El {
+    let said = ACCESS.iter().find(|(value, ..)| *value == level).map_or(level, |(_, said, _)| said);
+    let can = |them: bool| match (level, them) {
+        ("watch", false) => "watch it",
+        ("watch", true) => "watch them",
+        (_, false) => "suggest commands in it",
+        (_, true) => "suggest commands in them",
+    };
+    let terminals = handed(settings, m);
+    let what = match terminals.as_deref() {
+        Some([one]) => format!(
+            "You take control of this terminal. Its work keeps running, and {} can {} from now on.",
+            one.driver.as_ref().map_or("whoever had control", |d| d.name.as_str()),
+            can(false),
+        ),
+        Some(many) => format!(
+            "You take control of these {} terminals. Their work keeps running, and whoever had control can {} from now on.",
+            many.len(),
+            can(true),
+        ),
+        None => format!(
+            "You take control of any of its terminals a teammate controls. Their work keeps running, and whoever had control can {} from now on.",
+            can(true),
+        ),
+    };
+    let mut ask = col()
+        .key(format!("{key}/handover"))
+        .w_full()
+        .gap(8.0)
+        .child(warn(&format!("{key}/handover/said"), &format!("Set {} to {said}? {what}", m.name)));
+    for t in terminals.iter().flatten() {
+        let tool = crate::inbox::harness_label(&t.tool);
+        let title = t.title.as_deref().filter(|t| !t.is_empty()).unwrap_or(tool);
+        let by = t.driver.as_ref().map_or("", |d| d.name.as_str());
+        ask = ask.child(
+            text(format!("{title}: {tool}, controlled by {by}"))
+                .key(format!("{key}/handover/{}", t.terminal_id))
+                .font(BODY)
+                .color(color(TEXT))
+                .wrap()
+                .w_full(),
+        );
+    }
+    let (machine, act) = (m.machine_id.clone(), Act::Set("mostOpenAccess", Value::String(level.to_owned())));
+    ask.child(hint("Teammates can't start new runs here, and approvals for their T3 Code threads come to you."))
+        .child(actions(&format!("{key}/handover/actions"), vec![
+            button(&format!("{key}/handover/confirm"), &format!("Set to {said}"), true).on_press(move |s: &mut Shell| run(s, &machine, act.clone())),
+            button(&format!("{key}/handover/cancel"), "Cancel", false).on_press(|s: &mut Shell| s.settings.machines.asking = None),
+        ]))
+}
+
 fn rank(levels: &[(&str, &str, &str)], value: &str) -> usize {
     levels.iter().position(|(v, ..)| *v == value).unwrap_or(0)
 }
@@ -501,7 +635,7 @@ fn choices(key: &str, said: &str, options: Vec<(&str, &str, bool)>, picked: &str
             let mut b = button(&format!("{key}/{value}"), words, on).role("radio").checked(on);
             if ok && !on {
                 let (machine, value) = (machine.to_owned(), as_value(arg_name, value));
-                b = b.on_press(move |s: &mut Shell| run(s, &machine, Act::Set(arg_name, value.clone())));
+                b = b.on_press(move |s: &mut Shell| set(s, &machine, arg_name, value.clone()));
             } else if !ok && !on {
                 b = b.disabled(true).opacity(0.5);
             }
@@ -514,6 +648,19 @@ fn choices(key: &str, said: &str, options: Vec<(&str, &str, bool)>, picked: &str
         .child(label(said))
         .child(row().key(key.to_owned()).role("radiogroup").label(said).w_full().gap(8.0).flex_wrap().children(buttons))
         .child(hint(means).key(format!("{key}/means")))
+}
+
+/// Changes one setting, asking once more first when lowering the access hands a teammate's
+/// control to the machine's person.
+fn set(s: &mut Shell, machine: &str, arg_name: &'static str, value: Value) {
+    let settings = &s.settings;
+    let machine_row = settings.machines.list.iter().flatten().find(|m| m.machine_id == machine);
+    let asks = arg_name == "mostOpenAccess" && machine_row.zip(value.as_str()).is_some_and(|(m, level)| hands_over(settings, m, level));
+    if asks {
+        s.settings.machines.asking = Some((machine.to_owned(), Act::Set(arg_name, value)));
+    } else {
+        run(s, machine, Act::Set(arg_name, value));
+    }
 }
 
 fn as_value(arg_name: &str, value: &str) -> Value {
@@ -582,23 +729,26 @@ fn kept(settings: &Settings, key: &str) -> El {
 
 fn machine_actions(settings: &Settings, m: &Machine, key: &str, change: bool, busy: Option<&Act>) -> El {
     let admin = settings.admin();
-    let mut offered = Vec::new();
+    // Sharing on every machine, a cloud one too (its sharing can be stopped elsewhere, and no new
+    // terminal starts there until it resumes); a cloud machine is deleted rather than unlinked.
+    let mut sharing = vec![if m.sharing_stopped { (Act::ResumeSharing, change) } else { (Act::StopSharing, change) }];
+    let mut lifecycle = Vec::new();
     if let Some(cloud) = &m.cloud {
         if matches!(cloud.state.as_str(), "stopped" | "failed") {
-            offered.push((Act::Start, true));
+            lifecycle.push((Act::Start, true));
         }
         if matches!(cloud.state.as_str(), "running" | "starting" | "creating") {
-            offered.push((Act::Stop, admin));
+            lifecycle.push((Act::Stop, admin));
         }
         if cloud.state != "deleted" {
-            offered.push((Act::Delete, admin));
+            lifecycle.push((Act::Delete, admin));
         }
     } else {
-        offered.push(if m.sharing_stopped { (Act::ResumeSharing, change) } else { (Act::StopSharing, change) });
-        offered.push((Act::Unlink, change));
+        sharing.push((Act::Unlink, change));
     }
-    let asking = settings.machines.asking.as_ref().filter(|(id, _)| *id == m.machine_id).map(|(_, act)| act);
-    let buttons = offered
+    let asking = settings.machines.asking.as_ref().filter(|(id, act)| *id == m.machine_id && !matches!(act, Act::Set(..))).map(|(_, act)| act);
+    let buttons = |offered: Vec<(Act, bool)>| -> Vec<El> {
+        offered
         .iter()
         .map(|(act, ok)| {
             let (said, doing) = act.said();
@@ -618,11 +768,14 @@ fn machine_actions(settings: &Settings, m: &Machine, key: &str, change: bool, bu
             }
             b
         })
-        .collect();
-    let mut section = col().w_full().gap(8.0).child(label(if m.cloud.is_some() { "Cloud machine" } else { "Sharing" }));
-    section = section.child(actions(&format!("{key}/actions"), buttons));
-    if m.cloud.is_some() && !admin {
-        section = section.child(hint("Only admins can stop or delete cloud machines. It stops by itself when no work is live."));
+        .collect()
+    };
+    let mut section = col().w_full().gap(8.0).child(label("Sharing")).child(actions(&format!("{key}/actions"), buttons(sharing)));
+    if m.cloud.is_some() {
+        section = section.child(label("Cloud machine")).child(actions(&format!("{key}/cloud-actions"), buttons(lifecycle)));
+        if !admin {
+            section = section.child(hint("Only admins can stop or delete cloud machines. It stops by itself when no work is live."));
+        }
     }
     if let Some(act) = asking {
         let name = &m.name;
@@ -656,14 +809,22 @@ pub(super) fn watch_open(s: &mut Shell) {
     let settings = &mut s.settings;
     settings.machines.pick += 1;
     settings.machines.kept = None;
+    settings.machines.terminals = None;
     settings.machines.watch = None;
+    settings.machines.terminals_watch = None;
     let (Some(room), Some(team), Some(machine)) = (s.room.clone(), settings.team.clone(), settings.machines.open.clone()) else { return };
     let (generation, pick) = (settings.generation, settings.machines.pick);
     let mut args = super::team_args(&team);
     args.insert("machineId".into(), Value::String(machine));
-    settings.machines.watch = Some(room.watch("profiles.onMachine", args, move |s, _, answer| {
+    settings.machines.watch = Some(room.watch("profiles.onMachine", args.clone(), move |s, _, answer| {
         if s.settings.generation == generation && s.settings.machines.pick == pick {
             s.settings.machines.kept = s.settings.take(answer);
+        }
+    }));
+    // Who controls its terminals, for what lowering its access hands over.
+    settings.machines.terminals_watch = Some(room.watch("terminals.list", args, move |s, _, answer| {
+        if s.settings.generation == generation && s.settings.machines.pick == pick {
+            s.settings.machines.terminals = s.settings.take(answer);
         }
     }));
 }
@@ -734,7 +895,7 @@ fn link_panel(s: &Shell, linking: &Linking) -> El {
     let whose = |team: bool| {
         let said = if team { "The team" } else { "Me" };
         let mut b = button(&format!("settings/link/{}", if team { "team" } else { "me" }), said, linking.team == team).role("radio").checked(linking.team == team);
-        if team && !admin {
+        if (team && !admin) || (linking.busy && linking.team != team) {
             b = b.disabled(true).opacity(0.5);
         } else {
             b = b.on_press(move |s: &mut Shell| {
@@ -771,23 +932,33 @@ fn get_code(s: &mut Shell) {
     if s.room.is_none() {
         return;
     }
-    let Some(linking) = &mut s.settings.machines.linking else { return };
+    let settings = &mut s.settings;
+    let Some(linking) = &settings.machines.linking else { return };
     let name = linking.name.text.trim().to_owned();
     if name.is_empty() || linking.busy {
         return;
     }
+    let asked = settings.ask();
+    let Some(linking) = &mut settings.machines.linking else { return };
     linking.busy = true;
+    linking.asked = Some(asked);
     linking.failed = None;
     let mut args = arg("name", name.as_str());
     if linking.team {
         args.insert("belongsToTeam".into(), Value::Bool(true));
     }
-    call_answer(s, "machines.createPairingCode", args, move |s, answer| got_code(s, name, answer));
+    call_answer(s, "machines.createPairingCode", args, move |s, answer| got_code(s, asked, name, answer));
 }
 
-pub(super) fn got_code(s: &mut Shell, name: String, answer: Answer) {
+/// The room's answer to the code request `asked`, for the link form that sent it. A form opened
+/// after that one was cancelled waits on its own request, so it's left as it is.
+pub(super) fn got_code(s: &mut Shell, asked: Asked, name: String, answer: Answer) {
     let Some(linking) = &mut s.settings.machines.linking else { return };
+    if linking.asked != Some(asked) {
+        return;
+    }
     linking.busy = false;
+    linking.asked = None;
     let code = answer.and_then(|made| {
         let code = made["code"].as_str().ok_or("the room made no code")?.to_owned();
         let expires_at = made["expiresAt"].as_f64().unwrap_or_default();
@@ -901,23 +1072,32 @@ fn add_cloud(s: &mut Shell) {
     if s.room.is_none() {
         return;
     }
-    let Some(adding) = &mut s.settings.machines.adding_cloud else { return };
+    let settings = &mut s.settings;
+    let Some(adding) = &settings.machines.adding_cloud else { return };
     let name = adding.name.text.trim().to_owned();
     if name.is_empty() || adding.busy {
         return;
     }
+    let asked = settings.ask();
+    let Some(adding) = &mut settings.machines.adding_cloud else { return };
     adding.busy = true;
+    adding.asked = Some(asked);
     adding.failed = None;
     let mut args = Map::new();
     args.insert("name".into(), Value::String(name));
     args.insert("vcpus".into(), Value::from(adding.vcpus as u32));
-    call_answer(s, "cloudMachines.create", args, added_cloud);
+    call_answer(s, "cloudMachines.create", args, move |s, answer| added_cloud(s, asked, answer));
 }
 
-pub(super) fn added_cloud(s: &mut Shell, answer: Answer) {
+/// The room's answer to `asked`, for the cloud form that sent it, and only that one.
+pub(super) fn added_cloud(s: &mut Shell, asked: Asked, answer: Answer) {
     let page = &mut s.settings.machines;
     let Some(adding) = &mut page.adding_cloud else { return };
+    if adding.asked != Some(asked) {
+        return;
+    }
     adding.busy = false;
+    adding.asked = None;
     match answer {
         Ok(machine) => {
             page.adding_cloud = None;
@@ -932,9 +1112,21 @@ pub(super) fn added_cloud(s: &mut Shell, answer: Answer) {
 mod tests {
     use serde_json::json;
 
+    use serde_json::Value;
+
     use super::Act;
-    use super::super::Section;
+    use super::super::{Asked, Section};
     use super::super::tests::{app, settle, shown_text};
+    use crate::shell::Shell;
+
+    /// As `get_code` does once the room is asked: the open link form waits on a new request.
+    fn sent(s: &mut Shell) -> Asked {
+        let asked = s.settings.ask();
+        let linking = s.settings.machines.linking.as_mut().expect("the link form is open");
+        linking.busy = true;
+        linking.asked = Some(asked);
+        asked
+    }
 
     #[test]
     fn each_machine_says_whether_it_is_online_and_whose_it_is() {
@@ -995,10 +1187,8 @@ mod tests {
         assert!(rt.presented("settings/link/get").is_some());
         let now = rt.state.settings.now_ms;
         rt.update(move |s, _| {
-            if let Some(linking) = &mut s.settings.machines.linking {
-                linking.busy = true;
-            }
-            super::got_code(s, "studio-mac".into(), Ok(json!({ "code": "K7Q2-PX9D", "expiresAt": now + 10.0 * 60_000.0 })));
+            let asked = sent(s);
+            super::got_code(s, asked, "studio-mac".into(), Ok(json!({ "code": "K7Q2-PX9D", "expiresAt": now + 10.0 * 60_000.0 })));
         });
         settle(&mut rt);
         assert_eq!(
@@ -1018,7 +1208,10 @@ mod tests {
         let mut rt = app(Section::Machines);
         rt.click("settings/machines/link");
         settle(&mut rt);
-        rt.update(|s, _| super::got_code(s, "studio-mac".into(), Err("Only admins can link team machines.".into())));
+        rt.update(|s, _| {
+            let asked = sent(s);
+            super::got_code(s, asked, "studio-mac".into(), Err("Only admins can link team machines.".into()));
+        });
         settle(&mut rt);
         assert_eq!(shown_text(&rt, "settings/link/failed"), "Couldn't get a code: Only admins can link team machines");
         assert_eq!(shown_text(&rt, "settings/link/get"), "Try again");
@@ -1053,5 +1246,118 @@ mod tests {
         rt.click("settings/machine/mc-cloud/delete");
         settle(&mut rt);
         assert!(shown_text(&rt, "settings/machine/mc-cloud/ask").ends_with("This can't be undone."));
+    }
+
+    #[test]
+    fn a_code_for_a_cancelled_link_form_doesnt_reach_the_next_one() {
+        let mut rt = app(Section::Machines);
+        rt.click("settings/machines/link");
+        settle(&mut rt);
+        let now = rt.state.settings.now_ms;
+        let first = std::cell::Cell::new(None);
+        rt.update(|s, _| first.set(Some(sent(s))));
+        rt.click("settings/link/cancel");
+        settle(&mut rt);
+        rt.click("settings/machines/link");
+        settle(&mut rt);
+        rt.click("settings/link/team");
+        settle(&mut rt);
+        let second = std::cell::Cell::new(None);
+        rt.update(|s, _| second.set(Some(sent(s))));
+        let code = |code: &str| Ok(json!({ "code": code, "expiresAt": now + 10.0 * 60_000.0 }));
+        rt.update(|s, _| super::got_code(s, first.get().unwrap(), "my-laptop".into(), code("OLD1-CODE")));
+        settle(&mut rt);
+        assert!(rt.presented("settings/link/command").is_none(), "the cancelled form's code isn't shown");
+        assert_eq!(shown_text(&rt, "settings/link/get"), "Getting a code", "the open form still waits on its own");
+        rt.update(|s, _| super::got_code(s, second.get().unwrap(), "team-box".into(), code("NEW2-CODE")));
+        settle(&mut rt);
+        assert_eq!(shown_text(&rt, "settings/link/code/text"), "NEW2-CODE");
+    }
+
+    #[test]
+    fn a_cloud_machine_made_for_a_cancelled_form_leaves_the_next_one_open() {
+        let mut rt = app(Section::Machines);
+        rt.click("settings/machines/add-cloud");
+        settle(&mut rt);
+        let asked = |s: &mut Shell| {
+            let asked = s.settings.ask();
+            let adding = s.settings.machines.adding_cloud.as_mut().expect("the cloud form is open");
+            adding.busy = true;
+            adding.asked = Some(asked);
+            asked
+        };
+        let first = std::cell::Cell::new(None);
+        rt.update(|s, _| first.set(Some(asked(s))));
+        rt.click("settings/cloud/cancel");
+        rt.click("settings/machines/add-cloud");
+        settle(&mut rt);
+        rt.update(|s, _| super::added_cloud(s, first.get().unwrap(), Ok(json!("mc-old-form"))));
+        settle(&mut rt);
+        assert!(rt.presented("settings/cloud").is_some(), "the form opened since stays open");
+        assert_ne!(rt.state.settings.machines.open.as_deref(), Some("mc-old-form"));
+    }
+
+    #[test]
+    fn lowering_your_machine_asks_before_handing_a_teammates_terminal_to_you() {
+        let mut rt = app(Section::Machines);
+        assert_eq!(
+            shown_text(&rt, "settings/machine/mc-linux/access/means"),
+            "Teammates can start runs here in a free slot, and ask for control."
+        );
+        rt.click("settings/machine/mc-linux/access/watch");
+        settle(&mut rt);
+        assert_eq!(
+            shown_text(&rt, "settings/machine/mc-linux/handover/said"),
+            "Set build-linux to View? You take control of this terminal. Its work keeps running, and Maria can watch it from now on."
+        );
+        assert_eq!(shown_text(&rt, "settings/machine/mc-linux/handover/tm-flaky"), "fix flaky login test: Codex, controlled by Maria");
+        assert!(rt.presented("settings/machine/mc-linux/handover/tm-deploy").is_none(), "your own terminal stays yours");
+        assert_eq!(shown_text(&rt, "settings/machine/mc-linux/handover/confirm"), "Set to View");
+        assert!(rt.state.settings.machines.busy.is_none(), "nothing is sent before you confirm");
+        rt.click("settings/machine/mc-linux/handover/cancel");
+        settle(&mut rt);
+        assert!(rt.presented("settings/machine/mc-linux/handover").is_none());
+
+        // Raising it hands nothing over, so it doesn't ask.
+        rt.click("settings/machine/mc-linux/access/open");
+        settle(&mut rt);
+        assert!(rt.state.settings.machines.asking.is_none());
+
+        // While its terminals are still being read, a machine with live work asks all the same.
+        rt.update(|s, _| s.settings.machines.terminals = None);
+        settle(&mut rt);
+        rt.click("settings/machine/mc-linux/access/suggest");
+        settle(&mut rt);
+        assert!(shown_text(&rt, "settings/machine/mc-linux/handover/said").starts_with("Set build-linux to Suggest? You take control of any of its terminals"));
+        assert_eq!(
+            rt.state.settings.machines.asking,
+            Some(("mc-linux".into(), Act::Set("mostOpenAccess", Value::String("suggest".into()))))
+        );
+
+        // With no teammate in control, it doesn't ask.
+        rt.update(|s, _| {
+            s.settings.machines.asking = None;
+            s.settings.machines.terminals = Some(Vec::new());
+        });
+        settle(&mut rt);
+        rt.click("settings/machine/mc-linux/access/watch");
+        settle(&mut rt);
+        assert!(rt.state.settings.machines.asking.is_none());
+    }
+
+    #[test]
+    fn a_cloud_machine_whose_sharing_stopped_offers_resume_sharing() {
+        let mut rt = app(Section::Machines);
+        rt.click("settings/machine/mc-cloud/open");
+        settle(&mut rt);
+        assert_eq!(shown_text(&rt, "settings/machine/mc-cloud/stop-sharing"), "Stop sharing everything");
+        rt.update(|s, _| {
+            let cloud = s.settings.machines.list.iter_mut().flatten().find(|m| m.machine_id == "mc-cloud").unwrap();
+            cloud.sharing_stopped = true;
+        });
+        settle(&mut rt);
+        assert_eq!(shown_text(&rt, "settings/machine/mc-cloud/resume-sharing"), "Resume sharing");
+        assert_eq!(shown_text(&rt, "settings/machine/mc-cloud/start"), "Start it", "its start and delete stay beside it");
+        assert!(rt.presented("settings/machine/mc-cloud/delete").is_some());
     }
 }

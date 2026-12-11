@@ -110,6 +110,11 @@ pub fn show_sample(s: &mut Shell, section: Section) {
         { "profileId": "pf-claude", "name": "My Claude login", "person": { "memberId": JULIO, "name": "Julio" }, "status": "ready", "expiresAt": days(-6.0) },
         { "profileId": "pf-review", "name": "Review login", "person": { "memberId": "mmaria0001", "name": "Maria" }, "status": "ready", "expiresAt": days(-2.0) },
     ])));
+    // build-linux's two live terminals: one Julio controls, one Maria does.
+    settings.machines.terminals = Some(take(json!([
+        { "terminalId": "tm-deploy", "title": "deploy staging", "tool": "claude-code", "driver": { "memberId": JULIO, "name": "Julio", "kind": "person" } },
+        { "terminalId": "tm-flaky", "title": "fix flaky login test", "tool": "codex", "driver": { "memberId": "mmaria0001", "name": "Maria", "kind": "person" } },
+    ])));
     settings.profiles.mine = Some(take(json!([
         { "profileId": "pf-claude", "name": "My Claude login", "status": "ready", "expiresAt": days(-6.0), "machine": { "machineId": "mc-linux", "name": "build-linux" } },
         { "profileId": "pf-codex", "name": "Codex keys", "status": "creating", "expiresAt": days(-1.0), "machine": { "machineId": "mc-cloud", "name": "cloud-build" } },
@@ -133,6 +138,7 @@ pub fn show_sample_cloud(s: &mut Shell) {
     show_sample(s, Section::Machines);
     s.settings.machines.open = Some("mc-cloud".into());
     s.settings.machines.kept = Some(Vec::new());
+    s.settings.machines.terminals = Some(Vec::new());
     s.settings.machines.adding_cloud = Some(super::machines::AddingCloud {
         name: rune::TextEdit::new("cloud-tests"),
         vcpus: 4.0,

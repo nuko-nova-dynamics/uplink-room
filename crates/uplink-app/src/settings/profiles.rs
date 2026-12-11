@@ -7,7 +7,7 @@ use serde::Deserialize;
 use serde_json::Value;
 
 use super::machines::{BelongsTo, DAY, Machine};
-use super::{Settings, actions, arg, block, call_answer, check, field, hint, label, page, panel, warn};
+use super::{Asked, Settings, actions, arg, block, call_answer, check, field, hint, label, page, panel, warn};
 use crate::look::{BODY, TEXT, color};
 use crate::people::button;
 use crate::room::Answer;
@@ -53,6 +53,8 @@ pub(crate) struct Making {
     /// Whether you said you understand that the person a machine belongs to can read the profile.
     pub accepted: bool,
     pub busy: bool,
+    /// The request it waits on.
+    pub asked: Option<Asked>,
     pub failed: Option<String>,
 }
 
@@ -274,30 +276,47 @@ fn create_profile(s: &mut Shell) {
     if readable {
         args.insert("acceptReadableByOwner".into(), Value::Bool(true));
     }
+    let asked = s.settings.ask();
     if let Some(making) = &mut s.settings.profiles.making {
         making.busy = true;
+        making.asked = Some(asked);
         making.failed = None;
     }
-    call_answer(s, "profiles.create", args, made);
+    call_answer(s, "profiles.create", args, move |s, answer| made(s, asked, answer));
 }
 
-pub(super) fn made(s: &mut Shell, answer: Answer) {
+/// The room's answer to `asked`, for the form that sent it: a form opened after that one was
+/// cancelled stays open.
+pub(super) fn made(s: &mut Shell, asked: Asked, answer: Answer) {
     let page = &mut s.settings.profiles;
+    let Some(making) = &mut page.making else { return };
+    if making.asked != Some(asked) {
+        return;
+    }
     match answer {
         Ok(_) => page.making = None,
         Err(problem) => {
-            if let Some(making) = &mut page.making {
-                making.busy = false;
-                making.failed = Some(problem);
-            }
+            making.busy = false;
+            making.asked = None;
+            making.failed = Some(problem);
         }
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::super::Section;
+    use super::super::{Asked, Section};
     use super::super::tests::{app, settle, shown_text};
+    use crate::shell::Shell;
+
+    /// As `create_profile` does once the room is asked: the open form waits on a new request.
+    fn sent(s: &mut Shell) -> Asked {
+        let asked = s.settings.ask();
+        let making = s.settings.profiles.making.as_mut().expect("the profile form is open");
+        making.busy = true;
+        making.asked = Some(asked);
+        asked
+    }
 
     #[test]
     fn your_profiles_say_where_they_are_and_when_they_expire() {
@@ -358,16 +377,48 @@ mod tests {
         settle(&mut rt);
         assert!(rt.state.settings.profiles.making.as_ref().unwrap().accepted);
         rt.update(|s, _| {
-            if let Some(making) = &mut s.settings.profiles.making {
-                making.busy = true;
-            }
-            super::made(s, Err("This machine doesn't allow profiles.".into()));
+            let asked = sent(s);
+            super::made(s, asked, Err("This machine doesn't allow profiles.".into()));
         });
         settle(&mut rt);
         assert_eq!(shown_text(&rt, "settings/new-profile/failed"), "Couldn't create the profile: This machine doesn't allow profiles");
         assert_eq!(shown_text(&rt, "settings/new-profile/create"), "Try again");
-        rt.update(|s, _| super::made(s, Ok(serde_json::json!("pf-new"))));
+        rt.update(|s, _| {
+            let asked = sent(s);
+            super::made(s, asked, Ok(serde_json::json!("pf-new")));
+        });
         settle(&mut rt);
         assert!(rt.presented("settings/new-profile").is_none());
+    }
+
+    #[test]
+    fn a_profile_made_for_a_cancelled_form_leaves_the_next_one_open() {
+        let mut rt = app(Section::Profiles);
+        rt.click("settings/profiles/new");
+        settle(&mut rt);
+        let first = std::cell::Cell::new(None);
+        rt.update(|s, _| first.set(Some(sent(s))));
+        rt.click("settings/new-profile/cancel");
+        rt.click("settings/profiles/new");
+        settle(&mut rt);
+        rt.update(|s, _| super::made(s, first.get().unwrap(), Ok(serde_json::json!("pf-old"))));
+        settle(&mut rt);
+        assert!(rt.presented("settings/new-profile").is_some(), "the form opened since stays open");
+
+        // Nor does one from before Settings reopened, though its count starts again.
+        let mut rt = app(Section::Profiles);
+        rt.click("settings/profiles/new");
+        settle(&mut rt);
+        let before = std::cell::Cell::new(None);
+        rt.update(|s, _| before.set(Some(sent(s))));
+        rt.update(|s, _| super::super::go(s, Section::Profiles));
+        rt.click("settings/profiles/new");
+        settle(&mut rt);
+        let after = std::cell::Cell::new(None);
+        rt.update(|s, _| after.set(Some(sent(s))));
+        assert_ne!(before.get(), after.get());
+        rt.update(|s, _| super::made(s, before.get().unwrap(), Ok(serde_json::json!("pf-before"))));
+        settle(&mut rt);
+        assert!(rt.presented("settings/new-profile").is_some());
     }
 }

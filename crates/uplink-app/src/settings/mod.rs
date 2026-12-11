@@ -145,10 +145,26 @@ pub struct Settings {
     /// Counts the times the Agents page started watching an agent, so an answer about the agent
     /// shown before is dropped.
     pick: u64,
+    /// Counts the requests a form sent, so a form takes only the answer to its own.
+    asked: u64,
     watches: Vec<Watch>,
 }
 
+/// One request a form sent: its answer reaches only the form that still waits on it, not one
+/// opened after that form was cancelled, nor a form once Settings reopened.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub(crate) struct Asked {
+    generation: u64,
+    n: u64,
+}
+
 impl Settings {
+    /// Names a request a form is about to send.
+    fn ask(&mut self) -> Asked {
+        self.asked += 1;
+        Asked { generation: self.generation, n: self.asked }
+    }
+
     /// Whether you're an admin of the team shown.
     fn admin(&self) -> bool {
         self.member(self.me.as_deref()).is_some_and(|m| m.role == "admin")
