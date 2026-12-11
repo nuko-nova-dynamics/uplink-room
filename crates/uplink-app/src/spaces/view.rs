@@ -127,6 +127,9 @@ fn stage_of<'a>(seat: &Seat<'a>) -> Stage<'a> {
     if let Some(view) = view.filter(|v| v.status == "failed") {
         return Stage::Failed(view_fail_text(view.fail_reason.as_deref().unwrap_or("unknown")).to_owned());
     }
+    if let Some(refused) = &open.view_refused {
+        return Stage::Failed(refused.clone());
+    }
     match open.forward.as_ref().map(|f| &f.reach) {
         Some(Reach::Unreachable) => Stage::Unreachable,
         Some(Reach::Ready(url)) => Stage::Ready(url, view.is_some_and(|v| v.interactive)),

@@ -229,10 +229,16 @@ fn a_view_the_room_refused_is_asked_for_again_only_when_you_try_again() {
     let mut rt = space(JULIO, "drive");
     edit(&mut rt, |open| open.view = None);
     assert!(super::needs_view(&rt.state), "with no view, one is asked for");
-    edit(&mut rt, |open| open.view_refused = true);
+    edit(&mut rt, |open| {
+        open.forward = None;
+        open.view_refused = Some("No free slot on the machine.".into());
+    });
     assert!(!super::needs_view(&rt.state), "a refusal isn't asked again on every answer");
+    // It says why, with Try again.
+    assert!(text(&rt, "space/state/said").ends_with("No free slot on the machine."));
+    assert!(shown(&rt, "space/retry"));
     rt.update(|s, _| super::retry(s));
-    assert!(!rt.state.spaces.open.as_ref().expect("a Space is open").view_refused);
+    assert!(rt.state.spaces.open.as_ref().expect("a Space is open").view_refused.is_none());
 }
 
 #[test]
