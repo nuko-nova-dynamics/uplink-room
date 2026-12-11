@@ -275,12 +275,28 @@ fn table(node: NodeRef<'_, Node>, depth: usize) -> Vec<Vec<String>> {
                     let mut text = Inline::default();
                     inline_children(cell, &mut text, depth + 1);
                     // A cell is one line: its breaks read as spaces.
-                    text.finish().replace("\\\n", " ").replace('\n', " ")
+                    pipes_escaped(&text.finish().replace("\\\n", " ").replace('\n', " "))
                 })
                 .collect::<Vec<_>>()
         })
         .filter(|cells| !cells.is_empty())
         .collect()
+}
+
+/// A cell's Markdown with every `|` that would end the cell escaped. The page's own text is
+/// escaped already, but a code span's or a link's `|` is written as is, and a table row splits
+/// on it even there (GFM reads `\|` as `|` inside a cell's code span).
+fn pipes_escaped(cell: &str) -> String {
+    let mut out = String::with_capacity(cell.len());
+    let mut backslashes = 0;
+    for c in cell.chars() {
+        if c == '|' && backslashes % 2 == 0 {
+            out.push('\\');
+        }
+        backslashes = if c == '\\' { backslashes + 1 } else { 0 };
+        out.push(c);
+    }
+    out
 }
 
 /// Every text under `node`, as written, without recursing (a page may nest deeply).
@@ -314,6 +330,9 @@ fn flat_text(node: NodeRef<'_, Node>) -> String {
 #[derive(Default)]
 struct Inline {
     out: String,
+    /// Whether white space came before anything was written, so an element this gathers for
+    /// can keep that space outside itself (`Read<a> the guide</a>` reads "Read the guide").
+    lead: bool,
 }
 
 impl Inline {
@@ -321,12 +340,20 @@ impl Inline {
     fn text(&mut self, text: &str) {
         for c in text.chars() {
             if c.is_ascii_whitespace() {
-                if !self.out.is_empty() && !self.out.ends_with([' ', '\n']) {
-                    self.out.push(' ');
-                }
+                self.space();
             } else {
                 push_escaped(&mut self.out, c);
             }
+        }
+    }
+
+    /// One space between words: none at a line's start or after another, and before anything
+    /// is written it's kept as [`Inline::lead`].
+    fn space(&mut self) {
+        if self.out.is_empty() {
+            self.lead = true;
+        } else if !self.out.ends_with([' ', '\n']) {
+            self.out.push(' ');
         }
     }
 
@@ -395,9 +422,16 @@ fn inline(node: NodeRef<'_, Node>, para: &mut Inline, depth: usize) {
             para.raw(&format!("![{said}]({PICTURE})"));
         }
         "code" | "kbd" | "samp" | "tt" | "var" => {
-            let code: String = flat_text(node).split_ascii_whitespace().collect::<Vec<_>>().join(" ");
+            let text = flat_text(node);
+            let code: String = text.split_ascii_whitespace().collect::<Vec<_>>().join(" ");
+            if text.starts_with(|c: char| c.is_ascii_whitespace()) {
+                para.space();
+            }
             if !code.is_empty() {
                 para.raw(&code_span(&code));
+                if text.ends_with(|c: char| c.is_ascii_whitespace()) {
+                    para.space();
+                }
             }
         }
         "strong" | "b" => wrap(node, para, depth, "**"),
@@ -406,10 +440,18 @@ fn inline(node: NodeRef<'_, Node>, para: &mut Inline, depth: usize) {
         "a" => {
             let mut text = Inline::default();
             inline_children(node, &mut text, depth);
+            // The link's outer spaces sit outside it, so the words around it stay apart.
+            if text.lead {
+                para.space();
+            }
+            let trailing = text.out.ends_with(' ');
             let said = text.finish();
             match attr(node, "href").and_then(safe_link) {
                 Some(url) if !said.is_empty() => para.raw(&format!("[{said}](<{url}>)")),
                 _ => para.raw(&said),
+            }
+            if trailing && !said.is_empty() {
+                para.space();
             }
         }
         // A block inside an inline element (a `<div>` in a `<span>`) still starts a line.
@@ -434,16 +476,15 @@ fn wrap(node: NodeRef<'_, Node>, para: &mut Inline, depth: usize, mark: &str) {
     inline_children(node, &mut text, depth);
     let raw = text.out;
     let said = raw.trim();
-    if said.is_empty() {
-        para.raw(if raw.is_empty() { "" } else { " " });
-        return;
+    if text.lead || raw.starts_with(' ') {
+        para.space();
     }
-    if raw.starts_with(' ') && !para.out.is_empty() && !para.out.ends_with([' ', '\n']) {
-        para.raw(" ");
+    if said.is_empty() {
+        return;
     }
     para.raw(&format!("{mark}{said}{mark}"));
     if raw.ends_with(' ') {
-        para.raw(" ");
+        para.space();
     }
 }
 
@@ -530,11 +571,12 @@ fn write_block(out: &mut String, block: &Block, other_marker: bool) {
             out.push_str(&fence);
         }
         Block::List { start, items } => {
+            // An item of several blocks makes the list loose: a blank line between items.
+            let loose = items.iter().any(|item| item.len() > 1);
             for (n, item) in items.iter().enumerate() {
                 if n > 0 {
                     out.push('\n');
-                    // An item of several blocks makes the list loose: a blank line between items.
-                    if items.iter().any(|item| item.len() > 1) {
+                    if loose {
                         out.push('\n');
                     }
                 }

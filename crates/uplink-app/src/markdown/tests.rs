@@ -217,3 +217,41 @@ fn links_open_only_to_web_pages_mail_and_the_apps_own_places() {
         assert!(!opens(url), "{url}");
     }
 }
+
+#[test]
+fn spaces_at_an_inline_elements_edges_keep_the_words_apart() {
+    let line = |html: &str| plain(&texts(&page(html)).join("\n"));
+    assert_eq!(line("<p>Read<a href=\"https://example.com\"> the guide </a>now</p>"), "Read the guide now");
+    assert_eq!(line("<p>Read<a href=\"javascript:x\"> the guide </a>now</p>"), "Read the guide now");
+    assert_eq!(line("<p>A<b> fast </b>game, <em>calm </em>at<i> heart</i>.</p>"), "A fast game, calm at heart.");
+    assert_eq!(line("<p>Run<code> ls -a </code>now, <b><i> twice</i></b>.</p>"), "Run ls -a now, twice.");
+    assert_eq!(line("<p>Read <a href=\"https://example.com\"> the guide </a> now</p>"), "Read the guide now");
+    assert_eq!(line("<p><a href=\"https://example.com\"> Start </a></p>"), "Start");
+}
+
+#[test]
+fn a_long_list_converts_quickly() {
+    let list = format!("<ul>{}</ul>", "<li>a</li>".repeat(100_000));
+    let started = std::time::Instant::now();
+    let markdown = to_markdown(&list);
+    assert_eq!(markdown.lines().count(), 100_000);
+    assert!(started.elapsed().as_secs_f32() < 5.0, "took {:?}", started.elapsed());
+}
+
+#[test]
+fn a_pipe_in_a_table_cells_code_stays_in_the_cell() {
+    let blocks = page(
+        "<table><tr><th>Command</th></tr><tr><td><code>ls | wc</code></td></tr>\
+         <tr><td><a href=\"https://example.com/a|b\">a | b</a></td></tr></table>",
+    );
+    let Block::Table(table) = &blocks[0] else { panic!("not a table: {:?}", blocks[0]) };
+    assert_eq!(table.head.len(), 1);
+    assert_eq!(plain(&table.rows[0][0].text), "ls | wc");
+    assert_eq!(table.rows[1][0].text, "a | b");
+    assert_eq!(links(&blocks), ["https://example.com/a|b"]);
+}
+
+/// Text without the thin spaces and direction marks a code span is drawn with.
+fn plain(text: &str) -> String {
+    text.chars().filter(|c| !matches!(c, '\u{202f}' | '\u{2066}' | '\u{2069}')).collect()
+}
