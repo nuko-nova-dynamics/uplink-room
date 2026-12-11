@@ -120,6 +120,58 @@ fn a_doc_saved_by_someone_else_while_you_edit_offers_their_version_and_keeps_you
 }
 
 #[test]
+fn words_written_while_a_doc_saves_stay_for_the_next_save() {
+    let mut rt = showing(DOC);
+    press(&mut rt, "file/edit");
+    let sent = "# Launch plan\n\nShip on Friday.\n";
+    rt.update(move |s, _| {
+        let doc = s.files.open.as_mut().unwrap().doc.as_mut().unwrap();
+        doc.edit = TextEdit::new(sent);
+        doc.saving = true;
+        // More words go in before the room answers.
+        doc.edit = TextEdit::new("# Launch plan\n\nShip on Friday. Tell the team.\n");
+        s.files.saved_doc(DOC, sent, 5);
+    });
+    settle(&mut rt);
+    let doc = rt.state.files.open.as_ref().unwrap().doc.as_ref().unwrap();
+    assert_eq!(doc.edit.text, "# Launch plan\n\nShip on Friday. Tell the team.\n");
+    assert_eq!((doc.base, doc.saving, doc.original.as_str()), (5, false, sent));
+
+    // The room's own copy of that save is no conflict, nor is an older one the watch was late
+    // with.
+    let me = json!({ "memberId": "m", "name": "Julio" });
+    let late = me.clone();
+    rt.update(move |s, _| {
+        s.files.apply_file(DOC, Ok(sample::file(DOC, 4, late, now_ms())));
+        s.files.apply_file(DOC, Ok(sample::file(DOC, 5, me, now_ms())));
+    });
+    settle(&mut rt);
+    assert!(!shown(&rt, "doc/conflict"));
+
+    // Someone saved after that save, and their version came before its answer: the words
+    // written meanwhile stay, and their version is offered.
+    let maria = json!({ "memberId": "m2", "name": "Maria" });
+    rt.update(move |s, _| {
+        let open = s.files.open.as_mut().unwrap();
+        open.doc.as_mut().unwrap().saving = true;
+        s.files.apply_file(DOC, Ok(sample::file(DOC, 7, maria, now_ms())));
+        let sent = "# Launch plan\n\nShip on Friday. Tell the team.\n";
+        s.files.open.as_mut().unwrap().doc.as_mut().unwrap().edit = TextEdit::new("# Launch plan\n\nShip on Friday. Tell the team. Today.\n");
+        s.files.saved_doc(DOC, sent, 6);
+    });
+    settle(&mut rt);
+    assert!(says(&rt, "doc/conflict", "Maria saved a newer version while you were editing. Your edits aren't saved."));
+    press(&mut rt, "doc/load-theirs");
+    assert!(!shown(&rt, "doc/conflict"));
+
+    // A save with nothing written meanwhile closes the editor.
+    let text = rt.state.files.open.as_ref().unwrap().doc.as_ref().unwrap().edit.text.clone();
+    rt.update(move |s, _| s.files.saved_doc(DOC, &text, 6));
+    settle(&mut rt);
+    assert!(rt.state.files.open.as_ref().unwrap().doc.is_none());
+}
+
+#[test]
 fn a_canvas_draws_its_live_shapes_and_a_picked_shape_takes_a_comment_at_its_middle() {
     let mut rt = showing(CANVAS);
     assert!(shown(&rt, "canvas/shape/s-reef") && shown(&rt, "canvas/shape/s-boss"));

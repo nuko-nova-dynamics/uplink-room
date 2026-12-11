@@ -86,9 +86,23 @@ struct Open {
     choosing: Option<Choice>,
     /// The title and description being edited.
     edit: Option<(TextEdit, TextEdit)>,
+    /// While a save of them waits on the room: one save at a time, so an older one can't land
+    /// after a newer one.
+    saving: bool,
     /// Recent handoffs, read only while their list is open.
     handoffs: Option<Handoffs>,
     _watch: Option<Watch>,
+}
+
+impl Open {
+    /// The room took the title and description `sent`: the editor closes, unless more was
+    /// written meanwhile.
+    fn saved_edit(&mut self, sent: &(String, String)) {
+        self.saving = false;
+        if self.edit.as_ref().is_some_and(|(title, description)| (&title.text, &description.text) == (&sent.0, &sent.1)) {
+            self.edit = None;
+        }
+    }
 }
 
 struct Handoffs {
@@ -533,6 +547,7 @@ pub fn open_task(s: &mut Shell, task_id: &str) {
         problem: None,
         choosing: None,
         edit: None,
+        saving: false,
         handoffs: None,
         _watch: None,
     };
@@ -586,6 +601,16 @@ fn choose(s: &mut Shell, choice: Choice) {
 /// Calls a task function with the team and the open task, and shows the room's answer if it
 /// refuses.
 fn act(s: &mut Shell, function: &'static str, fields: Map<String, Value>) {
+    act_then(s, function, fields, |_, _| {});
+}
+
+/// [`act`], and `done` gets the open task and whether the room took the call, once it answers.
+fn act_then(
+    s: &mut Shell,
+    function: &'static str,
+    fields: Map<String, Value>,
+    done: impl FnOnce(&mut Open, bool) + Send + 'static,
+) {
     let (Some(room), Some(team)) = (&s.room, &s.work.team) else { return };
     let Some(open) = &s.work.task else { return };
     let mut args = team_args(team);
@@ -593,11 +618,11 @@ fn act(s: &mut Shell, function: &'static str, fields: Map<String, Value>) {
     args.extend(fields);
     let id = open.task_id.clone();
     room.call(function, args, move |s, _, answer| {
-        if let Err(problem) = answer
-            && let Some(open) = s.work.task.as_mut().filter(|open| open.task_id == id)
-        {
-            open.problem = Some(problem);
+        let Some(open) = s.work.task.as_mut().filter(|open| open.task_id == id) else { return };
+        if let Err(problem) = &answer {
+            open.problem = Some(problem.clone());
         }
+        done(open, answer.is_ok());
     });
 }
 
@@ -626,17 +651,29 @@ fn start_edit(s: &mut Shell) {
     }
 }
 
+/// Saves the edited title and description. The editor stays open, with what was written, until
+/// the room takes them, so a refused save loses nothing.
 fn save_edit(s: &mut Shell) {
-    let Some((title, description)) = s.work.task.as_mut().and_then(|open| open.edit.take()) else { return };
+    let Some(open) = &mut s.work.task else { return };
+    let Some((title, description)) = &open.edit else { return };
+    let sent = (title.text.clone(), description.text.clone());
     let title = title.text.trim().to_owned();
-    if title.is_empty() {
+    if title.is_empty() || open.saving || s.room.is_none() || s.work.team.is_none() {
         return;
     }
+    open.saving = true;
+    open.problem = None;
     let fields = Map::from_iter([
         ("title".into(), Value::String(title)),
         ("description".into(), Value::String(description.text.trim().to_owned())),
     ]);
-    act(s, "tasks.update", fields);
+    act_then(s, "tasks.update", fields, move |open, taken| {
+        if taken {
+            open.saved_edit(&sent);
+        } else {
+            open.saving = false;
+        }
+    });
 }
 
 fn keep_run(s: &mut Shell, run_id: String) {

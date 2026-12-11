@@ -231,3 +231,38 @@ fn the_members_button_takes_the_panel_from_an_open_task() {
     assert!(!shown(&rt, "task/close"));
     assert!(shown(&rt, "panel/close"));
 }
+
+#[test]
+fn a_task_edit_stays_open_until_the_room_takes_it_and_keeps_later_words() {
+    let mut rt = reef();
+    rt.click("task/t-tiles");
+    settle(&mut rt);
+    rt.click("task/edit");
+    settle(&mut rt);
+    let title = |rt: &Runtime<Shell>| rt.state.work.task.as_ref().unwrap().edit.as_ref().map(|(t, _)| t.text.clone());
+    let sent = (title(&rt).unwrap(), String::new());
+
+    // A press of Save with no room to answer leaves the edit as it was.
+    rt.click("task/edit/save");
+    settle(&mut rt);
+    assert_eq!(title(&rt).as_ref(), Some(&sent.0));
+
+    // Words written before the room answers stay for the next save.
+    rt.update(|s, _| s.work.task.as_mut().unwrap().edit.as_mut().unwrap().0 = rune::TextEdit::new("Tiles, again"));
+    let earlier = sent.clone();
+    rt.update(move |s, _| {
+        let open = s.work.task.as_mut().unwrap();
+        open.saving = true;
+        open.saved_edit(&earlier);
+    });
+    assert_eq!(title(&rt).as_deref(), Some("Tiles, again"));
+    // That save is done, so the next one may go.
+    assert!(!rt.state.work.task.as_ref().unwrap().saving);
+
+    // The room taking what the editor holds closes it.
+    let description = rt.state.work.task.as_ref().unwrap().edit.as_ref().unwrap().1.text.clone();
+    rt.update(move |s, _| s.work.task.as_mut().unwrap().saved_edit(&("Tiles, again".into(), description)));
+    settle(&mut rt);
+    assert!(title(&rt).is_none());
+    assert!(!shown(&rt, "task/edit/save"));
+}

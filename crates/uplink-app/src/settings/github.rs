@@ -428,5 +428,10 @@ mod tests {
         rt.update(|s, _| s.settings.now_ms -= 60.0 * 60_000.0);
         settle(&mut rt);
         assert_eq!(shown_text(&rt, "settings/github/account/ga-julio/sync"), "Syncing\u{2026}");
+
+        // Settings' clock catches up on its own while the page stays open.
+        rt.update(|s, _| assert!(s.settings.tick(super::super::wall_ms())));
+        settle(&mut rt);
+        assert_eq!(shown_text(&rt, "settings/github/account/ga-julio/sync"), "Sync now");
     }
 }
