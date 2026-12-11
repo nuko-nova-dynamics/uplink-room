@@ -19,11 +19,15 @@ use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Map, Value};
 
+use crate::approve::{Attempt, LastAnswer, Prompt};
 use crate::room::{Answer, Watch};
 use crate::shell::{Place, Shell};
 use screen::Screen;
 
 pub use terminal::{head, view};
+pub(crate) use terminal::{Level, Surface, access_control, access_line, cap, field, title, watching, with_icon};
+pub(crate) use panel::{FAILED, primary};
+pub(crate) use screen::BACKGROUND;
 
 /// How often a watching screen tells the room it's still open (views/TerminalView.tsx,
 /// `WATCH_EVERY_MS`).
@@ -57,8 +61,7 @@ struct OpenRun {
     run_id: String,
     run: Option<Run>,
     problem: Option<String>,
-    /// An answer or a stop on its way to the room: its buttons wait for it.
-    answering: bool,
+    /// A stop on its way to the room: its button waits for it.
     stopping: bool,
     _watch: Option<Watch>,
 }
@@ -114,6 +117,7 @@ struct Run {
     driver: Option<Member>,
     machine: Option<MachineRef>,
     terminal_id: Option<String>,
+    space_id: Option<String>,
     thread_ref: Option<Value>,
     #[serde(default)]
     joined: bool,
@@ -124,28 +128,6 @@ struct Run {
     ended_at: Option<f64>,
     a2a: Option<Sent>,
     given: Option<Sent>,
-}
-
-#[derive(Clone, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct Prompt {
-    kind: Option<String>,
-    text: String,
-    action: Option<String>,
-    prompt_id: Option<String>,
-}
-
-#[derive(Clone, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct Attempt {
-    prompt_id: String,
-    status: String,
-}
-
-#[derive(Clone, Deserialize)]
-struct LastAnswer {
-    answer: String,
-    by: Member,
 }
 
 #[derive(Clone, Deserialize)]
@@ -301,10 +283,10 @@ pub enum Access {
 }
 
 impl Access {
-    const ALL: [Access; 4] = [Access::Watch, Access::Suggest, Access::Drive, Access::Open];
+    pub(crate) const ALL: [Access; 4] = [Access::Watch, Access::Suggest, Access::Drive, Access::Open];
 
     /// lib/format.ts, `ACCESS_META`.
-    fn label(self) -> &'static str {
+    pub(crate) fn label(self) -> &'static str {
         match self {
             Access::Watch => "View",
             Access::Suggest => "Suggest",
@@ -313,7 +295,7 @@ impl Access {
         }
     }
 
-    fn word(self) -> &'static str {
+    pub(crate) fn word(self) -> &'static str {
         match self {
             Access::Watch => "watch",
             Access::Suggest => "suggest",
@@ -328,7 +310,7 @@ impl Runs {
         self.machines.as_ref()?.iter().find(|machine| machine.machine_id == id)
     }
 
-    fn machine_offline(&self, id: Option<&str>) -> bool {
+    pub(crate) fn machine_offline(&self, id: Option<&str>) -> bool {
         id.and_then(|id| self.machine(id)).is_some_and(Machine::offline)
     }
 
@@ -406,7 +388,6 @@ pub fn open_run(s: &mut Shell, run_id: &str) {
         run_id: run_id.into(),
         run: None,
         problem: None,
-        answering: false,
         stopping: false,
         _watch: watch,
     });
@@ -427,29 +408,6 @@ impl OpenRun {
             Err(problem) => self.problem = Some(problem),
         }
     }
-}
-
-/// Allows or denies what the open run waits on (`inbox.answer`).
-fn answer(s: &mut Shell, allow: bool) {
-    let Some(open) = &s.runs.run else { return };
-    let Some(run) = &open.run else { return };
-    let prompt = run.prompt.as_ref().and_then(|p| p.prompt_id.clone()).unwrap_or_default();
-    let pairs = [
-        ("runId", Value::from(run.run_id.as_str())),
-        ("answer", Value::from(if allow { "allow" } else { "deny" })),
-        ("promptId", Value::from(prompt)),
-    ];
-    let (Some(room), Some(args)) = (s.room.clone(), args(s, &pairs)) else { return };
-    let id = run.run_id.clone();
-    if let Some(open) = &mut s.runs.run {
-        open.answering = true;
-    }
-    room.call("inbox.answer", args, move |s, _, answer| {
-        if let Some(open) = s.runs.run.as_mut().filter(|open| open.run_id == id) {
-            open.answering = false;
-            open.problem = answer.err();
-        }
-    });
 }
 
 /// Asks the run's machine to stop it, or marks it stopped while the machine is offline

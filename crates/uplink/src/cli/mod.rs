@@ -5,6 +5,7 @@
 
 mod account;
 mod attachments;
+mod board;
 mod catalog;
 mod command;
 mod joined;
@@ -70,9 +71,6 @@ const BUILTINS: &[&str] = &[
     "skills",
     "mcp",
 ];
-
-/// Built-in commands of the TypeScript tool that this one doesn't have yet.
-const NOT_YET: &[&str] = &["bridge-board"];
 
 /// Why a command failed: a code a script can test, and a message for a person.
 #[derive(Debug)]
@@ -198,6 +196,7 @@ fn program() -> Command {
     program.commands.extend(setup::commands());
     program.commands.push(joined::hook::command());
     program.commands.push(joined::keeper::command());
+    program.commands.push(board::command());
     program
 }
 
@@ -207,15 +206,6 @@ async fn run_inner(args: &[String]) -> Result<(), Exit> {
         .iter()
         .find(|a| !a.starts_with('-'))
         .map(String::as_str);
-    if let Some(name) = first.filter(|f| NOT_YET.contains(f)) {
-        return Err(Failure::new(
-            "not_yet",
-            format!(
-                "`uplink {name}` isn't in the Rust uplink yet. The TypeScript uplink still has it."
-            ),
-        )
-        .into());
-    }
     // `uplink inbox` alone is a joined session's own inbox; `uplink inbox get` is a function.
     let words = args.iter().filter(|a| !a.starts_with('-')).count();
     let help = args.iter().any(|a| a == "-h" || a == "--help");

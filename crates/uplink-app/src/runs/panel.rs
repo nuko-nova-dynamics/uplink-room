@@ -1,22 +1,20 @@
 //! The side panel with a run open, as the mockup's `.panel`: where the run stands, what it waits
 //! on with Allow once and Deny, Open terminal and Stop, then what it is and who's in control.
 
-use rune::{El, ScrollSpec, Span, col, el, icon, rich, row, text};
+use rune::{El, ScrollSpec, col, icon, row, text};
 
 use super::{OpenRun, Run, close_run, me, open_terminal};
+use crate::approve::{self, Ask};
 use crate::icons;
 use crate::inbox::{button, format_time, harness_label, state_label, wall_ms};
 use crate::look::{
     BODY, FAINT, HEAD_HEIGHT, HOVER, LINE, LIVE, MUTED, ON_PRIMARY, PANEL_WIDTH, PRIMARY,
-    RAISED, SIDEBAR, SMALL, SPEAK, STRONG, TAG, TEXT, TITLE, WAIT, color,
+    SIDEBAR, SMALL, SPEAK, STRONG, TAG, TEXT, TITLE, WAIT, color,
 };
 use crate::shell::{Shell, icon_button};
 
-/// `.decide .lbl`: 12 px at 600.
-const NEEDS_YOU: rune::TextStyle = rune::TextStyle { weight: 600.0, ..SMALL };
-
 /// The mockup's red, for what failed (`.kv` Changes, "−37").
-pub(super) const FAILED: u32 = 0xf2868b;
+pub(crate) const FAILED: u32 = 0xf2868b;
 
 /// The side panel for the open run.
 pub fn panel(s: &Shell) -> Option<El> {
@@ -58,7 +56,7 @@ pub fn panel(s: &Shell) -> Option<El> {
         .scroll(ScrollSpec { stick_bottom: false })
         .child(state_line(run, offline));
     if !stop_pending(run) && run.state == "waiting"
-        && let Some(prompt) = decide(open, run, mine, offline)
+        && let Some(prompt) = decide(s, run, mine, offline)
     {
         body = body.child(prompt);
     }
@@ -164,107 +162,18 @@ fn clock(since: f64, now: f64) -> String {
 }
 
 /// `.decide`: what the run waits on, and for its driver, Allow once and Deny.
-fn decide(open: &OpenRun, run: &Run, mine: bool, offline: bool) -> Option<El> {
-    let prompt = run.prompt.as_ref()?;
-    let approval = prompt.kind.as_deref() == Some("approval") && run.a2a.is_none();
-    let question = match prompt.action.as_deref().filter(|a| !a.is_empty()) {
-        Some(action) => {
-            let rest = prompt.text.replace(action, "");
-            let rest = match rest.trim() {
-                "" => "Wants to run",
-                rest => rest,
-            };
-            let said = format!("{rest} {action}");
-            let code = Span { color: Some(color(TEXT)), ..Span::new(rest.len() + 1, said.len()) }.mono().bold();
-            rich(said, vec![code])
-        }
-        None => text(prompt.text.as_str()),
+fn decide(s: &Shell, run: &Run, mine: bool, offline: bool) -> Option<El> {
+    let ask = Ask {
+        run_id: &run.run_id,
+        prompt: run.prompt.as_ref()?,
+        attempt: run.approval_attempt.as_ref(),
+        last: run.last_answer.as_ref(),
+        machine: run.machine.as_ref().map(|m| m.name.as_str()),
+        offline,
     };
-    let mut decide = col()
-        .key("run/decide")
-        .w_full()
-        .mt(14.0)
-        .px(16.0)
-        .py(14.0)
-        .radius(14.0)
-        .fill(color(RAISED))
-        .border(1.0, color(LINE));
-    let answerable = approval && mine;
-    if answerable && !offline {
-        decide = decide.child(
-            row()
-                .mb(8.0)
-                .gap(6.0)
-                .center_y()
-                .child(icon(&icons::HAND, 14.0).color(color(WAIT)))
-                .child(text("Needs you").font(NEEDS_YOU).color(color(WAIT))),
-        );
-    }
-    decide = decide.child(
-        row()
-            .w_full()
-            .gap(12.0)
-            .center_y()
-            .child(
-                el().size(32.0, 32.0)
-                    .center()
-                    .radius(8.0)
-                    .fill(color(HOVER))
-                    .child(icon(&icons::TERMINAL, 18.0).color(color(TEXT))),
-            )
-            .child(question.key("run/question").font(BODY).color(color(TEXT)).wrap().grow(1.0).min_w(0.0)),
-    );
-    if !answerable {
-        return Some(decide);
-    }
-    let machine = run.machine.as_ref().map_or("Its machine", |m| m.name.as_str());
-    let delivery = run
-        .approval_attempt
-        .as_ref()
-        .filter(|attempt| Some(&attempt.prompt_id) == prompt.prompt_id.as_ref())
-        .map(|attempt| attempt.status.as_str());
-    let hint = |said: String, tint: u32| text(said).key("run/decide/hint").font(SMALL).color(color(tint)).wrap().mt(10.0).ml(44.0);
-    if let Some(locked) = delivery.and_then(locked_detail) {
-        return Some(decide.child(hint(locked.into(), MUTED)));
-    }
-    if offline {
-        return Some(decide.child(hint(format!("{machine} is offline, so an answer can't reach it."), MUTED)));
-    }
-    if let (true, Some(last)) = (delivery == Some("pending") || open.answering, &run.last_answer) {
-        let who = if last.by.member_id == run.driver.as_ref().map_or("", |d| d.member_id.as_str()) { "You" } else { last.by.name.as_str() };
-        let verb = if last.answer == "allow" { "allowed" } else { "denied" };
-        return Some(decide.child(hint(format!("{who} {verb} it. Waiting on {machine}."), MUTED)));
-    }
-    if let Some(failed) = delivery.and_then(failed_detail) {
-        decide = decide.child(hint(failed.into(), FAILED));
-    }
-    let mut deny = button("run/deny".into(), "Deny");
-    let mut allow = primary("run/allow", "Allow once");
-    if !open.answering {
-        deny = deny.on_press(|s: &mut Shell| super::answer(s, false));
-        allow = allow.on_press(|s: &mut Shell| super::answer(s, true));
-    }
-    Some(decide.child(row().key("run/decide/buttons").w_full().mt(12.0).gap(8.0).justify_end().child(deny).child(allow)))
-}
-
-/// An answer that's on its way or settled elsewhere: no second answer can go (lib/work.ts,
-/// `answerDetail` and `answerLocked`).
-fn locked_detail(status: &str) -> Option<&'static str> {
-    match status {
-        "delivered" => Some("T3 Code accepted the answer. Room hasn't verified that the coding agent received it."),
-        "unknown" => Some("Couldn't confirm delivery. Check it in T3 Code. Room can't take a second answer for this prompt."),
-        "obsolete" => Some("This approval changed in T3 Code. Check the current prompt there."),
-        _ => None,
-    }
-}
-
-/// An answer that didn't arrive, which can be tried again.
-fn failed_detail(status: &str) -> Option<&'static str> {
-    match status {
-        "refused" => Some("T3 Code refused the answer."),
-        "unavailable" => Some("Couldn't reach T3 Code with your answer."),
-        _ => None,
-    }
+    // A run sent over A2A is answered by the agent it went to.
+    let may_answer = mine && run.a2a.is_none();
+    Some(approve::card(&s.approvals, "run/decide", &ask, may_answer, me(s).as_deref()).mt(14.0))
 }
 
 /// What the machine reported about a stop (lib/work.ts, `stopStatusDetail`).
@@ -317,6 +226,14 @@ fn actions(open: &OpenRun, run: &Run, offline: bool) -> El {
                 .grow(1.0)
                 .justify_center()
                 .on_press(move |s: &mut Shell| open_terminal(s, &terminal)),
+        );
+    }
+    if let Some(space) = run.space_id.clone() {
+        actions = actions.child(
+            super::with_icon("run/open-space", "Open Space", &icons::COMPUTER, true)
+                .grow(1.0)
+                .justify_center()
+                .on_press(move |s: &mut Shell| crate::spaces::open_space(s, &space)),
         );
     }
     if !finished(run) && run.a2a.is_none() && run.harness != "a2a" && !stop_pending(run) {
@@ -379,7 +296,7 @@ fn kv(name: &str, value: El) -> El {
 }
 
 /// `.btn.pri`.
-pub(super) fn primary(key: &str, label: &str) -> El {
+pub(crate) fn primary(key: &str, label: &str) -> El {
     row()
         .key(key.to_owned())
         .role("button")
