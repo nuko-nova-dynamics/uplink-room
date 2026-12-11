@@ -1,17 +1,18 @@
 //! A board as the mockup's views draw their lists: the Projects section in the sidebar, the
 //! board's header, and its sections of task rows in the feed's column.
 
-use rune::{Current, El, Icon, ScrollSpec, col, edit_access, el, icon, row, text, text_input};
+use rune::{Current, El, Icon, ScrollSpec, Tx, col, edit_access, el, icon, row, text, text_input};
 
 use super::{Card, Naming, Run, Scope, Work, create_project, create_task, more_history, open_task,
     show_board, start_project, start_task, toggle_history, toggle_mine};
 use crate::icons;
 use crate::inbox::{button, count};
 use crate::look::{
-    BODY, COLUMN_WIDTH, CURRENT, EVENT, FAINT, FIELD_FOCUS, HOVER, LINE, LIVE, MUTED,
-    ON_PRIMARY, PRIMARY, RAISED, SECTION, SMALL, SPEAK, STRONG, TEXT, WAIT, color,
+    BODY, COLUMN_WIDTH, CURRENT, EVENT_NUM, FAINT, FIELD_FOCUS, HOVER, LINE, LIVE, MUTED,
+    ON_PRIMARY, PRIMARY, RAISED, SECTION, SMALL, SPEAK, STRONG, TEXT, WAIT, color, grouped,
+    motion, press_row, pressable,
 };
-use crate::shell::{Place, Shell, icon_button};
+use crate::shell::{Place, Shell, icon_button, nav};
 
 /// `.btn.pri:hover`.
 const PRIMARY_HOVER: u32 = 0xd9d9de;
@@ -56,7 +57,7 @@ pub fn sidebar(work: &Work, place: Place) -> Vec<El> {
         let on = shown(&scope);
         rows.push(
             nav_row(format!("project/{}", project.project_id), &project.name, &icons::FOLDER, on)
-                .on_press(move |s: &mut Shell| show_board(s, scope.clone())),
+                .on_press_tx(nav(move |s| show_board(s, scope.clone()))),
         );
     }
     if projects.is_empty() {
@@ -71,7 +72,7 @@ pub fn sidebar(work: &Work, place: Place) -> Vec<El> {
     } else {
         rows.push(
             nav_row("project/none".into(), "No project", &icons::TASK, shown(&Scope::Unfiled))
-                .on_press(|s: &mut Shell| show_board(s, Scope::Unfiled)),
+                .on_press_tx(nav(|s| show_board(s, Scope::Unfiled))),
         );
     }
     rows
@@ -108,7 +109,7 @@ fn nav_row(key: String, label: &str, glyph: &'static Icon, on: bool) -> El {
     if on {
         line = line.current(Current::Page).fill(color(CURRENT));
     }
-    line
+    press_row(line)
 }
 
 /// `.field`, one line: a name, made on Enter and dropped on Escape.
@@ -133,8 +134,15 @@ fn name_field(
             }
             &mut lens(work).get_or_insert_with(super::focused_naming).edit
         }))
-        .on_submit(move |s: &mut Shell, _| made(s))
-        .on_escape(move |s: &mut Shell, _| *lens(&mut s.work) = None);
+        // Keys land at once: Escape drops the field on the next frame.
+        .on_submit(move |s: &mut Shell, tx: &mut Tx| {
+            made(s);
+            tx.instant();
+        })
+        .on_escape(move |s: &mut Shell, tx: &mut Tx| {
+            *lens(&mut s.work) = None;
+            tx.instant();
+        });
     let mut lines = col().key(key.to_owned()).w_full().gap(4.0).py(4.0).child(
         row()
             .w_full()
@@ -172,11 +180,14 @@ pub fn head(work: &Work) -> (Option<El>, Option<El>) {
 
 /// The header's end on a board: My tasks, then New task.
 pub fn actions(work: &Work) -> Vec<El> {
-    let mut mine = button("board/mine".into(), "My tasks").checked(work.mine).on_press(toggle_mine);
+    let mut mine = button("board/mine".into(), "My tasks")
+        .checked(work.mine)
+        .motion(motion::STATE)
+        .on_press(toggle_mine);
     if work.mine {
         mine = mine.fill(color(CURRENT));
     }
-    vec![mine, primary("board/new-task".into(), "New task", Some(&icons::PLUS)).on_press(start_task)]
+    vec![mine, pressable(primary("board/new-task".into(), "New task", Some(&icons::PLUS)).on_press(start_task), false)]
 }
 
 /// `.btn.pri`.
@@ -297,7 +308,7 @@ fn empty(work: &Work) -> El {
         .items_center()
         .child(icon(&icons::TASK, 44.0).color(color(FAINT)))
         .child(text(said).key("board/empty/text").font(BODY).color(color(MUTED)))
-        .child(primary("board/empty/new-task".into(), "New task", Some(&icons::PLUS)).on_press(start_task))
+        .child(pressable(primary("board/empty/new-task".into(), "New task", Some(&icons::PLUS)).on_press(start_task), false))
 }
 
 /// A section's heading, as the sidebar's `.sec`, with its count and, as its tooltip, its rule.
@@ -466,12 +477,24 @@ fn card_view(work: &Work, card: &Card, me: Option<&str>, under_divider: bool) ->
         .gap(10.0)
         .radius(10.0)
         .hover_fill(color(HOVER))
-        .on_press(move |s: &mut Shell| open_task(s, &id))
+        // The panel lands at once on a press: it answers the row, so it doesn't slide.
+        .on_press_tx(move |s: &mut Shell, tx: &mut Tx| {
+            open_task(s, &id);
+            tx.instant();
+        })
         .child(mark)
         .child(words);
     // Your own tasks need no owner; a teammate's names them.
     if Some(card.owner.member_id.as_str()) != me {
-        line = line.child(text(card.owner.name.as_str()).key(format!("{key}/owner")).font(SMALL).color(color(FAINT)));
+        // A long name gives way to the title rather than pushing the row wider.
+        line = line.child(
+            text(card.owner.name.as_str())
+                .key(format!("{key}/owner"))
+                .font(SMALL)
+                .color(color(FAINT))
+                .max_w(160.0)
+                .truncate(),
+        );
     }
     if title_only {
         line = line.center_y();
@@ -479,7 +502,7 @@ fn card_view(work: &Work, card: &Card, me: Option<&str>, under_divider: bool) ->
     if open {
         line = line.current(Current::True).fill(color(CURRENT));
     }
-    line
+    press_row(line)
 }
 
 /// The task's runs, a chip each. More than one stopped run folds into one chip, so live and
@@ -563,7 +586,7 @@ fn history_view(work: &Work) -> El {
         .py(8.0)
         .gap(10.0)
         .center_y()
-        .child(text(format!("{shown} {noun} shown")).key("board/history/shown").font(EVENT).color(color(MUTED)));
+        .child(text(format!("{} {noun} shown", grouped(shown))).key("board/history/shown").font(EVENT_NUM).color(color(MUTED)));
     if shown < cards.len() {
         pages = pages.child(button("board/history/more".into(), "Load more completed tasks").on_press(more_history));
     } else if history.asked_more {

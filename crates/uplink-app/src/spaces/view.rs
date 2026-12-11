@@ -2,7 +2,7 @@
 //! controls, then its screen, which opens in the browser. Its side panel holds requests for
 //! control, suggestions, who did what, and the Space itself.
 
-use rune::{El, ScrollSpec, Span, TextStyle, col, edit_access, el, icon, rich, row, text};
+use rune::{El, ScrollSpec, Span, TextStyle, Tx, col, edit_access, el, icon, rich, row, text};
 
 use super::{
     Reach, Seat, answer_request, answer_suggestion, ask_for_wheel, close_space, describe, os_label,
@@ -12,12 +12,13 @@ use crate::icons;
 use crate::inbox::{button, count, format_time, wall_ms};
 use crate::look::{
     BODY, CURRENT, FAINT, HEAD_HEIGHT, LINE, LIVE, MUTED, PANEL_WIDTH, RAISED, SIDEBAR, SMALL, STRONG, TEXT, TITLE, color,
+    spinning,
 };
 use crate::runs::{
     Access, BACKGROUND, FAILED, Level, Surface, access_control, access_line, cap, field, primary, title, watching,
     with_icon,
 };
-use crate::shell::{Shell, icon_button};
+use crate::shell::{Shell, icon_button, nav};
 
 /// `.space-state h2`: 20 px at 700, on 26 px lines.
 const HEADING: TextStyle = TextStyle::new(20.0, 700.0).lh(26.0);
@@ -44,7 +45,7 @@ pub fn head(s: &Shell) -> (Option<El>, Option<El>) {
         .min_w(0.0)
         .gap(8.0)
         .center_y()
-        .child(icon_button("space/back", "Back", &icons::CHEVRON_LEFT, 28.0).on_press(close_space))
+        .child(icon_button("space/back", "Back", &icons::CHEVRON_LEFT, 28.0).on_press_tx(nav(close_space)))
         .child(icon(&icons::COMPUTER, 18.0).color(color(TEXT)))
         .child(text(space.map_or("Space", |s| s.name.as_str())).key("main/title").font(TITLE).color(color(TEXT)).truncate().min_w(0.0))
         .children(Seat::of(s).map(|seat| driver_pill(&seat)));
@@ -150,7 +151,7 @@ fn stage(seat: Option<&Seat>, stage: &Stage) -> El {
     let try_again = || button("space/retry".into(), "Try again").on_press(retry);
     state = match stage {
         Stage::Opening(note) => state
-            .child(icon(&icons::LOADING, 20.0).color(color(MUTED)))
+            .child(spinning(icon(&icons::LOADING, 20.0).color(color(MUTED))))
             .child(heading("Opening Space…".into()))
             .children(note.map(|note| said(note.into()))),
         Stage::Ready(url, interactive) => {
@@ -290,11 +291,13 @@ fn bar(s: &Shell, seat: &Seat) -> El {
         controls = controls.child(with_icon("space/stop", "Stop sharing", &icons::STOP, false).on_press(stop_sharing));
     }
     let waiting = seat.waiting();
-    let mut toggle = button("space/side".into(), "Suggestions").checked(side).on_press(|s: &mut Shell| {
+    // The panel answers the press, so it lands on the next frame instead of sliding in.
+    let mut toggle = button("space/side".into(), "Suggestions").checked(side).on_press_tx(|s: &mut Shell, tx: &mut Tx| {
         let shown = side_open(s);
         if let Some(open) = &mut s.spaces.open {
             open.side = Some(!shown);
         }
+        tx.instant();
     });
     if waiting > 0 {
         toggle = toggle.gap(8.0).child(count(waiting));
@@ -390,10 +393,11 @@ pub fn side(s: &Shell) -> Option<El> {
         .center_y()
         .child(icon(&icons::BULB, 18.0).color(color(TEXT)))
         .child(text(if seat.live { "Suggestions" } else { "Activity" }).font(TITLE).color(color(TEXT)).grow(1.0))
-        .child(icon_button("space/side/close", "Close suggestions", &icons::X, 28.0).on_press(|s: &mut Shell| {
+        .child(icon_button("space/side/close", "Close suggestions", &icons::X, 28.0).on_press_tx(|s: &mut Shell, tx: &mut Tx| {
             if let Some(open) = &mut s.spaces.open {
                 open.side = Some(false);
             }
+            tx.instant();
         }));
     let mut body = col().key("space/side/body").w_full().grow(1.0).min_h(0.0).px(20.0).pb(20.0).scroll(ScrollSpec { stick_bottom: false });
     if seat.driving && seat.live && !open.requests.is_empty() {

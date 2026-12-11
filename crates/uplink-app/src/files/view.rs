@@ -17,9 +17,10 @@ use crate::markdown;
 use crate::inbox::{ago, button, count};
 use crate::look::{
     BODY, CURRENT, FAINT, FIELD_FOCUS, HOVER, LINE, LIVE, MESSAGE, MUTED, ON_PRIMARY, PRIMARY,
-    PRIMARY_HOVER, RAISED, SIDEBAR, SMALL, STRONG, TAG, TEXT, TITLE, color,
+    PRIMARY_HOVER, RAISED, SIDEBAR, SMALL, STRONG, TAG, TAG_NUM, TEXT, TITLE, color, motion, press_row,
+    pressable,
 };
-use crate::shell::{Place, Shell, icon_button};
+use crate::shell::{Place, Shell, icon_button, nav};
 use crate::work::{self, Scope};
 
 /// A doc's or page's source: the mono face, as code reads (DESIGN.md, Type).
@@ -54,9 +55,9 @@ pub fn tabs(s: &Shell) -> Option<El> {
             .gap(4.0)
             .child(
                 tab("tasks", "Tasks", s.place == Place::Board)
-                    .on_press(move |s: &mut Shell| work::show_board(s, Scope::Project(board.clone()))),
+                    .on_press_tx(nav(move |s| work::show_board(s, Scope::Project(board.clone())))),
             )
-            .child(tab("files", "Files", s.place == Place::Files).on_press(move |s: &mut Shell| show_project(s, &project))),
+            .child(tab("files", "Files", s.place == Place::Files).on_press_tx(nav(move |s| show_project(s, &project)))),
     )
 }
 
@@ -81,7 +82,7 @@ pub fn view(s: &Shell) -> El {
 
 /// `.btn` with an icon.
 fn icon_label(key: &str, label: &str, glyph: &'static Icon) -> El {
-    row()
+    let button = row()
         .key(key.to_owned())
         .role("button")
         .label(label)
@@ -94,12 +95,13 @@ fn icon_label(key: &str, label: &str, glyph: &'static Icon) -> El {
         .fill(color(HOVER))
         .hover_fill(color(crate::look::BUTTON_HOVER))
         .child(icon(glyph, 16.0).color(color(TEXT)))
-        .child(text(label).font(STRONG).color(color(TEXT)).a11y_hidden())
+        .child(text(label).font(STRONG).color(color(TEXT)).a11y_hidden());
+    pressable(button, false)
 }
 
 /// `.btn.pri`.
 fn primary(key: &str, label: &str) -> El {
-    row()
+    let button = row()
         .key(key.to_owned())
         .role("button")
         .label(label)
@@ -110,7 +112,8 @@ fn primary(key: &str, label: &str) -> El {
         .radius(99.0)
         .fill(color(PRIMARY))
         .hover_fill(color(PRIMARY_HOVER))
-        .child(text(label).font(STRONG).color(color(ON_PRIMARY)).a11y_hidden())
+        .child(text(label).font(STRONG).color(color(ON_PRIMARY)).a11y_hidden());
+    pressable(button, false)
 }
 
 fn format_icon(format: Format) -> &'static Icon {
@@ -157,7 +160,18 @@ fn list(files: &Files) -> El {
             Ok(said) => (said, MUTED),
             Err(problem) => (problem, LIVE),
         };
-        list = list.child(text(said.as_str()).key("files/note").font(SMALL).color(color(tint)).wrap().px(4.0).pb(4.0));
+        // The note opens its own room under the buttons rather than pushing the list at once.
+        list = list.child(
+            text(said.as_str())
+                .key("files/note")
+                .font(SMALL)
+                .color(color(tint))
+                .wrap()
+                .px(4.0)
+                .pb(4.0)
+                .transition(motion::reveal())
+                .transition_motion(motion::REVEAL_IN, motion::REVEAL_OUT),
+        );
     }
     if let Some(form) = &files.new_file {
         list = list.child(new_file(form));
@@ -194,7 +208,7 @@ fn file_row(file: &Row, on: bool) -> El {
         .radius(8.0)
         .hover_group()
         .hover_fill(color(HOVER))
-        .on_press(move |s: &mut Shell| open(s, &id))
+        .on_press_tx(nav(move |s| open(s, &id)))
         .child(icon(format_icon(file.format), 16.0).color(tint).group_color(color(TEXT)))
         .child(text(file.name.as_str()).font(BODY).color(tint).group_color(color(TEXT)).grow(1.0).min_w(0.0).truncate().a11y_hidden());
     if file.open_comments > 0 {
@@ -206,13 +220,13 @@ fn file_row(file: &Row, on: bool) -> El {
                 .center_y()
                 .help(format!("{n} open comment{}", if n == 1 { "" } else { "s" }))
                 .child(icon(&glyphs::COMMENT, 14.0).color(color(FAINT)))
-                .child(text(n.to_string()).font(TAG).color(color(FAINT))),
+                .child(text(n.to_string()).font(TAG_NUM).color(color(FAINT))),
         );
     }
     if on {
         line = line.current(rune::Current::Page).fill(color(CURRENT));
     }
-    line
+    press_row(line)
 }
 
 /// A text field in the files view's style; `lens` finds its edit in the state.
@@ -574,7 +588,14 @@ fn elsewhere(files: &Files, file: &File) -> El {
         card = card.child(text("This file's bytes are gone.").font(SMALL).color(color(LIVE)));
     }
     if let Some(Ok(said)) = &files.note {
-        card = card.child(text(said.as_str()).font(SMALL).color(color(MUTED)));
+        card = card.child(
+            text(said.as_str())
+                .key("file/saved")
+                .font(SMALL)
+                .color(color(MUTED))
+                .transition(motion::reveal())
+                .transition_motion(motion::REVEAL_IN, motion::REVEAL_OUT),
+        );
     }
     card
 }

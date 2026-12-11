@@ -2,7 +2,7 @@
 //! may do and the controls for the wheel, then the screen. Its side panel holds requests for
 //! control, suggested commands and who typed what.
 
-use rune::{El, ScrollSpec, Span, TextStyle, col, edit_access, el, icon, rich, row, text, text_input};
+use rune::{El, ScrollSpec, Span, TextStyle, Tx, col, edit_access, el, icon, rich, row, text, text_input};
 
 use super::panel::{FAILED, fail_text, primary};
 use super::screen::{BACKGROUND, FOREGROUND};
@@ -15,9 +15,9 @@ use crate::icons;
 use crate::inbox::{button, count, format_time, harness_label, wall_ms};
 use crate::look::{
     BODY, BUTTON_HOVER, CURRENT, FAINT, FIELD_FOCUS, HEAD_HEIGHT, HOVER, LINE, LIVE, MUTED, ON_PRIMARY,
-    PANEL_WIDTH, PRIMARY, RAISED, SIDEBAR, SMALL, SPEAK, STRONG, TEXT, TITLE, WAIT, color,
+    PANEL_WIDTH, PRIMARY, RAISED, SIDEBAR, SMALL, SPEAK, STRONG, TEXT, TITLE, WAIT, color, pressable,
 };
-use crate::shell::{Shell, icon_button};
+use crate::shell::{Shell, icon_button, nav};
 
 /// Mono is 13 px in terminals, with rows 1.35 apart (views/TerminalView.tsx, the xterm options).
 const MONO: TextStyle = TextStyle::new(13.0, 400.0).lh(13.0 * 1.35).mono();
@@ -41,7 +41,7 @@ pub fn head(s: &Shell) -> (Option<El>, Option<El>) {
         .min_w(0.0)
         .gap(8.0)
         .center_y()
-        .child(icon_button("terminal/back", "Back", &icons::CHEVRON_LEFT, 28.0).on_press(close_terminal))
+        .child(icon_button("terminal/back", "Back", &icons::CHEVRON_LEFT, 28.0).on_press_tx(nav(close_terminal)))
         .child(text(title).key("main/title").font(TITLE).color(color(TEXT)).truncate().min_w(0.0))
         .children(Seat::of(s).map(|seat| driver_pill(s, &seat)));
     (Some(start), None)
@@ -193,7 +193,7 @@ fn level<'a>(seat: &Seat<'a>) -> Level<'a> {
 /// `.btn` with its icon before the label: `.pri` for the one thing to do, else `.sec2`.
 pub(crate) fn with_icon(key: &str, label: &str, glyph: &'static rune::Icon, primary: bool) -> El {
     let (fill, hover, ink) = if primary { (PRIMARY, 0xffffff, ON_PRIMARY) } else { (HOVER, BUTTON_HOVER, TEXT) };
-    row()
+    let button = row()
         .key(key.to_owned())
         .role("button")
         .label(label)
@@ -207,7 +207,9 @@ pub(crate) fn with_icon(key: &str, label: &str, glyph: &'static rune::Icon, prim
         .fill(color(fill))
         .hover_fill(color(hover))
         .child(icon(glyph, 16.0).color(color(ink)))
-        .child(text(label).font(STRONG).color(color(ink)).a11y_hidden())
+        .child(text(label).font(STRONG).color(color(ink)).a11y_hidden());
+    // It only gives under a press once the caller adds one, so a disabled one stays still.
+    pressable(button, false)
 }
 
 /// A shared screen, in the words its access levels use (components/WorkHead.tsx, `SURFACE`).
@@ -468,11 +470,13 @@ fn side_toggle(s: &Shell, open: &OpenTerminal, seat: &Seat) -> El {
     let shown = side_open(s);
     let mut toggle = button("terminal/side".into(), "Suggestions")
         .checked(shown)
-        .on_press(|s: &mut Shell| {
+        // The panel answers the press, so it lands on the next frame instead of sliding in.
+        .on_press_tx(|s: &mut Shell, tx: &mut Tx| {
             let shown = side_open(s);
             if let Some(open) = &mut s.runs.terminal {
                 open.side = Some(!shown);
             }
+            tx.instant();
         });
     if waiting > 0 {
         toggle = toggle.gap(8.0).child(count(waiting));
@@ -647,10 +651,11 @@ pub fn side(s: &Shell) -> Option<El> {
         .center_y()
         .child(icon(&icons::BULB, 18.0).color(color(TEXT)))
         .child(text(if seat.live { "Suggestions" } else { "Activity" }).font(TITLE).color(color(TEXT)).grow(1.0))
-        .child(icon_button("terminal/side/close", "Close suggestions", &icons::X, 28.0).on_press(|s: &mut Shell| {
+        .child(icon_button("terminal/side/close", "Close suggestions", &icons::X, 28.0).on_press_tx(|s: &mut Shell, tx: &mut Tx| {
             if let Some(open) = &mut s.runs.terminal {
                 open.side = Some(false);
             }
+            tx.instant();
         }));
     let mut body = col()
         .key("terminal/side/body")
