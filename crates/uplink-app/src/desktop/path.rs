@@ -1,4 +1,4 @@
-//! Add to PATH (ADR 0042, apps/desktop/src/main/bridgeCli.ts): `uplink` and `uplink-bridge` in a
+//! Add to PATH (ADR 0042, ADR 0054): `uplink` and `uplink-bridge` in a
 //! new terminal, run from the copies beside this app, and a way to take them off again.
 //!
 //! - macOS: a link in /usr/local/bin for each, made only where nothing is, and replacing only a

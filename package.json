@@ -8,24 +8,18 @@
     "node": ">=24"
   },
   "scripts": {
-    "test": "vitest run --config scripts/ui-lint/vitest.config.mjs && pnpm -r --no-bail --if-present test",
+    "test": "vitest run --config scripts/lint/vitest.config.mjs && pnpm -r --no-bail --if-present test",
     "typecheck": "pnpm -r --parallel --if-present typecheck",
-    "lint": "bun lint --no-script . && node scripts/ui-lint/index.mjs",
+    "lint": "bun lint --no-script .",
     "specs": "node scripts/specs.mjs",
     "fmt": "bun fmt --no-script --print-width=100 .",
     "fmt:check": "bun fmt --no-script --print-width=100 --check .",
-    "release:mac": "node apps/desktop/scripts/release-mac.ts",
-    "release:upload": "node apps/desktop/scripts/release.ts",
-    "release:empty-test": "node apps/desktop/scripts/release.ts --empty test",
-    "postinstall": "node scripts/fix-node-pty.mjs",
-    "lint:baseline": "node scripts/ui-lint/index.mjs --update"
+    "postinstall": "node scripts/fix-node-pty.mjs"
   },
   "devDependencies": {
     "@types/node": "26.6.6",
     "bun-canary": "npm:bun@1.4.5-canary.20261205.1",
-    "css-tree": "3.2.1",
     "oxc-parser": "0.157.0",
-    "svg-path-bbox": "2.1.0",
     "tsc-rs": "0.8.0",
     "typescript": "7.0.2",
     "vitest": "5.0.5"

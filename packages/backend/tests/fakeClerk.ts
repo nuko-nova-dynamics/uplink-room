@@ -1,8 +1,7 @@
 /**
  * A Clerk instance that runs nothing, standing in for its Frontend API in tests through a stubbed
- * `fetch`, so the room's real token check (lib/clerkTokens.ts) and the command line's real OAuth
- * code (room-client src/signIn.ts) run. It does what Clerk documents for an OAuth application
- * that is public, requires PKCE and has the device authorization grant on:
+ * `fetch`, so the room's real token check (lib/clerkTokens.ts) runs. It does what Clerk documents
+ * for an OAuth application that is public, requires PKCE and has the device authorization grant on:
  *  - metadata at /.well-known/oauth-authorization-server and its keys at /.well-known/jwks.json;
  *  - an authorization code works once, for the redirect URI and client it was issued to, with the
  *    verifier whose S256 challenge the authorize URL carried (RFC 7636, RFC 8252);

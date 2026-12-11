@@ -1,7 +1,6 @@
 /**
- * The T3 Code sharing types and checks the bridge (t3Sharing.ts) and the desktop app
- * (apps/desktop/src/main/t3ThreadsSpec.ts) both use, so the two can't disagree on what a thread id
- * or a save is. Pure: no Node imports, so the app's renderer can load it too.
+ * The T3 Code sharing types and checks the bridge (t3Sharing.ts) uses: what a thread id or a save
+ * is. Pure: no Node imports.
  */
 
 /** Where a thread stands, for the person picking threads to share. */

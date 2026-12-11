@@ -10,25 +10,27 @@ Thanks for helping. This page covers how to get the code running, what a pull re
 
 ## Set up
 
-You need Node 24 or newer, pnpm (the version pinned in `package.json`), and Java 11 or later if you touch the TLA+ models in `specs/`.
+You need Rust (the toolchain CI pins is in `.github/workflows/ci.yml`) for the app and its programs, Node 24 or newer and pnpm (the version pinned in `package.json`) for the backend, the site and the TypeScript bridge, and Java 11 or later if you touch the TLA+ models in `specs/`.
 
 ```sh
 pnpm install
-cp apps/desktop/.env.example apps/desktop/.env.local
-pnpm --filter @uplink-room/backend dev     # a local Convex backend
-pnpm --filter @uplink-room/desktop dev     # the app, against that backend
+pnpm --filter @uplink-room/backend dev                 # a local Convex backend
+cargo run -p uplink -- login --url <its .convex.site URL>   # sign in once; the app uses the same sign-in
+cargo run -p uplink-app                                # the app, against that backend
 ```
 
-If Electron starts as plain Node, `unset ELECTRON_RUN_AS_NODE` first. `apps/desktop/README.md` covers sign-in, packaging and updates, and `packages/bridge/README.md` covers the bridge.
+On Linux, Rune needs Vulkan and a few system libraries; the Rust job in `.github/workflows/ci.yml` lists them. `docs/releases.md` covers packaging and updates, and `packages/bridge/README.md` covers the TypeScript bridge.
 
 ## Checks
 
-CI runs these on every pull request, on Linux and Windows. Run them locally first:
+CI runs these on every pull request, on Linux and Windows (and the Rust ones on macOS too). Run them locally first:
 
 ```sh
-pnpm lint          # oxlint with the room's own rules (scripts/lint/room.mjs) and the UI lint
+pnpm lint          # oxlint with the room's own rules (scripts/lint/room.mjs)
 pnpm typecheck
 pnpm test
+cargo clippy --workspace --all-targets --all-features -- -D warnings
+cargo test --workspace --all-features
 pnpm specs         # the TLA+ models
 ```
 
@@ -38,11 +40,11 @@ A pull request from a first-time contributor waits for a maintainer to approve i
 
 - **Words.** `GLOSSARY.md` says which word to use for each concept and which to avoid. Use it in code, UI copy and docs.
 - **Decisions.** A choice that's hard to reverse gets an ADR in `docs/adr/`. Read the ones near your change before you start; `docs/agents/domain.md` explains the format.
-- **The look.** UI follows `DESIGN.md`. The desktop app's controls are built on [UI SDK](https://ui-sdk.dev); `AGENTS.md` lists which component to use for each kind of control.
+- **The look.** UI follows `DESIGN.md`, which describes the Rune app's colors, type, layout and controls.
 - **Every action goes through the Room API.** The desktop app has no endpoints of its own (ADR 0003). New behavior belongs in `packages/backend`, with the app calling it.
 - **Tests.** Add about one test per behavior you add or fix, next to the existing tests for that area. A test for a bug should fail without your fix.
 - **Errors found in the wild.** When a Sentry report shows a new kind of error, add a lint rule or a TLA+ model that keeps it out (`docs/error-reports.md`).
-- **No secrets, machine names or personal paths** in code, tests, docs or screenshots. The values in `apps/desktop/.env.release` are public client keys and are fine.
+- **No secrets, machine names or personal paths** in code, tests, docs or screenshots. The public values `SECURITY.md` lists are fine.
 
 ## Pull requests
 
