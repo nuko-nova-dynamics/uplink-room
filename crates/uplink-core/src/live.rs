@@ -34,6 +34,12 @@ impl RoomClient {
         self.live().await?.watch(function, args).await
     }
 
+    /// The deployment's Convex address, which a machine's bridge pairs and runs against
+    /// (`uplink-bridge pair <code> --url <url>`).
+    pub fn deployment_url(&self) -> Result<String, RoomApiError> {
+        deployment_url(&self.url)
+    }
+
     /// One connection to carry many watches, for a caller that keeps several open at once.
     pub async fn live(&self) -> Result<LiveSession, RoomApiError> {
         let client = ConvexClient::new(&deployment_url(&self.url)?)

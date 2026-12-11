@@ -1,22 +1,49 @@
 //! Who is signed in, as far as the shell needs it: the teams they're in.
 
+use rune::AppHandle;
 use serde_json::Value;
 
 use crate::room::Room;
+use crate::setup;
 use crate::shell::{Shell, Team};
+
+/// Connects to the room with this computer's sign-in and loads your teams; with no sign-in it
+/// can use, the setup asks you to sign in.
+pub fn connect(handle: AppHandle<Shell>) {
+    match Room::connect(handle.clone()) {
+        Ok(room) => {
+            let kept = room.clone();
+            let app = handle.clone();
+            handle.update(move |s, _| {
+                s.room = Some(kept);
+                s.problem = None;
+                setup::connected(s, app);
+            });
+            load_teams(&room);
+        }
+        Err(problem) => {
+            let app = handle.clone();
+            handle.update(move |s, _| setup::sign_in(s, app, problem));
+        }
+    }
+}
 
 /// Loads the teams the signed-in person is in (`people.me`), then opens the first one.
 pub fn load_teams(room: &Room) {
     room.call("people.me", Default::default(), |s: &mut Shell, tx, me| {
         tx.instant();
         match me {
-            Ok(me) => {
-                s.teams = teams(&me);
-                s.open_team(0);
-            }
+            Ok(me) => apply_me(s, &me),
             Err(problem) => s.problem = Some(problem),
         }
     });
+}
+
+/// What `people.me` said: your teams, the first of them opened, and the setup where it's due.
+pub(crate) fn apply_me(s: &mut Shell, me: &Value) {
+    s.teams = teams(me);
+    s.open_team(0);
+    setup::teams_loaded(s, me["name"].as_str().unwrap_or(""));
 }
 
 fn teams(me: &Value) -> Vec<Team> {

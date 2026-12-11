@@ -19,13 +19,13 @@ mod room;
 mod runs;
 mod sample;
 mod search;
+mod setup;
 mod shell;
 mod spaces;
 mod work;
 
 use rune::{App, AppSpec, Chrome};
 
-use room::Room;
 use shell::Shell;
 
 /// The window Electron opened, and the smallest it could be resized to
@@ -190,6 +190,16 @@ const SCENES: &[Scene] = &[
         pairs::show_sample_pair(s);
         pairs::show_sample_code(s);
     }),
+    ("setup-sign-in", |s| setup::show_sample(s, setup::Step::SignIn)),
+    ("setup-team", |s| setup::show_sample(s, setup::Step::Team)),
+    ("setup-welcome", |s| {
+        s.teams = sample::teams(&["Nuko Nova"]);
+        setup::show_sample(s, setup::Step::Welcome);
+    }),
+    ("setup-permissions", |s| setup::show_sample(s, setup::Step::Permissions)),
+    ("setup-machine", |s| setup::show_sample(s, setup::Step::Machine)),
+    ("setup-agents", |s| setup::show_sample(s, setup::Step::Agents)),
+    ("setup-done", setup::show_sample_done),
 ];
 
 /// Runs at the start of every frame, for each view that keeps time.
@@ -213,13 +223,6 @@ fn main() {
         ..Chrome::DEFAULT
     });
     let handle = app.handle();
-    app.on_ready(move |_| match Room::connect(handle.clone()) {
-        Ok(room) => {
-            let kept = room.clone();
-            handle.update(move |s, _| s.room = Some(kept));
-            account::load_teams(&room);
-        }
-        Err(problem) => handle.update(move |s, _| s.problem = Some(problem)),
-    })
+    app.on_ready(move |_| account::connect(handle.clone()))
     .run();
 }
