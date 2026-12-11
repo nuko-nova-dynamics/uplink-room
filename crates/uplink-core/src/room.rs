@@ -146,6 +146,20 @@ impl RoomClient {
                     .unwrap_or_default(),
             )
         };
+        self.upload_to(function, args, bytes, name, content_type)
+            .await
+    }
+
+    /// Uploads `bytes` to the upload URL that `function` grants, such as `files.uploadUrl` for a
+    /// project's PDFs and images, and returns the ids the function that keeps them takes.
+    pub async fn upload_to(
+        &self,
+        function: &str,
+        args: Map<String, Value>,
+        bytes: Vec<u8>,
+        name: &str,
+        content_type: Option<&str>,
+    ) -> Result<UploadedAttachment, RoomApiError> {
         let target = self.call(function, args).await?;
         let (Some(url), Some(upload_id)) =
             (target["uploadUrl"].as_str(), target["uploadId"].as_str())
@@ -195,6 +209,24 @@ impl RoomClient {
             format!("The upload of {name} failed (HTTP {}).", status.as_u16()),
             status.as_u16(),
         ))
+    }
+
+    /// Downloads a file the room links to, such as a project file's `url` from `files.get`. The
+    /// link is the grant, so the Room bearer isn't sent with it.
+    pub async fn download(&self, url: &str) -> Result<Vec<u8>, RoomApiError> {
+        let failed = |e: reqwest::Error| {
+            RoomApiError::new("network_error", format!("Could not download {url}: {e}"), 0)
+        };
+        let response = self.http.get(url).send().await.map_err(failed)?;
+        let status = response.status();
+        if !status.is_success() {
+            return Err(RoomApiError::new(
+                "bad_response",
+                format!("The download failed (HTTP {}).", status.as_u16()),
+                status.as_u16(),
+            ));
+        }
+        Ok(response.bytes().await.map_err(failed)?.to_vec())
     }
 
     async fn request(&self, path: &str, payload: Option<Value>) -> Result<Value, RoomApiError> {

@@ -46,6 +46,11 @@ impl Room {
         })
     }
 
+    /// The client, for work that is more than one call, such as an upload.
+    pub fn client(&self) -> Arc<RoomClient> {
+        self.client.clone()
+    }
+
     /// Calls a Room API function once and hands its answer to `done` on the UI thread.
     pub fn call(
         &self,

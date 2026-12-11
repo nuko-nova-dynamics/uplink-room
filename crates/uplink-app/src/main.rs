@@ -8,6 +8,7 @@
 mod account;
 mod cat;
 mod chat;
+mod files;
 mod icons;
 mod inbox;
 mod look;
@@ -119,6 +120,14 @@ const SCENES: &[Scene] = &[
     ("tasks-unfiled", |s| {
         s.teams = sample::teams(&["Nuko Nova", "Miami Web"]);
         work::show_sample(s, work::Scope::Unfiled);
+    }),
+    ("files-doc", |s| {
+        s.teams = sample::teams(&["Nuko Nova", "Miami Web"]);
+        files::show_sample(s, "f-plan");
+    }),
+    ("files-canvas", |s| {
+        s.teams = sample::teams(&["Nuko Nova", "Miami Web"]);
+        files::show_sample(s, "f-sketch");
     }),
     ("channel", |s| {
         s.teams = sample::teams(&["Nuko Nova", "Miami Web"]);
