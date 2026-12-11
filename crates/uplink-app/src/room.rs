@@ -111,12 +111,32 @@ impl Room {
         args: Map<String, Value>,
         each: impl Fn(&mut Shell, &mut Tx, Answer) + Send + Sync + 'static,
     ) -> Watch {
+        self.watch_with(function, args, None, each)
+    }
+
+    /// As [`Room::watch`], but if the first answer hasn't come in [`SLOW_TO_HEAR`], hands `each`
+    /// an [`UNREACHABLE`] error once and keeps waiting. Only for a view that clears an error when
+    /// a later answer arrives, so a recovered line leaves no stale warning.
+    pub fn watch_saying_when_slow(
+        &self,
+        function: &'static str,
+        args: Map<String, Value>,
+        each: impl Fn(&mut Shell, &mut Tx, Answer) + Send + Sync + 'static,
+    ) -> Watch {
+        self.watch_with(function, args, Some(SLOW_TO_HEAR), each)
+    }
+
+    fn watch_with(
+        &self,
+        function: &'static str,
+        args: Map<String, Value>,
+        slow: Option<Duration>,
+        each: impl Fn(&mut Shell, &mut Tx, Answer) + Send + Sync + 'static,
+    ) -> Watch {
         let (client, app) = (self.client.clone(), self.app.clone());
         let each = Arc::new(each);
         let task = self.runtime.spawn(async move {
-            // Until the first answer, a watch that's slow to hear back says so once rather than
-            // leaving its screen loading with no word; it keeps waiting all the same.
-            let mut deadline = Some(tokio::time::Instant::now() + SLOW_TO_HEAR);
+            let mut deadline = slow.map(|slow| tokio::time::Instant::now() + slow);
             let late = || {
                 let each = each.clone();
                 app.update(move |s, tx| each(s, tx, Err(UNREACHABLE.into())));
