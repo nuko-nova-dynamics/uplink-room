@@ -173,6 +173,19 @@ fn span(ms: f64) -> String {
     }
 }
 
+/// The lengths the form offers on a machine that keeps profiles for at most `longest`, and the
+/// one it picks for `wanted`: that one if it's offered, or else the longest offered under it, or
+/// else the shortest offered. The form shows this pick and sends it.
+fn keep_lengths(longest: f64, wanted: f64) -> (Vec<(f64, String)>, f64) {
+    let mut keep: Vec<(f64, String)> = KEEP.iter().filter(|(ms, _)| *ms <= longest).map(|(ms, said)| (*ms, (*said).to_owned())).collect();
+    if keep.is_empty() {
+        keep.push((longest, span(longest)));
+    }
+    let under = keep.iter().map(|(ms, _)| *ms).filter(|ms| *ms <= wanted).reduce(f64::max);
+    let picked = under.unwrap_or(keep[0].0);
+    (keep, picked)
+}
+
 fn new_form(settings: &Settings, making: &Making) -> El {
     let picked = hosts(settings).find(|m| making.machine.as_deref() == Some(m.machine_id.as_str()));
     let owner = picked.and_then(|m| match &m.belongs_to {
@@ -200,16 +213,11 @@ fn new_form(settings: &Settings, making: &Making) -> El {
     form = form.child(field(&making.name, "settings/new-profile/name", "Name", "My Claude login", |s| {
         &mut s.settings.profiles.making.as_mut().expect("the profile form is open").name
     }, None));
-    let longest = picked.map_or(f64::INFINITY, |m| m.longest_profile_ms);
-    let mut keep: Vec<(f64, String)> = KEEP.iter().filter(|(ms, _)| *ms <= longest).map(|(ms, said)| (*ms, (*said).to_owned())).collect();
-    if keep.is_empty() {
-        keep.push((longest, span(longest)));
-    }
-    let keep_ms = making.keep_ms.min(longest);
+    let (keep, keep_ms) = keep_lengths(picked.map_or(f64::INFINITY, |m| m.longest_profile_ms), making.keep_ms);
     let lengths = keep
         .iter()
         .map(|(ms, said)| {
-            let (ms, on) = (*ms, *ms == keep_ms || keep.len() == 1);
+            let (ms, on) = (*ms, *ms == keep_ms);
             button(&format!("settings/new-profile/keep/{}", (ms / DAY).round()), said, on).role("radio").checked(on).on_press(move |s: &mut Shell| {
                 if let Some(making) = &mut s.settings.profiles.making {
                     making.keep_ms = ms;
@@ -272,7 +280,8 @@ fn create_profile(s: &mut Shell) {
     let readable = matches!(&machine.belongs_to, BelongsTo::Person { member } if settings.me.as_deref() != Some(member.member_id.as_str()));
     let mut args = arg("machineId", machine.machine_id.as_str());
     args.insert("name".into(), Value::String(making.name.text.trim().to_owned()));
-    args.insert("keepForMs".into(), Value::from(making.keep_ms.min(machine.longest_profile_ms) as u64));
+    let (_, keep_ms) = keep_lengths(machine.longest_profile_ms, making.keep_ms);
+    args.insert("keepForMs".into(), Value::from(keep_ms as u64));
     if readable {
         args.insert("acceptReadableByOwner".into(), Value::Bool(true));
     }
@@ -389,6 +398,38 @@ mod tests {
         });
         settle(&mut rt);
         assert!(rt.presented("settings/new-profile").is_none());
+    }
+
+    #[test]
+    fn the_length_a_new_profile_is_kept_is_the_one_shown() {
+        use super::super::machines::DAY;
+        use super::keep_lengths;
+        // A machine that keeps profiles for 3 days offers 1 day, and picks it over the 7 days
+        // the form starts with.
+        let (offered, picked) = keep_lengths(3.0 * DAY, 7.0 * DAY);
+        assert_eq!(offered, [(DAY, "1 day".to_owned())]);
+        assert_eq!(picked, DAY);
+        // 30 days picked, then a machine that keeps them 10: the longest offered under it.
+        assert_eq!(keep_lengths(10.0 * DAY, 30.0 * DAY).1, 7.0 * DAY);
+        // Under a day, only that machine's own length.
+        assert_eq!(keep_lengths(12.0 * DAY / 24.0, 7.0 * DAY), (vec![(DAY / 2.0, "12 hours".to_owned())], DAY / 2.0));
+        assert_eq!(keep_lengths(f64::INFINITY, 30.0 * DAY).1, 30.0 * DAY);
+
+        // The form offers only that one, and sends what it marks (both read `keep_lengths`).
+        let mut rt = app(Section::Profiles);
+        rt.update(|s, _| {
+            for m in s.settings.machines.list.iter_mut().flatten() {
+                if m.machine_id == "mc-studio" {
+                    m.longest_profile_ms = 3.0 * DAY;
+                }
+            }
+        });
+        rt.click("settings/profiles/new");
+        settle(&mut rt);
+        rt.click("settings/new-profile/machine/mc-studio");
+        settle(&mut rt);
+        assert!(rt.presented("settings/new-profile/keep/1").is_some());
+        assert!(rt.presented("settings/new-profile/keep/7").is_none());
     }
 
     #[test]
