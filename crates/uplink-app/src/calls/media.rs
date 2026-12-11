@@ -97,12 +97,13 @@ pub(super) async fn connect(
         red: speech,
         ..TrackPublishOptions::default()
     };
+    // Muted before it's published, so no sound goes out between publishing and muting.
+    if settings.muted {
+        mic.mute();
+    }
     if let Err(e) = room.local_participant().publish_track(LocalTrack::Audio(mic.clone()), options).await {
         let _ = room.close().await;
         return Err(format!("Couldn't turn on your microphone: {e}"));
-    }
-    if settings.muted {
-        mic.mute();
     }
     let deaf = Arc::new(AtomicBool::new(settings.deafened));
     let (heard, receiver) = unbounded_channel();

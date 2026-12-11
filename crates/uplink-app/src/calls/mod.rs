@@ -349,6 +349,10 @@ fn connect(s: &mut Shell, joined: Joined) {
         }
         match connected {
             Ok((media, heard)) => {
+                // Mute or deafen pressed while joining reached only the room: the call's sound
+                // follows them now, since it started with what was set when joining began.
+                media.set_muted(s.calls.silent());
+                media.set_deafened(s.calls.deafened);
                 s.calls.media = Some(media);
                 if let Some(call) = s.calls.call.as_mut() {
                     call.status = Status::Connected;
