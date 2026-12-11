@@ -2,14 +2,15 @@
 //! under it the dots, Back, Skip for now and the step's own button. It covers the window, so the
 //! shell behind it can't be used meanwhile.
 
-use rune::{El, Icon, TextStyle, col, el, icon, row, text};
+use rune::{El, Icon, TextStyle, Transition, col, el, icon, row, text};
 
-use super::{Link, Outcome, Permission, Preview, Setup, Shell, Status, Step, TOOLS, Tool, Tried};
+use super::{Link, Outcome, Permission, Preview, Setup, Shell, Status, Step, TOOLS, Tool, Tried, Turn};
 use crate::cat::{self, Cat, Eyes};
 use crate::icons;
-use crate::look::{BODY, FAINT, GROUND, LINE, MUTED, SIDEBAR, SMALL, SPEAK, STRONG, TEXT, WAIT, color};
+use crate::look::{BODY, FAINT, GROUND, LINE, MUTED, SIDEBAR, SMALL, SPEAK, STRONG, TEXT, WAIT, color, motion};
 use crate::people::button;
 use crate::pop::field;
+use crate::settings::steady_button;
 
 /// `.ob-main h2`.
 const HEADING: TextStyle = TextStyle::new(20.0, 600.0).lh(28.0);
@@ -32,7 +33,12 @@ pub fn overlay(s: &Shell) -> Option<El> {
         Step::Done => done(setup),
     };
     if let Some(problem) = &setup.problem {
-        body.push(note("setup/problem", &icons::ALERT, problem, WAIT));
+        body.push(
+            note("setup/problem", &icons::ALERT, problem, WAIT)
+                .key("setup/problem/line")
+                .transition(motion::reveal())
+                .transition_motion(motion::REVEAL_IN, motion::REVEAL_OUT),
+        );
     }
     let checking = match step {
         Step::Machine => setup.link == Link::Checking,
@@ -47,6 +53,22 @@ pub fn overlay(s: &Shell) -> Option<El> {
         .fill(color(SIDEBAR))
         .border_sides([0.0, 1.0, 0.0, 0.0], color(LINE))
         .child(cat::face(Cat::Note, eyes, 120.0));
+    // The step's heading and body, keyed by the step: a new step replaces the old in place and
+    // comes in from the side you went, Continue from the right and Back from the left.
+    let enter = match setup.turn {
+        Turn::Opened => Transition::none(),
+        Turn::Forward => Transition::offset(16.0, 0.0).combined(Transition::opacity()),
+        Turn::Back => Transition::offset(-16.0, 0.0).combined(Transition::opacity()),
+    };
+    let shown = col()
+        .key(format!("setup/step/{step:?}"))
+        .w_full()
+        .gap(12.0)
+        // The old step goes the frame the new one comes, so the two never show on top of each other.
+        .transition(Transition::asymmetric(enter, Transition::none()))
+        .transition_motion(motion::REVEAL_IN, rune::Spring::NONE)
+        .child(text(heading.as_str()).key("setup/title").font(HEADING).color(color(TEXT)).wrap().w_full())
+        .children(body);
     let main = col()
         .key("setup/main")
         .grow(1.0)
@@ -55,8 +77,7 @@ pub fn overlay(s: &Shell) -> Option<El> {
         .px(30.0)
         .pb(22.0)
         .gap(12.0)
-        .child(text(heading.as_str()).key("setup/title").font(HEADING).color(color(TEXT)).wrap().w_full())
-        .children(body)
+        .child(shown)
         .child(nav(setup, step, !s.teams.is_empty()));
     let mut dialog = row()
         .key("setup/dialog")
@@ -69,6 +90,11 @@ pub fn overlay(s: &Shell) -> Option<El> {
         .clip_rounded(16.0)
         .fill(color(GROUND))
         .border(1.0, color(LINE))
+        // A dialog grows a little from its centre, and its height follows each step's on one
+        // spring.
+        .transition(motion::dialog())
+        .transition_motion(motion::DIALOG_IN, motion::DIALOG_OUT)
+        .motion(motion::LAYOUT)
         .child(face)
         .child(main);
     // Signing in and a team come before anything else can open; an invite closes with Escape
@@ -81,6 +107,8 @@ pub fn overlay(s: &Shell) -> Option<El> {
     };
     Some(
         el().key("setup")
+            .transition(Transition::opacity())
+            .transition_motion(motion::SCRIM_IN, motion::SCRIM_OUT)
             .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
             .padding(24.0)
             .center()
@@ -101,6 +129,14 @@ fn note(key: &str, glyph: &'static Icon, said: &str, tint: u32) -> El {
         .gap(8.0)
         .child(icon(glyph, 16.0).color(color(tint)).mt(2.0))
         .child(text(said).key(key.to_owned()).font(BODY).color(color(TEXT)).wrap().grow(1.0).min_w(0.0))
+}
+
+/// One of a few lines that come in one after another, `i`th of them, as the moments that end a
+/// setup do: the whole stagger stays under 300 ms.
+fn staggered(line: El, i: usize) -> El {
+    line.transition(Transition::asymmetric(Transition::offset(0.0, 6.0).combined(Transition::opacity()), Transition::opacity()))
+        .transition_motion(motion::REVEAL_IN, motion::REVEAL_OUT)
+        .enter_delay(i as f32 * motion::STAGGER)
 }
 
 /// `.label` over a field.
@@ -169,7 +205,7 @@ fn team_step(setup: &Setup) -> (String, Vec<El>) {
     } else {
         "Create"
     };
-    let mut create = button("setup/team/create", said, true);
+    let mut create = steady_button("setup/team/create", &["Create", "Creating", "Try again"], said, true);
     if !setup.busy && !setup.team_name.text.trim().is_empty() {
         create = create.on_press(super::create_team);
     }
@@ -297,7 +333,8 @@ fn join_nav(setup: &Setup, has_teams: bool) -> Vec<El> {
         Some(_) => Some(("Join the team", Some(super::accept_invite as fn(&mut Shell)))),
     };
     if let Some((said, press)) = primary {
-        let next = button("setup/next", said, true);
+        // One width for every word it can say as the invite is checked and joined.
+        let next = steady_button("setup/next", &JOIN_SAYS, said, true);
         buttons.push(match press {
             Some(press) => next.on_press(press),
             None => next.disabled(true),
@@ -306,21 +343,28 @@ fn join_nav(setup: &Setup, has_teams: bool) -> Vec<El> {
     buttons
 }
 
+/// Everything the invite step's button can say.
+const JOIN_SAYS: [&str; 7] =
+    ["Try again", "Checking", "Open the team", "Waiting for the browser", "Sign in again", "Joining", "Join the team"];
+
 fn welcome(setup: &Setup, team: &str) -> (String, Vec<El>) {
     let heading = match setup.first_name() {
         "" => "Hi.".to_owned(),
         first => format!("Hi {first}."),
     };
     let allow = format!("Allow what calls use on this {}", super::device());
-    let plan = setup.steps().into_iter().filter_map(|step| {
-        let (key, glyph, said) = match step {
-            Step::Permissions => ("permissions", &icons::LOCK, allow.as_str()),
-            Step::Machine => ("machine", &icons::COMPUTER, "Link this computer"),
-            Step::Agents => ("agents", &icons::TERMINAL, "Add Uplink Room to your agents"),
-            _ => return None,
-        };
-        Some(note(&format!("setup/plan/{key}"), glyph, said, MUTED))
-    });
+    let plan = setup
+        .steps()
+        .into_iter()
+        .filter_map(|step| match step {
+            Step::Permissions => Some(("permissions", &icons::LOCK, allow.as_str())),
+            Step::Machine => Some(("machine", &icons::COMPUTER, "Link this computer")),
+            Step::Agents => Some(("agents", &icons::TERMINAL, "Add Uplink Room to your agents")),
+            _ => None,
+        })
+        .enumerate()
+        .map(|(i, (key, glyph, said))| staggered(note(&format!("setup/plan/{key}"), glyph, said, MUTED).key(format!("setup/plan/{key}/line")), i))
+        .filter(|_| !setup.held);
     let mut body = vec![lead(
         "setup/lead",
         &format!(
@@ -458,20 +502,20 @@ fn done(setup: &Setup) -> (String, Vec<El>) {
         _ => None,
     };
     let added = setup.tools.iter().filter(|tool| **tool == Outcome::Done).count();
-    let mut body = Vec::new();
+    let mut results = Vec::new();
     if !setup.permissions.is_empty() {
-        body.push(if all_allowed {
+        results.push(if all_allowed {
             note("setup/done/permissions", &icons::CHECK, "Microphone and screen sharing allowed.", SPEAK)
         } else {
             let said = format!("{allowed} of {} call permissions allowed.", setup.permissions.len());
             note("setup/done/permissions", &icons::CALENDAR_CLOCK, &said, MUTED)
         });
     }
-    body.push(match linked {
+    results.push(match linked {
         Some(name) => note("setup/done/machine", &icons::CHECK, &format!("Linked as {name}."), SPEAK),
         None => note("setup/done/machine", &icons::CALENDAR_CLOCK, "Not linked. Link it any time in Settings, Machines.", MUTED),
     });
-    body.push(match added {
+    results.push(match added {
         0 => note(
             "setup/done/agents",
             &icons::CALENDAR_CLOCK,
@@ -480,6 +524,12 @@ fn done(setup: &Setup) -> (String, Vec<El>) {
         ),
         n => note("setup/done/agents", &icons::CHECK, &format!("{n} of {} agent tools added.", TOOLS.len()), SPEAK),
     });
+    // The end of the setup: what it did comes in line by line, the one small flourish it has.
+    let mut body: Vec<El> = results
+        .into_iter()
+        .enumerate()
+        .map(|(i, line)| staggered(line.key(format!("setup/done/{i}")), i))
+        .collect();
     body.extend([
         label("How Uplink Room works"),
         note("setup/idea/inbox", &icons::INBOX, "Your Inbox holds what needs you, what's working and what's done.", MUTED),
@@ -502,25 +552,37 @@ fn nav(setup: &Setup, step: Step, has_teams: bool) -> El {
             .grow(1.0)
             .gap(6.0)
             .children(steps.iter().enumerate().map(|(i, _)| {
-                el().size(7.0, 7.0).radius(4.0).fill(color(if i == at { TEXT } else { LINE }))
+                // The step you're on is a pill; it moves along as you go, keyed by place so the
+                // same dot grows and shrinks.
+                el().key(format!("setup/dot/{i}"))
+                    .size(if i == at { 18.0 } else { 7.0 }, 7.0)
+                    .radius(4.0)
+                    .fill(color(if i == at { TEXT } else { LINE }))
+                    .frame_motion(motion::MOVE)
+                    .motion(motion::STATE)
             })),
         None => el().grow(1.0),
     });
     if step == Step::Join {
         return nav.children(join_nav(setup, has_teams));
     }
-    if at.is_some_and(|at| at > 0) {
-        nav = nav.child(button("setup/back", "Back", false).on_press(super::back));
-    }
+    // Skip comes first, so that it showing on one step and not the next moves nothing: Back and
+    // the step's own button keep their places as a pair at the right.
     if setup.pending(step) {
         nav = nav.child(button("setup/skip", "Skip for now", false).on_press(super::forward));
     }
+    if at.is_some_and(|at| at > 0) {
+        nav = nav.child(button("setup/back", "Back", false).on_press(super::back));
+    }
     let primary = match step {
-        Step::SignIn if setup.busy => Some((button("setup/next", "Waiting for the browser", true), None)),
-        Step::SignIn => Some((button("setup/next", "Sign in", true), Some(super::start_sign_in as fn(&mut Shell)))),
+        Step::SignIn => {
+            let said = if setup.busy { "Waiting for the browser" } else { "Sign in" };
+            let next = steady_button("setup/next", &["Sign in", "Waiting for the browser"], said, true);
+            Some((next, (!setup.busy).then_some(super::start_sign_in as fn(&mut Shell))))
+        }
         Step::Team => Some((
             button("setup/next", "Not now", false),
-            Some((|s: &mut Shell| s.setup.step = None) as fn(&mut Shell)),
+            Some((|s: &mut Shell| s.setup.show(None)) as fn(&mut Shell)),
         )),
         Step::Machine if setup.link == Link::Form => {
             let said = if setup.busy {
@@ -531,7 +593,8 @@ fn nav(setup: &Setup, step: Step, has_teams: bool) -> El {
                 "Link this computer"
             };
             let ready = !setup.busy && !setup.machine.text.trim().is_empty();
-            Some((button("setup/next", said, true), ready.then_some(super::link as fn(&mut Shell))))
+            let next = steady_button("setup/next", &["Link this computer", "Linking", "Try again"], said, true);
+            Some((next, ready.then_some(super::link as fn(&mut Shell))))
         }
         Step::Welcome => Some((button("setup/next", "Get started", true), Some(super::forward as fn(&mut Shell)))),
         Step::Done => Some((button("setup/next", "Open my Inbox", true), Some(super::finish as fn(&mut Shell)))),

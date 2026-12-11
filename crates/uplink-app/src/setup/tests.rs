@@ -417,5 +417,60 @@ fn tab_goes_through_the_form_in_reading_order() {
     // then back round to the field.
     let mut rt = at(Step::Machine);
     let order = tab_order(&mut rt, 4);
-    assert_eq!(order, ["setup/back", "setup/skip", "setup/next", "setup/machine/name"]);
+    assert_eq!(order, ["setup/skip", "setup/back", "setup/next", "setup/machine/name"]);
+}
+
+/// The motion gate: each step slides in from the side it comes from, the dots move with it, and
+/// the last step's lines come in one after another.
+#[test]
+fn motion_gate() {
+    use rune::motion_gate::{self, AllowRow, Job, Recording, Run};
+
+    const ALLOW: &[AllowRow] = &[
+        // The step's own button names what the new step does; it changes with the whole step.
+        AllowRow::new("text-swap", "setup%2Fnext", "setup/steps", "the step's button names the new step's action, with the step").max(2),
+        AllowRow::new("text-swap", "setup%2Fnext", "setup/done", "the step's button names the new step's action, with the step").max(1),
+        // The old step goes the frame the new one comes in from the side, so the two never overlap.
+        AllowRow::new("pop-out", "setup%2Fstep%2F", "setup/steps", "the new step replaces the old in place as it slides in").max(4),
+        AllowRow::new("pop-out", "setup%2Fstep%2F", "setup/done", "the new step replaces the old in place as it slides in").max(1),
+    ];
+
+    fn app(scene: fn(&mut Shell)) -> Run<Shell> {
+        let mut state = Shell::default();
+        state.teams = sample::teams(&["Nuko Nova"]);
+        scene(&mut state);
+        let mut r = Run::new(Runtime::new(state, view, (1320.0, 840.0), Env::new(true, 1.0)), 120.0);
+        r.idle(1.0);
+        r.step();
+        r
+    }
+
+    /// Continue twice, Back once, Continue again: Welcome, the linked computer, the agent tools.
+    fn steps() -> Recording {
+        let mut r = app(|s| {
+            show_sample(s, Step::Welcome);
+            s.setup.permissions.clear();
+            s.setup.link = Link::Linked("Julio's Mac".into());
+        });
+        for (what, key) in [("continue", "setup/next"), ("continue", "setup/next"), ("back", "setup/back"), ("continue", "setup/next")] {
+            r.act(what, |rt| Run::tap(rt, key));
+            r.play(0.6);
+
+        }
+        r.rec
+    }
+
+    /// From the agent tools to All set: its three lines come in one after another.
+    fn done() -> Recording {
+        let mut r = app(|s| {
+            show_sample(s, Step::Agents);
+            s.setup.link = Link::Linked("Julio's Mac".into());
+            s.setup.tools = [Outcome::Done, Outcome::Done, Outcome::Not, Outcome::Not];
+        });
+        r.act("continue", |rt| Run::tap(rt, "setup/next"));
+        r.play(0.8);
+        r.rec
+    }
+
+    motion_gate::gate_rows(vec![("setup/steps".into(), Box::new(steps) as Job), ("setup/done".into(), Box::new(done) as Job)], ALLOW);
 }

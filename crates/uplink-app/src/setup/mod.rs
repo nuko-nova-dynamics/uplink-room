@@ -37,6 +37,12 @@ const ONBOARDED: &str = "onboarded";
 pub struct Setup {
     /// The step shown, while the setup is open.
     step: Option<Step>,
+    /// How the step shown came: from another step, and whether back to an earlier one. A step
+    /// comes in from the side you went; one the setup opened on just shows with the dialog.
+    turn: Turn,
+    /// The welcome's plan waits a frame after an invite you accepted brings you to it, so it can
+    /// come in line by line (the room's answer itself lands still).
+    held: bool,
     /// The app's store on this computer, once the app has started.
     prefs: Option<Prefs>,
     /// The app itself, for what finishes off the UI thread: signing in, and macOS's answers.
@@ -69,9 +75,19 @@ pub struct Setup {
     bridge: Option<Watch>,
 }
 
+/// Which way the setup last moved between steps.
+#[derive(Clone, Copy, PartialEq, Debug, Default)]
+enum Turn {
+    /// The setup opened on this step.
+    #[default]
+    Opened,
+    Forward,
+    Back,
+}
+
 /// The setup's steps. Signing in and the team come first when they're needed; the rest is the
-/// first-run setup, with its dots.
-#[derive(Clone, Copy, PartialEq, Debug)]
+/// first-run setup, with its dots. They're in the order you go through them.
+#[derive(Clone, Copy, PartialEq, PartialOrd, Debug)]
 pub enum Step {
     SignIn,
     Team,
@@ -177,6 +193,18 @@ enum Outcome {
 }
 
 impl Setup {
+    /// Shows `step`, or closes the setup with none, noting which way that went.
+    fn show(&mut self, step: Option<Step>) {
+        self.turn = match (self.step, step) {
+            (Some(from), Some(to)) if to < from => Turn::Back,
+            (Some(from), Some(to)) if to != from => Turn::Forward,
+            (Some(_), Some(_)) => self.turn,
+            _ => Turn::Opened,
+        };
+        self.step = step;
+        self.held = false;
+    }
+
     /// The first-run setup's steps on this computer: Permissions only where there are any to ask.
     fn steps(&self) -> Vec<Step> {
         let mut steps = vec![Step::Welcome];
@@ -207,7 +235,7 @@ impl Setup {
 /// was wrong with the one it has.
 pub fn sign_in(s: &mut Shell, handle: AppHandle<Shell>, problem: Option<String>) {
     s.setup.handle = Some(handle);
-    s.setup.step = Some(Step::SignIn);
+    s.setup.show(Some(Step::SignIn));
     s.setup.busy = false;
     s.setup.problem = problem;
 }
@@ -217,7 +245,7 @@ pub fn connected(s: &mut Shell, handle: AppHandle<Shell>) {
     s.setup.handle = Some(handle);
     s.setup.prefs = Some(Prefs::open(APP_ID));
     if s.setup.step == Some(Step::SignIn) {
-        s.setup.step = None;
+        s.setup.show(None);
         s.setup.busy = false;
         s.setup.problem = None;
     }
@@ -234,13 +262,14 @@ pub fn connected(s: &mut Shell, handle: AppHandle<Shell>) {
 /// some, a computer that hasn't had its first-run setup gets it.
 pub fn teams_loaded(s: &mut Shell, me: &str) {
     s.setup.me = me.to_owned();
+    let made_or_joined = s.setup.joined.is_some();
     // The team just made or joined opens, in place of the first.
     if let Some(team) = s.setup.joined.take() {
         if let Some(i) = s.teams.iter().position(|t| t.id == team) {
             s.open_team(i);
         }
         if matches!(s.setup.step, Some(Step::Team | Step::Join)) {
-            s.setup.step = None;
+            s.setup.show(None);
         }
         s.setup.busy = false;
         s.setup.tried = None;
@@ -251,14 +280,30 @@ pub fn teams_loaded(s: &mut Shell, me: &str) {
         return;
     }
     if s.teams.is_empty() {
-        s.setup.step = Some(Step::Team);
+        s.setup.show(Some(Step::Team));
         s.setup.busy = false;
         return;
     }
     let done = s.setup.prefs.as_ref().and_then(|prefs| prefs.get::<bool>(ONBOARDED)).unwrap_or(false);
     if s.setup.step == Some(Step::Team) || (!done && s.setup.step.is_none()) {
         first_run(s);
+        if made_or_joined {
+            hold_welcome(s);
+        }
     }
+}
+
+/// Your own press made or joined the team that brought you to the welcome, but the room's answer
+/// lands still: its plan comes a frame later, line by line, as the moment it is.
+fn hold_welcome(s: &mut Shell) {
+    let Some(room) = &s.room else { return };
+    s.setup.held = true;
+    room.after(std::time::Duration::ZERO, |s, tx| {
+        if s.setup.held {
+            s.setup.held = false;
+            tx.animated();
+        }
+    });
 }
 
 /// Opens the first-run setup at its welcome.
@@ -275,7 +320,7 @@ pub(crate) fn device() -> &'static str {
 
 pub fn first_run(s: &mut Shell) {
     let setup = &mut s.setup;
-    setup.step = Some(Step::Welcome);
+    setup.show(Some(Step::Welcome));
     setup.busy = false;
     setup.problem = None;
     setup.permissions = permissions::read();
@@ -391,7 +436,7 @@ fn look_up(s: &mut Shell) {
     let Some(joining) = &mut s.setup.joining else { return };
     joining.preview = None;
     let token = joining.token.clone();
-    s.setup.step = Some(Step::Join);
+    s.setup.show(Some(Step::Join));
     s.setup.busy = false;
     s.setup.problem = None;
     let Some(room) = &s.room else { return };
@@ -442,7 +487,7 @@ fn open_invited_team(s: &mut Shell) {
     match s.teams.iter().position(|t| t.id == team) {
         Some(i) => {
             s.open_team(i);
-            s.setup.step = None;
+            s.setup.show(None);
             s.place = Place::Inbox;
         }
         None => {
@@ -460,7 +505,7 @@ fn put_invite_away(s: &mut Shell) {
     setup.joining = None;
     setup.busy = false;
     setup.problem = None;
-    setup.step = s.teams.is_empty().then_some(Step::Team);
+    setup.show(s.teams.is_empty().then_some(Step::Team));
 }
 
 /// The machine id in bridge.json, when this computer is linked.
@@ -627,7 +672,7 @@ fn back(s: &mut Shell) {
 }
 
 fn go(s: &mut Shell, step: Step) {
-    s.setup.step = Some(step);
+    s.setup.show(Some(step));
     s.setup.problem = None;
     if step == Step::Permissions {
         s.setup.permissions = permissions::read();
@@ -636,7 +681,7 @@ fn go(s: &mut Shell, step: Step) {
 
 /// Ends the first-run setup on this computer, done or skipped, and opens the Inbox.
 fn finish(s: &mut Shell) {
-    s.setup.step = None;
+    s.setup.show(None);
     s.setup.problem = None;
     if let Some(prefs) = &mut s.setup.prefs {
         // Unsaved, the setup only shows again the next time the app opens.
@@ -681,7 +726,7 @@ pub fn show_sample(s: &mut Shell, step: Step) {
         (Permission::Microphone, Status::Allowed),
         (Permission::ScreenRecording, Status::Off),
     ];
-    s.setup.step = Some(step);
+    s.setup.show(Some(step));
 }
 
 /// The sample with this computer linked and the agent tools added, as the Done step sums it up.
