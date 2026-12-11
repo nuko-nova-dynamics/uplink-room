@@ -1,12 +1,16 @@
 //! The quick switcher: ⌘K on macOS and Ctrl+K elsewhere, or New message in the sidebar's header.
 //! A field over a short list of the team's agents, people and channels and the app's own places,
 //! narrowed as you type. Up and Down pick, Return opens, and Escape or a press outside closes it.
+//!
+//! Nothing here moves (DESIGN.md, Motion): the switcher is used many times a day and mostly from
+//! the keyboard, so it is there the frame ⌘K lands, the pick jumps with the key, and it closes
+//! at once. Every handler commits with `tx.instant()`.
 
-use rune::{Color, El, Icon, Key, KeyEvent, TextEdit, TextStyle, Tx, col, el, icon, row, text, text_input};
+use rune::{Color, El, Icon, Key, KeyEvent, Spring, TextEdit, TextStyle, Transition, Tx, col, el, icon, row, text, text_input};
 
 use crate::cat::{self, Cat, Eyes};
 use crate::icons;
-use crate::look::{BODY, CURRENT, FAINT, HOVER, LINE, MUTED, RAISED, REACTED, SMALL, TEXT, color};
+use crate::look::{BODY, CURRENT, FAINT, HOVER, LINE, MUTED, RAISED, REACTED, SMALL, TEXT, color, press_row};
 use crate::shell::{Place, Shell};
 
 /// The keys that open the switcher, as a tooltip names them.
@@ -161,6 +165,12 @@ pub fn close(s: &mut Shell) {
     s.switcher = Switcher::default();
 }
 
+/// Closes the switcher at once: Escape, a press outside, and ⌘K again.
+fn dismiss(s: &mut Shell, tx: &mut Tx) {
+    close(s);
+    tx.instant();
+}
+
 /// Goes where `target` points, and closes the switcher.
 pub(crate) fn go(s: &mut Shell, target: &Target) {
     close(s);
@@ -192,7 +202,7 @@ fn open_picked(s: &mut Shell) {
 
 /// The window's own keys, before anything focused sees them: ⌘K or Ctrl+K opens and closes the
 /// switcher wherever focus is.
-pub fn key(s: &mut Shell, ev: &KeyEvent, _: &mut Tx) -> bool {
+pub fn key(s: &mut Shell, ev: &KeyEvent, tx: &mut Tx) -> bool {
     // The platform hands ⌘K or Ctrl+K over as a command key; a plain k with the modifier held
     // counts the same.
     let k = match &ev.key {
@@ -202,21 +212,25 @@ pub fn key(s: &mut Shell, ev: &KeyEvent, _: &mut Tx) -> bool {
     };
     if k && !ev.mods.shift && !ev.mods.alt {
         toggle(s);
+        tx.instant();
         return true;
     }
     false
 }
 
-/// Up and Down move the pick, and typing starts it again at the best match.
-fn steer(s: &mut Shell, ev: &KeyEvent) -> bool {
+/// Up and Down move the pick, and typing starts it again at the best match. The pick lands on
+/// the key, with no fade behind it.
+fn steer(s: &mut Shell, ev: &KeyEvent, tx: &mut Tx) -> bool {
     let shown = matches(s).len();
     match ev.key {
         Key::Down => {
             s.switcher.picked = if shown == 0 { 0 } else { (s.switcher.picked + 1) % shown };
+            tx.instant();
             true
         }
         Key::Up => {
             s.switcher.picked = if shown == 0 { 0 } else { (s.switcher.picked + shown - 1) % shown };
+            tx.instant();
             true
         }
         Key::Text(_) | Key::Backspace | Key::Delete => {
@@ -252,7 +266,10 @@ pub fn overlay(s: &Shell) -> Option<[El; 2]> {
                 .placeholder("Jump to a channel, person or agent", color(FAINT))
                 .caret(color(TEXT), color(REACTED))
                 .on_edit(|s: &mut Shell| &mut s.switcher.query)
-                .on_submit(|s: &mut Shell, _| open_picked(s)),
+                .on_submit(|s: &mut Shell, tx| {
+                    open_picked(s);
+                    tx.instant();
+                }),
         );
     let mut list = col().key("switcher/list").role("listbox").label("Matches").w_full().py(6.0).gap(2.0);
     if shown.is_empty() {
@@ -285,8 +302,9 @@ pub fn overlay(s: &Shell) -> Option<[El; 2]> {
         .clip_rounded(12.0)
         .fill(color(RAISED))
         .border(1.0, color(LINE))
-        .modal(true, close)
-        .on_key_preview(|s: &mut Shell, ev: &KeyEvent, _: &mut Tx| steer(s, ev))
+        .modal_tx(true, dismiss)
+        .on_key_preview(steer)
+        .transition(Transition::none())
         .child(field)
         .child(list)
         .child(foot);
@@ -294,8 +312,14 @@ pub fn overlay(s: &Shell) -> Option<[El; 2]> {
         .key("switcher/scrim")
         .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
         .fill(Color { a: 0.5, ..color(0x000000) })
-        .on_press(close);
-    let layer = row().key("switcher/layer").pin(Some(0.0), Some(88.0), Some(0.0), None).justify_center().child(panel);
+        .transition(Transition::none())
+        .on_press_tx(dismiss);
+    let layer = row()
+        .key("switcher/layer")
+        .pin(Some(0.0), Some(88.0), Some(0.0), None)
+        .justify_center()
+        .transition(Transition::none())
+        .child(panel);
     Some([scrim, layer])
 }
 
@@ -324,13 +348,19 @@ fn entry_row(i: usize, entry: Entry, picked: bool) -> El {
         .center_y()
         .radius(8.0)
         .hover_fill(color(HOVER))
-        .on_press(move |s: &mut Shell| go(s, &target))
+        // The pick's fill lands with the key or the press that moved it.
+        .motion(Spring::NONE)
+        .on_press_tx(move |s: &mut Shell, tx| {
+            go(s, &target);
+            tx.instant();
+        })
         .child(start)
         .child(text(entry.name).font(BODY).color(color(TEXT)).truncate().a11y_hidden());
     if let Some(detail) = entry.detail {
         line = line.child(text(detail).font(SMALL).color(color(FAINT)).truncate().min_w(0.0).shrink().a11y_hidden());
     }
     line = line.child(el().grow(1.0)).child(text(entry.kind).font(SMALL).color(color(FAINT)).a11y_hidden());
+    let line = press_row(line);
     if picked { line.fill(color(CURRENT)) } else { line }
 }
 
@@ -471,6 +501,67 @@ mod tests {
         assert_eq!(rt.state.switcher.picked, super::SHOWN - 1);
         press(&mut rt, Key::Escape);
         assert!(!rt.state.switcher.open);
+    }
+
+    /// The element `key` as the window shows it now, leaving aside one fading out.
+    fn shown(rt: &Runtime<Shell>, key: &str) -> Option<rune::ElementInfo> {
+        rt.elements().into_iter().find(|e| e.key.as_deref() == Some(key) && !e.exiting)
+    }
+
+    #[test]
+    fn command_k_down_and_return_land_on_the_next_frame() {
+        let mut rt = shell();
+        let k = KeyEvent { key: Key::Command('k'), mods: Mods { cmd: true, ..Mods::default() } };
+        rt.update(|s, tx| assert!(super::key(s, &k, tx)));
+        rt.frame(1.0 / 60.0);
+        let panel = shown(&rt, "switcher").expect("the switcher shows on the frame after the key");
+        assert_eq!((panel.opacity, panel.scale), (1.0, 1.0), "no fade or growth in");
+        rt.key(KeyEvent { key: Key::Down, mods: Mods::default() });
+        rt.frame(1.0 / 60.0);
+        let picked = shown(&rt, "switcher/item/1").expect("the second row");
+        assert_eq!(picked.fill, crate::look::color(crate::look::CURRENT), "the pick's fill lands with the key");
+        assert_eq!(shown(&rt, "switcher/item/0").expect("the first row").fill.a, 0.0, "the old pick lets go at once");
+        rt.key(KeyEvent { key: Key::Enter, mods: Mods::default() });
+        rt.frame(1.0 / 60.0);
+        assert!(
+            rt.elements().iter().all(|e| !e.key.as_deref().is_some_and(|k| k.starts_with("switcher"))),
+            "nothing of the switcher stays to fade out"
+        );
+    }
+
+    #[test]
+    fn motion_gate() {
+        use rune::motion_gate::{self, AllowRow, Job, Run};
+        // The gate reads every cut as a pop. Here each one is the design: ⌘K, Up, Down and
+        // Return are keyboard actions, and opening a match is navigation (DESIGN.md, Motion).
+        const ALLOW: &[AllowRow] = &[
+            AllowRow::new("pop-in", "switcher%2F", "switcher/keys", "the switcher is there the frame the key lands").max(2),
+            AllowRow::new("pop-out", "switcher%2F", "switcher/keys", "it closes at once on Return").max(2),
+            AllowRow::new("ink-overlap", "", "switcher/keys", "the scrim dims the window under the switcher on purpose").max(80),
+            AllowRow::new("pop-in", "main", "switcher/keys", "the match opens as a cut").max(6),
+            AllowRow::new("pop-out", "main%2Fbody", "switcher/keys", "the place it leaves goes at once").max(1),
+            AllowRow::new("jump", "main%2Fhead", "switcher/keys", "the header takes the new place's title at once").max(12),
+            AllowRow::new("text-swap", "main%2Ftitle", "switcher/keys", "the header names the new place at once").max(1),
+        ];
+        fn keys() -> motion_gate::Recording {
+            let mut state = Shell::default();
+            state.teams = sample::teams(&["Nuko Nova"]);
+            crate::people::show_sample(&mut state);
+            let mut r = Run::new(Runtime::new(state, view, (1320.0, 840.0), Env::new(true, 1.0)), 120.0);
+            r.idle(1.0);
+            r.step();
+            let k = KeyEvent { key: Key::Command('k'), mods: Mods { cmd: true, ..Mods::default() } };
+            r.act("command k", move |rt| rt.update(|s, tx| assert!(super::key(s, &k, tx))));
+            r.play(0.3);
+            for _ in 0..2 {
+                r.act("down", |rt| rt.key(KeyEvent { key: Key::Down, mods: Mods::default() }));
+                r.play(0.3);
+            }
+            r.act("return", |rt| rt.key(KeyEvent { key: Key::Enter, mods: Mods::default() }));
+            r.play(0.6);
+            r.rec
+        }
+        motion_gate::gate_rows(vec![("switcher/keys".into(), Box::new(keys) as Job)], ALLOW);
     }
 
     #[test]
