@@ -1,5 +1,7 @@
 # Logs and diagnostics
 
+This page describes the Electron app, which ADR 0054 removed, and is kept as the record of what it wrote. The Rust app (`crates/uplink-app`) writes no log files yet. Its Settings, Diagnostics has **Copy diagnostics**, which copies the app's version, the OS and architecture, and whether it is signed in to a room, with nothing of the person's in it.
+
 The desktop app writes what it does to a log on the computer it runs on, so a problem can be followed after the fact. Error reports (`docs/error-reports.md`) carry the same lines as breadcrumbs.
 
 ## Where

@@ -366,7 +366,7 @@ impl Release<'_> {
 
     /// The sha512 of the bytes the store serves at `url`, or None when it serves none. Interrupted
     /// reads are tried again; only a fresh upload (`expected`) also waits for the store to show it
-    /// and for the right bytes (apps/desktop/scripts/releaseReadback.ts).
+    /// and for the right bytes.
     fn stored_sha512(
         &self,
         url: &str,

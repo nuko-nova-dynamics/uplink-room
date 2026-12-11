@@ -31,8 +31,8 @@ test("shipped code calls the room through a client that takes refusals answered"
     "convex-calls-accept-refusals",
   ]);
   expect(rules("const client = new ConvexClient(url);\nawait acceptingRefusals(client).mutation(ref, args);\nawait client.close();", file)).toEqual([]);
-  expect(rules("const c = new ConvexReactClient(url);", "apps/desktop/src/renderer/main.tsx")).toEqual(["convex-calls-accept-refusals"]);
-  expect(rules("const c = new ConvexHttpClient(url);", "apps/desktop/scripts/seed.ts")).toEqual([]);
+  expect(rules("const c = new ConvexReactClient(url);", "packages/bridge/src/main.tsx")).toEqual(["convex-calls-accept-refusals"]);
+  expect(rules("const c = new ConvexHttpClient(url);", "packages/bridge/scripts/seed.ts")).toEqual([]);
 });
 
 test("the backend runs a function by name only at a catalog path, whose functions check ids", () => {
@@ -47,7 +47,7 @@ test("the backend runs a function by name only at a catalog path, whose function
 });
 
 test("code that reads a spawnSync result's status also reads its error", () => {
-  const file = "apps/desktop/scripts/release-mac.ts";
+  const file = "packages/bridge/scripts/release.ts";
   expect(rules('const r = spawnSync("pnpm", ["build"]);\nif (r.status !== 0) fail(r.status);', file)).toEqual([
     "child-process-reports-start-failure",
   ]);
@@ -92,14 +92,13 @@ test("shipped Convex run inserts go through the initial state stamp, not the raw
 });
 
 test("shipped code never embeds literal room secrets or personal home paths", () => {
-  const file = "packages/room-client/src/cli.ts";
+  const file = "packages/bridge/src/cli.ts";
   expect(rules('const k = "urk_0123456789abcdef0123";', file)).toEqual(["no-hardcoded-secrets"]);
   expect(rules('const s = "whsec_abcdefghijklmnopqrstuv";', file)).toEqual(["no-hardcoded-secrets"]);
   expect(rules('const p = "/Users/alice/projects/app";', file)).toEqual(["no-hardcoded-secrets"]);
   expect(rules('const w = "C:\\\\Users\\\\alice\\\\repo";', file)).toEqual(["no-hardcoded-secrets"]);
   expect(rules('const ok = "urk_"; const doc = "~/src/app";', file)).toEqual([]);
-  expect(rules('const k = "urk_0123456789abcdef0123";', "packages/room-client/test/cli.test.ts")).toEqual([]);
-  expect(rules('const k = "urk_0123456789abcdef0123";', "apps/desktop/src/renderer/gym/Fixture.tsx")).toEqual([]);
+  expect(rules('const k = "urk_0123456789abcdef0123";', "packages/bridge/test/cli.test.ts")).toEqual([]);
   for (const secret of [
     "urs_0123456789abcdef0123",
     "urt_AbCdEfGhIjKlMnOpQrStUvWxYz012345",
@@ -109,11 +108,6 @@ test("shipped code never embeds literal room secrets or personal home paths", ()
     "-----BEGIN RSA PRIVATE KEY-----",
   ])
     expect(rules(`const k = ${JSON.stringify(secret)};`, file), secret).toEqual(["no-hardcoded-secrets"]);
-  // A made-up ticket that isn't a randomSecret hex body stays allowed (harness.tsx's isolation check).
+  // A made-up ticket that isn't a randomSecret hex body, such as a test's isolation check, stays allowed.
   expect(rules("const t = `hbt_isolation_check_${attempt}`;", file)).toEqual([]);
-});
-
-test("the UI gym is exempt from the secrets rule only, not from the other shipped-code rules", () => {
-  const spawn = 'import { spawnSync } from "node:child_process"; const r = spawnSync("git", []); if (r.status !== 0) throw new Error("x");';
-  expect(rules(spawn, "apps/desktop/src/renderer/gym/Fixture.tsx")).toEqual(["child-process-reports-start-failure"]);
 });
