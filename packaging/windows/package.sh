@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Packages the Rust app for Windows (x64): one installer that installs the app (`Uplink Room.exe`)
-# with uplink.exe, uplink-bridge.exe and uplink-notetaker.exe beside it, and that updates run
-# silently (installer.nsi). Runs in Git Bash, with NSIS's makensis on PATH.
+# with uplink.exe, uplink-bridge.exe and uplink-notetaker.exe beside it, launchers for the Electron
+# app's command paths in resources\bin, and that updates run silently (installer.nsi). Runs in Git Bash, with NSIS's makensis on PATH.
 #
 #   packaging/windows/package.sh <version> <folder with the release binaries> <dist folder>
 #
@@ -34,6 +34,19 @@ for name in uplink uplink-bridge uplink-notetaker; do
   cp "$bin/$name.exe" "$stage/$name.exe"
 done
 cp "$here/icon.ico" "$stage/icon.ico"
+
+# The Electron app kept its commands in resources\bin, and PATH entries, agent hooks and MCP
+# settings made with it still point there, so small launchers stay at those paths: a .cmd for
+# cmd and PowerShell, and a sh script for Git Bash, where Claude Code runs its hooks.
+mkdir -p "$stage/resources/bin"
+launcher() { # <name> <program> [first argument]
+  printf '@echo off\r\n"%%~dp0..\\..\\%s.exe" %s%%*\r\n' "$2" "${3:+$3 }" > "$stage/resources/bin/$1.cmd"
+  printf '#!/bin/sh\nexec "$(dirname "$(readlink -f "$0")")/../../%s.exe" %s"$@"\n' "$2" "${3:+$3 }" \
+    > "$stage/resources/bin/$1"
+}
+launcher uplink uplink
+launcher uplink-bridge uplink-bridge
+launcher uplink-mcp uplink mcp
 authenticode "$(cygpath -w "$stage/Uplink Room.exe")" "$(cygpath -w "$stage/uplink.exe")" \
   "$(cygpath -w "$stage/uplink-bridge.exe")" "$(cygpath -w "$stage/uplink-notetaker.exe")"
 

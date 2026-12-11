@@ -1,6 +1,7 @@
 ; The Windows installer (NSIS 3): installs Uplink Room for the current user, without asking for an
 ; administrator, into %LOCALAPPDATA%\Programs\Uplink Room, with the uplink, uplink-bridge and
-; uplink-notetaker programs beside the app.
+; uplink-notetaker programs beside the app, and launchers for them in resources\bin, where the
+; Electron app kept its commands.
 ;
 ;   makensis -DVERSION=<version> -DSOURCE=<folder with the programs and icon.ico> -DOUTFILE=<exe> installer.nsi
 ;
@@ -57,6 +58,16 @@ Section
   File "${SOURCE}\uplink-bridge.exe"
   File "${SOURCE}\uplink-notetaker.exe"
   File "${SOURCE}\icon.ico"
+  ; Launchers at the Electron app's command paths (package.sh), which its PATH entry, agent hooks
+  ; and MCP settings still name.
+  SetOutPath "$INSTDIR\resources\bin"
+  File "${SOURCE}\resources\bin\uplink.cmd"
+  File "${SOURCE}\resources\bin\uplink-bridge.cmd"
+  File "${SOURCE}\resources\bin\uplink-mcp.cmd"
+  File "${SOURCE}\resources\bin\uplink"
+  File "${SOURCE}\resources\bin\uplink-bridge"
+  File "${SOURCE}\resources\bin\uplink-mcp"
+  SetOutPath "$INSTDIR"
   WriteUninstaller "$INSTDIR\uninstall.exe"
 
   CreateShortCut "$SMPROGRAMS\${PRODUCT}.lnk" "$INSTDIR\${APP_EXE}" "" "$INSTDIR\icon.ico"
@@ -89,6 +100,14 @@ Section "Uninstall"
   Delete "$INSTDIR\uplink-bridge.exe"
   Delete "$INSTDIR\uplink-notetaker.exe"
   Delete "$INSTDIR\icon.ico"
+  Delete "$INSTDIR\resources\bin\uplink.cmd"
+  Delete "$INSTDIR\resources\bin\uplink-bridge.cmd"
+  Delete "$INSTDIR\resources\bin\uplink-mcp.cmd"
+  Delete "$INSTDIR\resources\bin\uplink"
+  Delete "$INSTDIR\resources\bin\uplink-bridge"
+  Delete "$INSTDIR\resources\bin\uplink-mcp"
+  RMDir "$INSTDIR\resources\bin"
+  RMDir "$INSTDIR\resources"
   Delete "$INSTDIR\uninstall.exe"
   RMDir "$INSTDIR"
   Delete "$SMPROGRAMS\${PRODUCT}.lnk"
