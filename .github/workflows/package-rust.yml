@@ -42,7 +42,7 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
-  RUSTUP_TOOLCHAIN: 1.99.1
+  RUSTUP_TOOLCHAIN: 1.100.1
   # The room packaged builds talk to: the production deployment's site URL, a public address. The
   # app and the CLI read it at compile time (option_env!), so a fresh install can sign in without
   # being told where.

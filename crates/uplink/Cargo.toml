@@ -7,15 +7,15 @@ publish.workspace = true
 
 [dependencies]
 uplink-core.workspace = true
-rmcp = { version = "=3.12.1", default-features = false, features = ["server", "transport-io"] }
+rmcp = { version = "=3.13.0", default-features = false, features = ["server", "transport-io"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tokio = { version = "1", features = ["macros", "rt", "sync", "fs", "net", "time", "io-util", "signal", "process"] }
 reqwest = "0.13.5"
 url = "2.5.9"
-base64 = "0.22.1"
+base64 = "0.23.1"
 sha2 = "0.11.3"
-getrandom = "0.3.4"
+getrandom = "0.4.4"
 jiff = { version = "1.1.0", default-features = false, features = ["std"] }
 futures-util = "0.3.34"
 hmac = "0.13.0"
@@ -25,14 +25,14 @@ http-body-util = "0.1.5"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2.191"
-tokio-tungstenite = "0.28.0"
+tokio-tungstenite = "0.30.0"
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_System_Console"] }
+windows-sys = { version = "0.101.0", features = ["Win32_Foundation", "Win32_System_Console"] }
 
 [dev-dependencies]
-base64 = "0.22.1"
+base64 = "0.23.1"
 sha2 = "0.11.3"
-tungstenite = "0.28.0"
+tungstenite = "0.30.0"
 tempfile = "3.27.0"
 hmac = "0.13.0"

@@ -24,21 +24,21 @@
     "build": "node scripts/build.ts",
     "start": "node src/bin.ts",
     "test": "vitest run",
-    "typecheck": "tsc-rs -p tsconfig.json"
+    "typecheck": "tsrs -p tsconfig.json --noEmit"
   },
   "dependencies": {
     "node-pty": "1.1.0"
   },
   "devDependencies": {
-    "@sentry/bundler-plugins": "11.10.0",
-    "@sentry/node": "11.10.0",
+    "@sentry/bundler-plugins": "11.26.0",
+    "@sentry/node": "11.26.0",
     "@types/ws": "8.18.2",
     "@uplink-room/protocol": "workspace:*",
-    "@vercel/blob": "2.8.2",
-    "convex": "1.49.0",
-    "rolldown": "1.2.16",
+    "@vercel/blob": "2.9.0",
+    "convex": "1.51.2",
+    "rolldown": "1.5.0",
     "smol-toml": "1.9.1",
-    "vitest": "5.0.5",
-    "ws": "8.21.0"
+    "vitest": "5.1.2",
+    "ws": "8.23.2"
   }
 }

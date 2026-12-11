@@ -7,7 +7,7 @@ Public MIT repository: keep secrets, personal machine names and addresses, and s
 A time limit or a killed shell ends only the process it hits, so a program that process started can run on with parent pid 1.
 
 - Read backend logs with `pnpm --filter @uplink-room/backend logs -- <convex logs options>` (stops after 30 s; `--for <seconds>` changes it). Never wrap `npx convex logs` in `timeout` or `perl -e 'alarm …'`: that kills `npx` while `convex` keeps streaming.
-- `convex dev` with a local deployment (`pnpm --filter @uplink-room/backend dev`) stops its local backend on SIGINT, SIGTERM and SIGHUP. `patches/convex@1.49.0.patch` makes the CLI stop it with SIGINT, the only signal on which the backend also stops its Node action executor (get-convex/convex-backend#580).
+- `convex dev` with a local deployment (`pnpm --filter @uplink-room/backend dev`) stops its local backend on SIGINT, SIGTERM and SIGHUP. `patches/convex@1.51.2.patch` makes the CLI stop it with SIGINT, the only signal on which the backend also stops its Node action executor (get-convex/convex-backend#580).
 
 ## Checks
 

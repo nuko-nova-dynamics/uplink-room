@@ -18,7 +18,7 @@ runs:
       shell: bash
       run: |
         set -euo pipefail
-        expected="12.16.1"
+        expected="12.29.0"
         declared=$(sed -n 's/.*"packageManager"[[:space:]]*:[[:space:]]*"pnpm@\([^"]*\)".*/\1/p' package.json | head -n 1)
         if [ "$declared" != "$expected" ]; then
           echo "::error::package.json declares pnpm@$declared, but .github/actions/setup-pnpm expects pnpm@$expected. Update the version and SHA-256 digests in .github/actions/setup-pnpm/action.yml."
@@ -28,27 +28,27 @@ runs:
         case "${RUNNER_OS}:${RUNNER_ARCH}" in
           Linux:X64)
             asset="pnpm-linux-x64.tar.gz"
-            sha256="565ff81174a14f6f7bd5d84c1b17e51031a80230d370a1fe24be5d16bd02a825"
+            sha256="a53b536f534d100d1b1d7e7409495910bd52b2014a73156ae1dd463db8b61eaf"
             ;;
           Linux:ARM64)
             asset="pnpm-linux-arm64.tar.gz"
-            sha256="f5847699e5d528f8f8e9bcfb385e58cb9fba7482af1b1aa7b70737be42277f81"
+            sha256="62da1af9a1f23233c9871b5501cfc5ba380d985f9e584018871314d7359780e2"
             ;;
           macOS:ARM64)
             asset="pnpm-darwin-arm64.tar.gz"
-            sha256="6661212a6ec725634b0d3268e5bc9408e3152506dab5997891e38fa1ef22bf9c"
+            sha256="4718bb2908ac21ceab16abc4d9d075d9ef4c4998982e95b334846f9386381a52"
             ;;
           macOS:X64)
             asset="pnpm-darwin-x64.tar.gz"
-            sha256="f2c52f20f631a31011a6e33e3812d136db89c4a5c1d23123b92cbe62ecec82a6"
+            sha256="432c7ca3b4b4789a176dd5760d881d45dc87fad1464eed3c838be2654c95dcb9"
             ;;
           Windows:X64)
             asset="pnpm-win32-x64.zip"
-            sha256="253cd5caa8cdf3859a92995bdf1819d3b433690157616cc372af00d22eb0c6a4"
+            sha256="0b8b9573e705d006127853a4cc4f8214d549e112600ad07d0ac2041e2a197adb"
             ;;
           Windows:ARM64)
             asset="pnpm-win32-arm64.zip"
-            sha256="9b401cc731e86d70de4407621d4916a5ff3ad7c3de86b42d623280b629af9dda"
+            sha256="ef9a467d5ef60e5c35cbeb7a940466b5f2f82adb62580d4af88903bb1dfc19fa"
             ;;
           *)
             echo "::error::Unsupported platform ${RUNNER_OS}:${RUNNER_ARCH}"
