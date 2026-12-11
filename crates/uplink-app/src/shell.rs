@@ -7,6 +7,7 @@ use rune::{
 };
 
 use crate::approve::Approvals;
+use crate::agents::{self, Agents};
 use crate::calls::{self, Calls};
 use crate::browsers::{self, Browsers};
 use crate::runs::{self, Runs};
@@ -52,6 +53,7 @@ pub struct Shell {
     pub private: Private,
     pub pairs: Pairs,
     pub search: Search,
+    pub agents: Agents,
     pub settings: Settings,
     pub setup: Setup,
     pub approvals: Approvals,
@@ -365,6 +367,7 @@ fn sidebar(s: &Shell) -> El {
         .scroll(ScrollSpec { stick_bottom: false })
         .children(places)
         .child(section("agents", "Agents", "Add an agent"))
+        .children(agents::sidebar_rows(s))
         .child(section("people", "People", "Invite someone"))
         .children(people::sidebar_rows(&s.people, &s.chat, s.place))
         .child(section_with(
@@ -516,7 +519,7 @@ fn main_view(s: &Shell) -> El {
     } else if s.place == Place::Space {
         spaces::head(s)
     } else if s.place == Place::Conversation {
-        chat::head(s)
+        agents::head(s).unwrap_or_else(|| chat::head(s))
     } else if s.place == Place::Board {
         let (start, _) = work::head(&s.work);
         (start, files::tabs(s))
@@ -575,7 +578,7 @@ fn main_view(s: &Shell) -> El {
     } else if s.place == Place::Inbox {
         body = body.child(inbox::view(s));
     } else if s.place == Place::Conversation {
-        body = body.child(chat::conversation(&s.chat, &s.notes, chat::approvals(s)));
+        body = body.child(chat::conversation(&s.chat, &s.notes, chat::approvals(s), agents::look(s)));
     } else if s.place == Place::Board {
         body = body.child(work::view(&s.work));
     } else if s.place == Place::Files {

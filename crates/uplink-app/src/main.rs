@@ -7,6 +7,7 @@
 
 mod account;
 mod approve;
+mod agents;
 mod calls;
 mod browsers;
 mod cat;
@@ -196,6 +197,14 @@ const SCENES: &[Scene] = &[
         s.chat.apply_messages("ch-general", Ok(serde_json::json!([])));
         chat::apply_around(s, "msg-notes", Ok(sample::around("msg-notes")));
     }),
+    ("agent", |s| {
+        s.teams = sample::teams(&["Nuko Nova", "Miami Web"]);
+        agents::show_sample(s);
+    }),
+    ("agent-working", |s| {
+        s.teams = sample::teams(&["Nuko Nova", "Miami Web"]);
+        agents::show_sample_typing(s);
+    }),
     ("direct", |s| {
         s.teams = sample::teams(&["Nuko Nova", "Miami Web"]);
         people::show_sample(s);
@@ -286,8 +295,9 @@ fn settings_scene(s: &mut Shell, section: settings::Section) {
 fn poll(s: &mut Shell, t: f64, tx: &mut rune::Tx) -> bool {
     let inbox = inbox::poll(s, t, tx);
     let pairs = pairs::poll(s, tx);
+    let agents = agents::poll(s, t, tx);
     settings::leave(s);
-    people::poll(s, t, tx) || inbox || pairs
+    people::poll(s, t, tx) || inbox || pairs || agents
 }
 
 fn main() {
