@@ -17,13 +17,13 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 use std::ops::Range;
 use std::rc::Rc;
 
-use rune::{Color, El, TextStyle, Tx, col, el, text};
+use rune::{Color, El, TextStyle, Tx, col, el, icon, text};
 use rune_kit::{CodeFrame, Highlight, Markdown, MarkdownStyle, MissingImage};
 
 use crate::desktop::link::SCHEME;
 use crate::icons;
-use crate::look::{CURRENT, FAINT, LINE, LINK, MESSAGE, MUTED, RAISED, SMALL, TEXT, color};
-use crate::shell::{Shell, icon_button};
+use crate::look::{CURRENT, FAINT, HOVER, LINE, LINK, MESSAGE, MUTED, RAISED, SMALL, SPEAK, TEXT, color, motion, pressable};
+use crate::shell::{Shell, confirm};
 
 /// Code in a code block: the mono face at 13 px (DESIGN.md, Scales).
 const CODE: TextStyle = TextStyle::new(13.0, 400.0).lh(20.0).mono();
@@ -106,33 +106,72 @@ fn base_style() -> MarkdownStyle {
         .selection(Color { a: 0.35, ..color(LINK) })
 }
 
+/// How a message on its way reads: the same, in faint words, until the room has it.
+fn pending_style() -> MarkdownStyle {
+    message_style().text(color(FAINT)).heading_color(color(FAINT)).strong_color(color(FAINT))
+}
+
 thread_local! {
-    /// Built once: every message and doc on screen draws with the same two.
+    /// Built once: every message and doc on screen draws with the same few.
     static MESSAGE_STYLE: MarkdownStyle = message_style();
+    static PENDING_STYLE: MarkdownStyle = pending_style();
     static DOC_STYLE: MarkdownStyle = doc_style();
 }
 
-/// What a press on a code block's Copy button copies, with the button.
-fn code_frame(key: &str) -> impl Fn(El, &CodeFrame<'_>) -> El + 'static {
+/// What a press on a code block's Copy button copies, with the button. The button that just
+/// copied (`copied`) shows a check for a moment and stays in view while it does, so the press
+/// is seen to have worked.
+fn code_frame(key: &str, copied: Option<&str>) -> impl Fn(El, &CodeFrame<'_>) -> El + 'static {
     let key = key.to_owned();
+    let copied = copied.map(str::to_owned);
     move |card, code| {
         let source = code.source.to_owned();
-        let copy = icon_button(&format!("{key}/code/{}/copy", code.index), "Copy code", &icons::COPY, 24.0)
+        let copy_key = format!("{key}/code/{}/copy", code.index);
+        let done = copied.as_deref() == Some(copy_key.as_str());
+        // The two faces cross-fade in place; the button keeps its size.
+        let face = |glyph, tint, on: bool, name: &str| {
+            el().key(format!("{copy_key}/{name}"))
+                .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+                .center()
+                .opacity(if on { 1.0 } else { 0.0 })
+                .opacity_motion(motion::SWAP)
+                .child(icon(glyph, 18.0).color(tint))
+        };
+        let pressed = copy_key.clone();
+        let button = el()
+            .key(copy_key.clone())
+            .role("button")
+            .label(if done { "Copied" } else { "Copy code" })
+            .focusable(true)
+            .size(24.0, 24.0)
+            .radius(12.0)
             .fill(color(RAISED))
-            .on_press_tx(move |_: &mut Shell, tx| tx.copy(source.clone()));
+            .hover_fill(color(HOVER))
+            .help("Copy code")
+            .on_press_tx(move |s: &mut Shell, tx| {
+                tx.copy(source.clone());
+                confirm(s, tx, &pressed);
+            })
+            .child(face(&icons::COPY, color(MUTED), !done, "copy"))
+            .child(face(&icons::CHECK, color(SPEAK), done, "check"));
+        let holder = el().pin(None, Some(18.0), Some(8.0), None).child(pressable(button, true));
         col()
             .key(format!("{key}/code/{}", code.index))
             .w_full()
             .hover_group()
             .child(card)
-            .child(el().pin(None, Some(18.0), Some(8.0), None).group_opacity(0.0, 1.0).child(copy))
+            .child(if done { holder } else { holder.group_opacity(0.0, 1.0) })
     }
 }
 
 /// The shared parts of a message's and a doc's Markdown.
-fn markdown(key: &str, source: &str) -> Markdown {
+fn markdown(key: &str, source: &str, copied: Option<&str>) -> Markdown {
     let mut hash = DefaultHasher::new();
     key.hash(&mut hash);
+    // The frames show which button just copied, so a change there draws them again. Only this
+    // view's own button counts, so a copy elsewhere leaves the rest as they were.
+    let copied = copied.filter(|copied| copied.starts_with(key));
+    copied.hash(&mut hash);
     Markdown::new(source)
         // Raw HTML reads as the text it is, never as markup.
         .html_as_text(true)
@@ -140,29 +179,42 @@ fn markdown(key: &str, source: &str) -> Markdown {
         .on_link_tx(open_link)
         .missing_image(MissingImage::Glyph)
         .scroll_wide(true)
-        .code_frame(code_frame(key))
+        .code_frame(code_frame(key, copied))
         .code_frame_key(hash.finish())
 }
 
+/// How a message's words show beside what they say.
+#[derive(Clone, Copy, Default)]
+pub struct Look<'a> {
+    /// `(edited)` after the last line.
+    pub edited: bool,
+    /// Faint, for a message still on its way.
+    pub faint: bool,
+    /// The Copy button that just copied, if it's one of this message's.
+    pub copied: Option<&'a str>,
+}
+
 /// A message's words as Markdown: `source` with its mentions (byte ranges into it) in the link
-/// color, and `edited` after its last line.
-pub fn message(key: &str, source: &str, mentions: &[Range<usize>], edited: bool) -> El {
+/// color.
+pub fn message(key: &str, source: &str, mentions: &[Range<usize>], look: Look<'_>) -> El {
+    let link = color(if look.faint { FAINT } else { LINK });
     let marks = mentions
         .iter()
-        .map(|range| (range.clone(), Highlight::new().fg(color(LINK)).bg(Color::TRANSPARENT).pad(0.0)));
-    let mut view = markdown(key, source)
+        .map(|range| (range.clone(), Highlight::new().fg(link).bg(Color::TRANSPARENT).pad(0.0)));
+    let mut view = markdown(key, source, look.copied)
         // A chat's line break is a line break.
         .hard_breaks(true)
         .highlights(marks);
-    if edited {
+    if look.edited {
         view = view.trailing_on_last_line(6.0, text("(edited)").font(SMALL).color(color(FAINT)));
     }
-    MESSAGE_STYLE.with(|style| view.render(style)).key(key.to_owned()).w_full()
+    let style = if look.faint { &PENDING_STYLE } else { &MESSAGE_STYLE };
+    style.with(|style| view.render(style)).key(key.to_owned()).w_full()
 }
 
 /// A doc's Markdown, selectable as one text.
 pub fn doc(key: &str, source: &str) -> El {
-    let view = markdown(key, source).selectable(true);
+    let view = markdown(key, source, None).selectable(true);
     DOC_STYLE.with(|style| view.render(style)).key(key.to_owned()).w_full()
 }
 

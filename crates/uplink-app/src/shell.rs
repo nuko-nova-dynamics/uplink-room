@@ -250,7 +250,7 @@ pub fn view(s: &Shell, cx: &mut Cx<Shell>) -> El {
     if s.members_open || s.chat.thread_open() || work::panel_open(s) || notes::panel_open(s) || browsers::panel_open(s) {
         // A thread takes the panel while it's open; closing it brings the members back.
         let panel = if s.chat.thread_open() {
-            chat::thread_panel(&s.chat)
+            chat::thread_panel(&s.chat, copied(s))
         } else if notes::panel_open(s) {
             notes::transcript_panel(&s.notes)
         } else if work::panel_open(s) {
@@ -672,6 +672,11 @@ pub(crate) fn icon_button(key: &str, label: &str, glyph: &'static Icon, size: f3
     pressable(button, true)
 }
 
+/// The button whose copy is still being confirmed, for a code block's Copy button to show it.
+fn copied(s: &Shell) -> Option<&str> {
+    s.confirm.as_ref().map(|(key, _)| key.as_str())
+}
+
 /// Whether the members show in the side panel, with nothing else taking it.
 fn members_shown(s: &Shell) -> bool {
     s.members_open && !s.chat.thread_open() && !work::panel_open(s) && !notes::panel_open(s) && !browsers::panel_open(s)
@@ -777,7 +782,7 @@ fn main_view(s: &Shell, docked: bool) -> El {
         body = body.child(crate::lists::directs(s));
     } else if s.place == Place::Conversation {
         body = body.children(calls::stage(s));
-        body = body.child(chat::conversation(&s.chat, &s.notes, chat::approvals(s), agents::look(s)));
+        body = body.child(chat::conversation(&s.chat, &s.notes, chat::approvals(s), agents::look(s), copied(s)));
     } else if s.place == Place::Board {
         body = body.child(work::view(&s.work));
     } else if s.place == Place::Files {

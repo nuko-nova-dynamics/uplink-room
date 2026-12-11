@@ -4,22 +4,23 @@
 use std::collections::{HashMap, HashSet};
 
 use rune::{
-    Current, El, ScrollSpec, auto_grow, col, edit_access, el, icon, row, text,
+    Current, El, ScrollSpec, Transition, Tx, auto_grow, col, edit_access, el, icon, row, text,
     text_input,
 };
 
-use super::{Channel, Chat, Delivery, Message, send};
+use super::{Author, Channel, Chat, Delivery, Message, send};
 use crate::cat::{self, Cat, Eyes};
 use crate::icons;
 use crate::inbox::count;
 use crate::markdown;
 use crate::look::{
-    AUTHOR, BODY, COMPOSE, CURRENT, EVENT, FACES, FAINT, FIELD_FOCUS, HEAD_HEIGHT, HOVER, LINE,
+    AUTHOR, BODY, COMPOSE, CURRENT, EVENT, EVENT_NUM, FACES, FAINT, FIELD_FOCUS, HEAD_HEIGHT, HOVER, LINE,
     LINK, LIVE, MESSAGE, MESSAGE_HOVER, MUTED, ON_PRIMARY, PANEL_WIDTH, PRIMARY, RAISED,
-    REACTED, SIDEBAR, SMALL, TAG, TEXT, TITLE, UNREAD, WAIT, color, COLUMN_WIDTH,
+    REACTED, SIDEBAR, SMALL, TAG, TEXT, TITLE, UNREAD, WAIT, color, COLUMN_WIDTH, motion, press_row,
+    pressable, rolling,
 };
 use crate::notes::{Notes, Timeline, notes_body, timeline};
-use crate::shell::{Place, Shell, head_title, icon_button, initials};
+use crate::shell::{Place, Shell, head_title, icon_button, initials, nav};
 
 /// The team's channels under Channels: a private one (ADR 0016) with a lock where a team
 /// channel has its #.
@@ -44,7 +45,7 @@ pub fn channel_rows(chat: &Chat, place: Place) -> Vec<El> {
                 .radius(8.0)
                 .hover_group()
                 .hover_fill(color(HOVER))
-                .on_press(move |s: &mut Shell| super::open(s, &id))
+                .on_press_tx(nav(move |s: &mut Shell| super::open(s, &id)))
                 .child(icon(if private { &icons::LOCK } else { &icons::HASH }, 18.0).color(tint).group_color(color(TEXT)))
                 .child(
                     text(channel.name.as_str())
@@ -62,7 +63,7 @@ pub fn channel_rows(chat: &Chat, place: Place) -> Vec<El> {
             if on {
                 row = row.current(Current::Page).fill(color(CURRENT));
             }
-            row
+            press_row(row)
         })
         .collect()
 }
@@ -89,7 +90,7 @@ pub fn group_rows(chat: &Chat, place: Place) -> Vec<El> {
                 .center_y()
                 .radius(8.0)
                 .hover_fill(color(HOVER))
-                .on_press(move |s: &mut Shell| super::open(s, &id))
+                .on_press_tx(nav(move |s: &mut Shell| super::open(s, &id)))
                 .child(face(dm.other(chat.me.as_deref()), &dm.name, 24.0))
                 .child(
                     text(dm.name.as_str())
@@ -106,7 +107,7 @@ pub fn group_rows(chat: &Chat, place: Place) -> Vec<El> {
             if on {
                 row = row.current(Current::Page).fill(color(CURRENT));
             }
-            row
+            press_row(row)
         })
         .collect()
 }
@@ -198,7 +199,8 @@ pub fn approvals(s: &Shell) -> HashMap<String, El> {
 }
 
 /// The open conversation: its messages and calls over the composer, with `approvals` under theirs.
-pub fn conversation(chat: &Chat, notes: &Notes, approvals: HashMap<String, El>, mut agent: Option<AgentLook>) -> El {
+/// `copied` names the Copy button whose code was just copied, which shows a check for a moment.
+pub fn conversation(chat: &Chat, notes: &Notes, approvals: HashMap<String, El>, mut agent: Option<AgentLook>, copied: Option<&str>) -> El {
     let mut body = col().key("chat").w_full().grow(1.0).min_h(0.0);
     let (Some(open), Some(channel)) = (&chat.open, chat.open_channel()) else {
         // A direct message the room is still opening, or couldn't.
@@ -208,10 +210,12 @@ pub fn conversation(chat: &Chat, notes: &Notes, approvals: HashMap<String, El>, 
             Some(problem) => {
                 let member = id.to_owned();
                 let again = crate::people::button("chat/pending/again", "Try again", true)
-                    .on_press(move |s: &mut Shell| super::message(s, &member));
+                    .on_press_tx(nav(move |s: &mut Shell| super::message(s, &member)));
                 crate::empty::state("chat/pending", &icons::ALERT, &format!("Couldn't open your conversation with {who}"), problem, Some(again))
             }
-            None => crate::empty::loading("chat/pending", &format!("Opening your conversation with {who}\u{2026}")),
+            // Most open well inside the delay: until then the place is simply empty.
+            None if chat.loading.slow => crate::empty::loading("chat/pending", &format!("Opening your conversation with {who}\u{2026}")),
+            None => waiting("chat/pending"),
         };
         return body.child(shown);
     };
@@ -239,14 +243,17 @@ pub fn conversation(chat: &Chat, notes: &Notes, approvals: HashMap<String, El>, 
         let shown: Vec<(&str, f64)> = messages.iter().map(|m| (m.message_id.as_str(), m.posted_at)).collect();
         let all = open.messages.as_ref().is_some_and(|m| m.len() < open.limit);
         let calls = timeline(notes, &channel.channel_id, &shown, all, around, channel.project_id.as_deref());
-        let items = feed(chat, "chat", messages, None, new_at, open.read_at_open, Among { calls, approvals });
+        let sending = if around { Vec::new() } else { sending(chat, &channel.channel_id, messages) };
+        let among = Among { calls, approvals, sending: &sending, copied };
+        let items = feed(chat, "chat", messages, None, new_at, open.read_at_open, among);
         if items.is_empty() && !around {
             start = Some(first_words(channel, agent.is_some()));
         }
         column = column.children(items);
         // Your newest message to an agent says it arrived, under it as iMessage does, until the
-        // agent answers.
+        // agent answers. While one of yours is still on its way, that one hasn't arrived yet.
         if agent.is_some()
+            && sending.is_empty()
             && let Some(last) = messages.last().filter(|m| m.wrote(chat.me_here()) && m.system.is_none())
         {
             column = column.children(sent_notes(&last.deliveries));
@@ -265,7 +272,11 @@ pub fn conversation(chat: &Chat, notes: &Notes, approvals: HashMap<String, El>, 
                         .center_y()
                         .radius(99.0)
                         .hover_fill(color(HOVER))
-                        .on_press_tx(|s: &mut Shell, tx| super::jump_to_newest(s, tx))
+                        .on_press_tx(|s: &mut Shell, tx| {
+                            // Like scrolling: the newest are simply there.
+                            tx.instant();
+                            super::jump_to_newest(s, tx);
+                        })
                         .child(icon(&icons::ARROW_DOWN, 14.0).color(color(LINK)))
                         .child(text("Jump to the newest messages").font(EVENT).color(color(LINK)).a11y_hidden()),
                 ),
@@ -277,8 +288,13 @@ pub fn conversation(chat: &Chat, notes: &Notes, approvals: HashMap<String, El>, 
     }
     let quiet = start.is_some() && !agent_after;
     body = if open.shown().is_none() {
-        // The first page of messages is on its way.
-        body.child(crate::empty::loading("chat/loading", "Loading messages\u{2026}"))
+        // The first page of messages is on its way: the loading line shows only when it's slow,
+        // so a quick load goes straight from nothing to the messages.
+        if chat.loading.slow {
+            body.child(crate::empty::loading("chat/loading", "Loading messages\u{2026}"))
+        } else {
+            body.child(waiting("chat/loading"))
+        }
     } else if let (true, Some(start)) = (quiet, start) {
         body.child(start)
     } else {
@@ -321,6 +337,66 @@ pub fn conversation(chat: &Chat, notes: &Notes, approvals: HashMap<String, El>, 
     };
     let body = body.children(agent.working);
     body.child(composer(chat, "composer", &channel.channel_id, &agent.placeholder, &warnings, false, agent.tint))
+}
+
+/// Where a loading line will show if the load turns out slow: the space it takes, empty.
+fn waiting(key: &str) -> El {
+    col().key(key.to_owned()).w_full().grow(1.0).min_h(0.0)
+}
+
+/// How far the room's clock may run behind this one, in ms, for a listed message to stand for
+/// one you sent before the room's answer came.
+const EARLY_MS: f64 = 60_000.0;
+
+/// A message of yours on its way, drawn as the room will list it.
+struct Sending {
+    message: Message,
+    id: u64,
+    /// It has taken long enough to say it's still sending.
+    slow: bool,
+}
+
+/// Your messages on their way from composer `draft`, in the order written: the ones the room
+/// took but hasn't listed in `shown` yet, then the ones still waiting to go.
+fn sending(chat: &Chat, draft: &str, shown: &[Message]) -> Vec<Sending> {
+    let me = chat.me_here().unwrap_or_default();
+    let name = chat.my_name();
+    let posted = chat.sent.iter().filter(|out| !super::lists(shown, out));
+    // Should the room's list come before its answer to the send, the message is there already:
+    // your newest ones with the same words stand for it, so it never shows twice.
+    let recent = shown.iter().rev().take(8).filter(|m| m.wrote(Some(me)));
+    let mut listed: Vec<&Message> = recent.filter(|m| !chat.landed.contains_key(&m.message_id)).collect();
+    let waiting = chat.outbox.iter().filter(move |out| {
+        let early = listed.iter().position(|m| m.body == out.body && m.posted_at >= out.at - EARLY_MS);
+        early.map(|i| listed.remove(i)).is_none()
+    });
+    posted
+        .chain(waiting)
+        .filter(|out| out.draft == draft)
+        .map(|out| Sending {
+            message: Message {
+                message_id: format!("sending-{}", out.id),
+                seq: None,
+                author: Author { member_id: me.to_owned(), name: name.clone(), kind: "person".into() },
+                body: out.body.clone(),
+                format: None,
+                reply_count: 0,
+                last_reply_at: None,
+                last_reply_seq: None,
+                reactions: Vec::new(),
+                as_run: None,
+                addressed_runs: Vec::new(),
+                pinned: None,
+                system: None,
+                deliveries: Vec::new(),
+                edited_at: None,
+                deleted_at: None,
+                posted_at: out.at,
+            },
+            id: out.id,
+            slow: out.wait.slow,
+        })
+        .collect()
 }
 
 /// What an empty conversation says where its messages will be: whose start it is, and what to
@@ -392,11 +468,14 @@ fn new_divider(messages: &[Message], read: Option<f64>, me: Option<&str>) -> Opt
         .position(|m| m.seq.is_some_and(|seq| seq > read) && !m.wrote(me))
 }
 
-/// What sits among a conversation's messages: its calls, and the approvals that wait on you under
-/// the messages they go with.
-struct Among {
+/// What sits among a conversation's messages: its calls, the approvals that wait on you under
+/// the messages they go with, your messages on their way after them, and the Copy button that
+/// just copied.
+struct Among<'a> {
     calls: Timeline,
     approvals: HashMap<String, El>,
+    sending: &'a [Sending],
+    copied: Option<&'a str>,
 }
 
 /// Messages with their day dividers, under one name while one author keeps writing, and the
@@ -409,9 +488,9 @@ fn feed(
     after: Option<&Message>,
     new_at: Option<usize>,
     read: Option<f64>,
-    among: Among,
+    among: Among<'_>,
 ) -> Vec<El> {
-    let Among { mut calls, mut approvals } = among;
+    let Among { mut calls, mut approvals, sending, copied } = among;
     let mut items = Vec::new();
     let mut day = after.map(|m| m.posted_at);
     let mut prev: Option<&Message> = None;
@@ -422,7 +501,10 @@ fn feed(
         *day = Some(event.at);
         items.push(event.el);
     };
-    for (i, message) in messages.iter().enumerate() {
+    // Yours on their way come last, and follow the same rules as the room's messages, so when
+    // the room's copy takes a row's place nothing around it moves.
+    let all = messages.iter().map(|m| (m, None)).chain(sending.iter().map(|s| (&s.message, Some(s))));
+    for (i, (message, on_its_way)) in all.enumerate() {
         while let Some(event) = calls.next_before(message.posted_at) {
             call_line(&mut items, &mut day, event);
             prev = None;
@@ -436,7 +518,8 @@ fn feed(
             prev = None;
         }
         let continues = prev.is_some_and(|p| message.continues(p));
-        items.push(message_view(chat, scope, message, continues, read, calls.is_notes(&message.message_id)));
+        let shown = Shown { continues, read, notes: calls.is_notes(&message.message_id), sending: on_its_way, copied };
+        items.push(message_view(chat, scope, message, shown));
         day = Some(message.posted_at);
         prev = Some(message);
         if let Some(card) = approvals.remove(&message.message_id) {
@@ -494,10 +577,28 @@ fn time(ms: f64) -> String {
     super::local(ms).map_or_else(String::new, |at| at.strftime("%-H:%M").to_string())
 }
 
+/// How a message shows where it is: under the name before it, against what you had read, as a
+/// call's notes, or as one of yours on its way.
+#[derive(Clone, Copy, Default)]
+struct Shown<'a> {
+    continues: bool,
+    read: Option<f64>,
+    notes: bool,
+    sending: Option<&'a Sending>,
+    copied: Option<&'a str>,
+}
+
 /// `.msg`, or a room line (`.event`) for a pin or a run. A call's notes keep their headings and
-/// points.
-fn message_view(chat: &Chat, scope: &str, message: &Message, continues: bool, read: Option<f64>, notes: bool) -> El {
-    let key = format!("{scope}/message/{}", message.message_id);
+/// points. One of yours on its way shows at once in faint words, and turns to the room's own
+/// row in place when the room lists it.
+fn message_view(chat: &Chat, scope: &str, message: &Message, shown: Shown<'_>) -> El {
+    let Shown { continues, read, notes, sending, copied } = shown;
+    // One of yours keeps the same key from the moment you send it, so the room's copy takes its
+    // row's place without leaving and coming back.
+    let key = match sending {
+        Some(sending) => format!("{scope}/yours/{}", sending.id),
+        None => chat.row_key(scope, &message.message_id),
+    };
     if let Some(system) = &message.system {
         let (glyph, said, tint) = if system.kind == "run" {
             let warn = system.tone.as_deref() == Some("warn");
@@ -514,23 +615,26 @@ fn message_view(chat: &Chat, scope: &str, message: &Message, continues: bool, re
             .child(text(said.as_str()).font(EVENT).color(color(tint)))
             .child(text(time(message.posted_at)).font(EVENT).color(color(FAINT)));
         if let Some(run) = system.run_id.clone().filter(|_| system.kind == "run") {
-            line = line
-                .key(format!("{key}/run"))
-                .role("button")
-                .label(said)
-                .focusable(true)
-                .radius(99.0)
-                .hover_fill(color(HOVER))
-                .on_press(move |s: &mut Shell| crate::runs::open_run(s, &run));
+            line = press_row(
+                line.key(format!("{key}/run"))
+                    .role("button")
+                    .label(said)
+                    .focusable(true)
+                    .radius(99.0)
+                    .hover_fill(color(HOVER))
+                    .on_press_tx(nav(move |s: &mut Shell| crate::runs::open_run(s, &run))),
+            );
         }
         return row().key(key).w_full().my(14.0).justify_center().child(line);
     }
     let mut content = col().grow(1.0).min_w(0.0);
     if !continues {
+        // A long name gives way before its tag and time do.
         let mut meta = row()
+            .min_w(0.0)
             .gap(8.0)
             .center_y()
-            .child(text(message.speaker()).font(AUTHOR).color(color(TEXT)));
+            .child(text(message.speaker()).font(AUTHOR).color(color(TEXT)).truncate().min_w(0.0).shrink());
         if message.as_run.is_some() {
             meta = meta.child(tag(&format!("Run, {} answers for it", message.author.name)));
         } else if message.author.kind == "agent" {
@@ -544,8 +648,13 @@ fn message_view(chat: &Chat, scope: &str, message: &Message, continues: bool, re
     content = content.child(if notes && message.deleted_at.is_none() {
         notes_body(&format!("{key}/body"), &message.body)
     } else {
-        body_view(&format!("{key}/body"), chat, message)
+        body_view(&format!("{key}/body"), chat, message, sending.is_some(), copied)
     });
+    // A message that's slow to reach the room says so, so it doesn't look stuck. Most get there
+    // well before this shows.
+    if sending.is_some_and(|sending| sending.slow) {
+        content = content.child(text("Sending\u{2026}").key(format!("{key}/sending")).font(SMALL).color(color(FAINT)).mt(2.0));
+    }
     if !message.reactions.is_empty() {
         content = content.child(reactions(&key, message));
     }
@@ -573,6 +682,11 @@ fn message_view(chat: &Chat, scope: &str, message: &Message, continues: bool, re
         .hover_fill(color(MESSAGE_HOVER))
         .child(face)
         .child(content);
+    if sending.is_some() {
+        // Sending happens all day: the row is simply there, and leaves the same way when the
+        // room's own row takes its place.
+        return item.transition(Transition::none());
+    }
     // The message the conversation was opened at, such as a search result.
     if chat.target() == Some(message.message_id.as_str()) {
         item = item.fill(color(REACTED));
@@ -589,7 +703,7 @@ fn message_view(chat: &Chat, scope: &str, message: &Message, continues: bool, re
                 .group_opacity(0.0, 1.0)
                 .child(
                     icon_button(&format!("{key}/reply"), "Reply in thread", &icons::MESSAGES_SQUARE, 28.0)
-                        .on_press(move |s: &mut Shell| super::open_thread(s, &root)),
+                        .on_press_tx(nav(move |s: &mut Shell| super::open_thread(s, &root))),
                 ),
         );
     }
@@ -606,8 +720,9 @@ pub(crate) fn tag(label: &str) -> El {
 }
 
 /// `.msg p`: the message's words as Markdown, with its mentions as names in the link color. An
-/// HTML message reads as the Markdown it converts to, its mentions kept as written.
-fn body_view(key: &str, chat: &Chat, message: &Message) -> El {
+/// HTML message reads as the Markdown it converts to, its mentions kept as written. `sending`
+/// draws them faint, for a message on its way.
+fn body_view(key: &str, chat: &Chat, message: &Message, sending: bool, copied: Option<&str>) -> El {
     if message.deleted_at.is_some() {
         return text("Message deleted").key(key.to_owned()).font(MESSAGE).color(color(FAINT)).mt(2.0);
     }
@@ -620,7 +735,8 @@ fn body_view(key: &str, chat: &Chat, message: &Message) -> El {
     };
     let (source, mentions) = markdown_mentions(body, &chat.names, &message.addressed_runs);
     let mentions: Vec<_> = mentions.into_iter().map(|(start, end)| start..end).collect();
-    markdown::message(key, &source, &mentions, message.edited_at.is_some()).mt(2.0)
+    let look = markdown::Look { edited: message.edited_at.is_some(), faint: sending, copied };
+    markdown::message(key, &source, &mentions, look).mt(2.0)
 }
 
 /// [`mentions`] in Markdown: each name escaped where Markdown reads it, and written as is in
@@ -694,13 +810,18 @@ fn mentions_as(
     (out, ranges)
 }
 
-/// `.reacts`: each reaction with its count; yours is pressed, and pressing toggles it.
+/// `.reacts`: each reaction with its count; yours is pressed, and pressing toggles it. Each chip
+/// is keyed by its emoji, so taking one away takes that chip and leaves the others be. Yours
+/// colours in quickly, a chip you add grows in, and a count you change rolls; what others do
+/// lands still (it comes from the room, not a press).
 fn reactions(key: &str, message: &Message) -> El {
-    let chips = message.reactions.iter().enumerate().map(|(i, reaction)| {
+    let chips = message.reactions.iter().map(|reaction| {
         let (id, emoji) = (message.message_id.clone(), reaction.emoji.clone());
         let tint = color(if reaction.mine { TEXT } else { MUTED });
-        row()
-            .key(format!("{key}/react/{i}"))
+        let chip = format!("{key}/react/{}", reaction.emoji);
+        let count = rolling(format!("{chip}/count"), reaction.count.to_string(), EVENT_NUM, tint);
+        let chip = row()
+            .key(chip)
             .role("button")
             .label(format!("{} {}", reaction.emoji, reaction.count))
             .focusable(true)
@@ -711,9 +832,13 @@ fn reactions(key: &str, message: &Message) -> El {
             .center_y()
             .radius(99.0)
             .fill(color(if reaction.mine { REACTED } else { RAISED }))
+            .motion(motion::STATE)
+            .transition(motion::chip())
+            .transition_motion(motion::REVEAL_IN, motion::REVEAL_OUT)
             .on_press(move |s: &mut Shell| super::react(s, &id, &emoji))
             .child(text(reaction.emoji.as_str()).font(EVENT).color(tint).a11y_hidden())
-            .child(text(reaction.count.to_string()).font(EVENT).color(tint).a11y_hidden())
+            .child(count.a11y_hidden());
+        pressable(chip, false)
     });
     row().w_full().mt(6.0).gap(6.0).children(chips)
 }
@@ -735,7 +860,7 @@ fn replies_link(key: &str, message: &Message, read: Option<f64>) -> El {
         .mt(4.0)
         .gap(8.0)
         .center_y()
-        .on_press(move |s: &mut Shell| super::open_thread(s, &root))
+        .on_press_tx(nav(move |s: &mut Shell| super::open_thread(s, &root)))
         .child(text(said.as_str()).font(EVENT).color(color(LINK)).a11y_hidden());
     let new = matches!((message.last_reply_seq, read), (Some(last), Some(read)) if last > read);
     if new {
@@ -777,9 +902,10 @@ fn composer(chat: &Chat, key: &str, draft: &str, placeholder: &str, notes: &[&st
         .placeholder(placeholder, color(FAINT))
         .caret(color(TEXT), color(REACTED))
         .on_edit(edit_access(move |s: &mut Shell| s.chat.draft(&owner)))
-        .on_submit(move |s: &mut Shell, _| send(s, reply));
+        .on_submit(move |s: &mut Shell, tx| send_now(s, reply, tx));
     let send_button = if written {
-        el().key(format!("{key}/send"))
+        let button = el()
+            .key(format!("{key}/send"))
             .role("button")
             .label("Send")
             .focusable(true)
@@ -787,8 +913,10 @@ fn composer(chat: &Chat, key: &str, draft: &str, placeholder: &str, notes: &[&st
             .center()
             .radius(15.0)
             .fill(color(tint))
-            .on_press(move |s: &mut Shell| send(s, reply))
-            .child(icon(&icons::ARROW_UP, 20.0).color(color(if tint == PRIMARY { ON_PRIMARY } else { AGENT_ARROW })))
+            .on_press_tx(move |s: &mut Shell, tx| send_now(s, reply, tx))
+            .child(icon(&icons::ARROW_UP, 20.0).color(color(if tint == PRIMARY { ON_PRIMARY } else { AGENT_ARROW })));
+        // The button answers the press; what it sends simply appears.
+        pressable(button, true)
     } else {
         el().key(format!("{key}/mic"))
             .role("button")
@@ -834,15 +962,31 @@ fn composer(chat: &Chat, key: &str, draft: &str, placeholder: &str, notes: &[&st
         lines = lines.child(text(*note).font(SMALL).color(color(WAIT)).wrap());
     }
     if let Some(problem) = &chat.problem {
-        lines = lines.child(text(problem.as_str()).key(format!("{key}/problem")).font(SMALL).color(color(FAINT)).wrap());
+        // It grows open above the field rather than shoving the field down in one frame.
+        lines = lines.child(
+            text(problem.as_str())
+                .key(format!("{key}/problem"))
+                .font(SMALL)
+                .color(color(FAINT))
+                .wrap()
+                .transition(motion::reveal())
+                .transition_motion(motion::REVEAL_IN, motion::REVEAL_OUT),
+        );
     }
     lines = lines.child(row().w_full().gap(10.0).items_end().child(plus).child(field_box));
     row().w_full().px(24.0).pb(20.0).justify_center().child(lines)
 }
 
+/// Sends what's written, from Return or the send button. Sending happens all day, so nothing
+/// animates: the message is simply in the feed on the next frame, and the field is empty.
+fn send_now(s: &mut Shell, reply: bool, tx: &mut Tx) {
+    send(s, reply);
+    tx.instant();
+}
+
 /// The side panel while a thread is open: its first message, its replies, and a composer that
-/// replies to it.
-pub fn thread_panel(chat: &Chat) -> El {
+/// replies to it. `copied` names the Copy button that just copied.
+pub fn thread_panel(chat: &Chat, copied: Option<&str>) -> El {
     let channel = chat.open_channel();
     let where_ = channel.map(|c| if c.kind == "channel" { format!("#{}", c.name) } else { c.name.clone() });
     let mut title = row()
@@ -867,7 +1011,7 @@ pub fn thread_panel(chat: &Chat) -> El {
         .child(title)
         .child(
             icon_button("thread/close", "Close thread", &icons::X, 28.0)
-                .on_press(|s: &mut Shell| s.chat.close_thread()),
+                .on_press_tx(nav(|s: &mut Shell| s.chat.close_thread())),
         );
     let mut panel = col()
         .key("panel")
@@ -879,12 +1023,15 @@ pub fn thread_panel(chat: &Chat) -> El {
         .border_sides([0.0, 0.0, 0.0, 1.0], color(LINE))
         .child(head);
     let (Some(thread), Some(root)) = (&chat.thread, chat.thread_root()) else { return panel };
-    let mut items = vec![message_view(chat, "thread", root, false, None, false)];
-    if let Some(replies) = &thread.replies {
+    let mut items = vec![message_view(chat, "thread", root, Shown { copied, ..Shown::default() })];
+    let replies = thread.replies.as_deref().unwrap_or_default();
+    if thread.replies.is_some() {
         let said = if replies.len() == 1 { "1 reply".to_owned() } else { format!("{} replies", replies.len()) };
         items.push(divider("thread/count".into(), &said, FAINT));
-        items.extend(feed(chat, "thread", replies, Some(root), None, None, Among { calls: Timeline::default(), approvals: HashMap::new() }));
     }
+    let sending = sending(chat, &thread.root, replies);
+    let among = Among { calls: Timeline::default(), approvals: HashMap::new(), sending: &sending, copied };
+    items.extend(feed(chat, "thread", replies, Some(root), None, None, among));
     panel = panel.child(
         col()
             .key("thread/feed")

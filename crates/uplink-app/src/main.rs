@@ -489,7 +489,8 @@ fn poll(s: &mut Shell, t: f64, tx: &mut rune::Tx) -> bool {
     let agents = agents::poll(s, t, tx);
     let settings = settings::poll(s, tx);
     let confirm = shell::poll_confirm(s, t, tx);
-    people::poll(s, t, tx) || inbox || pairs || agents || settings || confirm
+    let chat = chat::poll(s, t, tx);
+    people::poll(s, t, tx) || inbox || pairs || agents || settings || confirm || chat
 }
 
 fn main() {

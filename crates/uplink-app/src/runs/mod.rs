@@ -29,7 +29,7 @@ use crate::shell::{Place, Shell};
 
 pub use terminal::{head, view};
 pub(crate) use terminal::{Level, Surface, access_control, access_line, cap, field, title, watching, with_icon};
-pub(crate) use panel::{FAILED, primary};
+pub(crate) use panel::{FAILED, primary, primary_with};
 
 /// How often a watching screen tells the room it's still open (views/TerminalView.tsx,
 /// `WATCH_EVERY_MS`).

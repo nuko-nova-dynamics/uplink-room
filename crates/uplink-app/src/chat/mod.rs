@@ -9,7 +9,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use jiff::Timestamp;
 use jiff::tz::TimeZone;
-use rune::TextEdit;
+use rune::{TextEdit, Tx};
 use serde::Deserialize;
 use serde_json::{Map, Value};
 
@@ -25,6 +25,15 @@ const PAGE: usize = 50;
 const MOST: usize = 200;
 /// Messages from one author this close together show under one name.
 const RUN_GAP_MS: f64 = 5.0 * 60_000.0;
+/// How long a message you sent waits before it says it's still sending, in seconds: most are
+/// listed well before, so most never say it.
+const SENDING_SAYS: f64 = 2.0;
+/// How many conversations you left keep their messages, so going back shows them at once while
+/// the room's fresh answer is on its way.
+const KEPT: usize = 8;
+
+/// How many of your sent messages keep their row's key; see `Chat::landed`.
+const LANDED_KEPT: usize = 256;
 
 #[derive(Default)]
 pub struct Chat {
@@ -43,6 +52,21 @@ pub struct Chat {
     /// Messages on their way to the room, sent one at a time so they arrive in the order written.
     outbox: VecDeque<Outgoing>,
     sending: bool,
+    /// Messages the room took and hasn't listed yet. Each keeps its row until the room's list has
+    /// it, so it never shows twice or not at all for a moment.
+    sent: Vec<Outgoing>,
+    /// Numbers each message you send, so its row keeps its key while it's on its way.
+    next_out: u64,
+    /// Your sent messages the room has listed, by message id, with the number their row had
+    /// while on its way: the row keeps its key, so the room's copy takes its place without a
+    /// flicker.
+    landed: HashMap<String, u64>,
+    /// How long the open conversation (or the direct message being opened) has been loading, so
+    /// its loading line shows only when it's slow.
+    loading: Wait,
+    /// The messages of the conversations you left last, newest last, shown when you go back
+    /// while the room's answer is on its way.
+    kept: VecDeque<(String, Vec<Message>)>,
     /// What the room last refused, said above the composer until the next send.
     problem: Option<String>,
     /// The direct message the room just opened for you, until `channels.list` lists it.
@@ -292,8 +316,10 @@ struct Member {
 
 struct Open {
     channel_id: String,
-    /// Oldest first, none before the first answer.
+    /// Oldest first, none before the first answer (or the ones it showed when you left it).
     messages: Option<Vec<Message>>,
+    /// Whether the room has listed its messages since it opened.
+    listed: bool,
     limit: usize,
     /// How far you had read when you opened it, if anything was unread: the "new" divider goes
     /// after it.
@@ -329,12 +355,45 @@ struct Thread {
 }
 
 struct Outgoing {
+    /// Names its row while it's on its way.
+    id: u64,
     /// The composer it came from: a conversation's id, or a thread's first message's.
     draft: String,
     body: String,
     /// `messages.post`, or `pairs.post` in a Pair.
     function: &'static str,
     args: Map<String, Value>,
+    /// When it was written, in ms, the time its row shows.
+    at: f64,
+    /// How long it has been on its way.
+    wait: Wait,
+    /// The room's id for it, once posted.
+    posted: Option<String>,
+}
+
+/// Something on its way: when it started, on the frame clock (stamped by `poll`), and whether it
+/// has taken long enough to say so.
+#[derive(Default)]
+struct Wait {
+    since: Option<f64>,
+    slow: bool,
+}
+
+impl Wait {
+    /// Starts the wait at `t` if it hasn't started, and becomes slow `after` seconds in. True when
+    /// it just became slow, which the view shows.
+    fn tick(&mut self, t: f64, after: f64, tx: &mut Tx) -> bool {
+        let Some(since) = self.since else {
+            self.since = Some(t);
+            tx.wake_at(t + after);
+            return false;
+        };
+        if self.slow || t < since + after {
+            return false;
+        }
+        self.slow = true;
+        true
+    }
 }
 
 impl Channel {
@@ -409,6 +468,7 @@ impl Chat {
             drafts: std::mem::take(&mut self.drafts),
             outbox: std::mem::take(&mut self.outbox),
             sending: self.sending,
+            next_out: self.next_out,
             pairs: std::mem::take(&mut self.pairs),
             team: team.clone(),
             me,
@@ -456,7 +516,12 @@ impl Chat {
     fn show_messages(&mut self, channel_id: &str, messages: Result<Vec<Message>, String>) {
         let Some(open) = self.open.as_mut().filter(|open| open.channel_id == channel_id) else { return };
         match messages {
-            Ok(messages) => open.messages = Some(messages),
+            Ok(messages) => {
+                // A message you sent hands its row to the room's in this same commit.
+                hand_over(&mut self.sent, &mut self.landed, &messages);
+                open.messages = Some(messages);
+                open.listed = true;
+            }
             Err(problem) => self.problem = Some(problem),
         }
     }
@@ -464,9 +529,57 @@ impl Chat {
     fn apply_replies(&mut self, root: &str, answer: Answer) {
         let Some(thread) = self.thread.as_mut().filter(|thread| thread.root == root) else { return };
         match answer.and_then(|v| serde_json::from_value::<Vec<Message>>(v).map_err(|e| e.to_string())) {
-            Ok(replies) => thread.replies = Some(replies),
+            Ok(replies) => {
+                hand_over(&mut self.sent, &mut self.landed, &replies);
+                thread.replies = Some(replies);
+            }
             Err(problem) => self.problem = Some(problem),
         }
+    }
+
+    /// Whether the open conversation or its thread lists the message the room just posted.
+    /// The key of a message's row in `scope`: the one it had while it was on its way, if it's
+    /// one you sent here.
+    pub(crate) fn row_key(&self, scope: &str, message_id: &str) -> String {
+        match self.landed.get(message_id) {
+            Some(n) => format!("{scope}/yours/{n}"),
+            None => format!("{scope}/message/{message_id}"),
+        }
+    }
+
+    fn listed_now(&self, out: &Outgoing) -> bool {
+        let listed = self.open.as_ref().and_then(|open| open.messages.as_ref());
+        let replies = self.thread.as_ref().and_then(|thread| thread.replies.as_ref());
+        listed.into_iter().chain(replies).any(|messages| lists(messages, out))
+    }
+
+    /// Leaves the open conversation, keeping its messages to show if you come back.
+    fn leave_open(&mut self) {
+        let Some(open) = self.open.take() else { return };
+        let (Some(mut messages), None) = (open.messages, open.target) else { return };
+        // The newest page is what opening shows.
+        messages.drain(..messages.len().saturating_sub(PAGE));
+        self.kept.retain(|(id, _)| *id != open.channel_id);
+        if self.kept.len() >= KEPT {
+            self.kept.pop_front();
+        }
+        self.kept.push_back((open.channel_id, messages));
+    }
+
+    /// The messages a conversation showed when you left it, if it's one of the last few.
+    fn take_kept(&mut self, id: &str) -> Option<Vec<Message>> {
+        let at = self.kept.iter().position(|(kept, _)| kept == id)?;
+        self.kept.remove(at).map(|(_, messages)| messages)
+    }
+
+    /// Your name where you're writing: in a Pair, as its people know you.
+    fn my_name(&self) -> String {
+        let me = self.me_here();
+        let in_pair = self.open_channel().filter(|c| c.is_pair()).and_then(|c| c.members.iter().find(|m| Some(m.member_id.as_str()) == me));
+        in_pair
+            .map(|m| m.name.clone())
+            .or_else(|| me.and_then(|me| self.names.get(me)).cloned())
+            .unwrap_or_else(|| "You".to_owned())
     }
 
     fn channel(&self, id: &str) -> Option<&Channel> {
@@ -648,7 +761,7 @@ impl Chat {
 
     /// Leaves the open conversation and its thread.
     pub fn close(&mut self) {
-        self.open = None;
+        self.leave_open();
         self.thread = None;
         self.pending = None;
     }
@@ -726,9 +839,15 @@ pub(crate) fn open(s: &mut Shell, channel_id: &str) {
     s.place = Place::Conversation;
     s.chat.thread = None;
     s.chat.pending = None;
+    s.chat.loading = Wait::default();
+    s.chat.leave_open();
+    // Back in a conversation you were just in: its messages show at once while the room's
+    // fresh answer is on its way.
+    let messages = s.chat.take_kept(channel_id);
     s.chat.open = Some(Open {
         channel_id: channel_id.to_owned(),
-        messages: None,
+        messages,
+        listed: false,
         limit: PAGE,
         read_at_open,
         watch: None,
@@ -805,7 +924,7 @@ fn reveal(s: &Shell, tx: &mut rune::Tx) {
     let Some(target) = s.chat.open.as_ref().and_then(|o| o.target.as_ref()) else { return };
     let reply = target.anchor.as_ref().is_some_and(|anchor| anchor != &target.message_id);
     let scope = if reply { "thread" } else { "chat" };
-    tx.scroll_into_view(format!("{scope}/message/{}", target.message_id));
+    tx.scroll_into_view(s.chat.row_key(scope, &target.message_id));
 }
 
 /// Leaves the messages around the one a conversation was opened at for its newest ones.
@@ -838,7 +957,7 @@ fn watch_messages(s: &mut Shell) {
     args.insert("channelId".into(), Value::String(channel.clone()));
     args.insert("limit".into(), Value::from(open.limit));
     open.watch = Some(room.watch("messages.list", args, move |s, tx, answer| {
-        let first = s.chat.open.as_ref().is_some_and(|o| o.messages.is_none());
+        let first = s.chat.open.as_ref().is_some_and(|o| o.channel_id == channel && !o.listed);
         s.chat.apply_messages(&channel, answer);
         mark_read(s);
         if first {
@@ -866,9 +985,10 @@ pub fn message(s: &mut Shell, member: &str) {
         .or_else(|| s.people.others(&s.chat).into_iter().find(|(id, ..)| id == member).map(|(_, name, _)| name))
         .unwrap_or_default();
     s.place = Place::Conversation;
-    s.chat.open = None;
+    s.chat.leave_open();
     s.chat.thread = None;
     s.chat.problem = None;
+    s.chat.loading = Wait::default();
     s.chat.pending = Some((member.to_owned(), name));
     let (Some(room), Some(team)) = (&s.room, &s.chat.team) else { return };
     let mut args = team_args(team);
@@ -1030,7 +1150,9 @@ fn send(s: &mut Shell, reply: bool) {
     }
     chat.problem = None;
     let function = if pair { "pairs.post" } else { "messages.post" };
-    chat.outbox.push_back(Outgoing { draft: key, body, function, args });
+    let id = chat.next_out;
+    chat.next_out += 1;
+    chat.outbox.push_back(Outgoing { id, draft: key, body, function, args, at: now_ms(), wait: Wait::default(), posted: None });
     send_next(s);
 }
 
@@ -1041,11 +1163,13 @@ fn send_next(s: &mut Shell) {
     }
     let Some(next) = s.chat.outbox.front() else { return };
     s.chat.sending = true;
-    room.call(next.function, next.args.clone(), |s, _, answer| {
+    room.call(next.function, next.args.clone(), |s, tx, answer| {
         s.chat.sending = false;
         let sent = s.chat.outbox.pop_front();
         match (sent, answer) {
             (Some(sent), Err(problem)) => {
+                // Its row leaves, its words go back to be sent again, and why grows open above
+                // the composer: the user's own send caused this answer, so it moves.
                 let draft = s.chat.draft(&sent.draft);
                 draft.text = if draft.text.is_empty() {
                     sent.body
@@ -1053,12 +1177,64 @@ fn send_next(s: &mut Shell) {
                     format!("{}\n{}", sent.body, draft.text)
                 };
                 s.chat.problem = Some(problem);
+                tx.animated();
             }
-            (_, Ok(posted)) => s.chat.problem = not_delivered(&posted),
+            (sent, Ok(posted)) => {
+                s.chat.problem = not_delivered(&posted);
+                if s.chat.problem.is_some() {
+                    tx.animated();
+                }
+                // The row stays until the room's list has the message (show_messages hands it
+                // over), unless the list already came first.
+                if let Some(mut sent) = sent {
+                    sent.posted = posted.as_str().or_else(|| posted["messageId"].as_str()).map(str::to_owned);
+                    if sent.posted.is_some() && !s.chat.listed_now(&sent) {
+                        s.chat.sent.push(sent);
+                    }
+                }
+            }
             (None, Err(_)) => {}
         }
         send_next(s);
     });
+}
+
+/// Hands each sent message the room now lists over to its row there (`Chat::landed`).
+fn hand_over(sent: &mut Vec<Outgoing>, landed: &mut HashMap<String, u64>, messages: &[Message]) {
+    // Only a moment's worth matter; past this the oldest ones' rows are long settled.
+    if landed.len() > LANDED_KEPT {
+        landed.clear();
+    }
+    sent.retain(|out| {
+        let listed = lists(messages, out);
+        if let (true, Some(id)) = (listed, &out.posted) {
+            landed.insert(id.clone(), out.id);
+        }
+        !listed
+    });
+}
+
+/// Whether `messages` has the message `out` became.
+fn lists(messages: &[Message], out: &Outgoing) -> bool {
+    out.posted.as_ref().is_some_and(|id| messages.iter().any(|m| m.message_id == *id))
+}
+
+/// Runs at the start of every frame: a slow load shows its loading line, and a message slow to
+/// send says so. Both start counting the first frame they're on their way.
+pub fn poll(s: &mut Shell, t: f64, tx: &mut Tx) -> bool {
+    let chat = &mut s.chat;
+    let loading = match &chat.open {
+        Some(open) => open.shown().is_none(),
+        None => chat.pending.is_some() && chat.problem.is_none(),
+    };
+    let mut changed = false;
+    if loading {
+        changed |= chat.loading.tick(t, crate::look::motion::LOADING_DELAY, tx);
+    }
+    for out in chat.outbox.iter_mut().chain(&mut chat.sent) {
+        changed |= out.wait.tick(t, SENDING_SAYS, tx);
+    }
+    changed
 }
 
 /// What a Pair message's answer says of the runs whose inbox was full: they missed it, though
@@ -1245,7 +1421,7 @@ mod tests {
     fn pressing_a_reaction_adds_yours_and_pressing_it_again_takes_it_back() {
         let mut rt = chat();
         open(&mut rt, "channel/ch-reef", "ch-reef");
-        let reaction = "chat/message/msg-codex/react/0";
+        let reaction = "chat/message/msg-codex/react/👍";
         assert_eq!(label(&rt, reaction), "👍 1");
         rt.click(reaction);
         settle(&mut rt);
@@ -1320,5 +1496,165 @@ mod tests {
         assert_eq!(sent.function, "pairs.post");
         assert_eq!(sent.args["pairId"], "pair-ana");
         assert_eq!(sent.args["text"], "Looks good");
+    }
+
+    /// Writes `body` in the open conversation and sends it with Return.
+    fn send(rt: &mut Runtime<Shell>, channel: &'static str, body: &str) {
+        rt.update(move |s, _| s.chat.draft(channel).focused = true);
+        type_text(rt, body);
+        rt.key(KeyEvent { key: Key::Enter, mods: Mods::default() });
+        rt.frame(1.0 / 60.0);
+    }
+
+    /// The room takes the oldest message on its way and lists it as `id`, the way its answer
+    /// and its watch arrive.
+    fn room_lists(rt: &mut Runtime<Shell>, channel: &'static str, id: &'static str) {
+        rt.update(move |s, _| {
+            let mut out = s.chat.outbox.pop_front().expect("a message on its way");
+            out.posted = Some(id.into());
+            let (body, at) = (out.body.clone(), out.at);
+            s.chat.sent.push(out);
+            let mut messages = sample::messages(channel);
+            let mut yours = messages[1].clone();
+            yours["messageId"] = id.into();
+            yours["seq"] = 9.into();
+            yours["body"] = body.into();
+            yours["postedAt"] = (at + 1.0).into();
+            messages.as_array_mut().unwrap().push(yours);
+            s.chat.apply_messages(channel, Ok(messages));
+        });
+    }
+
+    #[test]
+    fn a_message_you_send_is_in_the_feed_at_once_and_the_rooms_copy_takes_its_place() {
+        let mut rt = chat();
+        open(&mut rt, "channel/ch-reef", "ch-reef");
+        send(&mut rt, "ch-reef", "Shipping the fix now");
+        let pending = "chat/yours/0";
+        assert!(rt.presented(pending).is_some(), "your message is in the feed the frame you send it");
+        assert!(top(&rt, "chat/message/msg-codex") < top(&rt, pending));
+        assert!(texts_in(&rt, pending).iter().any(|t| t == "Shipping the fix now"));
+        let at = top(&rt, pending);
+        room_lists(&mut rt, "ch-reef", "msg-new");
+        rt.frame(1.0 / 60.0);
+        assert!(rt.presented("chat/message/msg-new").is_none(), "one row, not two");
+        assert_eq!(top(&rt, pending), at, "the room's copy takes your row's place");
+        assert!(texts_in(&rt, pending).iter().any(|t| t == "Shipping the fix now"));
+        assert!(rt.state.chat.sent.is_empty());
+    }
+
+    #[test]
+    fn a_message_slow_to_send_says_so_after_a_while() {
+        let mut rt = chat();
+        rt.poll = Some(super::poll);
+        open(&mut rt, "channel/ch-reef", "ch-reef");
+        send(&mut rt, "ch-reef", "Shipping");
+        for _ in 0..60 {
+            rt.frame(1.0 / 60.0);
+        }
+        assert!(rt.presented("chat/yours/0/sending").is_none(), "most get there before it would show");
+        for _ in 0..90 {
+            rt.frame(1.0 / 60.0);
+        }
+        assert!(rt.presented("chat/yours/0/sending").is_some());
+    }
+
+    #[test]
+    fn a_conversation_says_its_loading_only_when_it_is_slow() {
+        let mut rt = chat();
+        rt.poll = Some(super::poll);
+        rt.click("channel/ch-reef");
+        rt.frame(1.0 / 60.0);
+        assert!(rt.presented("chat/loading").is_some());
+        assert!(texts_in(&rt, "chat/loading").is_empty(), "a quick load goes from nothing to the messages");
+        for _ in 0..40 {
+            rt.frame(1.0 / 60.0);
+        }
+        assert!(texts_in(&rt, "chat/loading").iter().any(|t| t.starts_with("Loading messages")));
+    }
+
+    #[test]
+    fn going_back_to_a_conversation_shows_its_messages_while_the_room_answers() {
+        let mut rt = chat();
+        open(&mut rt, "channel/ch-reef", "ch-reef");
+        open(&mut rt, "channel/ch-general", "ch-general");
+        rt.click("channel/ch-reef");
+        rt.frame(1.0 / 60.0);
+        assert!(rt.presented("chat/message/msg-maria").is_some());
+    }
+
+    #[test]
+    fn motion_gate() {
+        use rune::motion_gate::{self, AllowRow, Job, Recording, Run};
+        // Each cut here is the design (DESIGN.md, Motion): sending happens all day, so your
+        // message is simply there; the mic and send buttons swap as you type; going to another
+        // conversation is navigation; and hover lands at once.
+        const ALLOW: &[AllowRow] = &[
+            AllowRow::new("pop-in", "chat%2Fyours%2F0", "chat/send", "your message is in the feed the frame you send it").max(1),
+            AllowRow::new("jump", "chat%2Fcolumn", "chat/send", "the feed grows by your message at once, as it lands").max(1),
+            AllowRow::new("pop-out", "composer%2Fsend", "chat/send", "the send button gives way to the mic as the field empties").max(1),
+            AllowRow::new("fade-snap", "chat%2Fmessage%2Fmsg-codex/#2", "chat/react", "the reply button shows at once on hover").max(1),
+            AllowRow::new("pop-out", "chat%2Ffeed", "nav/channel", "going to another conversation is a cut").max(2),
+            AllowRow::new("jump", "main%2Fhead%2Ftitle", "nav/channel", "the header takes the new conversation's name at once").max(4),
+            AllowRow::new("text-swap", "main%2Ftitle", "nav/channel", "the header names the new conversation at once").max(2),
+        ];
+
+        fn app() -> Run<Shell> {
+            let mut state = Shell::default();
+            state.teams = sample::teams(&["Nuko Nova"]);
+            show_sample_channels(&mut state);
+            let mut r = Run::new(Runtime::new(state, view, (1320.0, 840.0), Env::new(true, 1.0)), 120.0);
+            r.rt.poll = Some(super::poll);
+            r.rt.click("channel/ch-reef");
+            r.rt.update(|s, _| s.chat.apply_messages("ch-reef", Ok(sample::messages("ch-reef"))));
+            r.idle(1.0);
+            r.step();
+            r
+        }
+
+        /// Return sends: your message is in the feed at once, then the room's copy takes its
+        /// place.
+        fn send_one() -> Recording {
+            let mut r = app();
+            r.rt.update(|s, _| s.chat.draft("ch-reef").focused = true);
+            r.rt.key(KeyEvent { key: Key::Text("Shipping the fix now".into()), mods: Mods::default() });
+            r.play(0.2);
+            r.act("return", |rt| rt.key(KeyEvent { key: Key::Enter, mods: Mods::default() }));
+            r.play(0.4);
+            room_lists(&mut r.rt, "ch-reef", "msg-new");
+            r.play(0.6);
+            r.rec
+        }
+
+        /// Adding your reaction and taking it back, quickly.
+        fn react() -> Recording {
+            let mut r = app();
+            let key = "chat/message/msg-codex/react/👍";
+            r.act("add", move |rt| Run::tap(rt, key));
+            r.play(0.12);
+            r.act("take back", move |rt| Run::tap(rt, key));
+            r.play(0.6);
+            r.rec
+        }
+
+        /// Going to another conversation and back.
+        fn switch() -> Recording {
+            let mut r = app();
+            r.act("general", |rt| Run::tap(rt, "channel/ch-general"));
+            r.rt.update(|s, _| s.chat.apply_messages("ch-general", Ok(sample::messages("ch-general"))));
+            r.play(0.6);
+            r.act("reef", |rt| Run::tap(rt, "channel/ch-reef"));
+            r.play(0.6);
+            r.rec
+        }
+
+        motion_gate::gate_rows(
+            vec![
+                ("chat/send".into(), Box::new(send_one) as Job),
+                ("chat/react".into(), Box::new(react) as Job),
+                ("nav/channel".into(), Box::new(switch) as Job),
+            ],
+            ALLOW,
+        );
     }
 }

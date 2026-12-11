@@ -307,6 +307,11 @@ pub(crate) fn kv(name: &str, value: El) -> El {
 
 /// `.btn.pri`.
 pub(crate) fn primary(key: &str, label: &str) -> El {
+    primary_with(key, label, text(label).font(STRONG).color(color(ON_PRIMARY)))
+}
+
+/// [`primary`] with the face given: a label that turns into a spinner while it works, for one.
+pub(crate) fn primary_with(key: &str, label: &str, face: El) -> El {
     let button = row()
         .key(key.to_owned())
         .role("button")
@@ -318,7 +323,7 @@ pub(crate) fn primary(key: &str, label: &str) -> El {
         .radius(99.0)
         .fill(color(PRIMARY))
         .hover_fill(color(0xffffff))
-        .child(text(label).font(STRONG).color(color(ON_PRIMARY)).a11y_hidden());
+        .child(face.a11y_hidden());
     pressable(button, false)
 }
 
