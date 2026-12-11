@@ -16,8 +16,8 @@ use serde_json::{Map, Value};
 use crate::room::{Answer, Room, Watch};
 use crate::shell::{Place, Shell};
 
-pub use view::{approvals, channel_rows, conversation, group_rows, head, thread_panel};
-pub(crate) use view::{face, mentions};
+pub use view::{AgentLook, approvals, channel_rows, conversation, group_rows, head, thread_panel};
+pub(crate) use view::{face, mentions, tag};
 
 /// Messages a conversation opens with, and how many more each scroll to the top loads
 /// (apps/desktop/src/renderer/views/ChannelView.tsx, `PAGE`).
@@ -190,6 +190,7 @@ impl PairMessage {
             edited_at: None,
             deleted_at: None,
             posted_at: self.at,
+            deliveries: Vec::new(),
         }
     }
 }
@@ -221,6 +222,9 @@ struct Message {
     addressed_runs: Vec<AddressedRun>,
     pinned: Option<Value>,
     system: Option<System>,
+    /// What happened to it at agents the room reaches but doesn't follow (`messages.list`).
+    #[serde(default)]
+    deliveries: Vec<Delivery>,
     edited_at: Option<f64>,
     deleted_at: Option<f64>,
     posted_at: f64,
@@ -233,6 +237,15 @@ struct Author {
     name: String,
     #[serde(default)]
     kind: String,
+}
+
+/// A message on its way to an agent by a webhook, or waiting for one that checks in.
+#[derive(Clone, Deserialize)]
+struct Delivery {
+    to: Author,
+    /// "sending", "sent", "failed", "waiting" or "seen".
+    status: String,
+    reason: Option<String>,
 }
 
 #[derive(Clone, Deserialize)]
@@ -418,7 +431,7 @@ impl Chat {
         }));
     }
 
-    fn apply_channels(&mut self, answer: Answer) {
+    pub(crate) fn apply_channels(&mut self, answer: Answer) {
         match answer.and_then(|v| serde_json::from_value::<Vec<Channel>>(v).map_err(|e| e.to_string())) {
             Ok(channels) => self.channels = Some(channels),
             Err(problem) => self.problem = Some(problem),
@@ -554,6 +567,17 @@ impl Chat {
         self.channel(id).map(|c| c.name.as_str())
     }
 
+    /// The team's places to talk, as the Voice section lists them: its channels, and a direct
+    /// message while `live` says it has a call. Each is its id, its name and whether it's direct.
+    pub(crate) fn voice_rooms(&self, live: impl Fn(&str) -> bool) -> Vec<(&str, &str, bool)> {
+        self.channels
+            .iter()
+            .flatten()
+            .filter(|c| c.kind == "channel" || c.kind == "private" || (c.kind == "direct" && live(&c.channel_id)))
+            .map(|c| (c.channel_id.as_str(), c.name.as_str(), c.kind == "direct"))
+            .collect()
+    }
+
     /// Your direct messages with one other member each, leaving out the ones you closed.
     pub fn directs(&self) -> impl Iterator<Item = Direct<'_>> {
         let me = self.me.as_deref();
@@ -565,6 +589,27 @@ impl Chat {
             mentions: c.mentions,
             news: c.news(),
         })
+    }
+
+    /// The open conversation's id.
+    pub fn open_id(&self) -> Option<&str> {
+        self.open.as_ref().map(|open| open.channel_id.as_str())
+    }
+
+    /// The agent the open conversation is with, by member id and name, when it's a direct
+    /// message with that agent alone.
+    pub fn open_agent(&self) -> Option<(&str, &str)> {
+        let channel = self.open_channel().filter(|c| c.kind == "direct")?;
+        let me = self.me.as_deref();
+        let mut others = channel.members.iter().filter(|m| Some(m.member_id.as_str()) != me);
+        let agent = others.next().filter(|m| m.kind == "agent")?;
+        others.next().is_none().then_some((agent.member_id.as_str(), agent.name.as_str()))
+    }
+
+    /// What's waiting to be sent, in order.
+    #[cfg(test)]
+    pub(crate) fn outbox_bodies(&self) -> Vec<String> {
+        self.outbox.iter().map(|o| o.body.clone()).collect()
     }
 
     /// Whether the side panel shows a thread.
@@ -649,6 +694,7 @@ pub(crate) fn open(s: &mut Shell, channel_id: &str) {
     watch_messages(s);
     mark_read(s);
     crate::notes::watch_channel(s, channel_id);
+    crate::browsers::watch_channel(s, channel_id);
 }
 
 /// Opens a conversation in the main view: a channel, a direct message or a Pair.

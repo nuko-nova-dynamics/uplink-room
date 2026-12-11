@@ -7,10 +7,14 @@ use rune::{
 };
 
 use crate::approve::Approvals;
+use crate::agents::{self, Agents};
+use crate::calls::{self, Calls};
+use crate::browsers::{self, Browsers};
 use crate::runs::{self, Runs};
 use crate::spaces::{self, Spaces};
 use crate::chat::{self, Chat};
 use crate::desktop::Desktop;
+use crate::files::{self, Files};
 use crate::icons;
 use crate::inbox::{self, Inbox, count};
 use crate::notes::{self, Notes};
@@ -19,10 +23,12 @@ use crate::people::{self, People};
 use crate::private::{self, Private};
 use crate::room::Room;
 use crate::search::{self, Search};
+use crate::settings::{self, Settings};
+use crate::setup::{self, Setup};
 use crate::work::{self, Work};
 use crate::look::{
-    BODY, CURRENT, FAINT, GROUND, HEAD_HEIGHT, HOVER, LINE, MUTED, PANEL_WIDTH, RAIL, RAIL_WIDTH,
-    RAISED, SECTION, SIDEBAR, SIDEBAR_WIDTH, TEAM_ON, TEXT, TITLE, color,
+    BODY, CURRENT, DOCK, FAINT, GROUND, HEAD_HEIGHT, HOVER, LINE, MUTED, PANEL_WIDTH, RAIL, RAIL_WIDTH,
+    RAISED, SECTION, SIDEBAR, SIDEBAR_WIDTH, STRONG, TEAM_ON, TEXT, TITLE, color,
 };
 
 #[derive(Default)]
@@ -42,13 +48,19 @@ pub struct Shell {
     pub spaces: Spaces,
     pub inbox: Inbox,
     pub work: Work,
+    pub files: Files,
     pub chat: Chat,
     pub people: People,
     pub private: Private,
     pub pairs: Pairs,
     pub search: Search,
+    pub agents: Agents,
+    pub settings: Settings,
+    pub setup: Setup,
     pub approvals: Approvals,
     pub notes: Notes,
+    pub calls: Calls,
+    pub browsers: Browsers,
     /// The line to the room, once signed in.
     pub room: Option<Room>,
     /// Updates, links into the app, and the menus.
@@ -73,6 +85,7 @@ impl Shell {
         self.team = i;
         runs::leave_team(self);
         spaces::leave_team(self);
+        browsers::leave_team(self);
         let team = self.team_id().map(str::to_owned);
         let me = self.teams.get(i).and_then(|team| team.me.clone());
         self.inbox.show_team(self.room.as_ref(), team.clone());
@@ -86,12 +99,15 @@ impl Shell {
         if self.place == Place::Conversation {
             self.place = Place::Inbox;
         }
-        // A board is one team's: another team opens to its Inbox.
-        if self.place == Place::Board {
+        // A board and its files are one team's: another team opens to its Inbox.
+        if matches!(self.place, Place::Board | Place::Files) {
             self.place = Place::Inbox;
         }
         let me = self.teams.get(i).and_then(|team| team.me.clone());
-        self.work.show_team(self.room.as_ref(), self.team_id().map(str::to_owned), me);
+        self.work.show_team(self.room.as_ref(), self.team_id().map(str::to_owned), me.clone());
+        self.files.show_team(self.team_id().map(str::to_owned), me);
+        settings::show_team(self);
+        calls::show_team(self);
     }
 }
 
@@ -112,8 +128,12 @@ pub enum Place {
     Conversation,
     /// A project's task board, or the tasks without a project, picked under Projects.
     Board,
+    /// A project's files, beside its board.
+    Files,
     /// Message search, opened from the sidebar's header.
     Search,
+    /// The team's and your settings, opened from the user bar.
+    Settings,
 }
 
 impl Place {
@@ -127,7 +147,9 @@ impl Place {
             Place::DirectMessages => "Direct messages",
             Place::Conversation => "Conversation",
             Place::Board => "Tasks",
+            Place::Files => "Files",
             Place::Search => "Search",
+            Place::Settings => "Settings",
         }
     }
 
@@ -141,7 +163,9 @@ impl Place {
             Place::DirectMessages => &icons::INBOX,
             Place::Conversation => &icons::MESSAGE_CIRCLE,
             Place::Board => &icons::FOLDER,
+            Place::Files => &icons::FOLDER,
             Place::Search => &icons::SEARCH,
+            Place::Settings => &icons::SETTINGS,
         }
     }
 
@@ -155,7 +179,9 @@ impl Place {
             Place::DirectMessages => "place/direct-messages",
             Place::Conversation => "place/conversation",
             Place::Board => "place/board",
+            Place::Files => "place/files",
             Place::Search => "place/search",
+            Place::Settings => "place/settings",
         }
     }
 }
@@ -170,7 +196,13 @@ pub fn view(s: &Shell, cx: &mut Cx<Shell>) -> El {
         .w_full()
         .h_full()
         .fill(color(GROUND))
-        .on_window_focus(|s: &mut Shell, focused, _| s.people.window_focus(focused))
+        .on_window_focus(|s: &mut Shell, focused, _| {
+            s.people.window_focus(focused);
+            // Back from System Settings, where a permission may have been switched on.
+            if focused {
+                setup::refresh_permissions(s);
+            }
+        })
         .on_key_preview(|s: &mut Shell, _, _| {
             s.people.input();
             false
@@ -179,11 +211,11 @@ pub fn view(s: &Shell, cx: &mut Cx<Shell>) -> El {
     if rail {
         shell = shell.child(team_rail(s));
     }
-    shell = shell.child(sidebar(s)).child(main_view(s));
-    if s.members_open || s.chat.thread_open() || work::panel_open(s) || notes::panel_open(s) {
-        // Beside the main view while that leaves it at least the panel's width; over it when the
-        // window is narrower, so the conversation keeps its width at the smallest window size.
-        let docked = width - beside - PANEL_WIDTH >= PANEL_WIDTH;
+    // A side panel sits beside the main view while that leaves it at least the panel's width; over
+    // it when the window is narrower, so the conversation keeps its width at the smallest size.
+    let docked = width - beside - PANEL_WIDTH >= PANEL_WIDTH;
+    shell = shell.child(sidebar(s)).child(main_view(s, docked));
+    if s.members_open || s.chat.thread_open() || work::panel_open(s) || notes::panel_open(s) || browsers::panel_open(s) {
         // A thread takes the panel while it's open; closing it brings the members back.
         let panel = if s.chat.thread_open() {
             chat::thread_panel(&s.chat)
@@ -191,6 +223,8 @@ pub fn view(s: &Shell, cx: &mut Cx<Shell>) -> El {
             notes::transcript_panel(&s.notes)
         } else if work::panel_open(s) {
             work::panel(&s.work)
+        } else if browsers::panel_open(s) {
+            browsers::panel(s)
         } else {
             side_panel(s)
         };
@@ -200,14 +234,19 @@ pub fn view(s: &Shell, cx: &mut Cx<Shell>) -> El {
             panel.pin(None, Some(0.0), Some(0.0), Some(0.0))
         });
     }
-    // A run and a terminal's suggestions take the panel when neither of the above wants it.
+    // A run and a terminal's suggestions (or a Space's side) take the panel when neither of the
+    // above wants it, and an agent's computer when nothing else does.
     let panel = if s.place == Place::Space { spaces::side(s) } else { runs::panel(s) };
-    if !s.members_open && !s.chat.thread_open() && !notes::panel_open(s) && let Some(panel) = panel {
-        let docked = width - beside - PANEL_WIDTH >= PANEL_WIDTH;
+    if !s.members_open
+        && !s.chat.thread_open()
+        && !notes::panel_open(s)
+        && !browsers::panel_open(s)
+        && let Some(panel) = panel.or_else(|| agents::computer_panel(s, docked))
+    {
         shell = shell.child(if docked { panel } else { panel.pin(None, Some(0.0), Some(0.0), Some(0.0)) });
     }
     // Popovers, at the root so no scrolling list clips them.
-    shell.children(private::overlays(s)).children(pairs::overlays(s))
+    shell.children(private::overlays(s)).children(pairs::overlays(s)).children(calls::overlays(s)).children(setup::overlay(s))
 }
 
 /// `.rail`: Direct messages, then each team by its initials, then Add a team.
@@ -336,6 +375,7 @@ fn sidebar(s: &Shell) -> El {
         .scroll(ScrollSpec { stick_bottom: false })
         .children(places)
         .child(section("agents", "Agents", "Add an agent"))
+        .children(agents::sidebar_rows(s))
         .child(section("people", "People", "Invite someone"))
         .children(people::sidebar_rows(&s.people, &s.chat, s.place))
         .child(section_with(
@@ -346,7 +386,8 @@ fn sidebar(s: &Shell) -> El {
         .children(chat::channel_rows(&s.chat, s.place))
         .children(pairs::sidebar(s))
         .children(work::sidebar(&s.work, s.place))
-        .child(section("voice", "Voice", "Add a voice room"));
+        .child(section("voice", "Voice", "Add a voice room"))
+        .children(calls::voice_rooms(s));
     col()
         .key("sidebar")
         .w(SIDEBAR_WIDTH)
@@ -355,6 +396,30 @@ fn sidebar(s: &Shell) -> El {
         .child(head)
         .child(list)
         .children(crate::desktop::foot(s))
+        .children(calls::connected_panel(s))
+        .child(me_bar(s))
+}
+
+/// `.me`: you, at the sidebar's foot, with your mute and deafen and the gear that opens Settings.
+fn me_bar(s: &Shell) -> El {
+    let me = s.teams.get(s.team).and_then(|team| team.me.as_deref()).unwrap_or("");
+    let name = s.chat.names().get(me).map_or("You", String::as_str);
+    let gear = icon_button("me/settings", "User settings", &icons::SETTINGS, 32.0)
+        .checked(s.place == Place::Settings)
+        .on_press(settings::open);
+    row()
+        .key("me")
+        .w_full()
+        .px(10.0)
+        .py(8.0)
+        .gap(8.0)
+        .center_y()
+        .fill(color(DOCK))
+        .border_sides([1.0, 0.0, 0.0, 0.0], color(LINE))
+        .child(chat::face(me, name, 32.0))
+        .child(text(name).key("me/name").font(STRONG).color(color(TEXT)).truncate().grow(1.0).min_w(0.0))
+        .children(calls::user_buttons(s))
+        .child(if s.place == Place::Settings { gear.fill(color(CURRENT)) } else { gear })
 }
 
 /// `.row`, and `.row.on` for the place the main view shows.
@@ -426,19 +491,25 @@ pub(crate) fn icon_button(key: &str, label: &str, glyph: &'static Icon, size: f3
         .child(icon(glyph, 18.0).color(color(MUTED)).group_color(color(TEXT)))
 }
 
+/// Whether the members show in the side panel, with nothing else taking it.
+fn members_shown(s: &Shell) -> bool {
+    s.members_open && !s.chat.thread_open() && !work::panel_open(s) && !notes::panel_open(s) && !browsers::panel_open(s)
+}
+
 /// `.main`: its header row over what the place shows.
-fn main_view(s: &Shell) -> El {
+fn main_view(s: &Shell, docked: bool) -> El {
     let members = icon_button(
         "main/members",
         if s.members_open { "Hide members" } else { "Show members" },
         &icons::USERS,
         28.0,
     )
-    .checked(s.members_open && !s.chat.thread_open() && !work::panel_open(s) && !notes::panel_open(s))
+    .checked(members_shown(s))
     .on_press(|s: &mut Shell| {
-        // With a task in the panel, the members take its place too.
-        if work::panel_open(s) {
+        // With a task or a browser in the panel, the members take its place too.
+        if work::panel_open(s) || browsers::panel_open(s) {
             s.work.close_task();
+            browsers::close_panel(s);
             s.members_open = true;
             return;
         }
@@ -447,7 +518,7 @@ fn main_view(s: &Shell) -> El {
         s.chat.close_thread();
         s.notes.close_transcript();
     });
-    let members = if s.members_open && !s.chat.thread_open() && !work::panel_open(s) && !notes::panel_open(s) {
+    let members = if members_shown(s) {
         members.fill(color(CURRENT))
     } else {
         members
@@ -457,9 +528,12 @@ fn main_view(s: &Shell) -> El {
     } else if s.place == Place::Space {
         spaces::head(s)
     } else if s.place == Place::Conversation {
-        chat::head(s)
+        agents::head(s, docked).unwrap_or_else(|| chat::head(s))
     } else if s.place == Place::Board {
-        work::head(&s.work)
+        let (start, _) = work::head(&s.work);
+        (start, files::tabs(s))
+    } else if s.place == Place::Files {
+        files::head(s)
     } else if s.place == Place::Search {
         search::head(&s.search)
     } else {
@@ -492,6 +566,7 @@ fn main_view(s: &Shell) -> El {
                 .center_y()
                 .justify_end()
                 .children((s.place == Place::Board).then(|| work::actions(&s.work)).into_iter().flatten())
+                .children(browsers::actions(s))
                 .children(pairs::actions(s))
                 // A Pair is outside the team, so the team's members don't belong beside it.
                 .children(pairs::actions(s).is_empty().then_some(members)),
@@ -512,11 +587,15 @@ fn main_view(s: &Shell) -> El {
     } else if s.place == Place::Inbox {
         body = body.child(inbox::view(s));
     } else if s.place == Place::Conversation {
-        body = body.child(chat::conversation(&s.chat, &s.notes, chat::approvals(s)));
+        body = body.child(chat::conversation(&s.chat, &s.notes, chat::approvals(s), agents::look(s)));
     } else if s.place == Place::Board {
         body = body.child(work::view(&s.work));
+    } else if s.place == Place::Files {
+        body = body.child(files::view(s));
     } else if s.place == Place::Search {
         body = body.child(search::view(s));
+    } else if s.place == Place::Settings {
+        body = body.child(settings::view(s));
     }
     col()
         .key("main")

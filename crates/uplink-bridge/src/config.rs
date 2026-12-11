@@ -4,7 +4,7 @@
 use std::env;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
@@ -24,22 +24,7 @@ const PAIRING_FIELDS: [&str; 6] = [
     "afterSeq",
 ];
 
-/// `UPLINK_BRIDGE_HOME` if set, else `~/.uplink-room`, or on Windows `%LOCALAPPDATA%\Uplink
-/// Room\bridge`, inside the person's profile, whose permissions already admit only them, SYSTEM
-/// and administrators.
-pub fn home() -> Result<PathBuf, String> {
-    if let Some(home) = env::var_os("UPLINK_BRIDGE_HOME").filter(|home| !home.is_empty()) {
-        return Ok(home.into());
-    }
-    let user = env::home_dir().ok_or("Could not find this account's home folder.")?;
-    if cfg!(windows) {
-        let local = env::var_os("LOCALAPPDATA")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| user.join("AppData").join("Local"));
-        return Ok(local.join("Uplink Room").join("bridge"));
-    }
-    Ok(user.join(".uplink-room"))
-}
+pub use uplink_core::bridge::home;
 
 /// Where a running bridge with this folder answers: `UPLINK_BRIDGE_SOCKET` if set, else a named
 /// pipe on Windows, else `bridge.sock` in the folder, or in the temporary folder when that path

@@ -412,3 +412,25 @@ async fn incomplete_bodies_are_neither_retryable_nor_room_refusals() {
         );
     }
 }
+
+#[tokio::test]
+async fn download_fetches_a_linked_file_without_the_room_key() {
+    let (url, server) = serve(|line, headers, _| {
+        assert_eq!(line, "GET /api/storage/s_fixture HTTP/1.1");
+        assert!(!headers.contains("authorization:"));
+        (200, "%PDF-1.7".into())
+    });
+    let room = RoomClient::new(&url, "urs_fixture").unwrap();
+    let bytes = room.download(&format!("{url}/api/storage/s_fixture")).await.unwrap();
+    server.join().unwrap();
+    assert_eq!(bytes, b"%PDF-1.7");
+
+    let (url, server) = serve(|_, _, _| (404, String::new()));
+    let e = RoomClient::new(&url, "urs_fixture")
+        .unwrap()
+        .download(&format!("{url}/gone"))
+        .await
+        .unwrap_err();
+    server.join().unwrap();
+    assert_eq!((e.status, e.message.as_str()), (404, "The download failed (HTTP 404)."));
+}
