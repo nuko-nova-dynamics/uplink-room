@@ -422,6 +422,8 @@ export interface ConsoleCleanupOptions {
   now?: () => number;
   /** The first wait before a kept console host is looked at again (`CONSOLE_RECHECK_MS`); `Infinity` never. */
   recheckMs?: number;
+  /** The longest wait between later looks (`CONSOLE_RECHECK_MAX_MS`). */
+  recheckMaxMs?: number;
 }
 
 /** What became of a terminal's console host. `unbound`: its console host was never known for certain, so it is left alone. */
@@ -453,6 +455,7 @@ export class ConsoleCleanup {
       sleep: (ms) => new Promise((resolve) => setTimeout(resolve, ms).unref?.()),
       now: () => Date.now(),
       recheckMs: CONSOLE_RECHECK_MS,
+      recheckMaxMs: CONSOLE_RECHECK_MAX_MS,
       ...options,
     };
   }
@@ -539,7 +542,7 @@ export class ConsoleCleanup {
       // The holder failed or timed out: that says nothing about the shell, so ask again while it runs.
       if (!Number.isFinite(wait)) return undefined;
       await Promise.race([sleep(wait), exit]);
-      wait = Math.min(wait * 2, CONSOLE_RECHECK_MAX_MS);
+      wait = Math.min(wait * 2, this.options.recheckMaxMs);
     }
     return undefined;
   }
@@ -575,7 +578,7 @@ export class ConsoleCleanup {
     }
     if (!Number.isFinite(wait)) return;
     void this.after(wait, () => this.clean(terminal, stopped)).then((next) =>
-      this.settle(terminal, stopped, next, Math.min(wait * 2, CONSOLE_RECHECK_MAX_MS), forget),
+      this.settle(terminal, stopped, next, Math.min(wait * 2, this.options.recheckMaxMs), forget),
     );
   }
   /** Runs `task` in this cleanup's queue, `ms` from now; the wait itself holds up nothing. */

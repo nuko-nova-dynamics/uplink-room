@@ -66,7 +66,12 @@ fn a_dry_run_lists_the_installers_signatures_and_feed() {
     assert!(listed.contains(&format!(
         "would upload Uplink-Room-{v}-linux-x86_64.AppImage and Uplink-Room-{v}-linux-x86_64.AppImage.sig"
     )));
-    assert!(listed.contains("would upload latest-linux.yml last"), "{listed}");
+    // The feed is named for the channel the version goes to: `latest-linux.yml` or `test-linux.yml`.
+    let channel = uplink_core::updates::channel_of(&v).expect("the app's version is on a channel");
+    assert!(
+        listed.contains(&format!("would upload {}-linux.yml last", channel.as_str())),
+        "{listed}"
+    );
 }
 
 #[test]

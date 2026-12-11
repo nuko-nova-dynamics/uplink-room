@@ -660,9 +660,9 @@ export function withTreeKill(
 /**
  * A cleanup of Windows terminals' leftover console hosts (#66) through this process's console
  * holder, one step at a time, each only while no kill is running and the shell holder is idle.
- * `recheckMs` is for tests; the bridge keeps `CONSOLE_RECHECK_MS`.
+ * `recheckMs` and `recheckMaxMs` are for tests; the bridge keeps `CONSOLE_RECHECK_MS` and `CONSOLE_RECHECK_MAX_MS`.
  */
-export function newConsoleCleanup({ recheckMs }: Pick<ConsoleCleanupOptions, "recheckMs"> = {}) {
+export function newConsoleCleanup({ recheckMs, recheckMaxMs }: Pick<ConsoleCleanupOptions, "recheckMs" | "recheckMaxMs"> = {}) {
   return new ConsoleCleanup({
     request: (verb, argument, id, first) => consoleHolder.request(verb, argument, id, first),
     newId: () => consoleHolder.newId(),
@@ -672,6 +672,7 @@ export function newConsoleCleanup({ recheckMs }: Pick<ConsoleCleanupOptions, "re
     },
     bridgePid: process.pid,
     ...(recheckMs === undefined ? {} : { recheckMs }),
+    ...(recheckMaxMs === undefined ? {} : { recheckMaxMs }),
   });
 }
 
