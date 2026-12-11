@@ -932,10 +932,15 @@ pub(crate) fn button(key: &str, label: &str, primary: bool) -> El {
 pub fn show_sample(s: &mut Shell) {
     use crate::sample;
     let now_ms = wall_ms();
+    show_sample_with(s, sample::members(), sample::presence(now_ms), sample::roster(), sample::calls());
+}
+
+/// Fills the people with the given answers, for the stress scenes.
+pub fn show_sample_with(s: &mut Shell, members: Value, seen: Value, roster: Value, calls: Value) {
     s.people.team = s.team_id().map(str::to_owned);
     s.people.me = s.teams.get(s.team).and_then(|team| team.me.clone());
-    s.people.now_ms = now_ms;
-    s.people.apply(sample::members(), sample::presence(now_ms), sample::roster(), sample::calls());
+    s.people.now_ms = wall_ms();
+    s.people.apply(members, seen, roster, calls);
     // The People section shows your direct messages on their people's rows, and the call's
     // channel is named from the conversations.
     chat::show_sample_channels(s);

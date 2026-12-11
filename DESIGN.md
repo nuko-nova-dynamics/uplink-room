@@ -70,7 +70,7 @@ The app names no font family, so text is drawn in Rune's default. Sizes and weig
 
 `crates/uplink-app/src/shell.rs` lays the window out in four columns:
 
-- **The team rail**, 72 wide, only when you're in two or more teams: Direct messages, a short divider, each team as a 48 px button with its initials (the first letters of its first two words), then Add a team. A button rounds its corners to 16, and to 14 under the pointer or for the team you're in, which also gets the team-on fill and a 4×28 pill at the rail's edge. The change eases over 0.16 seconds.
+- **The team rail**, 72 wide, only when you're in two or more teams: Direct messages, a short divider, each team as a 48 px button with its initials (the first letters of its first two words), then Add a team. A button rounds its corners to 16, and to 14 under the pointer or for the team you're in, which also gets the team-on fill and a 4×28 pill at the rail's edge.
 - **The sidebar**, 288 wide. A 56 px header holds the team's name with a chevron, Search and New message (which opens the quick switcher). Under it: Inbox, Threads, Mentions (with a count) and Direct messages, then the sections Agents, People, Channels, your Pairs, Projects, and Voice. Each section's + says what it adds in a tooltip: Agents and People open Settings at Agents and Members, Channels and Voice make a new channel. A section the room says is empty shows one faint row that says what goes there and adds one when pressed. The list fades at an edge with rows hidden under it, and a "More below" chip at its foot scrolls to the end. At its foot: a notice or the update row, the "Voice connected" panel during a call, and the user bar (your face, your name, mute, deafen and the gear that opens Settings).
 - **The main view** on the ground color, with a 56 px header over what the place shows. Every header starts at the left the same way: a 24 px mark (a channel's # or lock, a person's face, an agent's cat, or a place's icon), the name in Strong type, and a quiet Small line after it (a person's status, what an agent is on). A conversation's messages and composer sit in a column at most 780 wide.
 - **The call bar**, 44 tall on the dock color, sits under the main view's header during a call whenever the call's own conversation isn't the one shown: the call's state, its channel and how many are in it, mute, Open call and Leave.
@@ -97,6 +97,58 @@ A view with nothing in it yet says so in the middle of the main view (`crates/up
 - A section heading is Section type in the faint color, with its + at the right.
 - An icon button is round, holding one icon, and takes the hover fill under the pointer. Its tooltip names what it does.
 - Icons are MingCute (Apache-2.0), in the line style; a control that is on uses the fill style, as noise suppression does (`crates/uplink-app/src/icons.rs`).
+
+## Motion
+
+The app moves only when the move tells you something, and never makes you wait. The tokens are in
+`look.rs` (`look::motion`).
+
+How often decides how much:
+
+- Many times a day, or from the keyboard: nothing moves. Switching conversation, place, team or
+  settings section, the quick switcher and its list, Up, Down, Return, Escape, ⌘K, typing and
+  sending all land on the next frame (`shell::nav`, `tx.instant()`).
+- Tens of times a day: colour only, under 150 ms. Hover, press, mute, a check box, a selected
+  segment (`motion::STATE`).
+- Now and then: popovers, the side panel, dialogs, the Inbox's toast, opening a fold, joining a
+  call. Under 300 ms.
+- Rarely: setup's steps and its last screen may stagger and slide a little. Nowhere else.
+
+Curves and timing:
+
+- Things enter on a strong ease-out (`motion::OUT`, cubic 0.23, 1, 0.32, 1) and leave faster,
+  fading only. Nothing uses an ease-in. Springs never bounce.
+- Things that move from one place to another on screen use `motion::IN_OUT`.
+- A popover grows from 0.96 at its button's edge in 150 ms and fades out in 100 ms. Escape closes
+  it at once. A dialog grows from 0.97 at its centre in 200 ms.
+- The side panel slides in on a drawer curve in 240 ms: from the window's edge when it lies over
+  the main view, 16 points when it sits beside it. It closes at once.
+- A press shows on pointer-down: buttons shrink to 0.97 (round icon buttons 0.95) and come back in
+  160 ms without bounce; rows darken instead.
+
+Feedback:
+
+- Copy, Save and similar say so in place for 1.6 s ("Copied", a check), then go back.
+- A message you send shows at once, faint until the room has it.
+- An approval you give shows "You allowed it" as soon as the room takes it.
+- A count you changed rolls its digits; a count the room changed just changes.
+- An incoming call slides in and its Join button breathes until you answer.
+- Loading shows only after 400 ms, with a turning mark; old content stays while new loads.
+
+Things that keep their size:
+
+- Every count, time and clock uses tabular figures (`*_NUM` styles). Badges cap at 99+.
+- A button whose label changes keeps the width of its longest label (`look::steady_label`).
+- Names truncate before the count, tag or button beside them does.
+
+Motion has a cause: what the room sends lands without moving (Rune does this). A handler calls
+`tx.animated()` only when the user's own action caused the answer, or a person is calling.
+
+Reduce Motion: Rune turns travel into a short fade, turns off press scaling and shared-element
+moves, and holds loops still. Colour and opacity feedback stays.
+
+Checking: `rune::motion_gate` cells in each module's tests, and `--script` with `--strip` on a
+scene for a contact sheet of frames.
 
 ## Conversations
 

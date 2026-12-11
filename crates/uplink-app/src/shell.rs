@@ -335,12 +335,14 @@ fn rail_button(s: &Shell, key: String, label: &str, on: bool) -> El {
         })
 }
 
-/// A team's initials, as the rail shows it: the first letter of its first two words.
+/// A team's initials, as the rail shows it: the first letter of its first two words. A letter is
+/// a whole grapheme, so a flag or a skin-toned emoji at the start of a word stays whole.
 pub(crate) fn initials(name: &str) -> String {
+    use unicode_segmentation::UnicodeSegmentation;
     name.split_whitespace()
-        .filter_map(|word| word.chars().next())
+        .filter_map(|word| word.graphemes(true).next())
         .take(2)
-        .flat_map(char::to_uppercase)
+        .map(str::to_uppercase)
         .collect()
 }
 
@@ -844,6 +846,16 @@ mod tests {
             .find(|e| e.key.as_deref() == Some(key))
             .and_then(|e| e.text)
             .unwrap_or_else(|| panic!("{key} shows no text"))
+    }
+
+    #[test]
+    fn initials_take_whole_graphemes() {
+        assert_eq!(super::initials("Nuko Nova"), "NN");
+        assert_eq!(super::initials("Q"), "Q");
+        assert_eq!(super::initials("🦊 Fox"), "🦊F");
+        assert_eq!(super::initials("🇵🇱 ola"), "🇵🇱O");
+        assert_eq!(super::initials("👋🏽 Wave"), "👋🏽W");
+        assert_eq!(super::initials("émile zola"), "ÉZ");
     }
 
     #[test]
