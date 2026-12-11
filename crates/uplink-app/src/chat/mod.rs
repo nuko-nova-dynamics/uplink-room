@@ -44,6 +44,8 @@ pub struct Chat {
     channels: Option<Vec<Channel>>,
     /// Members' names by id, for the `<@memberId>` mentions in messages (`teams.members`).
     names: HashMap<String, String>,
+    /// Why `teams.members` gave no names: the room couldn't be reached, or refused.
+    members_problem: Option<String>,
     open: Option<Open>,
     thread: Option<Thread>,
     /// What's written in each composer and not sent yet: a conversation's by its id, a thread's
@@ -485,14 +487,25 @@ impl Chat {
             }
         }));
         self.members_watch = Some(room.watch("teams.members", args, move |s, _, answer| {
-            if s.chat.team.as_deref() == Some(team.as_str())
-                && let Ok(members) = answer.and_then(|v| {
-                    serde_json::from_value::<Vec<Member>>(v).map_err(|e| e.to_string())
-                })
-            {
-                s.chat.names = members.into_iter().map(|m| (m.member_id, m.name)).collect();
+            if s.chat.team.as_deref() == Some(team.as_str()) {
+                s.chat.apply_members(answer);
             }
         }));
+    }
+
+    pub(crate) fn apply_members(&mut self, answer: Answer) {
+        match answer.and_then(|v| serde_json::from_value::<Vec<Member>>(v).map_err(|e| e.to_string())) {
+            Ok(members) => {
+                self.names = members.into_iter().map(|m| (m.member_id, m.name)).collect();
+                self.members_problem = None;
+            }
+            Err(problem) => self.members_problem = Some(problem),
+        }
+    }
+
+    /// Why the room gave no members' names, which leaves you shown only as "You".
+    pub fn members_problem(&self) -> Option<&str> {
+        self.members_problem.as_deref()
     }
 
     pub(crate) fn apply_channels(&mut self, answer: Answer) {

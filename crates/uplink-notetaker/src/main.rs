@@ -78,6 +78,7 @@ fn options(args: &[String]) -> Result<Option<Options>, String> {
 
 #[tokio::main]
 async fn main() -> ExitCode {
+    uplink_core::tls::install();
     let args: Vec<String> = std::env::args().skip(1).collect();
     let options = match options(&args) {
         Ok(Some(options)) => options,

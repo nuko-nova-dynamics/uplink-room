@@ -709,13 +709,20 @@ pub fn view(s: &Shell) -> El {
     let calls = &s.notes;
     let mut body = col().key("inbox").w_full().grow(1.0).min_h(0.0);
     if let Some(problem) = &inbox.problem {
-        return body.center().padding(24.0).child(
-            text(problem.as_str())
-                .key("inbox/problem")
-                .font(SMALL)
-                .color(color(FAINT))
-                .wrap(),
-        );
+        return body
+            .center()
+            .padding(24.0)
+            .gap(12.0)
+            .child(
+                text(problem.as_str())
+                    .key("inbox/problem")
+                    .font(SMALL)
+                    .color(color(FAINT))
+                    .wrap(),
+            )
+            .children(s.room.is_some().then(|| {
+                button("inbox/retry".into(), "Try again").on_press(crate::shell::reconnect)
+            }));
     }
     let Some(data) = &inbox.data else {
         // Before the room's first answer, or with no room to ask.

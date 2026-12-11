@@ -7030,6 +7030,7 @@ dependencies = [
  "futures-util",
  "jiff",
  "reqwest 0.13.5",
+ "rustls",
  "ryu-js",
  "serde",
  "serde_json",

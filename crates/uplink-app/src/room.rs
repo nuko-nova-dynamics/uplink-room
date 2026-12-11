@@ -17,6 +17,12 @@ use crate::shell::Shell;
 /// The room URL a desktop build ships with, as the `uplink` CLI takes it.
 const BUILT_IN_URL: Option<&str> = option_env!("UPLINK_BUILT_IN_URL");
 
+/// How long a live query may take to give its first answer before the view says why it has none.
+const FIRST_ANSWER: Duration = Duration::from_secs(30);
+
+/// What a live query hands its view when the room gives no first answer in time.
+pub const NO_ANSWER: &str = "Couldn't reach the room: it didn't answer in 30 seconds.";
+
 /// What a call or a live query answers: its result, or the room's message for why not.
 pub type Answer = Result<Value, String>;
 
@@ -106,10 +112,26 @@ impl Room {
         let (client, app) = (self.client.clone(), self.app.clone());
         let each = Arc::new(each);
         let task = self.runtime.spawn(async move {
-            let mut watch = match client.watch(function, args).await {
-                Ok(watch) => watch,
-                Err(e) => {
+            // The room's first answer, within FIRST_ANSWER: a connection that never opens would
+            // otherwise show as loading for good. After the problem, Try again watches anew.
+            let first = tokio::time::timeout(FIRST_ANSWER, async {
+                let mut watch = client.watch(function, args).await?;
+                let answer = watch.next().await;
+                Ok::<_, RoomApiError>((watch, answer))
+            });
+            let mut watch = match first.await {
+                Ok(Ok((watch, Some(answer)))) => {
+                    let each = each.clone();
+                    app.update(move |s, tx| each(s, tx, answer.map_err(|e| e.to_string())));
+                    watch
+                }
+                Ok(Ok((_, None))) => return,
+                Ok(Err(e)) => {
                     app.update(move |s, tx| each(s, tx, Err(e.to_string())));
+                    return;
+                }
+                Err(_) => {
+                    app.update(move |s, tx| each(s, tx, Err(NO_ANSWER.to_owned())));
                     return;
                 }
             };

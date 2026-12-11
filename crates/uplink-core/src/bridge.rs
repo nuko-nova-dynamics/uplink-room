@@ -4,6 +4,7 @@
 use std::collections::BTreeMap;
 use std::env;
 use std::path::PathBuf;
+use std::time::Duration;
 
 use convex::{ConvexClient, QuerySubscription, Value};
 use futures_util::StreamExt;
@@ -51,22 +52,47 @@ pub async fn pair(
     hostname: &str,
     os: &str,
 ) -> Result<Pairing, RoomApiError> {
-    let mut client = ConvexClient::new(url)
-        .await
-        .map_err(|e| RoomApiError::new("network_error", e.to_string(), 0))?;
-    let result = client
-        .mutation(
-            "bridge:pair",
-            BTreeMap::from([
-                ("code".into(), code.into()),
-                ("hostname".into(), hostname.into()),
-                ("os".into(), os.into()),
-                ("acceptsRefusals".into(), true.into()),
-            ]),
+    pair_within(url, code, hostname, os, PAIR_WAIT).await
+}
+
+/// How long pairing may wait for the room. The Convex client retries a connection it can't open
+/// for as long as the call waits, so without a limit a room it can't reach is a wait without end.
+pub const PAIR_WAIT: Duration = Duration::from_secs(30);
+
+async fn pair_within(
+    url: &str,
+    code: &str,
+    hostname: &str,
+    os: &str,
+    wait: Duration,
+) -> Result<Pairing, RoomApiError> {
+    crate::tls::install();
+    let paired = async {
+        let mut client = ConvexClient::new(url)
+            .await
+            .map_err(|e| RoomApiError::new("network_error", e.to_string(), 0))?;
+        client
+            .mutation(
+                "bridge:pair",
+                BTreeMap::from([
+                    ("code".into(), code.into()),
+                    ("hostname".into(), hostname.into()),
+                    ("os".into(), os.into()),
+                    ("acceptsRefusals".into(), true.into()),
+                ]),
+            )
+            .await
+            // The client gives up on a call it couldn't send, with only "channel closed" to say
+            // why.
+            .map_err(|_| RoomApiError::new("network_error", format!("Could not reach {url}."), 0))
+    };
+    let result = tokio::time::timeout(wait, paired).await.map_err(|_| {
+        RoomApiError::new(
+            "network_error",
+            format!("The room at {url} didn't answer in {} seconds.", wait.as_secs()),
+            0,
         )
-        .await
-        // The client gives up on a call it couldn't send, with only "channel closed" to say why.
-        .map_err(|_| RoomApiError::new("network_error", format!("Could not reach {url}."), 0))?;
+    })??;
     serde_json::from_value(render(&result)?).map_err(|_| {
         RoomApiError::new(
             "bad_response",
@@ -91,6 +117,7 @@ pub struct Inbox(QuerySubscription);
 
 impl Link {
     pub async fn connect(url: &str, token: &str) -> Result<Self, RoomApiError> {
+        crate::tls::install();
         let client = ConvexClient::new(url)
             .await
             .map_err(|e| RoomApiError::new("network_error", e.to_string(), 0))?;
@@ -168,5 +195,38 @@ impl Inbox {
             messages.sort_by(|a, b| a.0.total_cmp(&b.0));
             Ok(messages)
         }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use tokio::net::TcpListener;
+
+    use super::pair_within;
+
+    /// A room that takes the connection and never answers: pairing must end with why, with a TLS
+    /// provider in place. In a build with both of rustls's providers (the release build), the
+    /// handshake panicked in the Convex client's task and pairing waited forever (0.3.1 on macOS).
+    #[tokio::test]
+    async fn pairing_with_a_room_that_never_answers_ends_with_why() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("a local port");
+        let port = listener.local_addr().expect("its address").port();
+        tokio::spawn(async move {
+            let _held = listener.accept().await;
+            std::future::pending::<()>().await;
+        });
+        let url = format!("https://127.0.0.1:{port}");
+        let paired = tokio::time::timeout(
+            Duration::from_secs(20),
+            pair_within(&url, "TEST-CODE", "test-host", "macos", Duration::from_secs(2)),
+        )
+        .await
+        .expect("pairing ends instead of waiting for good");
+        assert!(rustls::crypto::CryptoProvider::get_default().is_some());
+        let refused = paired.expect_err("nothing paired");
+        assert_eq!(refused.code, "network_error");
+        assert_eq!(refused.message, format!("The room at {url} didn't answer in 2 seconds."));
     }
 }

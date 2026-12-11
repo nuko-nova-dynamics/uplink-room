@@ -13,6 +13,7 @@ ed25519-dalek = "3.0.0"
 convex = { version = "=0.11.1", default-features = false, features = ["rustls-tls-webpki-roots"] }
 futures-util = "0.3.34"
 reqwest = "0.13.5"
+rustls = { version = "0.23.48", default-features = false, features = ["aws-lc-rs", "std"] }
 ryu-js = "1.0.4"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = { version = "1.0.157", features = ["arbitrary_precision", "preserve_order"] }

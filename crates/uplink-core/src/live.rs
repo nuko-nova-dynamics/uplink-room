@@ -42,6 +42,7 @@ impl RoomClient {
 
     /// One connection to carry many watches, for a caller that keeps several open at once.
     pub async fn live(&self) -> Result<LiveSession, RoomApiError> {
+        crate::tls::install();
         let client = ConvexClient::new(&deployment_url(&self.url)?)
             .await
             .map_err(|e| RoomApiError::new("network_error", e.to_string(), 0))?;
