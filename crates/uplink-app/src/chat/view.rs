@@ -1,7 +1,7 @@
 //! How conversations look: the sidebar's rows, the open conversation's header, messages and
 //! composer, and a thread in the side panel, as the mockup's conversation view draws them.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use rune::{
     Current, El, ScrollSpec, Span, auto_grow, col, edit_access, el, icon, rich, row, text,
@@ -16,6 +16,7 @@ use crate::look::{
     LINK, LIVE, MESSAGE, MESSAGE_HOVER, MUTED, ON_PRIMARY, PANEL_WIDTH, PILL, PRIMARY, RAISED,
     REACTED, SIDEBAR, SMALL, TAG, TEXT, TITLE, UNREAD, WAIT, color, COLUMN_WIDTH,
 };
+use crate::notes::{Notes, Timeline, notes_body, timeline};
 use crate::shell::{Place, Shell, icon_button, initials};
 
 /// The team's channels under Channels: a private one (ADR 0016) with a lock where a team
@@ -164,8 +165,33 @@ pub fn head(s: &Shell) -> (Option<El>, Option<El>) {
     (Some(name), None)
 }
 
-/// The open conversation: its messages over the composer.
-pub fn conversation(chat: &Chat) -> El {
+/// Each approval that waits on you in the open conversation, by the message it goes under: the
+/// newest of its run's line and its driver's messages after it, as the mockup has it under the
+/// agent's report.
+pub fn approvals(s: &Shell) -> HashMap<String, El> {
+    let mut under = HashMap::new();
+    let Some(messages) = s.chat.open.as_ref().and_then(|open| open.shown()) else { return under };
+    let mut seen = HashSet::new();
+    for (i, line) in messages.iter().enumerate().rev() {
+        let Some(run) = line.system.as_ref().filter(|system| system.kind == "run").and_then(|system| system.run_id.as_deref()) else {
+            continue;
+        };
+        if !seen.insert(run) {
+            continue;
+        }
+        let Some((card, driver)) = crate::inbox::approval_card(s, run, &format!("chat/approval/{run}")) else { continue };
+        let last = messages[i..]
+            .iter()
+            .rev()
+            .find(|m| m.system.is_none() && driver == Some(m.author.member_id.as_str()))
+            .unwrap_or(line);
+        under.insert(last.message_id.clone(), card);
+    }
+    under
+}
+
+/// The open conversation: its messages and calls over the composer, with `approvals` under theirs.
+pub fn conversation(chat: &Chat, notes: &Notes, approvals: HashMap<String, El>) -> El {
     let mut body = col().key("chat").w_full().grow(1.0).min_h(0.0);
     let (Some(open), Some(channel)) = (&chat.open, chat.open_channel()) else { return body };
     let mut column = col().key("chat/column").w_full().max_w(COLUMN_WIDTH);
@@ -186,7 +212,10 @@ pub fn conversation(chat: &Chat) -> El {
             );
         }
         let new_at = new_divider(messages, open.read_at_open, chat.me_here());
-        column = column.children(feed(chat, "chat", messages, None, new_at, open.read_at_open));
+        let shown: Vec<(&str, f64)> = messages.iter().map(|m| (m.message_id.as_str(), m.posted_at)).collect();
+        let all = open.messages.as_ref().is_some_and(|m| m.len() < open.limit);
+        let calls = timeline(notes, &channel.channel_id, &shown, all, around, channel.project_id.as_deref());
+        column = column.children(feed(chat, "chat", messages, None, new_at, open.read_at_open, Among { calls, approvals }));
         if around {
             column = column.child(
                 row().w_full().my(14.0).justify_center().child(
@@ -253,8 +282,16 @@ fn new_divider(messages: &[Message], read: Option<f64>, me: Option<&str>) -> Opt
         .position(|m| m.seq.is_some_and(|seq| seq > read) && !m.wrote(me))
 }
 
-/// Messages with their day dividers, under one name while one author keeps writing. `after` is
-/// the message they follow, if it's shown above them: a thread's first message.
+/// What sits among a conversation's messages: its calls, and the approvals that wait on you under
+/// the messages they go with.
+struct Among {
+    calls: Timeline,
+    approvals: HashMap<String, El>,
+}
+
+/// Messages with their day dividers, under one name while one author keeps writing, and the
+/// conversation's calls among them. `after` is the message they follow, if it's shown above
+/// them: a thread's first message.
 fn feed(
     chat: &Chat,
     scope: &str,
@@ -262,11 +299,24 @@ fn feed(
     after: Option<&Message>,
     new_at: Option<usize>,
     read: Option<f64>,
+    among: Among,
 ) -> Vec<El> {
+    let Among { mut calls, mut approvals } = among;
     let mut items = Vec::new();
     let mut day = after.map(|m| m.posted_at);
     let mut prev: Option<&Message> = None;
+    let call_line = |items: &mut Vec<El>, day: &mut Option<f64>, event: crate::notes::Event| {
+        if day.is_none_or(|day| !super::same_day(day, event.at)) {
+            items.push(divider(format!("{scope}/day/{}", event.key), &day_label(event.at), FAINT));
+        }
+        *day = Some(event.at);
+        items.push(event.el);
+    };
     for (i, message) in messages.iter().enumerate() {
+        while let Some(event) = calls.next_before(message.posted_at) {
+            call_line(&mut items, &mut day, event);
+            prev = None;
+        }
         if day.is_none_or(|day| !super::same_day(day, message.posted_at)) {
             items.push(divider(format!("{scope}/day/{}", message.message_id), &day_label(message.posted_at), FAINT));
             prev = None;
@@ -276,9 +326,22 @@ fn feed(
             prev = None;
         }
         let continues = prev.is_some_and(|p| message.continues(p));
-        items.push(message_view(chat, scope, message, continues, read));
+        items.push(message_view(chat, scope, message, continues, read, calls.is_notes(&message.message_id)));
         day = Some(message.posted_at);
         prev = Some(message);
+        if let Some(card) = approvals.remove(&message.message_id) {
+            // `.decide` sits in the message's column, past its face.
+            items.push(col().w_full().pl(52.0).pb(6.0).child(card.mt(10.0).max_w(620.0)));
+            prev = None;
+        }
+        // A call's proposed tasks sit under its notes, and what comes next starts its own group.
+        if let Some(under) = calls.under(&message.message_id) {
+            items.push(under);
+            prev = None;
+        }
+    }
+    for event in calls.rest() {
+        call_line(&mut items, &mut day, event);
     }
     items
 }
@@ -321,8 +384,9 @@ fn time(ms: f64) -> String {
     super::local(ms).map_or_else(String::new, |at| at.strftime("%-H:%M").to_string())
 }
 
-/// `.msg`, or a room line (`.event`) for a pin or a run.
-fn message_view(chat: &Chat, scope: &str, message: &Message, continues: bool, read: Option<f64>) -> El {
+/// `.msg`, or a room line (`.event`) for a pin or a run. A call's notes keep their headings and
+/// points.
+fn message_view(chat: &Chat, scope: &str, message: &Message, continues: bool, read: Option<f64>, notes: bool) -> El {
     let key = format!("{scope}/message/{}", message.message_id);
     if let Some(system) = &message.system {
         let (glyph, said, tint) = if system.kind == "run" {
@@ -367,7 +431,11 @@ fn message_view(chat: &Chat, scope: &str, message: &Message, continues: bool, re
         }
         content = content.child(meta.child(text(time(message.posted_at)).font(SMALL).color(color(FAINT))));
     }
-    content = content.child(body_view(&format!("{key}/body"), chat, message));
+    content = content.child(if notes && message.deleted_at.is_none() {
+        notes_body(&format!("{key}/body"), &message.body)
+    } else {
+        body_view(&format!("{key}/body"), chat, message)
+    });
     if !message.reactions.is_empty() {
         content = content.child(reactions(&key, message));
     }
@@ -681,11 +749,11 @@ pub fn thread_panel(chat: &Chat) -> El {
         .border_sides([0.0, 0.0, 0.0, 1.0], color(LINE))
         .child(head);
     let (Some(thread), Some(root)) = (&chat.thread, chat.thread_root()) else { return panel };
-    let mut items = vec![message_view(chat, "thread", root, false, None)];
+    let mut items = vec![message_view(chat, "thread", root, false, None, false)];
     if let Some(replies) = &thread.replies {
         let said = if replies.len() == 1 { "1 reply".to_owned() } else { format!("{} replies", replies.len()) };
         items.push(divider("thread/count".into(), &said, FAINT));
-        items.extend(feed(chat, "thread", replies, Some(root), None, None));
+        items.extend(feed(chat, "thread", replies, Some(root), None, None, Among { calls: Timeline::default(), approvals: HashMap::new() }));
     }
     panel = panel.child(
         col()

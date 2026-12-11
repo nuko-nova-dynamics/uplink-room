@@ -458,6 +458,11 @@ impl Work {
         }
     }
 
+    /// The team's projects, by id and name.
+    pub fn projects(&self) -> Vec<(String, String)> {
+        self.projects.iter().flatten().map(|p| (p.project_id.clone(), p.name.clone())).collect()
+    }
+
     pub(crate) fn project_name(&self, id: &str) -> Option<&str> {
         self.projects.iter().flatten().find(|p| p.project_id == id).map(|p| p.name.as_str())
     }

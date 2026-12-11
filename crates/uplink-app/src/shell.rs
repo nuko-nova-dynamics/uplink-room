@@ -6,12 +6,14 @@ use rune::{
     Current, Cx, El, Icon, ScrollSpec, Spring, col, el, icon, row, text,
 };
 
+use crate::approve::Approvals;
 use crate::runs::{self, Runs};
 use crate::spaces::{self, Spaces};
 use crate::chat::{self, Chat};
 use crate::files::{self, Files};
 use crate::icons;
 use crate::inbox::{self, Inbox, count};
+use crate::notes::{self, Notes};
 use crate::pairs::{self, Pairs};
 use crate::people::{self, People};
 use crate::private::{self, Private};
@@ -46,6 +48,8 @@ pub struct Shell {
     pub private: Private,
     pub pairs: Pairs,
     pub search: Search,
+    pub approvals: Approvals,
+    pub notes: Notes,
     /// The line to the room, once signed in.
     pub room: Option<Room>,
 }
@@ -73,7 +77,8 @@ impl Shell {
         self.inbox.show_team(self.room.as_ref(), team.clone());
         self.chat.show_team(self.room.as_ref(), team.clone(), me.clone());
         self.people.show_team(self.room.as_ref(), team.clone(), me);
-        self.search.show_team(team);
+        self.search.show_team(team.clone());
+        self.notes.show_team(team);
         self.private.close();
         // Your Pairs are outside every team: one watch, whichever team is shown.
         pairs::watch(self);
@@ -180,13 +185,15 @@ pub fn view(s: &Shell, cx: &mut Cx<Shell>) -> El {
         shell = shell.child(team_rail(s));
     }
     shell = shell.child(sidebar(s)).child(main_view(s));
-    if s.members_open || s.chat.thread_open() || work::panel_open(s) {
+    if s.members_open || s.chat.thread_open() || work::panel_open(s) || notes::panel_open(s) {
         // Beside the main view while that leaves it at least the panel's width; over it when the
         // window is narrower, so the conversation keeps its width at the smallest window size.
         let docked = width - beside - PANEL_WIDTH >= PANEL_WIDTH;
         // A thread takes the panel while it's open; closing it brings the members back.
         let panel = if s.chat.thread_open() {
             chat::thread_panel(&s.chat)
+        } else if notes::panel_open(s) {
+            notes::transcript_panel(&s.notes)
         } else if work::panel_open(s) {
             work::panel(&s.work)
         } else {
@@ -200,7 +207,7 @@ pub fn view(s: &Shell, cx: &mut Cx<Shell>) -> El {
     }
     // A run and a terminal's suggestions take the panel when neither of the above wants it.
     let panel = if s.place == Place::Space { spaces::side(s) } else { runs::panel(s) };
-    if !s.members_open && !s.chat.thread_open() && let Some(panel) = panel {
+    if !s.members_open && !s.chat.thread_open() && !notes::panel_open(s) && let Some(panel) = panel {
         let docked = width - beside - PANEL_WIDTH >= PANEL_WIDTH;
         shell = shell.child(if docked { panel } else { panel.pin(None, Some(0.0), Some(0.0), Some(0.0)) });
     }
@@ -431,7 +438,7 @@ fn main_view(s: &Shell) -> El {
         &icons::USERS,
         28.0,
     )
-    .checked(s.members_open && !s.chat.thread_open() && !work::panel_open(s))
+    .checked(s.members_open && !s.chat.thread_open() && !work::panel_open(s) && !notes::panel_open(s))
     .on_press(|s: &mut Shell| {
         // With a task in the panel, the members take its place too.
         if work::panel_open(s) {
@@ -439,11 +446,12 @@ fn main_view(s: &Shell) -> El {
             s.members_open = true;
             return;
         }
-        // With a thread in the panel, the members take its place.
-        s.members_open = !s.members_open || s.chat.thread_open();
+        // With a thread or a transcript in the panel, the members take its place.
+        s.members_open = !s.members_open || s.chat.thread_open() || notes::panel_open(s);
         s.chat.close_thread();
+        s.notes.close_transcript();
     });
-    let members = if s.members_open && !s.chat.thread_open() && !work::panel_open(s) {
+    let members = if s.members_open && !s.chat.thread_open() && !work::panel_open(s) && !notes::panel_open(s) {
         members.fill(color(CURRENT))
     } else {
         members
@@ -509,9 +517,9 @@ fn main_view(s: &Shell) -> El {
     } else if s.place == Place::Space {
         body = body.child(spaces::view(s));
     } else if s.place == Place::Inbox {
-        body = body.child(inbox::view(&s.inbox));
+        body = body.child(inbox::view(s));
     } else if s.place == Place::Conversation {
-        body = body.child(chat::conversation(&s.chat));
+        body = body.child(chat::conversation(&s.chat, &s.notes, chat::approvals(s)));
     } else if s.place == Place::Board {
         body = body.child(work::view(&s.work));
     } else if s.place == Place::Files {
