@@ -284,6 +284,27 @@ const SCENES: &[Scene] = &[
     ("settings-command-line", |s| settings_scene(s, settings::Section::CommandLine)),
     ("setup-sign-in", |s| setup::show_sample(s, setup::Step::SignIn)),
     ("setup-team", |s| setup::show_sample(s, setup::Step::Team)),
+    ("setup-create-team", setup::show_sample_creating),
+    ("setup-join-checking", |s| setup::show_sample_invite(s, None)),
+    ("setup-join", |s| setup::show_sample_invite(s, Some(setup::sample_preview()))),
+    ("setup-join-other-account", |s| {
+        let mut preview = setup::sample_preview();
+        preview["account"] = "other".into();
+        preview["signedInAs"] = "j…@gmail.example".into();
+        preview["email"] = serde_json::Value::Null;
+        setup::show_sample_invite(s, Some(preview));
+    }),
+    ("setup-join-expired", |s| {
+        let mut preview = setup::sample_preview();
+        preview["state"] = "expired".into();
+        setup::show_sample_invite(s, Some(preview));
+    }),
+    ("setup-join-already-in", |s| {
+        s.teams = sample::teams(&["Nuko Nova"]);
+        let mut preview = setup::sample_preview();
+        preview["alreadyMember"] = true.into();
+        setup::show_sample_invite(s, Some(preview));
+    }),
     ("setup-welcome", |s| {
         s.teams = sample::teams(&["Nuko Nova"]);
         setup::show_sample(s, setup::Step::Welcome);

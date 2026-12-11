@@ -15,8 +15,8 @@ pub const NOTHING_TO_OPEN: &str = "This link doesn't open anything you can see."
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Link {
-    /// A join link. Its token is checked, but the app can't accept invites yet.
-    Invite,
+    /// A join link, with its invite token: the setup shows what it joins and asks first.
+    Invite(String),
     Open { team: String, path: Vec<String> },
 }
 
@@ -32,8 +32,7 @@ pub fn parse(value: &str) -> Option<Link> {
     match url.host_str()? {
         "invite" => {
             let [token] = segments[..] else { return None };
-            let ok = (8..=128).contains(&token.len()) && token.chars().all(id_char);
-            ok.then_some(Link::Invite)
+            token_ok(token).then(|| Link::Invite(token.to_owned()))
         }
         "open" => {
             let ["team", team, rest @ ..] = &segments[..] else { return None };
@@ -42,6 +41,37 @@ pub fn parse(value: &str) -> Option<Link> {
         }
         _ => None,
     }
+}
+
+/// The invite token in what someone pasted: the join link from the invite email
+/// (`https://<site>/invite#<token>`), the app's own link (`uplink-room://invite/<token>`), or the
+/// token alone. None when it isn't any of these.
+pub fn invite_token(pasted: &str) -> Option<String> {
+    let pasted = pasted.trim();
+    if pasted.len() > 2048 {
+        return None;
+    }
+    if token_ok(pasted) {
+        return Some(pasted.to_owned());
+    }
+    let url = Url::parse(pasted).ok()?;
+    match url.scheme() {
+        SCHEME => match parse(pasted)? {
+            Link::Invite(token) => Some(token),
+            Link::Open { .. } => None,
+        },
+        "https" | "http" => {
+            let token = url.fragment()?;
+            let last = url.path_segments()?.rev().find(|s| !s.is_empty())?;
+            (last == "invite" && token_ok(token)).then(|| token.to_owned())
+        }
+        _ => None,
+    }
+}
+
+/// An invite token's shape: what the room makes (`uri_` and hex) and no more than it could.
+fn token_ok(token: &str) -> bool {
+    (8..=128).contains(&token.len()) && token.chars().all(id_char)
 }
 
 fn id_char(c: char) -> bool {

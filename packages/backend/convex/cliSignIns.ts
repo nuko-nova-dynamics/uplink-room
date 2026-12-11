@@ -56,6 +56,7 @@ export const finish = internalMutation({
     subject: v.string(),
     name: v.optional(v.string()),
     email: v.optional(v.string()),
+    emailVerified: v.optional(v.boolean()),
     avatarUrl: v.optional(v.string()),
     signInName: v.string(),
   },
@@ -80,6 +81,7 @@ export const finish = internalMutation({
       hash: await sha256(token),
       prefix: token.slice(0, 8),
       name: args.signInName,
+      ...(args.email ? { email: args.email, emailVerified: args.emailVerified === true } : {}),
       createdAt: now,
       expiresAt,
     });

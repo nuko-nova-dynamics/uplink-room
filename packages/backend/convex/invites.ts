@@ -6,19 +6,17 @@
  * reminder email, unless it was revoked, regenerated or resent, or the team turned reminders off.
  * Joining sends the person a welcome and, unless they turned it off, tells whoever invited them.
  */
-import type { UserIdentity } from "convex/server";
 import { v } from "convex/values";
 import { internal } from "./_generated/api";
 import type { Doc, Id } from "./_generated/dataModel";
 import { internalMutation, type MutationCtx, type QueryCtx } from "./_generated/server";
-import { publicMutation, publicQuery } from "./lib/refusals";
-import { memberForPerson, personForIdentity, requireAdmin, type Actor } from "./lib/actor";
+import { memberForPerson, requireAdmin, type AccountActor, type Actor } from "./lib/actor";
 import { randomSecret, sha256 } from "./lib/crypto";
 import { queueEmail } from "./lib/email";
 import { roomError } from "./lib/errors";
 import { inviteUrl, openInviteToken, sealInviteToken } from "./lib/inviteToken";
 import { audit } from "./lib/members";
-import { roomMutation, roomQuery } from "./lib/room";
+import { accountMutation, accountQuery, roomMutation, roomQuery } from "./lib/room";
 import { startTeamMember } from "./lib/reads";
 import { vRole } from "./schema";
 
@@ -63,17 +61,31 @@ export function maskEmail(email: string): string {
   return at <= 0 ? "…" : `${email[0]}…${email.slice(at)}`;
 }
 
+/** The signed-in account's email and whether Clerk verified it. */
+type SignedInEmail = { email?: string; verified: boolean };
+
+/**
+ * The email the person signed in with: Clerk's session claims in the Electron app, or what the ID
+ * token said when this computer ran `uplink login` (ADR 0030), as the Rust app signs in. A CLI
+ * sign-in made before the room kept that says nothing, so it counts as unverified.
+ */
+async function signedInEmail(ctx: QueryCtx, actor: AccountActor): Promise<SignedInEmail> {
+  if (actor.signIn) return { email: actor.signIn.email, verified: actor.signIn.emailVerified === true };
+  const identity = await ctx.auth.getUserIdentity();
+  return { email: identity?.email, verified: identity?.emailVerified === true };
+}
+
 /**
  * Whether the signed-in account may use an invite: `match` when its email is the invited address
  * (case doesn't matter) and verified, `other` when it's another address, `unverified` when it's
- * the invited address, or no address, without verification (Clerk's `email_verified` session
- * claim). Only `match` may accept. Only people accept invites: an agent joins when a person adds
- * it with agents.add and is accountable for it (ADR 0003), so no agent path goes through here.
+ * the invited address, or no address, without verification (Clerk's `email_verified` claim).
+ * Only `match` may accept. Only people accept invites: an agent joins when a person adds it with
+ * agents.add and is accountable for it (ADR 0003), so no agent path goes through here.
  */
-function accountFor(identity: UserIdentity, invite: Doc<"invites">): "match" | "other" | "unverified" {
-  const email = identity.email?.trim().toLowerCase();
+function accountFor(signedIn: SignedInEmail, invite: Doc<"invites">): "match" | "other" | "unverified" {
+  const email = signedIn.email?.trim().toLowerCase();
   if (email && email !== invite.email.trim().toLowerCase()) return "other";
-  return email && identity.emailVerified === true ? "match" : "unverified";
+  return email && signedIn.verified ? "match" : "unverified";
 }
 
 /** A waiting invite of the actor's team: not accepted, not revoked. */
@@ -324,11 +336,13 @@ export const remind = internalMutation({
  * this sign-in may use it (accountFor): the invited address is shown in full only to its own
  * account, and masked otherwise.
  */
-export const preview = publicQuery({
+export const { person: preview, signIn: previewBySignIn } = accountQuery({
+  name: "invites.preview",
+  description:
+    "What an invite token would join, before accepting it: state (valid, expired, used, revoked or invalid), the team's name and id, who invited, the role, when it expires, whether you're already a member, and account: match when this sign-in's verified email is the invited one, other or unverified when it can't accept. The invited address is masked unless it's yours.",
   args: { token: v.string() },
-  handler: async (ctx, { token }) => {
-    const person = await personForIdentity(ctx);
-    if (!person) throw roomError("unauthenticated", "Sign in to see this invite.");
+  handler: async (ctx, actor, { token }) => {
+    const { person } = actor;
     const tokenHash = await sha256(token.trim());
     const found = await ctx.db
       .query("invites")
@@ -346,13 +360,13 @@ export const preview = publicQuery({
             ? ("expired" as const)
             : ("valid" as const);
     const member = await memberForPerson(ctx, found.teamId, person._id);
-    const identity = (await ctx.auth.getUserIdentity())!;
-    const account = accountFor(identity, found);
+    const signedIn = await signedInEmail(ctx, actor);
+    const account = accountFor(signedIn, found);
     return {
       state,
       account,
       inviteFor: maskEmail(found.email),
-      signedInAs: identity.email ? maskEmail(identity.email) : null,
+      signedInAs: signedIn.email ? maskEmail(signedIn.email) : null,
       teamId: found.teamId,
       teamName: team?.name ?? "",
       inviterName: from?.name ?? null,
@@ -423,11 +437,13 @@ async function queueJoinEmails(
  * Joins a team with an invite token. People only, and only the invited one: the account's
  * verified email must be the invite's address. Expired, revoked and used tokens are refused.
  */
-export const accept = publicMutation({
+export const { person: accept, signIn: acceptBySignIn } = accountMutation({
+  name: "invites.accept",
+  description:
+    "Join a team with an invite token. Only the invited person can: this sign-in's verified email must be the invite's address. Expired, revoked and used tokens are refused. Returns the team's id.",
   args: { token: v.string() },
-  handler: async (ctx, { token }) => {
-    const person = await personForIdentity(ctx);
-    if (!person) throw roomError("unauthenticated", "Sign in to accept an invite.");
+  handler: async (ctx, actor, { token }) => {
+    const { person } = actor;
     const tokenHash = await sha256(token.trim());
     const found = await ctx.db
       .query("invites")
@@ -439,18 +455,20 @@ export const accept = publicMutation({
     if (found.expiresAt !== undefined && Date.now() >= found.expiresAt) {
       throw roomError("invalid", "This invite expired. Ask whoever invited you for a new one.");
     }
-    const identity = (await ctx.auth.getUserIdentity())!;
-    const account = accountFor(identity, found);
+    const signedIn = await signedInEmail(ctx, actor);
+    const account = accountFor(signedIn, found);
     if (account === "unverified") {
       throw roomError(
         "forbidden",
-        `This invite is for ${maskEmail(found.email)}. Verify your email or sign in with that address.`,
+        actor.signIn && actor.signIn.emailVerified === undefined
+          ? `This invite is for ${maskEmail(found.email)}. Sign in again on this computer so the room can see your verified email.`
+          : `This invite is for ${maskEmail(found.email)}. Verify your email or sign in with that address.`,
       );
     }
     if (account === "other") {
       throw roomError(
         "forbidden",
-        `This invite is for ${maskEmail(found.email)}, but you're signed in as ${maskEmail(identity.email!)}. Switch accounts to join.`,
+        `This invite is for ${maskEmail(found.email)}, but you're signed in as ${maskEmail(signedIn.email!)}. Switch accounts to join.`,
       );
     }
     let member = await memberForPerson(ctx, found.teamId, person._id);

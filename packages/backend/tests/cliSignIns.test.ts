@@ -154,6 +154,70 @@ test("a person in no team can use account functions only", async () => {
   expect(await callAsAgent(t, token, "people.me")).toMatchObject({ ok: true, result: { name: "Pepe", teams: [] } });
 });
 
+test("a CLI sign-in in no team makes a team, and previews and accepts an invite to its verified email", async () => {
+  const t = newRoom();
+  const { teamId, admin } = await newTeam(t);
+  const token = await signInFromCli(t, clerk, PEPE);
+
+  // The Rust app's setup: a team of its own, with the person as its admin.
+  const made = await callAsAgent(t, token, "teams.create", { name: "Pepe's crew" });
+  expect(made).toMatchObject({ status: 200, ok: true, result: expect.any(String) });
+  expect(await callAsAgent(t, token, "members.me", { teamId: made.result })).toMatchObject({ result: { role: "admin" } });
+
+  const invite = await admin.as.mutation(api.invites.create, { teamId, email: "PEPE@example.com", sendEmail: false });
+  const preview = await callAsAgent(t, token, "invites.preview", { token: invite.token });
+  expect(preview.result).toMatchObject({
+    state: "valid",
+    account: "match",
+    teamId,
+    teamName: "Nuko Nova",
+    inviterName: "Julio",
+    role: "member",
+    alreadyMember: false,
+    email: "pepe@example.com",
+  });
+  expect(await callAsAgent(t, token, "invites.accept", { token: invite.token })).toMatchObject({ ok: true, result: teamId });
+  expect(await callAsAgent(t, token, "invites.preview", { token: invite.token })).toMatchObject({
+    result: { state: "used", alreadyMember: true },
+  });
+});
+
+test("a CLI sign-in can't accept an invite for another address, or with an email Clerk didn't verify", async () => {
+  const t = newRoom();
+  const { teamId, admin } = await newTeam(t);
+  const pepe = await signInFromCli(t, clerk, PEPE);
+  const forAna = await admin.as.mutation(api.invites.create, { teamId, email: "ana@example.com", sendEmail: false });
+  expect((await callAsAgent(t, pepe, "invites.preview", { token: forAna.token })).result).toMatchObject({
+    account: "other",
+    inviteFor: "a…@example.com",
+    signedInAs: "p…@example.com",
+    email: null,
+  });
+  const refused = await callAsAgent(t, pepe, "invites.accept", { token: forAna.token });
+  expect(refused).toMatchObject({ status: 403, error: { code: "forbidden" } });
+  expect(refused.error!.message).toMatch(/signed in as p…@example.com/);
+
+  // An ID token whose email Clerk didn't verify.
+  const start = await post(t, "/api/v1/cli-sign-in", {});
+  const idToken = await clerk.idToken(PEPE, { nonce: start.result.nonce, email_verified: false });
+  const unverified = (await post(t, "/api/v1/cli-sign-in/token", { idToken, name: "unverified" })).result.token;
+  const forPepe = await admin.as.mutation(api.invites.create, { teamId, email: PEPE.email, sendEmail: false });
+  expect((await callAsAgent(t, unverified, "invites.preview", { token: forPepe.token })).result).toMatchObject({ account: "unverified" });
+  expect(await callAsAgent(t, unverified, "invites.accept", { token: forPepe.token })).toMatchObject({ status: 403 });
+
+  // A sign-in from before the room kept the email is asked to sign in again.
+  await t.run(async (ctx) => {
+    const signIn = (await ctx.db.query("cliSignIns").collect()).find((s) => s.name === "laptop")!;
+    await ctx.db.patch(signIn._id, { email: undefined, emailVerified: undefined });
+  });
+  const old = await callAsAgent(t, pepe, "invites.accept", { token: forPepe.token });
+  expect(old.error!.message).toMatch(/Sign in again on this computer/);
+  // An agent key can't use either: only people join teams.
+  const { key } = await addAgent(t, teamId, admin, "Deploy bot");
+  expect(await callAsAgent(t, key, "invites.preview", { token: forPepe.token })).toMatchObject({ status: 403 });
+  expect(await callAsAgent(t, key, "teams.create", { name: "Bot team" })).toMatchObject({ status: 403 });
+});
+
 test("people.signIns lists each computer signed in, and revoking one stops it at once", async () => {
   const t = newRoom();
   const laptop = await signInFromCli(t, clerk, PEPE, "Pepe's laptop");

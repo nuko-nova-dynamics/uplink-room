@@ -1,7 +1,7 @@
 use rune::{Env, Key, KeyEvent, Mods, Runtime};
 use serde_json::json;
 
-use super::{Link, Outcome, Permission, Status, Step, show_sample, show_sample_done, tools};
+use super::{Link, Outcome, Permission, Status, Step, sample_preview, show_sample, show_sample_done, show_sample_invite, tools};
 use crate::account::apply_me;
 use crate::sample;
 use crate::shell::{Place, Shell, view};
@@ -200,4 +200,151 @@ fn a_program_that_failed_is_explained_by_its_last_words() {
     assert_eq!(tools::why(uplink), "codex isn't on PATH.");
     assert_eq!(tools::why("Bridge command failed: That code has expired.\n"), "That code has expired.");
     assert_eq!(tools::why("\n"), "It stopped without saying why.");
+}
+
+fn invite(preview: serde_json::Value, teams: &[&str]) -> Runtime<Shell> {
+    let mut state = Shell::default();
+    state.teams = sample::teams(teams);
+    show_sample_invite(&mut state, Some(preview));
+    run(state)
+}
+
+fn paste(rt: &mut Runtime<Shell>, pasted: &str) {
+    rt.update(|s, _| s.setup.invite = rune::TextEdit::new(pasted));
+    settle(rt);
+    press(rt, "setup/team/join");
+}
+
+#[test]
+fn a_pasted_join_link_is_looked_up_by_its_token() {
+    let mut rt = run(Shell::default());
+    rt.update(|s, _| apply_me(s, &me(json!([]))));
+    settle(&mut rt);
+    assert_eq!(said(&rt, "setup/title"), "Make or join a team");
+    paste(&mut rt, "https://uplink.example.com/invite#uri_0123456789abcdef");
+    let mut token = None;
+    rt.update(|s, _| token = s.setup.joining.as_ref().map(|j| j.token.clone()));
+    assert_eq!(token.as_deref(), Some("uri_0123456789abcdef"));
+    assert!(!shown(&rt, "setup/problem"));
+}
+
+#[test]
+fn something_pasted_that_isnt_an_invite_says_what_to_paste() {
+    let mut rt = at(Step::Team);
+    paste(&mut rt, "see you at 3");
+    assert!(said(&rt, "setup/problem").starts_with("That isn't an invite link or code."));
+    let mut joining = true;
+    rt.update(|s, _| joining = s.setup.joining.is_some());
+    assert!(!joining);
+}
+
+#[test]
+fn a_join_link_opened_before_your_teams_load_shows_once_they_do() {
+    let mut rt = run(Shell::default());
+    rt.update(|s, _| super::open_invite(s, "uri_0123456789abcdef".into()));
+    settle(&mut rt);
+    assert_eq!(step(&mut rt), None, "not signed in yet: it waits");
+    rt.update(|s, _| apply_me(s, &me(json!([]))));
+    settle(&mut rt);
+    assert_eq!(step(&mut rt), Some(Step::Join), "the invite comes before making a team");
+    assert_eq!(said(&rt, "setup/lead"), "Checking the invite…");
+    assert_eq!(said(&rt, "setup/next"), "Checking");
+}
+
+#[test]
+fn a_valid_invite_names_the_team_and_who_invited_you() {
+    let rt = invite(sample_preview(), &[]);
+    assert_eq!(said(&rt, "setup/title"), "Join Reef Lab?");
+    assert_eq!(said(&rt, "setup/lead"), "Maria invited you to join as a member.");
+    assert_eq!(said(&rt, "setup/join/for"), "For julio@example.com");
+    assert!(said(&rt, "setup/join/expires").starts_with("Expires "));
+    assert_eq!(said(&rt, "setup/next"), "Join the team");
+    assert_eq!(said(&rt, "setup/join/away"), "Back");
+}
+
+#[test]
+fn a_refused_join_says_why_and_offers_try_again() {
+    let mut rt = invite(sample_preview(), &[]);
+    rt.update(|s, _| s.setup.busy = true);
+    settle(&mut rt);
+    assert_eq!(said(&rt, "setup/next"), "Joining");
+    rt.update(|s, _| super::joined(s, Err("This invite expired. Ask whoever invited you for a new one.".into())));
+    settle(&mut rt);
+    assert_eq!(said(&rt, "setup/problem"), "This invite expired. Ask whoever invited you for a new one.");
+    assert_eq!(said(&rt, "setup/next"), "Try again");
+}
+
+#[test]
+fn an_invite_for_another_account_offers_signing_in_again() {
+    let mut preview = sample_preview();
+    preview["account"] = json!("other");
+    preview["signedInAs"] = json!("p…@example.org");
+    let rt = invite(preview, &[]);
+    assert_eq!(said(&rt, "setup/title"), "This invite is for another account");
+    assert_eq!(said(&rt, "setup/lead"), "It's for j…@example.com, and you're signed in as p…@example.org.");
+    assert_eq!(said(&rt, "setup/next"), "Sign in again");
+}
+
+#[test]
+fn an_expired_used_or_revoked_invite_says_whom_to_ask_and_offers_no_join() {
+    for (state, title) in [("expired", "This invite expired"), ("used", "This invite was already used"), ("revoked", "This invite was revoked")] {
+        let mut preview = sample_preview();
+        preview["state"] = json!(state);
+        let rt = invite(preview, &[]);
+        assert_eq!(said(&rt, "setup/title"), title);
+        assert!(said(&rt, "setup/lead").contains("Ask Maria for a new"), "{state}");
+        assert!(!shown(&rt, "setup/next"), "{state}");
+    }
+    let rt = invite(json!({ "state": "invalid" }), &[]);
+    assert_eq!(said(&rt, "setup/title"), "This invite doesn't work");
+}
+
+#[test]
+fn an_invite_to_a_team_you_are_in_opens_it() {
+    let mut preview = sample_preview();
+    preview["alreadyMember"] = json!(true);
+    preview["teamId"] = json!("t-reef");
+    let mut state = Shell::default();
+    state.teams = sample::teams(&["Nuko Nova", "Reef Lab"]);
+    state.teams[1].id = "t-reef".into();
+    show_sample_invite(&mut state, Some(preview));
+    let mut rt = run(state);
+    assert_eq!(said(&rt, "setup/title"), "You're already in Reef Lab");
+    press(&mut rt, "setup/next");
+    assert_eq!(step(&mut rt), None);
+    assert_eq!(rt.state.team, 1);
+}
+
+#[test]
+fn putting_an_invite_away_goes_back_to_making_a_team_or_closes() {
+    let mut rt = invite(sample_preview(), &[]);
+    escape(&mut rt);
+    assert_eq!(step(&mut rt), Some(Step::Join), "with no team, Escape doesn't close it");
+    press(&mut rt, "setup/join/away");
+    assert_eq!(step(&mut rt), Some(Step::Team));
+
+    let mut rt = invite(sample_preview(), &["Nuko Nova"]);
+    assert_eq!(said(&rt, "setup/join/away"), "Not now");
+    escape(&mut rt);
+    assert_eq!(step(&mut rt), None);
+    let mut joining = true;
+    rt.update(|s, _| joining = s.setup.joining.is_some());
+    assert!(!joining, "the token isn't kept once the invite is put away");
+}
+
+#[test]
+fn the_team_just_made_or_joined_opens_when_your_teams_load() {
+    let mut rt = run(Shell::default());
+    rt.update(|s, _| {
+        s.setup.step = Some(Step::Join);
+        s.setup.joined = Some("t2".into());
+        apply_me(s, &me(json!([
+            { "teamId": "t1", "name": "Nuko Nova", "memberId": "m1" },
+            { "teamId": "t2", "name": "Reef Lab", "memberId": "m2" },
+        ])));
+    });
+    settle(&mut rt);
+    assert_eq!(rt.state.team, 1);
+    assert_eq!(step(&mut rt), Some(Step::Welcome), "a computer without its first-run setup gets it next");
+    assert!(said(&rt, "setup/lead").contains("Welcome to Reef Lab."));
 }

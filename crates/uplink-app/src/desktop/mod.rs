@@ -296,7 +296,7 @@ pub fn open_url(s: &mut Shell, url: &str, _: &mut Tx) {
         worker.app.open();
     }
     match parsed {
-        link::Link::Invite => s.desktop.notice = Some("This version can't accept join links yet.".into()),
+        link::Link::Invite(token) => crate::setup::open_invite(s, token),
         link::Link::Open { team, path } => match link::place(&path) {
             Some(place) => {
                 s.desktop.pending = Some((team, place));

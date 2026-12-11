@@ -1,4 +1,5 @@
-//! Setup and onboarding (DESIGN.md, Onboarding): signing in, making or joining a team, and the
+//! Setup and onboarding (DESIGN.md, Onboarding): signing in, making a team or joining one with an
+//! invite (a join link the app was opened with, or a link or code pasted in), and the
 //! first-run setup each computer shows once: the macOS permissions calls use, linking this computer
 //! so it's shared through its bridge, and the agent tools `uplink skills install` and `uplink mcp
 //! install` add. Signing in, pairing and the agent tools run the `uplink` and `uplink-bridge`
@@ -15,9 +16,11 @@ use std::fs;
 
 use rune::prefs::Prefs;
 use rune::{AppHandle, TextEdit};
+use serde::Deserialize;
 use serde_json::{Map, Value};
 
 use crate::account;
+use crate::desktop::link;
 use crate::room::{Answer, Watch};
 use crate::shell::{Place, Shell};
 
@@ -45,6 +48,13 @@ pub struct Setup {
     problem: Option<String>,
     team_name: TextEdit,
     invite: TextEdit,
+    /// What the team step last tried, so its button offers Try again after a refusal.
+    tried: Option<Tried>,
+    /// The invite being looked at, from a join link or pasted in. Its token is a secret, held
+    /// only here until the invite is accepted or put away.
+    joining: Option<Joining>,
+    /// The team just made or joined, opened once your teams load again.
+    joined: Option<String>,
     /// Each permission this computer asks for, with what macOS says of it now. Empty except on
     /// macOS, where the setup shows its Permissions step.
     permissions: Vec<(Permission, Status)>,
@@ -65,11 +75,54 @@ pub struct Setup {
 pub enum Step {
     SignIn,
     Team,
+    /// What an invite joins, before joining (`invites.preview`, the Electron app's Join dialog).
+    Join,
     Welcome,
     Permissions,
     Machine,
     Agents,
     Done,
+}
+
+/// What the team step tried last.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Tried {
+    Create,
+    Join,
+}
+
+/// An invite and what the room says it joins, once it has said.
+#[derive(Clone, PartialEq, Debug)]
+pub(crate) struct Joining {
+    token: String,
+    preview: Option<Preview>,
+}
+
+/// `invites.preview`'s answer. An invalid token says only its state.
+#[derive(Deserialize, Clone, PartialEq, Debug, Default)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct Preview {
+    /// valid, expired, used, revoked or invalid.
+    state: String,
+    /// match when this sign-in may accept it; other or unverified when it can't.
+    #[serde(default)]
+    account: String,
+    /// The invited address, masked ("a…@example.com").
+    #[serde(default)]
+    invite_for: String,
+    signed_in_as: Option<String>,
+    #[serde(default)]
+    team_id: String,
+    #[serde(default)]
+    team_name: String,
+    inviter_name: Option<String>,
+    /// The invited address in full, only when it's this sign-in's own.
+    email: Option<String>,
+    #[serde(default)]
+    role: String,
+    expires_at: Option<f64>,
+    #[serde(default)]
+    already_member: bool,
 }
 
 /// This computer's link to the team, as the Machine step shows it (views/setupSpec.ts, `pairView`).
@@ -168,6 +221,10 @@ pub fn connected(s: &mut Shell, handle: AppHandle<Shell>) {
         s.setup.busy = false;
         s.setup.problem = None;
     }
+    // Signed in again for an invite: it's looked at again once your teams load.
+    if s.setup.step == Some(Step::Join) {
+        s.setup.busy = false;
+    }
     if matches!(paired_machine(), Ok(Some(_))) {
         serve(s);
     }
@@ -177,6 +234,22 @@ pub fn connected(s: &mut Shell, handle: AppHandle<Shell>) {
 /// some, a computer that hasn't had its first-run setup gets it.
 pub fn teams_loaded(s: &mut Shell, me: &str) {
     s.setup.me = me.to_owned();
+    // The team just made or joined opens, in place of the first.
+    if let Some(team) = s.setup.joined.take() {
+        if let Some(i) = s.teams.iter().position(|t| t.id == team) {
+            s.open_team(i);
+        }
+        if matches!(s.setup.step, Some(Step::Team | Step::Join)) {
+            s.setup.step = None;
+        }
+        s.setup.busy = false;
+        s.setup.tried = None;
+    }
+    // A join link waits on the teams: it's what you see first.
+    if s.setup.joining.is_some() {
+        look_up(s);
+        return;
+    }
     if s.teams.is_empty() {
         s.setup.step = Some(Step::Team);
         s.setup.busy = false;
@@ -230,25 +303,30 @@ fn start_sign_in(s: &mut Shell) {
     });
 }
 
-/// Makes a team (`teams.create`) or joins one with an invite (`invites.accept`), then loads your
-/// teams again, which opens the first-run setup.
-fn join_team(s: &mut Shell, create: bool) {
+/// Makes a team named in the form (`teams.create`), then loads your teams again, which opens it
+/// and the first-run setup.
+fn create_team(s: &mut Shell) {
     let setup = &mut s.setup;
-    let (function, field, value) = if create {
-        ("teams.create", "name", setup.team_name.text.trim().to_owned())
-    } else {
-        ("invites.accept", "token", setup.invite.text.trim().to_owned())
-    };
-    if value.is_empty() || setup.busy {
+    let name = setup.team_name.text.trim().to_owned();
+    if name.is_empty() || setup.busy {
         return;
     }
     let Some(room) = &s.room else { return };
     setup.busy = true;
     setup.problem = None;
+    setup.tried = Some(Tried::Create);
     let mut args = Map::new();
-    args.insert(field.into(), Value::String(value));
-    room.call(function, args, |s, _, answer| match answer {
-        Ok(_) => {
+    args.insert("name".into(), Value::String(name));
+    room.call("teams.create", args, |s, _, answer| joined(s, answer));
+}
+
+/// A team was made or joined: your teams load again, and it opens.
+fn joined(s: &mut Shell, answer: crate::room::Answer) {
+    match answer {
+        Ok(team) => {
+            s.setup.joined = team.as_str().map(str::to_owned);
+            s.setup.joining = None;
+            s.setup.invite = TextEdit::default();
             if let Some(room) = &s.room {
                 account::load_teams(room);
             }
@@ -257,7 +335,97 @@ fn join_team(s: &mut Shell, create: bool) {
             s.setup.busy = false;
             s.setup.problem = Some(problem);
         }
+    }
+}
+
+/// Looks up the invite link or code pasted in the team step.
+fn paste_invite(s: &mut Shell) {
+    if s.setup.busy || s.setup.invite.text.trim().is_empty() {
+        return;
+    }
+    match link::invite_token(&s.setup.invite.text) {
+        Some(token) => open_invite(s, token),
+        None => {
+            s.setup.tried = Some(Tried::Join);
+            s.setup.problem = Some(
+                "That isn't an invite link or code. Copy the whole link from your invite email, or the code whoever invited you sent.".into(),
+            );
+        }
+    }
+}
+
+/// An invite to look at: from a join link the app was opened with, or pasted in. Before you're
+/// signed in it waits, and shows once your teams have loaded.
+pub fn open_invite(s: &mut Shell, token: String) {
+    s.setup.joining = Some(Joining { token, preview: None });
+    if s.room.is_some() && s.setup.step != Some(Step::SignIn) {
+        look_up(s);
+    }
+}
+
+/// Shows the invite and asks the room what it joins (`invites.preview`).
+fn look_up(s: &mut Shell) {
+    let Some(joining) = &mut s.setup.joining else { return };
+    joining.preview = None;
+    let token = joining.token.clone();
+    s.setup.step = Some(Step::Join);
+    s.setup.busy = false;
+    s.setup.problem = None;
+    let Some(room) = &s.room else { return };
+    let mut args = Map::new();
+    args.insert("token".into(), Value::String(token.clone()));
+    room.call("invites.preview", args, move |s, _, answer| {
+        // An answer about an invite put away, or replaced by another, is dropped.
+        let Some(joining) = s.setup.joining.as_mut().filter(|j| j.token == token) else { return };
+        match answer.and_then(|value| serde_json::from_value::<Preview>(value).map_err(|e| e.to_string())) {
+            Ok(preview) => joining.preview = Some(preview),
+            Err(problem) => s.setup.problem = Some(format!("Couldn't check the invite: {}", problem.trim_end_matches('.'))),
+        }
     });
+}
+
+/// Joins the team the invite is for (`invites.accept`).
+fn accept_invite(s: &mut Shell) {
+    let setup = &mut s.setup;
+    let Some(joining) = &setup.joining else { return };
+    if setup.busy {
+        return;
+    }
+    let Some(room) = &s.room else { return };
+    setup.busy = true;
+    setup.problem = None;
+    let mut args = Map::new();
+    args.insert("token".into(), Value::String(joining.token.clone()));
+    room.call("invites.accept", args, |s, _, answer| joined(s, answer));
+}
+
+/// Opens the team an invite is for that you're already in, and puts the invite away.
+fn open_invited_team(s: &mut Shell) {
+    let Some(team) = s.setup.joining.as_ref().and_then(|j| j.preview.as_ref()).map(|p| p.team_id.clone()) else { return };
+    s.setup.joining = None;
+    s.setup.problem = None;
+    match s.teams.iter().position(|t| t.id == team) {
+        Some(i) => {
+            s.open_team(i);
+            s.setup.step = None;
+            s.place = Place::Inbox;
+        }
+        None => {
+            s.setup.joined = Some(team);
+            if let Some(room) = &s.room {
+                account::load_teams(room);
+            }
+        }
+    }
+}
+
+/// Puts the invite away: back to making or joining a team when you have none, else closed.
+fn put_invite_away(s: &mut Shell) {
+    let setup = &mut s.setup;
+    setup.joining = None;
+    setup.busy = false;
+    setup.problem = None;
+    setup.step = s.teams.is_empty().then_some(Step::Team);
 }
 
 /// The machine id in bridge.json, when this computer is linked.
@@ -441,6 +609,32 @@ fn finish(s: &mut Shell) {
     }
     s.place = Place::Inbox;
     s.chat.close();
+}
+
+/// The team step with a team being made, as headless renders show it.
+pub fn show_sample_creating(s: &mut Shell) {
+    show_sample(s, Step::Team);
+    s.setup.team_name = TextEdit::new("Reef Lab");
+    s.setup.busy = true;
+    s.setup.tried = Some(Tried::Create);
+}
+
+/// An invite looked up, with the room's answer `preview` (or still checking, with none).
+pub fn show_sample_invite(s: &mut Shell, preview: Option<Value>) {
+    show_sample(s, Step::Join);
+    s.setup.joining = Some(Joining {
+        token: "uri_0123456789abcdef".into(),
+        preview: preview.map(|p| serde_json::from_value(p).expect("the sample is what invites.preview answers")),
+    });
+}
+
+/// A valid invite to the sample team for its own verified address.
+pub fn sample_preview() -> Value {
+    serde_json::json!({
+        "state": "valid", "account": "match", "inviteFor": "j…@example.com", "signedInAs": "j…@example.com",
+        "teamId": "t-reef", "teamName": "Reef Lab", "inviterName": "Maria", "email": "julio@example.com",
+        "role": "member", "expiresAt": crate::inbox::wall_ms() + 5.0 * 24.0 * 3_600_000.0, "alreadyMember": false,
+    })
 }
 
 /// Sample states for headless renders and tests, as if signed in as the sample's Julio.

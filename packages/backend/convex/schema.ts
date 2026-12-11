@@ -118,6 +118,13 @@ export default defineSchema({
     prefix: v.string(),
     /** What the person called this computer, by default its host name. */
     name: v.string(),
+    /**
+     * The email in the ID token it was made with, and whether Clerk verified it (`email_verified`),
+     * so invites.accept can tell it's the invited person, as the app's session claims do. Unset
+     * on sign-ins made before the room kept them, which then count as unverified.
+     */
+    email: v.optional(v.string()),
+    emailVerified: v.optional(v.boolean()),
     createdAt: v.number(),
     /** 30 days after createdAt. The token stops working then. */
     expiresAt: v.number(),

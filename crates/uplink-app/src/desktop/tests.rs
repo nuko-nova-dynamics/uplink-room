@@ -322,7 +322,7 @@ fn links_open_a_team_a_channel_or_a_message_and_nothing_else() {
     let open = |team: &str, path: &[&str]| Some(Link::Open { team: team.into(), path: path.iter().map(|s| (*s).into()).collect() });
     assert_eq!(link::parse("uplink-room://open/team/t1"), open("t1", &[]));
     assert_eq!(link::parse("uplink-room://open/team/t1/channel/c1/message/m1"), open("t1", &["channel", "c1", "message", "m1"]));
-    assert_eq!(link::parse("uplink-room://invite/abcDEF_123-x"), Some(Link::Invite));
+    assert_eq!(link::parse("uplink-room://invite/abcDEF_123-x"), Some(Link::Invite("abcDEF_123-x".into())));
     for refused in [
         // Clerk's own sign-in callback.
         "uplink-room://app/oauth-callback?code=1",
@@ -334,6 +334,31 @@ fn links_open_a_team_a_channel_or_a_message_and_nothing_else() {
         "uplink-room://open/channel/c1",
     ] {
         assert_eq!(link::parse(refused), None, "{refused}");
+    }
+}
+
+#[test]
+fn a_pasted_invite_is_its_join_link_the_apps_link_or_the_token_alone() {
+    let token = "uri_0123456789abcdef";
+    for pasted in [
+        "uri_0123456789abcdef",
+        "  uri_0123456789abcdef\n",
+        "https://uplink.example.com/invite#uri_0123456789abcdef",
+        "https://uplink.example.com/invite/#uri_0123456789abcdef",
+        "uplink-room://invite/uri_0123456789abcdef",
+    ] {
+        assert_eq!(link::invite_token(pasted).as_deref(), Some(token), "{pasted}");
+    }
+    for refused in [
+        "",
+        "short",
+        "uri 0123456789abcdef",
+        "https://uplink.example.com/open#team/t1",
+        "https://uplink.example.com/invite",
+        "ftp://uplink.example.com/invite#uri_0123456789abcdef",
+        "uplink-room://open/team/t1",
+    ] {
+        assert_eq!(link::invite_token(refused), None, "{refused}");
     }
 }
 

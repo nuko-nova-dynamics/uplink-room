@@ -677,7 +677,7 @@ fn ago(at_ms: f64, now_ms: f64) -> String {
 
 /// "Dec 3", or "Dec 3, 2027" outside this year: a day, as invites and sign-ins show when they
 /// expire.
-fn day(at_ms: f64, now_ms: f64) -> String {
+pub(crate) fn day(at_ms: f64, now_ms: f64) -> String {
     let local = |ms: f64| {
         jiff::Timestamp::from_millisecond(ms as i64).ok().map(|t| t.to_zoned_datetime(jiff::tz::TimeZone::system()))
     };
