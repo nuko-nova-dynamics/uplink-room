@@ -1205,7 +1205,7 @@ export class Bridge {
   /**
    * How many terminals closing this bridge would end: every running terminal except Rex tabs the
    * person opened, whose programs outlive the bridge (ADR 0019), and every start still under way.
-   * The app restarts itself to update only while this is 0 (apps/desktop/src/main/updateSpec.ts).
+   * The app restarts itself to update only while this is 0.
    */
   busyTerminals() {
     let count = this.starting;

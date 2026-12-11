@@ -1,8 +1,7 @@
 /**
- * Quotes a person can select in a doc, shared by the backend's check (comments.test.ts)
- * and the desktop editor's capture (apps/desktop .../files/docText.test.ts), so the two
- * agree on what a doc's text is: hard breaks, nested blocks, code, images, and letters whose
- * lowercase depends on context (Greek final sigma) or is longer than they are (Turkish İ).
+ * Quotes a person can select in a doc, for the backend's check (comments.test.ts) of what a
+ * doc's text is: hard breaks, nested blocks, code, images, and letters whose lowercase depends on
+ * context (Greek final sigma) or is longer than they are (Turkish İ).
  */
 export const QUOTE_CASES: { name: string; markdown: string; quote: string }[] = [
   { name: "a hard break and a nested item", markdown: "- First\\\n  second\n  - Child\n", quote: "First second Child" },

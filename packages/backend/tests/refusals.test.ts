@@ -12,7 +12,7 @@ import { ACCEPTS_REFUSALS, answerMutation, answerQuery } from "../convex/lib/ref
 import { CLIENT_ID, fakeClerk, type FakeClerk } from "./fakeClerk";
 import { callAsAgent, modules, newRoom, newTeam, signIn, signInFromCli } from "./setup";
 
-/** The flag the app, the bridge and room-client send. It isn't in the functions' declared types. */
+/** The flag the app, the bridge and the command line send. It isn't in the functions' declared types. */
 const accepts = { [ACCEPTS_REFUSALS]: true } as const;
 
 let clerk: FakeClerk;

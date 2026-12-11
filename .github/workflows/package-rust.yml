@@ -5,13 +5,11 @@ name: Package (Rust)
 # silently) and Linux (a .deb and an AppImage), with the scripts in packaging/. On a version tag it
 # publishes them to the update channel the version names (v0.3.0 to latest, v0.3.0-test.1 to test)
 # with the release tool in crates/uplink-release, in the feed format and with the signatures that
-# docs/releases.md describes, so installed Electron apps update into the Rust app.
+# docs/releases.md describes, so apps installed from the earlier Electron releases update into this
+# one.
 #
 # The app's version is the workspace's (`[workspace.package] version` in Cargo.toml, which
-# crates/uplink-app takes). Until the cutover removes the Electron app and package.yml, a tag
-# belongs to the app whose version it names: this workflow publishes only a tag for the Rust app's
-# version, leaves one for apps/desktop/package.json's version to package.yml, and fails when both
-# apps have the tagged version, since both would publish to the same feeds.
+# crates/uplink-app takes). A version tag must name it, or the run fails before anything is built.
 #
 # On a version tag the packaging job runs in the `release` environment, the only place the release
 # secrets live, and only for tags matching v* (docs/releases.md, "Release secrets"):
@@ -34,7 +32,6 @@ on:
       - "packaging/**"
       - "Cargo.toml"
       - "Cargo.lock"
-      - "packages/room-client/skills/**"
       - ".github/workflows/package-rust.yml"
 
 permissions:
@@ -46,9 +43,9 @@ concurrency:
 
 env:
   RUSTUP_TOOLCHAIN: 1.99.1
-  # The room packaged builds talk to: the production deployment's site URL, the same public address
-  # the Electron release build takes from apps/desktop/.env.release. The app and the CLI read it at
-  # compile time (option_env!), so a fresh install can sign in without being told where.
+  # The room packaged builds talk to: the production deployment's site URL, a public address. The
+  # app and the CLI read it at compile time (option_env!), so a fresh install can sign in without
+  # being told where.
   UPLINK_BUILT_IN_URL: https://fleet-jaguar-632.convex.site
   # The AppImage type 2 runtime the Linux AppImage starts with. The release is a rolling one, so a
   # changed file fails the build until its sha256 here is checked and updated.
@@ -74,7 +71,7 @@ jobs:
             !/research/
       - name: Install Rust
         run: rustup toolchain install ${{ env.RUSTUP_TOOLCHAIN }} --profile minimal --no-self-update
-      - name: Read the version and whose tag this is
+      - name: Read the version and check the tag
         id: version
         env:
           TAG: ${{ github.ref_type == 'tag' && github.ref_name || '' }}
@@ -84,18 +81,8 @@ jobs:
           build=true
           publish=false
           if [ -n "$TAG" ]; then
-            electron=""
-            if [ -f apps/desktop/package.json ]; then
-              electron=$(jq -r .version apps/desktop/package.json)
-            fi
-            if [ "$TAG" = "v$version" ] && [ "$TAG" = "v$electron" ]; then
-              echo "::error::Both the Rust app (Cargo.toml) and the Electron app (apps/desktop/package.json) are $version, and both would publish to the same feeds. Remove the Electron app's package.yml first."
-              exit 1
-            elif [ "$TAG" = "v$version" ]; then
+            if [ "$TAG" = "v$version" ]; then
               publish=true
-            elif [ "$TAG" = "v$electron" ]; then
-              echo "::notice::$TAG is the Electron app's version; package.yml publishes it."
-              build=false
             else
               echo "::error::The tag $TAG doesn't match the app's version $version (Cargo.toml)."
               exit 1
@@ -104,8 +91,8 @@ jobs:
           echo "build=$build" >> "$GITHUB_OUTPUT"
           echo "publish=$publish" >> "$GITHUB_OUTPUT"
 
-  # A version tag deploys the backend to Convex prod before any installer is published (ADR 0046),
-  # as package.yml does: an app that calls a function prod doesn't have yet fails that query.
+  # A version tag deploys the backend to Convex prod before any installer is published (ADR 0046):
+  # an app that calls a function prod doesn't have yet fails that query.
   backend:
     name: deploy the backend
     needs: version
@@ -317,9 +304,8 @@ jobs:
           TAG: ${{ github.ref_name }}
         run: target/release/uplink-release publish --dist dist --tag "$TAG"
 
-      # Kept only from version tags and manual runs, as package.yml keeps the Electron installers, so
-      # a build that couldn't publish can be published by hand from the same files
-      # (`uplink-release publish --dist <folder>`).
+      # Kept only from version tags and manual runs, so a build that couldn't publish can be published
+      # by hand from the same files (`uplink-release publish --dist <folder>`).
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: ${{ !cancelled() && github.event_name != 'pull_request' && steps.package_installers.outcome == 'success' && (success() || steps.publish_update.outcome == 'failure') }}
         continue-on-error: true

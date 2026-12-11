@@ -19,13 +19,11 @@ use crate::shell::{Place, Shell};
 pub use view::{AgentLook, approvals, channel_rows, conversation, group_rows, head, thread_panel};
 pub(crate) use view::{face, mentions, tag};
 
-/// Messages a conversation opens with, and how many more each scroll to the top loads
-/// (apps/desktop/src/renderer/views/ChannelView.tsx, `PAGE`).
+/// Messages a conversation opens with, and how many more each scroll to the top loads.
 const PAGE: usize = 50;
 /// The most `messages.list` returns at once (packages/backend/convex/messages.ts, `list`).
 const MOST: usize = 200;
-/// Messages from one author this close together show under one name
-/// (apps/desktop/src/renderer/lib/chat.ts, `RUN_GAP_MS`).
+/// Messages from one author this close together show under one name.
 const RUN_GAP_MS: f64 = 5.0 * 60_000.0;
 
 #[derive(Default)]

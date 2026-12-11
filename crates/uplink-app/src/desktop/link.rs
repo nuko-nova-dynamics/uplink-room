@@ -1,4 +1,4 @@
-//! Links into the app (apps/desktop/src/main/deepLink.ts): `uplink-room://invite/<token>`, which
+//! Links into the app: `uplink-room://invite/<token>`, which
 //! the join link's page opens (apps/site/app/invite), and `uplink-room://open/team/<teamId>/...`,
 //! from the welcome email's steps and Copy link on a message (apps/site/app/open). The system
 //! hands them to the running app (`App::on_open_url`), at launch or from a later launch.

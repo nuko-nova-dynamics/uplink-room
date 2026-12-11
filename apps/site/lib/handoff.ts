@@ -2,8 +2,8 @@
  * The join link (`/invite#<token>`) and the welcome email's links (`/open#team/<id>/...`) carry
  * what they open in the URL fragment. Browsers never send a fragment to the server, so the token
  * reaches no request log; these pages read it in the browser and hand it to the desktop app as
- * `uplink-room://invite/<token>` or `uplink-room://open/<path>` (apps/desktop/src/main/deepLink.ts
- * checks the same shapes).
+ * `uplink-room://invite/<token>` or `uplink-room://open/<path>` (the app's
+ * crates/uplink-app/src/desktop/link.rs checks the same shapes).
  */
 const TOKEN = /^[A-Za-z0-9_-]{8,128}$/;
 const SEGMENT = /^[A-Za-z0-9_-]{1,64}$/;

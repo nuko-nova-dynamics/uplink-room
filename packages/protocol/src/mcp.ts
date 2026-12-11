@@ -1,11 +1,10 @@
 /**
- * What the Room API looks like as MCP tools, shared by the two MCP servers: `uplink-mcp` over
- * stdio (packages/room-client/src/mcp.ts) and the remote connector at `/mcp` (ADR 0028, ADR
- * 0031). Both list one tool per Room API function, named and described the same way, and orient
- * the agent with the same instructions, so a function reads the same wherever an agent meets it.
+ * What the Room API looks like as MCP tools, for the remote connector at `/mcp` (ADR 0028, ADR
+ * 0031). The stdio server, `uplink mcp` (crates/uplink), lists the same tools, named and described
+ * the same way, with the same instructions, so a function reads the same wherever an agent meets
+ * it.
  *
- * Plain data and strings only: no MCP SDK types, since the two servers run different SDKs
- * (`uplink-mcp` on Node, the connector in Convex's runtime).
+ * Plain data and strings only: no MCP SDK types, since the connector runs in Convex's runtime.
  */
 
 /** A Room API function as `GET /api/v1/functions` lists it (and as the backend's catalog holds it). */

@@ -1,4 +1,4 @@
-//! "Open at login" (apps/desktop/src/main/loginItemSpec.ts), through Rune's login items: the
+//! "Open at login", through Rune's login items: the
 //! system's login item on macOS, the user's Run key on Windows, and an XDG autostart entry on
 //! Linux (`uplink-room.desktop`, the name the Electron app wrote, which points at the AppImage
 //! itself rather than its temporary mount).
