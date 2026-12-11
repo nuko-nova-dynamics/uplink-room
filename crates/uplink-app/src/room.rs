@@ -23,6 +23,8 @@ pub type Answer = Result<Value, String>;
 #[derive(Clone)]
 pub struct Room {
     client: Arc<RoomClient>,
+    /// The room's site URL, as signed in to.
+    url: Arc<str>,
     runtime: Arc<Runtime>,
     app: AppHandle<Shell>,
 }
@@ -41,9 +43,16 @@ impl Room {
             .map_err(|e| e.to_string())?;
         Ok(Room {
             client: Arc::new(client),
+            url: url.as_str().into(),
             runtime: Arc::new(runtime),
             app,
         })
+    }
+
+    /// The room's MCP address, which hosted assistants add as a connector (`<UPLINK_URL>/mcp`, as
+    /// `uplink events` takes it).
+    pub fn mcp_address(&self) -> String {
+        format!("{}/mcp", self.url.trim_end_matches('/'))
     }
 
     /// Calls a Room API function once and hands its answer to `done` on the UI thread.

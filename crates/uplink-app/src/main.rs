@@ -23,6 +23,7 @@ mod room;
 mod runs;
 mod sample;
 mod search;
+mod settings;
 mod shell;
 mod spaces;
 mod work;
@@ -247,12 +248,26 @@ const SCENES: &[Scene] = &[
         pairs::show_sample_pair(s);
         pairs::show_sample_code(s);
     }),
+    ("settings-members", |s| settings_scene(s, settings::Section::Members)),
+    ("settings-agents", |s| settings_scene(s, settings::Section::Agents)),
+    ("settings-connectors", |s| settings_scene(s, settings::Section::Connectors)),
+    ("settings-github", |s| settings_scene(s, settings::Section::GitHub)),
+    ("settings-machines", |s| settings_scene(s, settings::Section::Machines)),
+    ("settings-command-line", |s| settings_scene(s, settings::Section::CommandLine)),
 ];
+
+/// Settings open at `section`, over the sample team.
+fn settings_scene(s: &mut Shell, section: settings::Section) {
+    s.teams = sample::teams(&["Nuko Nova"]);
+    people::show_sample(s);
+    settings::show_sample(s, section);
+}
 
 /// Runs at the start of every frame, for each view that keeps time.
 fn poll(s: &mut Shell, t: f64, tx: &mut rune::Tx) -> bool {
     let inbox = inbox::poll(s, t, tx);
     let pairs = pairs::poll(s, tx);
+    settings::leave(s);
     people::poll(s, t, tx) || inbox || pairs
 }
 
