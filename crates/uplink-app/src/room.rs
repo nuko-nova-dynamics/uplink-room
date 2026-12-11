@@ -9,7 +9,7 @@ use rune::{AppHandle, Tx};
 use serde_json::{Map, Value};
 use tokio::runtime::Runtime;
 use tokio::task::JoinHandle;
-use uplink_core::room::RoomClient;
+use uplink_core::room::{RoomApiError, RoomClient};
 use uplink_core::sign_in::room_credentials;
 
 use crate::shell::Shell;
@@ -65,6 +65,21 @@ impl Room {
         let (client, app) = (self.client.clone(), self.app.clone());
         self.runtime.spawn(async move {
             let answer = client.call(function, args).await.map_err(|e| e.to_string());
+            app.update(move |s, tx| done(s, tx, answer));
+        });
+    }
+
+    /// Like [`Room::call`], but hands `done` the room's code for why not too ("conflict",
+    /// "not_found"), for an answer that changes with it.
+    pub fn call_coded(
+        &self,
+        function: &'static str,
+        args: Map<String, Value>,
+        done: impl FnOnce(&mut Shell, &mut Tx, Result<Value, RoomApiError>) + Send + 'static,
+    ) {
+        let (client, app) = (self.client.clone(), self.app.clone());
+        self.runtime.spawn(async move {
+            let answer = client.call(function, args).await;
             app.update(move |s, tx| done(s, tx, answer));
         });
     }

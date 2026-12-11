@@ -7,6 +7,8 @@
 
 mod account;
 mod approve;
+mod calls;
+mod browsers;
 mod cat;
 mod chat;
 mod icons;
@@ -63,6 +65,14 @@ const SCENES: &[Scene] = &[
         people::show_sample(s);
         people::edit_sample_status(s, "Reviewing PRs");
     }),
+    ("voice", |s| {
+        s.teams = sample::teams(&["Nuko Nova"]);
+        calls::sample::show(s);
+    }),
+    ("voice-ring", |s| {
+        s.teams = sample::teams(&["Nuko Nova"]);
+        calls::sample::show_ring(s);
+    }),
     ("inbox", |s| {
         s.teams = sample::teams(&["Nuko Nova", "Miami Web"]);
         inbox::show_sample(s);
@@ -99,6 +109,18 @@ const SCENES: &[Scene] = &[
     ("space-watching", |s| {
         s.teams = sample::teams(&["Nuko Nova", "Miami Web"]);
         spaces::show_sample(s, "mmaria0001", "drive");
+    }),
+    ("browser-start", |s| {
+        s.teams = sample::teams(&["Nuko Nova", "Miami Web"]);
+        browsers::show_sample(s, "", "");
+    }),
+    ("browser-live", |s| {
+        s.teams = sample::teams(&["Nuko Nova", "Miami Web"]);
+        browsers::show_sample(s, sample::JULIO, "drive");
+    }),
+    ("browser-watching", |s| {
+        s.teams = sample::teams(&["Nuko Nova", "Miami Web"]);
+        browsers::show_sample(s, "mmaria0001", "suggest");
     }),
     ("inbox-open", |s| {
         s.teams = sample::teams(&["Nuko Nova", "Miami Web"]);

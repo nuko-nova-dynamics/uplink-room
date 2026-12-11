@@ -96,3 +96,6 @@ pub const YOU: TextStyle = TextStyle::new(11.0, 400.0).lh(11.0 * 1.3);
 pub const LIVE_BADGE: TextStyle = TextStyle::new(11.0, 700.0).lh(11.0 * LINE_HEIGHT);
 /// `.person.off`: someone offline.
 pub const OFFLINE_OPACITY: f32 = 0.55;
+
+/// `.vc` and `.me`: the call and you, at the sidebar's foot.
+pub const DOCK: u32 = 0x0f0f11;

@@ -5,12 +5,20 @@ edition.workspace = true
 license.workspace = true
 publish.workspace = true
 
+[features]
+# The call's sound and screen over LiveKit (src/calls/media.rs). It builds WebRTC, which needs
+# clang; without it, calls work in the room and make no sound. On Linux, glib-main-loop links
+# GLib and GIO, which screen capture through the desktop portal calls and runs on.
+livekit = ["dep:livekit", "livekit/glib-main-loop", "tokio/sync"]
+
 [dependencies]
 uplink-core.workspace = true
 rune.workspace = true
+getrandom = "0.4.4"
 jiff = "1.1.1"
+livekit = { version = "0.13.0", optional = true, features = ["rustls-tls-webpki-roots"] }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = { version = "1.0.157", features = ["arbitrary_precision", "preserve_order"] }
-tokio = { version = "1.54.1", features = ["io-util", "net", "rt", "rt-multi-thread", "time"] }
+tokio = { version = "1.54.1", features = ["io-util", "net", "rt", "rt-multi-thread", "sync", "time"] }
 url = "2.5.9"
 vt100 = "0.18.1"
