@@ -16,10 +16,11 @@ use crate::people::{self, People};
 use crate::private::{self, Private};
 use crate::room::Room;
 use crate::search::{self, Search};
+use crate::settings::{self, Settings};
 use crate::work::{self, Work};
 use crate::look::{
     BODY, CURRENT, FAINT, GROUND, HEAD_HEIGHT, HOVER, LINE, MUTED, PANEL_WIDTH, RAIL, RAIL_WIDTH,
-    RAISED, SECTION, SIDEBAR, SIDEBAR_WIDTH, TEAM_ON, TEXT, TITLE, color,
+    RAISED, SECTION, SIDEBAR, SIDEBAR_WIDTH, STRONG, TEAM_ON, TEXT, TITLE, color,
 };
 
 #[derive(Default)]
@@ -44,6 +45,7 @@ pub struct Shell {
     pub private: Private,
     pub pairs: Pairs,
     pub search: Search,
+    pub settings: Settings,
     /// The line to the room, once signed in.
     pub room: Option<Room>,
 }
@@ -84,6 +86,7 @@ impl Shell {
         }
         let me = self.teams.get(i).and_then(|team| team.me.clone());
         self.work.show_team(self.room.as_ref(), self.team_id().map(str::to_owned), me);
+        settings::show_team(self);
     }
 }
 
@@ -106,6 +109,8 @@ pub enum Place {
     Board,
     /// Message search, opened from the sidebar's header.
     Search,
+    /// The team's and your settings, opened from the user bar.
+    Settings,
 }
 
 impl Place {
@@ -120,6 +125,7 @@ impl Place {
             Place::Conversation => "Conversation",
             Place::Board => "Tasks",
             Place::Search => "Search",
+            Place::Settings => "Settings",
         }
     }
 
@@ -134,6 +140,7 @@ impl Place {
             Place::Conversation => &icons::MESSAGE_CIRCLE,
             Place::Board => &icons::FOLDER,
             Place::Search => &icons::SEARCH,
+            Place::Settings => &icons::SETTINGS,
         }
     }
 
@@ -148,6 +155,7 @@ impl Place {
             Place::Conversation => "place/conversation",
             Place::Board => "place/board",
             Place::Search => "place/search",
+            Place::Settings => "place/settings",
         }
     }
 }
@@ -344,6 +352,28 @@ fn sidebar(s: &Shell) -> El {
         .fill(color(SIDEBAR))
         .child(head)
         .child(list)
+        .child(me_bar(s))
+}
+
+/// `.me`: you, at the sidebar's foot, with the gear that opens Settings.
+fn me_bar(s: &Shell) -> El {
+    let me = s.teams.get(s.team).and_then(|team| team.me.as_deref()).unwrap_or("");
+    let name = s.chat.names().get(me).map_or("You", String::as_str);
+    let gear = icon_button("me/settings", "User settings", &icons::SETTINGS, 32.0)
+        .checked(s.place == Place::Settings)
+        .on_press(settings::open);
+    row()
+        .key("me")
+        .w_full()
+        .px(10.0)
+        .py(8.0)
+        .gap(8.0)
+        .center_y()
+        .fill(color(RAIL))
+        .border_sides([1.0, 0.0, 0.0, 0.0], color(LINE))
+        .child(chat::face(me, name, 32.0))
+        .child(text(name).key("me/name").font(STRONG).color(color(TEXT)).truncate().grow(1.0).min_w(0.0))
+        .child(if s.place == Place::Settings { gear.fill(color(CURRENT)) } else { gear })
 }
 
 /// `.row`, and `.row.on` for the place the main view shows.
@@ -505,6 +535,8 @@ fn main_view(s: &Shell) -> El {
         body = body.child(work::view(&s.work));
     } else if s.place == Place::Search {
         body = body.child(search::view(s));
+    } else if s.place == Place::Settings {
+        body = body.child(settings::view(s));
     }
     col()
         .key("main")
