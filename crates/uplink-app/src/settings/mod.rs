@@ -23,9 +23,8 @@ use crate::icons;
 use crate::inbox::wall_ms;
 use crate::look::{
     BODY, CURRENT, FAINT, FIELD_FOCUS, GROUND, HOVER, LINE, MUTED, ON_PRIMARY, PRIMARY, SECTION, SIDEBAR, REACTED, SMALL, STRONG, TEXT,
-    TITLE, WAIT, color,
+    TITLE, WAIT, color, motion, press_row, steady_label,
 };
-use crate::people::button;
 use crate::room::{Answer, Room, Watch};
 use crate::shell::{Place, Shell, icon_button};
 
@@ -346,9 +345,12 @@ fn start(s: &mut Shell) {
 type Apply = fn(&mut Settings, Answer);
 
 fn watch(room: &Room, generation: u64, function: &'static str, args: Map<String, Value>, apply: Apply) -> Watch {
-    room.watch(function, args, move |s, _, answer| {
+    room.watch(function, args, move |s, tx, answer| {
         if s.settings.generation == generation {
             apply(&mut s.settings, answer);
+            if function == "invites.list" {
+                members::invites_read(s, tx);
+            }
             // The Agents page reads an agent's keys and the rest once it knows the team's agents.
             if function == "teams.members" {
                 agents::members_read(s);
@@ -393,7 +395,11 @@ fn call_tx(
         }
         match answer {
             Ok(value) => done(s, tx, value),
-            Err(problem) => s.settings.refused(problem),
+            Err(problem) => {
+                // The refusal answers the user's own press, so its banner rises in.
+                tx.animated();
+                s.settings.refused(problem);
+            }
         }
     });
 }
@@ -406,8 +412,12 @@ fn call_answer(s: &mut Shell, function: &'static str, extra: Map<String, Value>,
     let mut args = team_args(team);
     args.extend(extra);
     let team = team.clone();
-    room.call(function, args, move |s, _, answer| {
+    room.call(function, args, move |s, tx, answer| {
         if s.settings.team.as_ref() == Some(&team) {
+            if answer.is_err() {
+                // A refusal changes what the page says about the user's own press: it comes in softly.
+                tx.animated();
+            }
             done(s, answer);
         }
     });
@@ -417,8 +427,9 @@ fn call_answer(s: &mut Shell, function: &'static str, extra: Map<String, Value>,
 fn call_account(s: &mut Shell, function: &'static str, args: Map<String, Value>) {
     let Some(room) = &s.room else { return };
     s.settings.problem = None;
-    room.call(function, args, |s, _, answer| {
+    room.call(function, args, |s, tx, answer| {
         if let Err(problem) = answer {
+            tx.animated();
             s.settings.refused(problem);
         }
     });
@@ -457,7 +468,7 @@ pub fn view(s: &Shell) -> El {
     };
     let mut pane = col().key("settings/pane").w_full().max_w(PANE_WIDTH).px(24.0).py(20.0).gap(16.0);
     if let Some(problem) = &settings.problem {
-        pane = pane.child(
+        pane = pane.child(revealed(
             row()
                 .key("settings/problem")
                 .role("alert")
@@ -470,7 +481,7 @@ pub fn view(s: &Shell) -> El {
                 .child(icon(&icons::ALERT, 18.0).color(color(WAIT)))
                 .child(text(problem.as_str()).font(BODY).color(color(TEXT)).wrap().grow(1.0).min_w(0.0))
                 .child(icon_button("settings/problem/close", "Dismiss", &icons::X, 28.0).on_press(|s: &mut Shell| s.settings.problem = None)),
-        );
+        ));
     }
     row()
         .key("settings")
@@ -503,13 +514,14 @@ fn nav_row(section: Section, on: bool) -> El {
         .radius(8.0)
         .hover_group()
         .hover_fill(color(HOVER))
-        .on_press(move |s: &mut Shell| go(s, section))
+        // Another page is navigation: it cuts, the row only darkens while pressed.
+        .on_press_tx(crate::shell::nav(move |s: &mut Shell| go(s, section)))
         .child(icon(section.icon(), 18.0).color(tint).group_color(color(TEXT)))
         .child(text(section.label()).font(BODY).color(tint).group_color(color(TEXT)).a11y_hidden());
     if on {
         line = line.current(rune::Current::Page).fill(color(CURRENT));
     }
-    line
+    press_row(line)
 }
 
 /// `.pane-title` and what's under it.
@@ -578,9 +590,22 @@ fn on_off(key: &str, label: &str, on: bool, set: Option<fn(&mut Shell, bool)>) -
             .w(64.0)
             .h(28.0)
             .center()
-            .radius(8.0)
-            .fill(color(if picked { CURRENT } else { GROUND }))
-            .child(text(said).font(BODY).color(color(if picked { TEXT } else { MUTED })).a11y_hidden());
+            .radius(8.0);
+        if picked {
+            // One fill that slides to the side picked, so the change reads as a switch being moved
+            // rather than two boxes swapping colour. It is drawn first, under the word.
+            seg = seg.child(
+                el().key(format!("{key}/thumb"))
+                    .absolute(0.0, 0.0)
+                    .size(64.0, 28.0)
+                    .radius(8.0)
+                    .fill(color(CURRENT))
+                    .matched(format!("{key}/thumb"))
+                    .matched_motion(motion::MOVE)
+                    .a11y_hidden(),
+            );
+        }
+        seg = seg.child(text(said).font(BODY).color(color(if picked { TEXT } else { MUTED })).a11y_hidden());
         if let Some(set) = set {
             seg = seg.focusable(true).on_press(move |s: &mut Shell| set(s, value));
         } else {
@@ -592,6 +617,8 @@ fn on_off(key: &str, label: &str, on: bool, set: Option<fn(&mut Shell, bool)>) -
         .key(key.to_owned())
         .role("radiogroup")
         .label(label)
+        // The sliding fill passes under the words on purpose: one switch, drawn in layers.
+        .motion_intent(rune::MotionIntent::COMPOSITE)
         .padding(2.0)
         .gap(2.0)
         .radius(10.0)
@@ -607,9 +634,22 @@ fn check(key: String, label: &str, detail: Option<&str>, on: bool) -> El {
     if let Some(detail) = detail {
         words = words.child(text(detail).font(SMALL).color(color(MUTED)).wrap().a11y_hidden());
     }
-    let mut mark = el().size(18.0, 18.0).center().radius(5.0).border(1.0, color(if on { PRIMARY } else { FAINT }));
+    // The box's fill and edge move to the new state; the tick fades in and out with them.
+    let mut mark = el()
+        .size(18.0, 18.0)
+        .center()
+        .radius(5.0)
+        .border(1.0, color(if on { PRIMARY } else { FAINT }))
+        .fill(color(PRIMARY).alpha(if on { 1.0 } else { 0.0 }))
+        .motion(motion::STATE);
     if on {
-        mark = mark.fill(color(PRIMARY)).child(icon(&icons::CHECK, 14.0).color(color(ON_PRIMARY)));
+        mark = mark.child(
+            icon(&icons::CHECK, 14.0)
+                .key(format!("{key}/tick"))
+                .color(color(ON_PRIMARY))
+                .transition(rune::Transition::opacity())
+                .transition_motion(motion::SWAP, motion::SWAP),
+        );
     }
     row()
         .key(key)
@@ -625,9 +665,12 @@ fn check(key: String, label: &str, detail: Option<&str>, on: bool) -> El {
         .child(words)
 }
 
-/// `.secret-box` with its Copy button: something the room shows once.
-fn secret(key: &str, said: &str, copy_label: &str) -> El {
+/// `.secret-box` with its Copy button: something the room shows once. Once pressed, the button
+/// says Copied for a moment, at the same width.
+fn secret(s: &Shell, key: &str, said: &str, copy_label: &str) -> El {
     let copied = said.to_owned();
+    let button_key = format!("{key}/copy");
+    let done = crate::shell::confirming(s, &button_key);
     col()
         .key(key.to_owned())
         .w_full()
@@ -646,8 +689,40 @@ fn secret(key: &str, said: &str, copy_label: &str) -> El {
                 .border(1.0, color(LINE)),
         )
         .child(row().child(
-            button(&format!("{key}/copy"), copy_label, true).on_press_tx(move |_: &mut Shell, tx| tx.copy(copied.clone())),
+            steady_button(&button_key, &[copy_label, "Copied"], if done { "Copied" } else { copy_label }, true).on_press_tx({
+                let button_key = button_key.clone();
+                move |s: &mut Shell, tx| {
+                    tx.copy(copied.clone());
+                    crate::shell::confirm(s, tx, &button_key);
+                }
+            }),
         ))
+}
+
+/// A button whose words change while it works ("Save", "Saving", "Try again") and keeps the width
+/// of the longest of `labels`, so its neighbours never move. `shown` is one of `labels`.
+pub(crate) fn steady_button(key: &str, labels: &[&str], shown: &str, primary: bool) -> El {
+    let at = labels.iter().position(|label| *label == shown).unwrap_or(0);
+    let ink = color(if primary { ON_PRIMARY } else { TEXT });
+    // The words swap in place: without this the stacked labels' heights would spring and the
+    // shown one would drift up and down while it changes.
+    let face = steady_label(labels, at, STRONG, ink).motion(rune::Spring::NONE);
+    crate::people::button_with(key, shown, primary, face)
+}
+
+/// How long what is below a new block takes to make room before the block fades in, so the two
+/// never smear over each other while the page below slides down.
+const MAKES_ROOM: f32 = 0.1;
+
+/// Something that comes in among what is already there (a form, a link to copy, a problem): what
+/// is below slides down to make room, then it drops in with a short fade.
+fn revealed(e: El) -> El {
+    e.transition(motion::reveal()).transition_motion(motion::REVEAL_IN, motion::REVEAL_OUT).enter_delay(MAKES_ROOM)
+}
+
+/// A question that waits on one more press (Remove? Revoke?), dropping in under its row.
+fn asking(key: &str, children: Vec<El>) -> El {
+    revealed(col().key(format!("{key}/asking")).w_full().gap(8.0).children(children))
 }
 
 /// A note in the warning color, as `.note.warn`.
@@ -749,6 +824,23 @@ mod tests {
         let mut rt = Runtime::new(state, view, (1920.0, 2400.0), Env::new(true, 1.0));
         settle(&mut rt);
         rt
+    }
+
+    #[test]
+    fn copy_says_copied_for_a_moment_at_the_same_width() {
+        let mut rt = app(Section::Connectors);
+        // As the app's frame does: a confirmation goes once its moment is up.
+        rt.poll = Some(crate::shell::poll_confirm);
+        let key = "settings/connectors/address/copy";
+        let width = rt.presented(key).expect("the Copy button").0[2];
+        rt.click(key);
+        settle(&mut rt);
+        assert_eq!(shown_text(&rt, key), "Copied");
+        assert_eq!(rt.presented(key).expect("the Copy button").0[2], width, "the button keeps its width");
+        for _ in 0..120 {
+            rt.frame(1.0 / 60.0);
+        }
+        assert_eq!(shown_text(&rt, key), "Copy");
     }
 
     pub(super) fn shown_text(rt: &Runtime<Shell>, key: &str) -> String {

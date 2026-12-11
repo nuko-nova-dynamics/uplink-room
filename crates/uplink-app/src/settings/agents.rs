@@ -200,7 +200,7 @@ pub(super) fn view(s: &Shell) -> El {
     }
     let shown = selected(settings).unwrap_or(agents[0]);
     let list = col().key("settings/agents/list").w(220.0).gap(2.0).children(agents.iter().map(|a| agent_row(a, a.member_id == shown.member_id)));
-    children.push(row().w_full().gap(16.0).items_start().child(list).child(agent_panel(settings, shown)));
+    children.push(row().w_full().gap(16.0).items_start().child(list).child(agent_panel(s, shown)));
     page("Agents", Some(add), children)
 }
 
@@ -296,13 +296,14 @@ pub(super) fn members_read(s: &mut Shell) {
     watch_selected(s);
 }
 
-fn agent_panel(settings: &Settings, agent: &Member) -> El {
+fn agent_panel(s: &Shell, agent: &Member) -> El {
+    let settings = &s.settings;
     let page = &settings.agents;
     let mine = agent.added_by.as_ref().map(|by| &by.member_id) == settings.me.as_ref();
     let manage = mine || settings.admin();
     let mut blocks = vec![identity(settings, agent)];
     if let Some(connector) = settings.connectors.approved_for(agent.agent_id.as_deref()) {
-        blocks.push(super::connectors::connector_block(settings, connector));
+        blocks.push(super::connectors::connector_block(s, connector));
     }
     if let Some(subscriptions) = &page.subscriptions
         && (!subscriptions.is_empty() || agent.reach.as_deref() == Some("mcp_events"))
@@ -315,7 +316,7 @@ fn agent_panel(settings: &Settings, agent: &Member) -> El {
     if agent.reach.as_deref() != Some("a2a") && let Some(webhook) = &page.webhook {
         blocks.push(webhook_block(settings, agent, webhook.as_ref(), manage));
     }
-    blocks.push(keys(settings, agent, mine));
+    blocks.push(keys(s, agent, mine));
     col().grow(1.0).min_w(0.0).child(panel("settings/agent", blocks))
 }
 
@@ -357,7 +358,8 @@ fn identity(settings: &Settings, agent: &Member) -> El {
     content
 }
 
-fn keys(settings: &Settings, agent: &Member, mine: bool) -> El {
+fn keys(s: &Shell, agent: &Member, mine: bool) -> El {
+    let settings = &s.settings;
     let page = &settings.agents;
     let mut new = button("settings/agent/keys/new", "New key", false);
     if mine && agent.agent_id.is_some() && page.new_key.is_none() {
@@ -373,7 +375,7 @@ fn keys(settings: &Settings, agent: &Member, mine: bool) -> El {
         content = content.child(hint(&format!("Only {who} can manage keys.")));
     }
     if let Some(new_key) = &page.new_key {
-        content = content.child(new_key_form(new_key));
+        content = content.child(new_key_form(s, new_key));
     }
     match &page.keys {
         Some(keys) if keys.is_empty() => content = content.child(hint("No keys yet.")),
@@ -502,7 +504,7 @@ fn open_new_key(s: &mut Shell) {
     });
 }
 
-fn new_key_form(new_key: &NewKey) -> El {
+fn new_key_form(s: &Shell, new_key: &NewKey) -> El {
     let key = "settings/agent/new-key";
     if let Some(secret_said) = &new_key.secret {
         return col()
@@ -513,7 +515,7 @@ fn new_key_form(new_key: &NewKey) -> El {
                 &format!("{key}/once"),
                 "Shown only once. Copy it now and store it where the agent runs. If you lose it, create a new key.",
             ))
-            .child(secret(&format!("{key}/secret"), secret_said, "Copy secret"))
+            .child(secret(s, &format!("{key}/secret"), secret_said, "Copy secret"))
             .child(actions(&format!("{key}/saved"), vec![
                 button(&format!("{key}/done"), "I saved it", true).on_press(|s: &mut Shell| s.settings.agents.new_key = None),
             ]));

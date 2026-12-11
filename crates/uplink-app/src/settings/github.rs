@@ -8,7 +8,7 @@ use rune::{El, col, row, text};
 use serde::Deserialize;
 use serde_json::{Map, Value};
 
-use super::{Settings, actions, ago, arg, call, call_tx, hint, label, page, panel, tag, warn};
+use super::{Settings, actions, ago, arg, call, call_tx, hint, label, page, panel, steady_button, tag, warn};
 use crate::chat::face;
 use crate::look::{MUTED, SMALL, STRONG, TEXT, color};
 use crate::people::button;
@@ -266,7 +266,7 @@ fn account_row(settings: &Settings, account: &Account) -> El {
         }));
     }
     if account.can_sync {
-        let mut sync = button(&format!("{key}/sync"), if syncing { "Syncing\u{2026}" } else { "Sync now" }, false);
+        let mut sync = steady_button(&format!("{key}/sync"), &["Sync now", "Syncing\u{2026}"], if syncing { "Syncing\u{2026}" } else { "Sync now" }, false);
         if syncing || account.suspended {
             sync = sync.disabled(true);
         } else {
@@ -358,7 +358,7 @@ fn offered(key: &str, connect: &str, account: &Offered, checking: bool, primary:
     let state = if account.connected {
         tag("Connected")
     } else if account.can_connect {
-        let mut press = button(&format!("{key}/connect"), if checking && account.checking { "Connecting\u{2026}" } else { "Connect" }, primary);
+        let mut press = steady_button(&format!("{key}/connect"), &["Connect", "Connecting\u{2026}"], if checking && account.checking { "Connecting\u{2026}" } else { "Connect" }, primary);
         if checking {
             press = press.disabled(true);
         } else {

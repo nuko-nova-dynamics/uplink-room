@@ -7,7 +7,7 @@ use serde::Deserialize;
 use serde_json::Value;
 
 use super::machines::{BelongsTo, DAY, Machine};
-use super::{Asked, Settings, actions, arg, block, call_answer, check, field, hint, label, page, panel, warn};
+use super::{Asked, Settings, actions, arg, block, call_answer, check, field, hint, label, page, panel, steady_button, warn};
 use crate::look::{BODY, TEXT, color};
 use crate::people::button;
 use crate::room::Answer;
@@ -84,7 +84,7 @@ fn profile_block(settings: &Settings, p: &Profile) -> El {
     let on = p.machine.as_ref().map_or("a machine that was unlinked", |m| m.name.as_str());
     let state = if p.status == "creating" { "Being set up" } else { "Ready" };
     let busy = settings.profiles.busy.as_deref() == Some(p.profile_id.as_str());
-    let mut delete = button(&format!("{key}/delete"), if busy { "Deleting" } else { "Delete" }, false);
+    let mut delete = steady_button(&format!("{key}/delete"), &["Delete", "Deleting"], if busy { "Deleting" } else { "Delete" }, false);
     if busy {
         delete = delete.disabled(true).opacity(0.5);
     } else {
@@ -247,8 +247,9 @@ fn new_form(settings: &Settings, making: &Making) -> El {
         form = form.child(warn("settings/new-profile/failed", &format!("Couldn't create the profile: {}", problem.trim_end_matches('.'))));
     }
     let ready = picked.is_some() && !making.name.text.trim().is_empty() && (owner.is_none() || making.accepted);
-    let mut create = button(
+    let mut create = steady_button(
         "settings/new-profile/create",
+        &["Create profile", "Creating", "Try again"],
         if making.busy {
             "Creating"
         } else if making.failed.is_some() {

@@ -5,7 +5,7 @@
 use rune::{El, col, row, text};
 use serde::Deserialize;
 
-use super::{Settings, actions, ago, arg, block, call, call_account, day, hint, label, on_off, page, panel, warn};
+use super::{Settings, actions, ago, arg, block, call_account, call_answer, day, hint, label, on_off, page, panel, steady_button, warn};
 use crate::look::{BODY, MUTED, STRONG, TEXT, color};
 use crate::people::button;
 use crate::shell::Shell;
@@ -41,9 +41,7 @@ pub(super) fn notifications(s: &Shell) -> El {
     let email = s.settings.you.email.as_ref();
     let address = email.and_then(|e| e.email.as_deref());
     let on = address.is_some() && email.is_none_or(|e| e.joined == "on");
-    let set: Option<fn(&mut Shell, bool)> = address.is_some().then_some(|s: &mut Shell, on: bool| {
-        call(s, "members.setEmailNotifications", arg("joined", if on { "on" } else { "off" }), |_, _| {});
-    });
+    let set: Option<fn(&mut Shell, bool)> = address.is_some().then_some(set_joined);
     let sent = address.map_or_else(|| "No email address on your account.".to_owned(), |a| format!("Sent to {a}."));
     page("Notifications", None, vec![
         panel("settings/notifications/app", vec![block()
@@ -56,6 +54,22 @@ pub(super) fn notifications(s: &Shell) -> El {
             .child(on_off("settings/notifications/joined", "Someone you invited joins", on, set))
             .child(hint("Email you when someone accepts an invite you or your agents sent."))]),
     ])
+}
+
+/// Moves the switch at once, so it slides with the press, and puts it back if the room refuses.
+fn set_joined(s: &mut Shell, on: bool) {
+    let Some(email) = &mut s.settings.you.email else { return };
+    let said = if on { "on" } else { "off" };
+    let was = std::mem::replace(&mut email.joined, said.to_owned());
+    s.settings.problem = None;
+    call_answer(s, "members.setEmailNotifications", arg("joined", said), move |s, answer| {
+        if let Err(problem) = answer {
+            if let Some(email) = &mut s.settings.you.email {
+                email.joined = was;
+            }
+            s.settings.refused(problem);
+        }
+    });
 }
 
 pub(super) fn privacy() -> El {
@@ -110,29 +124,36 @@ fn sign_in_row(settings: &Settings, sign_in: &SignIn) -> El {
     let mut line = block().key(key.clone()).child(top);
     if asking {
         let id = sign_in.sign_in_id.clone();
-        line = line
-            .child(warn(
+        line = line.child(super::asking(&key, vec![
+            warn(
                 &format!("{key}/ask"),
                 &format!("Sign out {}'s command line? It stops working at once, and the runs its sessions joined end.", sign_in.name),
-            ))
-            .child(actions(&format!("{key}/confirm"), vec![
+            ),
+            actions(&format!("{key}/confirm"), vec![
                 button(&format!("{key}/revoke/confirm"), "Revoke", true).on_press(move |s: &mut Shell| {
                     s.settings.you.revoking = None;
                     call_account(s, "people.revokeSignIn", arg("signInId", id.as_str()));
                 }),
                 button(&format!("{key}/revoke/cancel"), "Cancel", false).on_press(|s: &mut Shell| s.settings.you.revoking = None),
-            ]));
+            ]),
+        ]));
     }
     line
 }
 
 pub(super) fn diagnostics(s: &Shell) -> El {
     let summary = summary(s);
+    let copied = if crate::shell::confirming(s, "settings/diagnostics/copy") { "Copied" } else { "Copy diagnostics" };
     page("Diagnostics", None, vec![panel("settings/diagnostics", vec![block()
         .child(label("Logs"))
         .child(hint("Never includes messages, terminal output, names, tokens, or file contents."))
         .child(actions("settings/diagnostics/actions", vec![
-            button("settings/diagnostics/copy", "Copy diagnostics", false).on_press_tx(move |_: &mut Shell, tx| tx.copy(summary.clone())),
+            steady_button("settings/diagnostics/copy", &["Copy diagnostics", "Copied"], copied, false).on_press_tx(
+                move |s: &mut Shell, tx| {
+                    tx.copy(summary.clone());
+                    crate::shell::confirm(s, tx, "settings/diagnostics/copy");
+                },
+            ),
         ]))
         .child(hint("Copies the app version, system info, and whether the app reaches the room."))
         .child(hint("Logs aren't available in this build."))])])

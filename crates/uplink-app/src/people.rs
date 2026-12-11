@@ -962,7 +962,7 @@ pub(crate) fn button(key: &str, label: &str, primary: bool) -> El {
 }
 
 /// A button whose face is given: a label that changes, for one.
-fn button_with(key: &str, label: &str, primary: bool, face: El) -> El {
+pub(crate) fn button_with(key: &str, label: &str, primary: bool, face: El) -> El {
     let (fill, hover) = if primary { (PRIMARY, PRIMARY_HOVER) } else { (HOVER, BUTTON_HOVER) };
     let button = row()
         .key(key.to_owned())
