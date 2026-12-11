@@ -556,17 +556,27 @@ struct Tile<'a> {
     name: &'a str,
     agent: bool,
     you: bool,
+    /// Yours, sent from another device you're in the call on.
+    elsewhere: bool,
 }
 
 impl<'a> Tile<'a> {
     fn of(p: &'a Participant) -> Self {
-        Tile { member: &p.member_id, name: &p.name, agent: p.kind == "agent", you: false }
+        Tile { member: &p.member_id, name: &p.name, agent: p.kind == "agent", you: false, elsewhere: false }
+    }
+
+    /// The tile's key under `stage/screen/` or `stage/camera/`.
+    fn key(&self) -> String {
+        if self.elsewhere { super::elsewhere(self.member) } else { self.member.to_owned() }
     }
 }
 
 /// The stage over the call's conversation (DESIGN.md, Calls): shared screens first and largest,
 /// then a tile for each camera that's on, soft gray with no edge, the one speaking with an inset
 /// green line. A call with no camera and no screen has no stage, so the conversation stays in view.
+///
+/// You may be in the call from another device too: the room's flags for you are for all your
+/// devices together, so what that device sends shows beside what this one does.
 pub fn stage(s: &Shell) -> Option<El> {
     let calls = &s.calls;
     let call = calls.call.as_ref()?;
@@ -574,22 +584,32 @@ pub fn stage(s: &Shell) -> Option<El> {
         return None;
     }
     let me = calls.me.as_deref().unwrap_or_default();
-    let others: Vec<&Participant> = calls
-        .call_in(&call.channel_id)
-        .map(|live| live.participants.iter().filter(|p| p.member_id != me).collect())
-        .unwrap_or_default();
-    let my_name = calls
-        .call_in(&call.channel_id)
-        .and_then(|live| live.participants.iter().find(|p| p.member_id == me))
-        .map_or("You", |p| p.name.as_str());
-    let mine = Tile { member: me, name: my_name, agent: false, you: true };
+    let live = calls.call_in(&call.channel_id);
+    let others: Vec<&Participant> =
+        live.map(|live| live.participants.iter().filter(|p| p.member_id != me).collect()).unwrap_or_default();
+    let myself = live.and_then(|live| live.participants.iter().find(|p| p.member_id == me));
+    let my_name = myself.map_or("You", |p| p.name.as_str());
+    let mine = Tile { member: me, name: my_name, agent: false, you: true, elsewhere: false };
+    let other_device = Tile { elsewhere: true, ..mine };
+    // Another device's picture shows once it arrives, or while the room says it's on and this
+    // device sends none (when both send, the flag can't tell them apart). Just after this device
+    // stops, the room's flag may still be this device's, until the room answers again.
+    let from_elsewhere = |feed: Feed, here: bool, flagged: bool| {
+        calls.video(&super::elsewhere(me), feed).is_some() || (!here && flagged && !call.stopped_unheard)
+    };
     let mut screens: Vec<Tile> = others.iter().filter(|p| p.screen).map(|p| Tile::of(p)).collect();
     if call.screen.is_some() {
         screens.push(mine);
     }
+    if from_elsewhere(Feed::Screen, call.screen.is_some(), myself.is_some_and(|p| p.screen)) {
+        screens.push(other_device);
+    }
     let mut cameras: Vec<Tile> = Vec::new();
     if call.camera.is_some() {
         cameras.push(mine);
+    }
+    if from_elsewhere(Feed::Camera, call.camera.is_some(), myself.is_some_and(|p| p.camera)) {
+        cameras.push(other_device);
     }
     cameras.extend(others.iter().filter(|p| p.camera).map(|p| Tile::of(p)));
     if screens.is_empty() && cameras.is_empty() {
@@ -631,16 +651,20 @@ pub fn stage(s: &Shell) -> Option<El> {
 
 /// A shared screen, letterboxed so nothing of it is cut.
 fn screen_tile(calls: &Calls, tile: &Tile) -> El {
-    let whose = if tile.you { "Your screen".to_owned() } else { format!("{}'s screen", tile.name) };
+    let whose = match (tile.you, tile.elsewhere) {
+        (_, true) => "Your screen from another device".to_owned(),
+        (true, false) => "Your screen".to_owned(),
+        (false, false) => format!("{}'s screen", tile.name),
+    };
     let mut screen = el()
-        .key(format!("stage/screen/{}", tile.member))
+        .key(format!("stage/screen/{}", tile.key()))
         .role("img")
         .label(whose.clone())
         .w_full()
         .h(320.0)
         .radius(10.0)
         .fill(color(DOCK));
-    match calls.video(tile.member, Feed::Screen) {
+    match calls.video(&tile.key(), Feed::Screen) {
         Some(pixels) => screen = screen.pixels_fit(pixels, SurfaceFit::Fit),
         None => screen = screen.center().child(text("Connecting to the screen…").font(SMALL).color(color(FAINT)).a11y_hidden()),
     }
@@ -650,19 +674,25 @@ fn screen_tile(calls: &Calls, tile: &Tile) -> El {
 /// A camera, filling its tile; a face until its picture arrives.
 fn camera_tile(calls: &Calls, tile: &Tile, width: f32) -> El {
     let height = width * 9.0 / 16.0;
-    let speaking = calls.speaking.iter().any(|m| m == tile.member) && !(tile.you && calls.silent());
+    // Who is speaking is by member, so it's marked on this device's tile and not the other's.
+    let speaking =
+        calls.speaking.iter().any(|m| m == tile.member) && !(tile.you && calls.silent()) && !tile.elsewhere;
     let mut said = vec![if tile.you { format!("{}, you", tile.name) } else { tile.name.to_owned() }, "camera".into()];
+    if tile.elsewhere {
+        said.push("from another device".into());
+    }
     if speaking {
         said.push("speaking".into());
     }
+    let key = tile.key();
     let mut camera = el()
-        .key(format!("stage/camera/{}", tile.member))
+        .key(format!("stage/camera/{key}"))
         .role("img")
         .label(said.join(", "))
         .size(width, height)
         .radius(10.0)
         .fill(color(RAISED));
-    match calls.video(tile.member, Feed::Camera) {
+    match calls.video(&key, Feed::Camera) {
         Some(pixels) => camera = camera.pixels_fit(pixels, SurfaceFit::Fill),
         None => {
             let size = (height * 0.42).round();
@@ -677,7 +707,7 @@ fn camera_tile(calls: &Calls, tile: &Tile, width: f32) -> El {
     if speaking {
         // `.tile.speaking`: an inset line in --speak.
         camera = camera.child(
-            el().key(format!("stage/camera/{}/speaking", tile.member))
+            el().key(format!("stage/camera/{key}/speaking"))
                 .absolute(0.0, 0.0)
                 .size(width, height)
                 .radius(10.0)
@@ -685,7 +715,8 @@ fn camera_tile(calls: &Calls, tile: &Tile, width: f32) -> El {
         );
     }
     let muted = !tile.you && calls.call_here_muted(tile.member);
-    camera.child(plate(tile.name, muted.then_some(&icons::MIC_OFF)))
+    let name = if tile.elsewhere { format!("{}, another device", tile.name) } else { tile.name.to_owned() };
+    camera.child(plate(&name, muted.then_some(&icons::MIC_OFF)))
 }
 
 /// A tile's name, on a dark plate at its bottom left.

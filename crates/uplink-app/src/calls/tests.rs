@@ -334,6 +334,56 @@ fn the_stage_shows_cameras_and_screens_only_while_there_are_some() {
     assert!(!shown(&rt, "stage"));
 }
 
+/// In the call from two devices, what the other one sends shows beside what this one does: the
+/// room's flags for you are for both devices together.
+#[test]
+fn what_you_send_from_another_device_shows_on_its_own_tile() {
+    const JULIO: &str = "mjulio0001";
+    let mine = |s: &mut Shell, camera: bool, screen: bool| {
+        for p in s.calls.live.iter_mut().flat_map(|live| live.participants.iter_mut()) {
+            p.camera = p.member_id == JULIO && camera;
+            p.screen = p.member_id == JULIO && screen;
+        }
+    };
+    // Your laptop shares its screen and camera; this device sends nothing.
+    let mut rt = in_build(None);
+    rt.update(|s, _| mine(s, true, true));
+    settle(&mut rt);
+    assert_eq!(said(&rt, "stage/screen/mjulio0001/elsewhere"), "Your screen from another device");
+    assert_eq!(said(&rt, "stage/camera/mjulio0001/elsewhere"), "Julio, you, camera, from another device");
+    assert!(!shown(&rt, "stage/screen/mjulio0001"));
+    assert!(!shown(&rt, "stage/camera/mjulio0001"));
+
+    // Its pictures come from LiveKit under your member, and stay apart from this device's own.
+    let frame = |side: u32| rune::Pixels::from_rgba(side, side, vec![0; (side * side * 4) as usize]);
+    press(&mut rt, "call/camera");
+    press(&mut rt, "call/camera/on");
+    rt.update(|s, _| {
+        s.calls.video_arrived(None, Feed::Camera, Some(frame(2)));
+        s.calls.video_arrived(Some(JULIO.into()), Feed::Camera, Some(frame(4)));
+        s.calls.video_arrived(Some(JULIO.into()), Feed::Screen, Some(frame(6)));
+    });
+    settle(&mut rt);
+    assert!(shown(&rt, "stage/camera/mjulio0001") && shown(&rt, "stage/camera/mjulio0001/elsewhere"));
+    assert_eq!(rt.state.calls.video(JULIO, Feed::Camera).map(|p| p.size()), Some((2, 2)));
+    assert_eq!(rt.state.calls.video("mjulio0001/elsewhere", Feed::Camera).map(|p| p.size()), Some((4, 4)));
+
+    // The laptop stops: its tiles go with its pictures.
+    rt.update(|s, _| {
+        s.calls.video_arrived(Some(JULIO.into()), Feed::Camera, None);
+        s.calls.video_arrived(Some(JULIO.into()), Feed::Screen, None);
+        mine(s, true, false);
+    });
+    settle(&mut rt);
+    assert!(shown(&rt, "stage/camera/mjulio0001"));
+    assert!(!shown(&rt, "stage/camera/mjulio0001/elsewhere"));
+    assert!(!shown(&rt, "stage/screen/mjulio0001/elsewhere"));
+
+    // This device's camera off: until the room answers, its flag may still be this camera's.
+    press(&mut rt, "call/camera");
+    assert!(!shown(&rt, "stage"));
+}
+
 #[test]
 fn pictures_come_and_go_with_their_tracks() {
     let mut rt = shell(sample::show_cameras);

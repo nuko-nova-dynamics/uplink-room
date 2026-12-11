@@ -109,6 +109,9 @@ struct InCall {
     sound: bool,
     /// Noise suppression, which a call at Music quality starts without (lib/callQuality.ts).
     noise: bool,
+    /// Whether this device turned its camera or screen off since the room last said who's in
+    /// its calls: until it does, the room's flags for you may still be this device's.
+    stopped_unheard: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -296,10 +299,38 @@ impl Calls {
         }
     }
 
+    /// A picture LiveKit sends, or its end: someone's camera or screen (`member`), or your own
+    /// from this device (no member). Yours from another device in the same call is kept apart
+    /// from this device's, under [`elsewhere`].
+    #[cfg_attr(not(feature = "livekit"), allow(dead_code))]
+    fn video_arrived(&mut self, member: Option<String>, feed: Feed, pixels: Option<Pixels>) {
+        let me = self.me.clone().unwrap_or_default();
+        match member {
+            Some(member) if member == me => self.set_video(&elsewhere(&me), feed, pixels),
+            Some(member) => self.set_video(&member, feed, pixels),
+            None => {
+                // A picture from a camera or share turned off since is late.
+                let on = self.call.as_ref().is_some_and(|call| match feed {
+                    Feed::Camera => call.camera.is_some(),
+                    Feed::Screen => call.screen.is_some(),
+                });
+                if on || pixels.is_none() {
+                    self.set_video(&me, feed, pixels);
+                }
+            }
+        }
+    }
+
     fn may_rejoin(&mut self) -> bool {
         self.rejoins.retain(|at| at.elapsed() <= REJOIN_WINDOW);
         self.rejoins.len() < MAX_REJOINS
     }
+}
+
+/// Where your pictures from another device in the call are kept, apart from this device's under
+/// your member id (an id never has a `/`).
+fn elsewhere(member: &str) -> String {
+    format!("{member}/elsewhere")
 }
 
 fn parse<T: for<'de> Deserialize<'de>>(answer: Answer) -> Result<T, String> {
@@ -331,7 +362,12 @@ pub fn show_team(s: &mut Shell) {
     let (Some(room), Some(team)) = (&s.room, calls.team.clone()) else { return };
     type Apply = fn(&mut Calls, Answer);
     let queries: [(&'static str, Apply); 3] = [
-        ("calls.live", |c, a| c.live = parse(a).unwrap_or_default()),
+        ("calls.live", |c, a| {
+            c.live = parse(a).unwrap_or_default();
+            if let Some(call) = c.call.as_mut() {
+                call.stopped_unheard = false;
+            }
+        }),
         ("calls.invitations", |c, a| c.invitations = parse(a).unwrap_or_default()),
         ("teams.settings", |c, a| {
             c.limit = parse::<Settings>(a).ok().and_then(|s| s.call_quality_limit);
@@ -395,6 +431,7 @@ fn start(s: &mut Shell, channel_id: &str, call_id: Option<String>, status: Statu
         screen: None,
         sound: false,
         noise: true,
+        stopped_unheard: false,
     });
     let (Some(room), Some(team)) = (&s.room, &calls.team) else { return };
     let mut pairs = vec![("channelId", Value::from(channel_id))];
@@ -513,6 +550,7 @@ fn listen(s: &mut Shell, generation: u64, mut heard: tokio::sync::mpsc::Unbounde
                 if let Some(call) = s.calls.call.as_mut() {
                     call.screen = None;
                     call.sound = false;
+                    call.stopped_unheard = true;
                 }
                 let me = s.calls.me.clone().unwrap_or_default();
                 s.calls.set_video(&me, Feed::Screen, None);
@@ -529,6 +567,7 @@ fn listen(s: &mut Shell, generation: u64, mut heard: tokio::sync::mpsc::Unbounde
             media::Heard::CameraEnded(problem) => {
                 if let Some(call) = s.calls.call.as_mut() {
                     call.camera = None;
+                    call.stopped_unheard = true;
                 }
                 let me = s.calls.me.clone().unwrap_or_default();
                 s.calls.set_video(&me, Feed::Camera, None);
@@ -536,18 +575,7 @@ fn listen(s: &mut Shell, generation: u64, mut heard: tokio::sync::mpsc::Unbounde
                 s.calls.problem = Some(problem);
             }
             media::Heard::Cameras(cameras) => s.calls.cameras = cameras,
-            media::Heard::Video { member, feed, pixels } => {
-                // Your own camera and screen come with no member, and a picture from one turned
-                // off since is late.
-                let on = s.calls.call.as_ref().is_some_and(|call| match feed {
-                    Feed::Camera => call.camera.is_some(),
-                    Feed::Screen => call.screen.is_some(),
-                });
-                if member.is_some() || on || pixels.is_none() {
-                    let member = member.or_else(|| s.calls.me.clone()).unwrap_or_default();
-                    s.calls.set_video(&member, feed, pixels);
-                }
-            }
+            media::Heard::Video { member, feed, pixels } => s.calls.video_arrived(member, feed, pixels),
         }
         if generation == s.calls.generation {
             listen(s, generation, heard);
@@ -738,6 +766,7 @@ fn set_camera(s: &mut Shell, quality: Option<CameraQuality>) {
     let Some(call) = s.calls.call.as_mut() else { return };
     call.camera = quality;
     if quality.is_none() {
+        call.stopped_unheard = true;
         let me = s.calls.me.clone().unwrap_or_default();
         s.calls.set_video(&me, Feed::Camera, None);
     }
@@ -777,6 +806,7 @@ fn set_share(s: &mut Shell, share: Option<Share>) {
     call.screen = share;
     call.sound = sound;
     if share.is_none() {
+        call.stopped_unheard = true;
         let me = s.calls.me.clone().unwrap_or_default();
         s.calls.set_video(&me, Feed::Screen, None);
     }
