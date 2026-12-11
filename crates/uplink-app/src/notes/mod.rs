@@ -20,6 +20,9 @@ pub use view::{Event, Timeline, from_calls, notes_body, timeline, transcript_pan
 /// The calls a conversation reads for its timeline (views/ChannelView.tsx, `api.calls.list`).
 const CALLS: u64 = 30;
 
+/// How many answered proposals are remembered until the room shows them answered.
+const ANSWERED_KEPT: usize = 16;
+
 #[derive(Default)]
 pub struct Notes {
     team: Option<String>,
@@ -30,6 +33,9 @@ pub struct Notes {
     transcript: Option<OpenTranscript>,
     /// Proposals whose answer is on its way to the room: their buttons wait for it.
     answering: Vec<String>,
+    /// Proposals the room took your answer to, until its watch says they're answered: their
+    /// buttons keep waiting, and the answered row that replaces them moves in.
+    answered: Vec<String>,
     /// The proposal whose Accept asks which project, with the team's projects to pick from.
     choosing: Option<(String, Vec<(String, String)>)>,
     /// What the room last refused, said under the proposal it was about.
@@ -118,13 +124,29 @@ impl Notes {
         self.transcript = None;
     }
 
-    fn apply_calls(&mut self, channel_id: &str, answer: Answer) {
+    /// Takes the conversation's calls. Says whether one of your answers landed with them, so
+    /// that change moves like the press that caused it rather than cutting in.
+    fn apply_calls(&mut self, channel_id: &str, answer: Answer) -> bool {
         if self.channel.as_deref() != Some(channel_id) {
-            return;
+            return false;
         }
-        if let Ok(calls) = parse(answer) {
-            self.calls = Some(calls);
-        }
+        let Ok(calls) = parse::<Vec<Call>>(answer) else { return false };
+        let settled: Vec<&str> = calls
+            .iter()
+            .flat_map(|call| &call.proposals)
+            .filter(|p| p.status != "pending")
+            .map(|p| p.proposal_id.as_str())
+            .collect();
+        let before = self.answered.len();
+        self.answered.retain(|id| !settled.contains(&id.as_str()));
+        let yours = self.answered.len() < before;
+        self.calls = Some(calls);
+        yours
+    }
+
+    /// Whether a proposal's answer is on its way, or taken and not yet shown.
+    fn waiting(&self, proposal_id: &str) -> bool {
+        self.answering.iter().chain(&self.answered).any(|id| id == proposal_id)
     }
 
     fn call(&self, call_id: &str) -> Option<&Call> {
@@ -159,8 +181,10 @@ pub fn watch_channel(s: &mut Shell, channel_id: &str) {
     let (Some(room), Some(team)) = (&s.room, &notes.team) else { return };
     let pairs = [("channelId", Value::from(channel_id)), ("limit", Value::from(CALLS))];
     let id = channel_id.to_owned();
-    notes.calls_watch = Some(room.watch("calls.list", args(team, &pairs), move |s, _, answer| {
-        s.notes.apply_calls(&id, answer);
+    notes.calls_watch = Some(room.watch("calls.list", args(team, &pairs), move |s, tx, answer| {
+        if s.notes.apply_calls(&id, answer) {
+            tx.animated();
+        }
     }));
 }
 
@@ -208,15 +232,26 @@ fn answer(s: &mut Shell, function: &'static str, proposal_id: &str, pairs: &[(&s
         notes.problem = None;
     }
     let (Some(room), Some(team)) = (&s.room, &notes.team) else { return };
-    if notes.answering.iter().any(|id| id == proposal_id) {
+    if notes.waiting(proposal_id) {
         return;
     }
     notes.answering.push(proposal_id.to_owned());
     let id = proposal_id.to_owned();
-    room.call(function, args(team, pairs), move |s, _, answer| {
-        s.notes.answering.retain(|answering| *answering != id);
-        if let Err(problem) = answer {
-            s.notes.problem = Some((id, problem));
+    room.call(function, args(team, pairs), move |s, tx, answer| {
+        // From your press: a refusal grows in under the row rather than cutting in.
+        tx.animated();
+        let notes = &mut s.notes;
+        notes.answering.retain(|answering| *answering != id);
+        match answer {
+            Ok(_) => {
+                notes.answered.push(id);
+                // Each only bridges a moment; one the watch never settles (an Inbox row that
+                // simply leaves) shouldn't stay forever.
+                if notes.answered.len() > ANSWERED_KEPT {
+                    notes.answered.remove(0);
+                }
+            }
+            Err(problem) => notes.problem = Some((id, problem)),
         }
     });
 }

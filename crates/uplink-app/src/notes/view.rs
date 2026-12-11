@@ -12,10 +12,10 @@ use crate::icons;
 use crate::inbox::{button, local};
 use crate::look::{
     BODY, EVENT, FAINT, HEAD_HEIGHT, HOVER, LINE, LIVE, MESSAGE, MUTED, PANEL_WIDTH, RAISED,
-    SIDEBAR, SMALL, SPEAK, STRONG, TEXT, TITLE, color,
+    SIDEBAR, SMALL, SPEAK, STRONG, TEXT, TITLE, color, motion, pressable,
 };
 use crate::runs::primary;
-use crate::shell::{Shell, icon_button};
+use crate::shell::{Shell, icon_button, nav};
 
 /// `.decide`'s widest.
 const CARD_WIDTH: f32 = 620.0;
@@ -279,7 +279,7 @@ fn card(key: String, label: &str) -> El {
 /// A quiet button that opens the call's transcript in the side panel.
 fn transcript_button(key: &str, call_id: &str) -> El {
     let id = call_id.to_owned();
-    row()
+    let button = row()
         .key(format!("{key}/transcript"))
         .role("button")
         .label("Transcript")
@@ -291,9 +291,10 @@ fn transcript_button(key: &str, call_id: &str) -> El {
         .radius(99.0)
         .hover_group()
         .hover_fill(color(HOVER))
-        .on_press(move |s: &mut Shell| open_transcript(s, &id))
+        .on_press_tx(nav(move |s: &mut Shell| open_transcript(s, &id)))
         .child(icon(&icons::AUDIO_LINES, 16.0).color(color(MUTED)).group_color(color(TEXT)))
-        .child(text("Transcript").font(STRONG).color(color(MUTED)).group_color(color(TEXT)).a11y_hidden())
+        .child(text("Transcript").font(STRONG).color(color(MUTED)).group_color(color(TEXT)).a11y_hidden());
+    pressable(button, false)
 }
 
 /// One proposed task: Dismiss and Accept while it waits, with the projects to pick from when
@@ -307,19 +308,22 @@ fn proposal_row(scope: &str, notes: &Notes, p: &Proposal, project: Option<&str>)
         if let Some(by) = &p.answered_by {
             said.push_str(&format!(" by {}", by.name));
         }
+        // The mark and the word fade in where the buttons were, so an answer reads as taken.
+        let reveal = |e: El| e.transition(motion::reveal()).transition_motion(motion::REVEAL_IN, motion::REVEAL_OUT);
+        let mark = icon(if accepted { &icons::CHECK } else { &icons::X }, 14.0).color(color(if accepted { SPEAK } else { MUTED }));
         let line = line
             .role("group")
             .label(format!("{}, {}", p.title, said.to_lowercase()))
-            .child(icon(if accepted { &icons::CHECK } else { &icons::X }, 14.0).color(color(if accepted { SPEAK } else { MUTED })))
+            .child(reveal(el().key(format!("{key}/mark")).child(mark)))
             .child(text(p.title.as_str()).font(BODY).color(color(MUTED)).truncate().grow(1.0).min_w(0.0))
-            .child(text(said).key(format!("{key}/answered")).font(SMALL).color(color(FAINT)));
+            .child(reveal(text(said).key(format!("{key}/answered")).font(SMALL).color(color(FAINT))));
         return match p.task_id.clone() {
             Some(task) => {
                 let project = project.map(str::to_owned);
-                line.child(
+                line.child(reveal(
                     button(format!("{key}/open-task"), "Open task")
-                        .on_press(move |s: &mut Shell| open_task(s, &task, project.as_deref())),
-                )
+                        .on_press_tx(nav(move |s: &mut Shell| open_task(s, &task, project.as_deref()))),
+                ))
             }
             None => line,
         };
@@ -340,7 +344,7 @@ fn proposal_row(scope: &str, notes: &Notes, p: &Proposal, project: Option<&str>)
                 .child(text(owner.name.as_str()).font(SMALL).color(color(MUTED)).truncate()),
         );
     }
-    let busy = notes.answering.contains(&p.proposal_id);
+    let busy = notes.waiting(&p.proposal_id);
     let mut no = button(format!("{key}/dismiss"), "Dismiss").disabled(busy);
     let mut yes = primary(&format!("{key}/accept"), "Accept").disabled(busy);
     let choosing = notes.choosing.as_ref().filter(|(id, _)| *id == p.proposal_id);
@@ -355,7 +359,16 @@ fn proposal_row(scope: &str, notes: &Notes, p: &Proposal, project: Option<&str>)
         item = item.child(choices(&key, &p.proposal_id, projects));
     }
     if let Some((_, problem)) = notes.problem.as_ref().filter(|(id, _)| *id == p.proposal_id) {
-        item = item.child(text(problem.as_str()).key(format!("{key}/problem")).font(SMALL).color(color(LIVE)).wrap().pb(10.0));
+        item = item.child(
+            text(problem.as_str())
+                .key(format!("{key}/problem"))
+                .font(SMALL)
+                .color(color(LIVE))
+                .wrap()
+                .pb(10.0)
+                .transition(motion::reveal())
+                .transition_motion(motion::REVEAL_IN, motion::REVEAL_OUT),
+        );
     }
     item
 }
@@ -409,7 +422,7 @@ pub fn from_calls(notes: &Notes, proposals: &[Proposal]) -> Vec<El> {
                 .child(text(said.as_str()).key(format!("{key}/said")).font(SMALL).color(color(MUTED)).truncate().grow(1.0).min_w(0.0));
             if let Some(channel) = first.channel_id.clone() {
                 head = head.child(
-                    button(format!("{key}/open"), "Open").on_press(move |s: &mut Shell| crate::chat::open(s, &channel)),
+                    button(format!("{key}/open"), "Open").on_press_tx(nav(move |s: &mut Shell| crate::chat::open(s, &channel))),
                 );
             }
             let rows = items.iter().map(|p| proposal_row("inbox/proposal", notes, p, p.channel_project_id.as_deref()));
@@ -462,7 +475,7 @@ pub fn transcript_panel(notes: &Notes) -> El {
         .gap(8.0)
         .center_y()
         .child(title)
-        .child(icon_button("transcript/close", "Close transcript", &icons::X, 28.0).on_press(|s: &mut Shell| s.notes.close_transcript()));
+        .child(icon_button("transcript/close", "Close transcript", &icons::X, 28.0).on_press_tx(nav(|s: &mut Shell| s.notes.close_transcript())));
     let panel = col()
         .key("panel")
         .role("complementary")

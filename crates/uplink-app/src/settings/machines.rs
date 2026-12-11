@@ -10,7 +10,7 @@ use serde::Deserialize;
 use serde_json::{Map, Value};
 
 use super::members::Named;
-use super::{Asked, Settings, actions, arg, block, call_answer, field, hint, label, page, panel, secret, tag, warn};
+use super::{Asked, Settings, actions, arg, block, call_answer, field, hint, label, page, panel, secret, steady_button, tag, warn};
 use crate::icons;
 use crate::look::{BODY, FAINT, MUTED, SMALL, SPEAK, STRONG, TEXT, color};
 use crate::people::button;
@@ -419,7 +419,7 @@ fn machine_block(settings: &Settings, m: &Machine) -> El {
                 .child(text(line.join(", ")).key(format!("{key}/status")).font(SMALL).color(color(MUTED)).truncate()),
         );
     head = head.child(
-        button(&format!("{key}/open"), if open { "Close" } else { "Manage" }, false)
+        steady_button(&format!("{key}/open"), &["Manage", "Close"], if open { "Close" } else { "Manage" }, false)
             .label(format!("{} {}", if open { "Close" } else { "Manage" }, m.name))
             .on_press(move |s: &mut Shell| toggle(s, &id)),
     );
@@ -753,7 +753,7 @@ fn machine_actions(settings: &Settings, m: &Machine, key: &str, change: bool, bu
         .map(|(act, ok)| {
             let (said, doing) = act.said();
             let now = busy == Some(act);
-            let mut b = button(&format!("{key}/{}", act.key()), if now { doing } else { said }, false);
+            let mut b = steady_button(&format!("{key}/{}", act.key()), &[said, doing], if now { doing } else { said }, false);
             if *ok && busy.is_none() {
                 let (machine, act) = (m.machine_id.clone(), act.clone());
                 b = b.on_press(move |s: &mut Shell| {
@@ -876,8 +876,9 @@ fn link_panel(s: &Shell, linking: &Linking) -> El {
         return code_panel(s, code);
     }
     let admin = settings.admin();
-    let mut get = button(
+    let mut get = steady_button(
         "settings/link/get",
+        &["Get a code", "Getting a code", "Try again"],
         if linking.busy {
             "Getting a code"
         } else if linking.failed.is_some() {
@@ -987,8 +988,8 @@ fn code_panel(s: &Shell, code: &Code) -> El {
         said = said.child(warn("settings/link/expired", "This code expired before the machine used it. Get a new one."));
     } else {
         said = said
-            .child(secret("settings/link/command", &pair_command(&code.code, settings.convex_url.as_deref()), "Copy command"))
-            .child(secret("settings/link/code", &code.code, "Copy code"))
+            .child(secret(s, "settings/link/command", &pair_command(&code.code, settings.convex_url.as_deref()), "Copy command"))
+            .child(secret(s, "settings/link/code", &code.code, "Copy code"))
             .child(hint(&format!(
                 "The code works once, for the next {} {}. The machine shows up in the list once its bridge is online.",
                 left as u32,
@@ -1018,8 +1019,9 @@ fn open_cloud(s: &mut Shell) {
 }
 
 fn cloud_form(adding: &AddingCloud, cloud: &CloudSettings) -> El {
-    let mut add = button(
+    let mut add = steady_button(
         "settings/cloud/add",
+        &["Add cloud machine", "Adding", "Try again"],
         if adding.busy {
             "Adding"
         } else if adding.failed.is_some() {

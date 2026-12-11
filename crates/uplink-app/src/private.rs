@@ -2,12 +2,12 @@
 //! the people picked, and a private channel's members, to add people or leave. A private channel
 //! opens in the conversation view like any other.
 
-use rune::{Align, El, TextEdit, icon, row, text};
+use rune::{Align, El, TextEdit, Tx, icon, row, text};
 use serde_json::{Map, Value};
 
 use crate::chat;
 use crate::icons;
-use crate::look::{BODY, CURRENT, HOVER, MUTED, SMALL, TEXT, color};
+use crate::look::{BODY, CURRENT, HOVER, MUTED, SMALL, SMALL_NUM, TEXT, color, motion, press_row, pressable};
 use crate::people::button;
 use crate::pop::{self, foot, item, note, person, pop, title};
 use crate::room::Answer;
@@ -119,7 +119,7 @@ fn new_channel(s: &Shell, new: &NewChannel) -> [El; 2] {
         }));
     }
     if let Some(problem) = &new.problem {
-        items.push(note("private/new/problem", problem));
+        items.push(problem_note("private/new/problem", problem));
     }
     let picked = match new.picker.picked.len() {
         _ if !new.private => String::new(),
@@ -137,9 +137,16 @@ fn new_channel(s: &Shell, new: &NewChannel) -> [El; 2] {
     pop("private/new", "New channel", "section/channels/add", Align::Start, |s| s.private.new = None, items)
 }
 
-/// One side of a two-way choice, as `.seg` draws it.
+/// Why the room said no. It grows open under what was pressed rather than pushing the buttons
+/// down in one frame; the answer's callback animates it, since the press caused it.
+fn problem_note(key: &str, said: &str) -> El {
+    note(key, said).transition(motion::reveal()).transition_motion(motion::REVEAL_IN, motion::REVEAL_OUT)
+}
+
+/// One side of a two-way choice, as `.seg` draws it. The chosen side's fill follows the press
+/// quickly (`motion::STATE`).
 fn segment(key: &str, label: &str, on: bool, pick: fn(&mut Shell)) -> El {
-    row()
+    let segment = row()
         .key(key.to_owned())
         .role("radio")
         .label(label)
@@ -150,8 +157,10 @@ fn segment(key: &str, label: &str, on: bool, pick: fn(&mut Shell)) -> El {
         .center()
         .radius(8.0)
         .fill(color(if on { CURRENT } else { HOVER }))
+        .motion(motion::STATE)
         .on_press(pick)
-        .child(text(label).font(BODY).color(color(if on { TEXT } else { MUTED })).a11y_hidden())
+        .child(text(label).font(BODY).color(color(if on { TEXT } else { MUTED })).a11y_hidden());
+    pressable(segment, false)
 }
 
 fn set_private(s: &mut Shell, private: bool) {
@@ -180,11 +189,12 @@ fn create_channel(s: &mut Shell) {
     } else {
         "channels.create"
     };
-    room.call(function, args, |s, _, answer| created(s, answer));
+    room.call(function, args, created);
 }
 
-/// The room's answer to making a channel: its id, which opens it, or why not.
-fn created(s: &mut Shell, answer: Answer) {
+/// The room's answer to making a channel: its id, which opens it, or why not. The channel
+/// lands still, as anything the room sends does; a refusal grows open, since your press asked.
+fn created(s: &mut Shell, tx: &mut Tx, answer: Answer) {
     let Some(new) = &mut s.private.new else { return };
     new.busy = false;
     match answer {
@@ -193,7 +203,10 @@ fn created(s: &mut Shell, answer: Answer) {
             s.private.new = None;
             chat::open_when_listed(s, &id);
         }
-        Err(problem) => new.problem = Some(problem),
+        Err(problem) => {
+            new.problem = Some(problem);
+            tx.animated();
+        }
     }
 }
 
@@ -254,7 +267,7 @@ fn picker(
         if on {
             line = line.child(icon(&icons::CHECK, 14.0).color(color(TEXT)));
         }
-        items.push(line);
+        items.push(press_row(line));
     }
     items
 }
@@ -262,7 +275,7 @@ fn picker(
 /// The open private channel's members button, in its header: how many are in it.
 pub fn members_button(s: &Shell) -> El {
     let count = s.chat.open_private().map_or(0, |(_, _, members, _)| members.len());
-    row()
+    let button = row()
         .key("private/members")
         .role("button")
         .label(format!("Members, {count}"))
@@ -279,7 +292,8 @@ pub fn members_button(s: &Shell) -> El {
             s.private.members = if s.private.members.is_some() { None } else { Some(Members::default()) };
         })
         .child(icon(&icons::USERS, 16.0).color(color(MUTED)).group_color(color(TEXT)))
-        .child(text(count.to_string()).font(SMALL).color(color(MUTED)).group_color(color(TEXT)).a11y_hidden())
+        .child(text(count.to_string()).font(SMALL_NUM).color(color(MUTED)).group_color(color(TEXT)).a11y_hidden());
+    pressable(button, false)
 }
 
 type Open<'a> = (&'a str, &'a str, Vec<(&'a str, &'a str)>, Option<&'a str>);
@@ -311,7 +325,7 @@ fn members_pop(s: &Shell, members: &Members, (_, name, listed, created_by): Open
         }
     }
     if let Some(problem) = &members.problem {
-        items.push(note("private/members/problem", problem));
+        items.push(problem_note("private/members/problem", problem));
     }
     match members.mode {
         Mode::List => {
@@ -354,16 +368,17 @@ fn add_members(s: &mut Shell) {
     let mut args = team_args(team);
     args.insert("channelId".into(), Value::String(channel.to_owned()));
     args.insert("memberIds".into(), Value::Array(members.picker.picked.iter().cloned().map(Value::String).collect()));
-    room.call("channels.addMembers", args, |s, _, answer| added(s, answer));
+    room.call("channels.addMembers", args, added);
 }
 
 /// The room's answer to adding people: back to the list, which the channel's next answer fills.
-fn added(s: &mut Shell, answer: Answer) {
+fn added(s: &mut Shell, tx: &mut Tx, answer: Answer) {
     match answer {
         Ok(_) => set_mode(s, Mode::List),
         Err(problem) => {
             if let Some(members) = &mut s.private.members {
                 members.problem = Some(problem);
+                tx.animated();
             }
         }
     }
@@ -376,12 +391,12 @@ fn leave(s: &mut Shell) {
     if let (Some(room), Some(team)) = (&s.room, s.team_id()) {
         let mut args = team_args(team);
         args.insert("channelId".into(), Value::String(channel.clone()));
-        room.call("channels.leave", args, move |s, _, answer| left(s, answer));
+        room.call("channels.leave", args, left);
     }
 }
 
 /// The room's answer to leaving: the Inbox in its place, or why not.
-fn left(s: &mut Shell, answer: Answer) {
+fn left(s: &mut Shell, tx: &mut Tx, answer: Answer) {
     match answer {
         Ok(_) => {
             s.private.members = None;
@@ -391,6 +406,7 @@ fn left(s: &mut Shell, answer: Answer) {
         Err(problem) => {
             if let Some(members) = &mut s.private.members {
                 members.problem = Some(problem);
+                tx.animated();
             }
         }
     }
@@ -491,10 +507,10 @@ mod tests {
         rt.click("private/new/pick/mmaria0001");
         settle(&mut rt);
         assert_eq!(rt.state.private.new.as_ref().map(|n| n.picker.picked.clone()), Some(vec!["mmaria0001".to_owned()]));
-        rt.update(|s, _| created(s, Err("A channel with that name already exists.".into())));
+        rt.update(|s, tx| created(s, tx, Err("A channel with that name already exists.".into())));
         settle(&mut rt);
         assert_eq!(shown_text(&rt, "private/new/problem"), "A channel with that name already exists.");
-        rt.update(|s, _| created(s, Ok(json!("ch-design"))));
+        rt.update(|s, tx| created(s, tx, Ok(json!("ch-design"))));
         settle(&mut rt);
         assert!(rt.presented("private/new").is_none());
         assert_eq!(shown_text(&rt, "main/title"), "design-review");
@@ -510,7 +526,7 @@ mod tests {
         rt.click("private/leave");
         settle(&mut rt);
         assert_eq!(shown_text(&rt, "private/leave/ask"), "Leave design-review? A member must add you back.");
-        rt.update(|s, _| left(s, Ok(json!(null))));
+        rt.update(|s, tx| left(s, tx, Ok(json!(null))));
         settle(&mut rt);
         assert!(rt.state.place == Place::Inbox);
         assert!(rt.presented("private/members/pop").is_none());

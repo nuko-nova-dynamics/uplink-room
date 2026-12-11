@@ -3,7 +3,7 @@
 //! Open in browser, the address to open or suggest, requests for control, suggestions, the access
 //! level and End.
 
-use rune::{El, ScrollSpec, col, edit_access, el, icon, row, text};
+use rune::{El, ScrollSpec, Tx, col, edit_access, el, icon, row, text};
 
 use super::{
     Browser, Change, Connection, Keep, Logins, NAME_MAX, Panel, SavedLogin, answer_request, ask_for_wheel,
@@ -14,7 +14,7 @@ use crate::icons;
 use crate::inbox::{ago, button, local, wall_ms};
 use crate::look::{
     BODY, BUTTON_HOVER, CURRENT, FAINT, HEAD_HEIGHT, HOVER, LINE, LIVE, MUTED, PANEL_WIDTH, RAISED, SIDEBAR, SMALL,
-    STRONG, TEXT, TITLE, WAIT, color,
+    STRONG, TEXT, TITLE, WAIT, color, pressable, spinning,
 };
 use crate::runs::{Access, Level, Surface, access_control, access_line, field, primary, title, watching, with_icon};
 use crate::shell::{Place, Shell, icon_button};
@@ -45,7 +45,7 @@ pub fn actions(s: &Shell) -> Option<El> {
                 .border(1.5, color(if on { CURRENT } else { HOVER })),
         );
     }
-    Some(
+    Some(pressable(
         row()
             .key("browser/button")
             .role("button")
@@ -60,10 +60,18 @@ pub fn actions(s: &Shell) -> Option<El> {
             .radius(99.0)
             .fill(color(if on { CURRENT } else { HOVER }))
             .hover_fill(color(BUTTON_HOVER))
-            .on_press(toggle_panel)
+            .on_press_tx(toggled)
             .child(glyph)
             .child(text("Browser").font(STRONG).color(color(TEXT)).a11y_hidden()),
-    )
+        false,
+    ))
+}
+
+/// Opens or closes the panel. It answers a press, so it lands on the next frame rather than
+/// sliding in.
+fn toggled(s: &mut Shell, tx: &mut Tx) {
+    toggle_panel(s);
+    tx.instant();
 }
 
 /// You, in the panel's team.
@@ -97,7 +105,7 @@ pub fn panel(s: &Shell) -> El {
         .center_y()
         .child(icon(&icons::BROWSER, 18.0).color(color(TEXT)))
         .child(text("Shared browser").font(TITLE).color(color(TEXT)).grow(1.0))
-        .child(icon_button("browser/close", "Close browser", &icons::X, 28.0).on_press(toggle_panel));
+        .child(icon_button("browser/close", "Close browser", &icons::X, 28.0).on_press_tx(toggled));
     let mut body = col()
         .key("browser/body")
         .w_full()
@@ -609,7 +617,13 @@ fn live_logins(seat: &Seat, browser: &Browser) -> El {
 fn stage(seat: &Seat, browser: &Browser, driving: bool) -> El {
     let mut stage = col().key("browser/stage").role("status").w_full().padding(16.0).gap(10.0).radius(8.0).fill(color(RAISED));
     if browser.status == "starting" {
-        return stage.child(row().gap(8.0).center_y().child(icon(&icons::LOADING, 16.0).color(color(MUTED))).child(said("browser/stage/said", "Starting browser…")));
+        return stage.child(
+            row()
+                .gap(8.0)
+                .center_y()
+                .child(spinning(icon(&icons::LOADING, 16.0).color(color(MUTED))))
+                .child(said("browser/stage/said", "Starting browser…")),
+        );
     }
     let connection = viewing(seat, browser).map(|v| &v.connection);
     let (glyph, line) = match connection {
@@ -623,11 +637,14 @@ fn stage(seat: &Seat, browser: &Browser, driving: bool) -> El {
         _ => (&icons::EYE, format!("You're watching. Only {}'s input reaches the page.", browser.driver.name)),
     };
     let tint = if matches!(connection, Some(Connection::Closing(_))) { WAIT } else { MUTED };
+    // Only the loading mark turns: it says the wait is live, the other marks say where things are.
+    let waiting = matches!(connection, Some(Connection::Joining | Connection::Connecting | Connection::Reconnecting));
+    let mark = icon(glyph, 16.0).color(color(tint));
     stage = stage.child(
         row()
             .w_full()
             .gap(8.0)
-            .child(icon(glyph, 16.0).color(color(tint)))
+            .child(if waiting { spinning(mark) } else { mark })
             .child(text(line).key("browser/stage/said").font(BODY).color(color(tint)).wrap().grow(1.0).min_w(0.0)),
     );
     let open = match connection {

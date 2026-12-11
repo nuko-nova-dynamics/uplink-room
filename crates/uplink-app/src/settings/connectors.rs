@@ -87,7 +87,7 @@ pub(super) fn view(s: &Shell) -> El {
     let mut intro = block().child(head).child(hint(&format!(
         "Add Uplink Room in Grok Bot, ChatGPT, Meta AI or Claude{with}, then sign in. Approve new connections below."
     )));
-    intro = intro.child(address(settings, "settings/connectors/address"));
+    intro = intro.child(address(s, "settings/connectors/address"));
     let team = s.teams.get(s.team).map_or("the team", |t| t.name.as_str());
     let mut blocks = vec![intro];
     blocks.extend(waiting.into_iter().map(|c| waiting_block(settings, c, team)));
@@ -96,9 +96,9 @@ pub(super) fn view(s: &Shell) -> El {
 }
 
 /// The room's MCP address with its Copy button, or why there's none.
-fn address(settings: &Settings, key: &str) -> El {
-    match &settings.address {
-        Some(address) => secret(key, address, "Copy"),
+fn address(s: &Shell, key: &str) -> El {
+    match &s.settings.address {
+        Some(address) => secret(s, key, address, "Copy"),
         None => hint("The connector address isn't configured for this room."),
     }
 }
@@ -203,20 +203,20 @@ fn ended_block(connector: &Connector) -> El {
 }
 
 /// In an agent's panel: the connection it joined through, to copy the address or disconnect.
-pub(super) fn connector_block(settings: &Settings, connector: &Connector) -> El {
+pub(super) fn connector_block(s: &Shell, connector: &Connector) -> El {
     let key = "settings/agent/connector";
     let id = connector.connector_id.clone();
     block()
         .key(key)
         .child(label("Connector"))
-        .child(address(settings, &format!("{key}/address")))
+        .child(address(s, &format!("{key}/address")))
         .child(
             row()
                 .w_full()
                 .gap(8.0)
                 .center_y()
                 .child(
-                    hint(&format!("Connected{}. Last active {}.", connector.from(), ago(connector.last_seen_at, settings.now_ms)))
+                    hint(&format!("Connected{}. Last active {}.", connector.from(), ago(connector.last_seen_at, s.settings.now_ms)))
                         .grow(1.0)
                         .min_w(0.0),
                 )

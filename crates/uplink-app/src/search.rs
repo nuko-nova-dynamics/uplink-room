@@ -7,8 +7,8 @@ use std::collections::HashMap;
 use jiff::Timestamp;
 use jiff::tz::TimeZone;
 use rune::{
-    Align, El, ScrollSpec, Side, Span, TextEdit, TextStyle, col, edit_access, el, icon, rich, row, text,
-    text_input,
+    Align, El, ScrollSpec, Side, Span, TextEdit, TextStyle, Transition, Tx, col, edit_access, el, icon, rich, row,
+    text, text_input,
 };
 use serde::Deserialize;
 use serde_json::{Map, Value};
@@ -17,15 +17,17 @@ use crate::chat::{self, face, mentions};
 use crate::icons;
 use crate::inbox::{button, format_time, wall_ms};
 use crate::look::{
-    BODY, COLUMN_WIDTH, CURRENT, FAINT, HOVER, LINE, LINK, MESSAGE_HOVER, MUTED, RAISED, REACTED, SMALL, STRONG,
-    TAG, TEXT, TITLE, color,
+    BODY, COLUMN_WIDTH, CURRENT, FAINT, HOVER, LINE, LINK, MESSAGE_HOVER, MUTED, RAISED, REACTED, SMALL, SMALL_NUM,
+    STRONG, TAG, TEXT, TITLE, color, grouped, motion, press_row, pressable,
 };
 use crate::room::{Answer, Room, Watch};
-use crate::shell::{Place, Shell};
+use crate::shell::{Place, Shell, nav};
 
 /// `.pill` holding the search field, as the main view's header centers it.
 const FIELD: TextStyle = TextStyle::new(14.0, 400.0).lh(20.0);
 const FIELD_WIDTH: f32 = 480.0;
+/// The widest a filter pill's value gets before it truncates.
+const VALUE_WIDTH: f32 = 220.0;
 /// A result's words: a line of the message around what matched.
 const EXCERPT: TextStyle = TextStyle::new(14.0, 400.0).lh(14.0 * 1.45);
 /// How much of a message comes before its first match, and how much is shown at most, in bytes
@@ -316,7 +318,10 @@ pub fn head(search: &Search) -> (Option<El>, Option<El>) {
         .placeholder("Search messages", color(FAINT))
         .caret(color(TEXT), color(REACTED))
         .on_edit(edit_access(|s: &mut Shell| &mut s.search.field))
-        .on_submit(|s: &mut Shell, _| run(s));
+        .on_submit(|s: &mut Shell, tx| {
+            run(s);
+            tx.instant();
+        });
     let pill = row()
         .key("search/box")
         .role("search")
@@ -378,9 +383,14 @@ pub fn view(s: &Shell) -> El {
                     .w_full()
                     .h_full()
                     .anchored_backdrop(filter.key())
+                    // It draws nothing, so it must not go on catching presses while the menu fades.
+                    .transition(Transition::none())
                     .on_press(|s: &mut Shell| s.search.menu = None),
             )
-            .child(menu(s, filter).on_escape(|s: &mut Shell, _| s.search.menu = None));
+            .child(menu(s, filter).on_escape(|s: &mut Shell, tx| {
+                s.search.menu = None;
+                tx.instant();
+            }));
     }
     body
 }
@@ -429,13 +439,21 @@ fn filters(s: &Shell) -> El {
         .child(pill(search, Filter::Order, order, search.newest));
     if *filters != Filters::default() {
         line = line.child(
-            button("search/clear".into(), "Clear").on_press(|s: &mut Shell| narrow(s, |s| s.filters = Filters::default())),
+            button("search/clear".into(), "Clear").on_press_tx(|s: &mut Shell, tx| pick(s, tx, |s| s.filters = Filters::default())),
         );
     }
     line
 }
 
-/// A filter's pill: what it's set to and a chevron, bright once it narrows the search.
+/// Picks a choice or clears the filters. The results it asks for replace the ones shown at
+/// once, as results do while typing: a new search is not news to watch arrive.
+fn pick(s: &mut Shell, tx: &mut Tx, change: impl FnOnce(&mut Search)) {
+    narrow(s, change);
+    tx.instant();
+}
+
+/// A filter's pill: what it's set to and a chevron, bright once it narrows the search. Its fill
+/// follows what it's set to quickly (`motion::STATE`), and it shrinks a little on pointer-down.
 fn pill(search: &Search, filter: Filter, value: &str, set: bool) -> El {
     let open = search.menu == Some(filter);
     let tint = color(if set || open { TEXT } else { MUTED });
@@ -454,12 +472,14 @@ fn pill(search: &Search, filter: Filter, value: &str, set: bool) -> El {
         .border(1.0, color(LINE))
         .hover_group()
         .hover_fill(color(HOVER))
+        .motion(motion::STATE)
         .on_press(move |s: &mut Shell| {
             s.search.menu = if s.search.menu == Some(filter) { None } else { Some(filter) };
         })
-        .child(text(value).font(STRONG).color(tint).group_color(color(TEXT)).a11y_hidden())
+        // A long channel or member name truncates, so one pill never takes a whole line.
+        .child(text(value).font(STRONG).color(tint).group_color(color(TEXT)).max_w(VALUE_WIDTH).truncate().a11y_hidden())
         .child(icon(&icons::CHEVRON_DOWN, 14.0).color(tint).group_color(color(TEXT)));
-    pill.expanded(open)
+    pressable(pill.expanded(open), false)
 }
 
 /// A filter's choices, under its pill. Picking one searches again.
@@ -524,10 +544,13 @@ fn menu(s: &Shell, filter: Filter) -> El {
         .fill(color(RAISED))
         .border(1.0, color(LINE))
         .anchored_fit(filter.key(), Side::Bottom, Align::Start, 6.0)
+        // It grows out of its pill's start, as every popover does (DESIGN.md, Motion).
+        .transition(motion::popover(0.0))
+        .transition_motion(motion::POP_IN, motion::POP_OUT)
         .child(col().w_full().shrink().min_h(0.0).scroll(ScrollSpec { stick_bottom: false }).children(choices))
 }
 
-fn choice(filter: Filter, i: usize, label: &str, on: bool, pick: impl Fn(&mut Search) + 'static) -> El {
+fn choice(filter: Filter, i: usize, label: &str, on: bool, choose: impl Fn(&mut Search) + 'static) -> El {
     let mut row = row()
         .key(format!("{}/{i}", filter.key()))
         .role("menuitemradio")
@@ -541,12 +564,12 @@ fn choice(filter: Filter, i: usize, label: &str, on: bool, pick: impl Fn(&mut Se
         .center_y()
         .radius(8.0)
         .hover_fill(color(HOVER))
-        .on_press(move |s: &mut Shell| narrow(s, &pick))
+        .on_press_tx(move |s: &mut Shell, tx| pick(s, tx, &choose))
         .child(text(label).font(BODY).color(color(TEXT)).grow(1.0).min_w(0.0).truncate().a11y_hidden());
     if on {
         row = row.child(icon(&icons::CHECK, 14.0).color(color(TEXT)));
     }
-    row
+    press_row(row)
 }
 
 /// The results so far, how many and in what order, and More results while there are more.
@@ -568,7 +591,7 @@ fn results(s: &Shell, searched: &Spec) -> Vec<El> {
         items.push(quiet("search/status", &said));
         return items;
     }
-    let shown = if hits.len() == 1 { "1 result shown".to_owned() } else { format!("{} results shown", hits.len()) };
+    let shown = if hits.len() == 1 { "1 result shown".to_owned() } else { format!("{} results shown", grouped(hits.len())) };
     let order = if searched.newest { "newest first" } else { "best match first" };
     items.push(text(format!("{shown}, {order}")).key("search/count").font(SMALL).color(color(FAINT)));
     items.push(
@@ -605,26 +628,27 @@ fn result(names: &HashMap<String, String>, query: &str, hit: &Hit) -> El {
         .w_full()
         .gap(8.0)
         .center_y()
-        .child(text(hit.author.name.as_str()).font(STRONG).color(color(TEXT)))
+        // The name and the place give way before the time and the tags after them.
+        .child(text(hit.author.name.as_str()).font(STRONG).color(color(TEXT)).truncate().min_w(0.0).shrink())
         .child(text(place.as_str()).font(SMALL).color(color(MUTED)).min_w(0.0).truncate());
     if hit.reply_to.is_some() {
         head = head.child(
             el().radius(4.0).fill(color(RAISED)).px(6.0).py(1.0).child(text("In a thread").font(TAG).color(color(MUTED))),
         );
     }
-    head = head.child(text(format_time(hit.posted_at, wall_ms())).font(SMALL).color(color(FAINT)));
+    head = head.child(text(format_time(hit.posted_at, wall_ms())).font(SMALL_NUM).color(color(FAINT)));
     if !hit.attachments.is_empty() {
         head = head.child(
             row()
                 .gap(4.0)
                 .center_y()
                 .child(icon(&icons::PAPERCLIP, 14.0).color(color(FAINT)))
-                .child(text(hit.attachments.len().to_string()).font(SMALL).color(color(FAINT))),
+                .child(text(grouped(hit.attachments.len())).font(SMALL_NUM).color(color(FAINT))),
         );
     }
     let (said, spans) = excerpt(&hit.body, query, names);
     let (channel, message) = (hit.channel.channel_id.clone(), hit.message_id.clone());
-    row()
+    let line = row()
         .key(format!("search/result/{}", hit.message_id))
         .role("button")
         .label(format!("{}, {place}: {said}", hit.author.name))
@@ -635,7 +659,8 @@ fn result(names: &HashMap<String, String>, query: &str, hit: &Hit) -> El {
         .gap(12.0)
         .radius(10.0)
         .hover_fill(color(MESSAGE_HOVER))
-        .on_press(move |s: &mut Shell| chat::open_at(s, &channel, &message))
+        // Opening a result is navigation: the conversation is simply there.
+        .on_press_tx(nav(move |s: &mut Shell| chat::open_at(s, &channel, &message)))
         .child(face(&hit.author.member_id, &hit.author.name, 24.0))
         .child(
             col()
@@ -644,7 +669,8 @@ fn result(names: &HashMap<String, String>, query: &str, hit: &Hit) -> El {
                 .gap(2.0)
                 .child(head)
                 .child(rich(said, spans).key(format!("search/result/{}/body", hit.message_id)).font(EXCERPT).color(color(TEXT)).w_full()),
-        )
+        );
+    press_row(line)
 }
 
 /// A result's words: the message on one line with its mentions as names, cut to show its first

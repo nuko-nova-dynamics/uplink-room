@@ -3,7 +3,7 @@
 //! sections, the main view and the side panel plug in here.
 
 use rune::{
-    Current, Cx, El, Icon, ScrollSpec, Spring, col, el, icon, row, text,
+    Current, Cx, El, Icon, ScrollSpec, Tx, col, el, icon, row, text,
 };
 
 use crate::approve::Approvals;
@@ -28,7 +28,8 @@ use crate::setup::{self, Setup};
 use crate::work::{self, Work};
 use crate::look::{
     BODY, CURRENT, DOCK, FAINT, GROUND, HEAD_HEIGHT, HOVER, LINE, MUTED, PANEL_WIDTH, RAIL, RAIL_WIDTH,
-    RAISED, SECTION, SIDEBAR, SIDEBAR_WIDTH, SMALL, STRONG, TEAM_ON, TEXT, TITLE, color,
+    RAISED, SECTION, SIDEBAR, SIDEBAR_WIDTH, SMALL, STRONG, TEAM_ON, TEXT, TITLE, color, motion, press_row,
+    pressable,
 };
 
 #[derive(Default)]
@@ -69,6 +70,9 @@ pub struct Shell {
     pub switcher: crate::switcher::Switcher,
     /// Whether the sidebar's list has more under its bottom edge, which shows "More below".
     sidebar_more: bool,
+    /// A confirmation showing for a moment (a check after a save), and when it goes, on the
+    /// frame clock.
+    pub(crate) confirm: Option<(String, f64)>,
 }
 
 pub struct Team {
@@ -113,6 +117,30 @@ impl Shell {
         settings::show_team(self);
         calls::show_team(self);
     }
+}
+
+/// Shows the confirmation `key` for `motion::CONFIRM_HOLD`, then lets it go: one at a time,
+/// since a newer one is what the user just did.
+pub(crate) fn confirm(s: &mut Shell, tx: &mut Tx, key: &str) {
+    let until = tx.clock() + motion::CONFIRM_HOLD;
+    s.confirm = Some((key.to_owned(), until));
+    tx.wake_at(until);
+}
+
+/// Whether the confirmation `key` is showing.
+pub(crate) fn confirming(s: &Shell, key: &str) -> bool {
+    s.confirm.as_ref().is_some_and(|(k, _)| k == key)
+}
+
+/// Lets a confirmation go once its time is up. Runs at the start of every frame.
+pub(crate) fn poll_confirm(s: &mut Shell, t: f64, tx: &mut Tx) -> bool {
+    if s.confirm.as_ref().is_some_and(|(_, until)| *until <= t) {
+        s.confirm = None;
+        // It goes by itself, so it goes softly.
+        tx.animated();
+        return true;
+    }
+    false
 }
 
 /// What the main view shows, picked in the sidebar.
@@ -222,7 +250,7 @@ pub fn view(s: &Shell, cx: &mut Cx<Shell>) -> El {
     if s.members_open || s.chat.thread_open() || work::panel_open(s) || notes::panel_open(s) || browsers::panel_open(s) {
         // A thread takes the panel while it's open; closing it brings the members back.
         let panel = if s.chat.thread_open() {
-            chat::thread_panel(&s.chat)
+            chat::thread_panel(&s.chat, copied(s))
         } else if notes::panel_open(s) {
             notes::transcript_panel(&s.notes)
         } else if work::panel_open(s) {
@@ -232,12 +260,11 @@ pub fn view(s: &Shell, cx: &mut Cx<Shell>) -> El {
         } else {
             side_panel(s)
         };
-        let panel = panel.on_escape(|s: &mut Shell, _| close_panel(s));
-        shell = shell.child(if docked {
-            panel
-        } else {
-            panel.pin(None, Some(0.0), Some(0.0), Some(0.0))
+        let panel = panel.on_escape(|s: &mut Shell, tx: &mut Tx| {
+            close_panel(s);
+            tx.instant();
         });
+        shell = shell.child(drawer(panel, docked));
     }
     // A run and a terminal's suggestions (or a Space's side) take the panel when neither of the
     // above wants it, and an agent's computer when nothing else does.
@@ -248,7 +275,7 @@ pub fn view(s: &Shell, cx: &mut Cx<Shell>) -> El {
         && !browsers::panel_open(s)
         && let Some(panel) = panel.or_else(|| agents::computer_panel(s, docked))
     {
-        shell = shell.child(if docked { panel } else { panel.pin(None, Some(0.0), Some(0.0), Some(0.0)) });
+        shell = shell.child(drawer(panel, docked));
     }
     // Popovers, at the root so no scrolling list clips them.
     shell
@@ -260,13 +287,35 @@ pub fn view(s: &Shell, cx: &mut Cx<Shell>) -> El {
         .children(crate::switcher::overlay(s).into_iter().flatten())
 }
 
+/// The side panel, beside the main view or over it. It opens like a drawer: the main view takes
+/// its new width at once (the handlers that open and close a panel commit instantly) while the
+/// panel slides in, from the window's edge when it lies over the main view and a short way when
+/// it sits beside it. It closes at once: Rune can't fade an exit inside an instant commit, and a
+/// panel that leaves while the main view snaps wider would only look torn.
+fn drawer(panel: El, docked: bool) -> El {
+    let panel = panel
+        .transition(if docked { motion::panel_beside() } else { motion::panel_over() })
+        .transition_motion(motion::PANEL_IN, motion::PANEL_IN)
+        .enter_in_instant();
+    if docked { panel } else { panel.pin(None, Some(0.0), Some(0.0), Some(0.0)) }
+}
+
+/// A press that goes somewhere: it lands at once (DESIGN.md, Motion). Going somewhere happens
+/// many times a day, so the new place is simply there on the next frame.
+pub(crate) fn nav(f: impl Fn(&mut Shell) + 'static) -> impl Fn(&mut Shell, &mut Tx) + 'static {
+    move |s, tx| {
+        f(s);
+        tx.instant();
+    }
+}
+
 /// `.rail`: Direct messages, then each team by its initials, then Add a team.
 fn team_rail(s: &Shell) -> El {
     let teams = s.teams.iter().enumerate().map(|(i, team)| {
         let on = i == s.team;
         let mut button = rail_button(s, format!("team/{i}"), &team.name, on)
             .help(team.name.as_str())
-            .on_press(move |s: &mut Shell| s.open_team(i))
+            .on_press_tx(nav(move |s: &mut Shell| s.open_team(i)))
             .child(text(initials(&team.name)).font(TITLE).color(color(TEXT)).a11y_hidden());
         if on {
             button = button.current(Current::Page).child(
@@ -291,10 +340,10 @@ fn team_rail(s: &Shell) -> El {
         .child(
             rail_button(s, "rail/direct-messages".into(), "Direct messages", s.place == Place::DirectMessages)
                 .help("Direct messages")
-                .on_press(|s: &mut Shell| {
+                .on_press_tx(nav(|s: &mut Shell| {
                     s.place = Place::DirectMessages;
                     s.chat.close();
-                })
+                }))
                 .child(icon(&icons::MESSAGE_CIRCLE, 18.0).color(color(TEXT))),
         )
         .child(el().key("rail/sep").size(32.0, 2.0).radius(2.0).fill(color(LINE)))
@@ -316,7 +365,8 @@ fn rail_button(s: &Shell, key: String, label: &str, on: bool) -> El {
         RAISED
     };
     let watched = key.clone();
-    el().key(key)
+    let button = el()
+        .key(key)
         .role("button")
         .label(label)
         .focusable(true)
@@ -324,23 +374,27 @@ fn rail_button(s: &Shell, key: String, label: &str, on: bool) -> El {
         .center()
         .radius(if on || hovered { 14.0 } else { 16.0 })
         .fill(color(fill))
-        // `transition: border-radius .16s ease-out, background .16s ease-out`.
-        .motion(Spring::new(0.16, 0.0))
+        // `transition: border-radius .16s ease-out, background .16s ease-out`, as the app's
+        // colour-only state changes go.
+        .motion(motion::STATE)
         .on_hover_change(move |s: &mut Shell, inside, _| {
             if inside {
                 s.rail_hover = Some(watched.clone());
             } else if s.rail_hover.as_ref() == Some(&watched) {
                 s.rail_hover = None;
             }
-        })
+        });
+    pressable(button, false)
 }
 
-/// A team's initials, as the rail shows it: the first letter of its first two words.
+/// A team's initials, as the rail shows it: the first letter of its first two words. A letter is
+/// a whole grapheme, so a flag or a skin-toned emoji at the start of a word stays whole.
 pub(crate) fn initials(name: &str) -> String {
+    use unicode_segmentation::UnicodeSegmentation;
     name.split_whitespace()
-        .filter_map(|word| word.chars().next())
+        .filter_map(|word| word.graphemes(true).next())
         .take(2)
-        .flat_map(char::to_uppercase)
+        .map(str::to_uppercase)
         .collect()
 }
 
@@ -369,7 +423,7 @@ fn sidebar(s: &Shell) -> El {
         .child({
             let search = icon_button("sidebar/search", "Search", &icons::SEARCH, 28.0)
                 .checked(s.place == Place::Search)
-                .on_press(search::open);
+                .on_press_tx(nav(search::open));
             if s.place == Place::Search { search.fill(color(CURRENT)) } else { search }
         })
         .child(
@@ -391,14 +445,14 @@ fn sidebar(s: &Shell) -> El {
     let people_known = s.room.is_none() || s.people.known(&s.chat);
     let chat_known = s.room.is_none() || s.chat.listed();
     let agents = agents::sidebar_rows(s);
-    let agent_hint = (agents.is_empty() && people_known).then(|| hint_row("agents", "Add an agent to work with", add_agent));
+    let agent_hint = (agents.is_empty() && people_known).then(|| hint_row("agents", "Add an agent to work with", nav(add_agent)));
     // Its rows end with All members, so a section with only that one has no one else in it.
     let people = people::sidebar_rows(&s.people, &s.chat, s.place);
-    let people_hint = (people_known && people.len() <= 1).then(|| hint_row("people", "Invite a teammate", invite_someone));
+    let people_hint = (people_known && people.len() <= 1).then(|| hint_row("people", "Invite a teammate", nav(invite_someone)));
     let channels = chat::channel_rows(&s.chat, s.place);
-    let channel_hint = (channels.is_empty() && chat_known).then(|| hint_row("channels", "Create a channel", private::open_new));
+    let channel_hint = (channels.is_empty() && chat_known).then(|| hint_row("channels", "Create a channel", |s: &mut Shell, _: &mut Tx| private::open_new(s)));
     let rooms = calls::voice_rooms(s);
-    let room_hint = (rooms.is_empty() && chat_known).then(|| hint_row("voice", "Every channel is a room to talk in", private::open_new));
+    let room_hint = (rooms.is_empty() && chat_known).then(|| hint_row("voice", "Every channel is a room to talk in", |s: &mut Shell, _: &mut Tx| private::open_new(s)));
     let list = col()
         .key("sidebar/list")
         .w_full()
@@ -418,14 +472,14 @@ fn sidebar(s: &Shell) -> El {
         .child(section_with(
             "agents",
             "Agents",
-            add_button("agents", "Add an agent", "Add an agent: opens Settings, Agents").on_press(add_agent),
+            add_button("agents", "Add an agent", "Add an agent: opens Settings, Agents").on_press_tx(nav(add_agent)),
         ))
         .children(agents)
         .children(agent_hint)
         .child(section_with(
             "people",
             "People",
-            add_button("people", "Invite someone", "Invite someone to the team").on_press(invite_someone),
+            add_button("people", "Invite someone", "Invite someone to the team").on_press_tx(nav(invite_someone)),
         ))
         .children(people)
         .children(people_hint)
@@ -494,7 +548,7 @@ fn me_bar(s: &Shell) -> El {
     };
     let gear = icon_button("me/settings", "User settings", &icons::SETTINGS, 32.0)
         .checked(s.place == Place::Settings)
-        .on_press(settings::open);
+        .on_press_tx(nav(settings::open));
     row()
         .key("me")
         .w_full()
@@ -519,7 +573,7 @@ fn me_bar(s: &Shell) -> El {
 /// `.row`, and `.row.on` for the place the main view shows.
 fn place_row(place: Place, on: bool) -> El {
     let tint = color(if on { TEXT } else { MUTED });
-    let mut row = row()
+    let row = row()
         .key(place.key())
         .role("button")
         .label(place.label())
@@ -533,10 +587,10 @@ fn place_row(place: Place, on: bool) -> El {
         .radius(8.0)
         .hover_group()
         .hover_fill(color(HOVER))
-        .on_press(move |s: &mut Shell| {
+        .on_press_tx(nav(move |s: &mut Shell| {
             s.place = place;
             s.chat.close();
-        })
+        }))
         .child(icon(place.icon(), 18.0).color(tint).group_color(color(TEXT)))
         .child(
             text(place.label())
@@ -546,10 +600,8 @@ fn place_row(place: Place, on: bool) -> El {
                 .grow(1.0)
                 .a11y_hidden(),
         );
-    if on {
-        row = row.current(Current::Page).fill(color(CURRENT));
-    }
-    row
+    let row = press_row(row);
+    if on { row.current(Current::Page).fill(color(CURRENT)) } else { row }
 }
 
 /// A section's +, with a tooltip that says what it does.
@@ -568,8 +620,8 @@ fn invite_someone(s: &mut Shell) {
 }
 
 /// An empty section's one row: what goes in it, which adds one when pressed.
-fn hint_row(key: &str, said: &str, on_press: fn(&mut Shell)) -> El {
-    row()
+fn hint_row(key: &str, said: &str, on_press: impl Fn(&mut Shell, &mut Tx) + 'static) -> El {
+    let row = row()
         .key(format!("section/{key}/hint"))
         .role("button")
         .label(said)
@@ -583,9 +635,10 @@ fn hint_row(key: &str, said: &str, on_press: fn(&mut Shell)) -> El {
         .radius(8.0)
         .hover_group()
         .hover_fill(color(HOVER))
-        .on_press(on_press)
+        .on_press_tx(on_press)
         .child(icon(&icons::PLUS, 16.0).color(color(FAINT)).group_color(color(MUTED)))
-        .child(text(said).font(BODY).color(color(FAINT)).group_color(color(MUTED)).truncate().grow(1.0).a11y_hidden())
+        .child(text(said).font(BODY).color(color(FAINT)).group_color(color(MUTED)).truncate().grow(1.0).a11y_hidden());
+    press_row(row)
 }
 
 /// A section's heading with its own button, which a view gives what to do.
@@ -604,7 +657,8 @@ pub(crate) fn section_with(key: &str, title: &str, add: El) -> El {
 
 /// `.iconbtn`: a round button holding one 18-point icon.
 pub(crate) fn icon_button(key: &str, label: &str, glyph: &'static Icon, size: f32) -> El {
-    el().key(key.to_owned())
+    let button = el()
+        .key(key.to_owned())
         .role("button")
         .label(label)
         .focusable(true)
@@ -614,7 +668,13 @@ pub(crate) fn icon_button(key: &str, label: &str, glyph: &'static Icon, size: f3
         .hover_group()
         .hover_fill(color(HOVER))
         .help(label)
-        .child(icon(glyph, 18.0).color(color(MUTED)).group_color(color(TEXT)))
+        .child(icon(glyph, 18.0).color(color(MUTED)).group_color(color(TEXT)));
+    pressable(button, true)
+}
+
+/// The button whose copy is still being confirmed, for a code block's Copy button to show it.
+fn copied(s: &Shell) -> Option<&str> {
+    s.confirm.as_ref().map(|(key, _)| key.as_str())
 }
 
 /// Whether the members show in the side panel, with nothing else taking it.
@@ -631,7 +691,9 @@ fn main_view(s: &Shell, docked: bool) -> El {
         28.0,
     )
     .checked(members_shown(s))
-    .on_press(|s: &mut Shell| {
+    .on_press_tx(|s: &mut Shell, tx: &mut Tx| {
+        // The main view takes its new width at once; only the panel's entrance plays (drawer).
+        tx.instant();
         // With a task or a browser in the panel, the members take its place too.
         if work::panel_open(s) || browsers::panel_open(s) {
             s.work.close_task();
@@ -720,7 +782,7 @@ fn main_view(s: &Shell, docked: bool) -> El {
         body = body.child(crate::lists::directs(s));
     } else if s.place == Place::Conversation {
         body = body.children(calls::stage(s));
-        body = body.child(chat::conversation(&s.chat, &s.notes, chat::approvals(s), agents::look(s)));
+        body = body.child(chat::conversation(&s.chat, &s.notes, chat::approvals(s), agents::look(s), copied(s)));
     } else if s.place == Place::Board {
         body = body.child(work::view(&s.work));
     } else if s.place == Place::Files {
@@ -794,7 +856,10 @@ fn side_panel(s: &Shell) -> El {
         )
         .child(
             icon_button("panel/close", "Close members", &icons::X, 28.0)
-                .on_press(|s: &mut Shell| s.members_open = false),
+                .on_press_tx(|s: &mut Shell, tx: &mut Tx| {
+                    s.members_open = false;
+                    tx.instant();
+                }),
         );
     col()
         .key("panel")
@@ -805,7 +870,7 @@ fn side_panel(s: &Shell) -> El {
         .fill(color(SIDEBAR))
         .border_sides([0.0, 0.0, 0.0, 1.0], color(LINE))
         .child(head)
-        .child(people::member_list(&s.people, &s.chat))
+        .child(people::member_list(&s.people, &s.chat, confirming(s, people::SAVED)))
 }
 
 #[cfg(test)]
@@ -844,6 +909,16 @@ mod tests {
             .find(|e| e.key.as_deref() == Some(key))
             .and_then(|e| e.text)
             .unwrap_or_else(|| panic!("{key} shows no text"))
+    }
+
+    #[test]
+    fn initials_take_whole_graphemes() {
+        assert_eq!(super::initials("Nuko Nova"), "NN");
+        assert_eq!(super::initials("Q"), "Q");
+        assert_eq!(super::initials("🦊 Fox"), "🦊F");
+        assert_eq!(super::initials("🇵🇱 ola"), "🇵🇱O");
+        assert_eq!(super::initials("👋🏽 Wave"), "👋🏽W");
+        assert_eq!(super::initials("émile zola"), "ÉZ");
     }
 
     #[test]

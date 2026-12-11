@@ -817,10 +817,12 @@ fn send_upload(s: &mut Shell, path: PathBuf) {
             let file_id = client.call("files.addUpload", keep).await.map_err(|e| e.to_string())?;
             Ok::<_, String>((name, file_id.as_str().map(str::to_owned)))
         },
-        move |s, _, result| {
+        move |s, tx, result| {
             if !showing(s, &watched.0, &watched.1) {
                 return;
             }
+            // The note answers the person's Upload, so it opens with the view's reveal.
+            tx.animated();
             s.files.uploading = None;
             match result {
                 Ok((name, file_id)) => {
@@ -861,8 +863,10 @@ fn save_download(s: &mut Shell, url: String, path: PathBuf) {
             std::fs::write(&path, bytes).map_err(|e| format!("Couldn't save {}: {e}", path.display()))?;
             Ok::<_, String>(path)
         },
-        |s, _, result| {
+        |s, tx, result| {
             s.files.note = Some(result.map(|path| format!("Saved {}", path.display())));
+            // The note answers the person's Download, so it opens with the view's reveal.
+            tx.animated();
         },
     ));
 }

@@ -323,7 +323,7 @@ pub async fn run(home: &Path, socket: &str) -> Result<(), String> {
     }
     let mut cursor_seq = after_seq.unwrap_or(0.0);
     let mut inbox = link.inbox(cursor_seq).await.map_err(|e| e.message)?;
-    println!("Bridge running.");
+    say!("Bridge running.");
     bridge.start_t3();
     bridge.spaces =
         spaces::Spaces::start(bridge.out.clone(), bridge.limits.most_open, spaces_tx).await;
@@ -348,7 +348,7 @@ pub async fn run(home: &Path, socket: &str) -> Result<(), String> {
                         })
                     });
                     if let Err(reason) = handled {
-                        eprintln!("{reason}");
+                        say_err!("{reason}");
                         failed = true;
                         break;
                     }
@@ -683,7 +683,7 @@ impl Bridge {
                 })
             });
         if let Err(reason) = started {
-            eprintln!("Could not start a terminal for the room: {reason}");
+            say_err!("Could not start a terminal for the room: {reason}");
             self.out.start_failed(id, "start_failed");
         }
     }
@@ -799,7 +799,7 @@ impl Bridge {
                     .map(|file| claude::with_settings(command, &file)),
             });
         hooked.unwrap_or_else(|reason| {
-            eprintln!("{reason}. The terminal starts without the bridge's hooks.");
+            say_err!("{reason}. The terminal starts without the bridge's hooks.");
             command.into()
         })
     }

@@ -25,7 +25,7 @@ Each `<Model><Variant>.cfg` sets the model's constants and the rules to check, a
 
 | Config | Expects | Why |
 | --- | --- | --- |
-| `BridgeQuit` | ok | The bridge handles its output closing (`onClosedOutput`), so it never crashes, and a quit always ends with it stopped. |
+| `BridgeQuit` | ok | The bridge handles its output closing (`onClosedOutput` in the TypeScript bridge; `say!` and `say_err!` in the Rust one, which drop a line they can't write), so it never crashes, and a quit always ends with it stopped. |
 | `BridgeQuitBug` | `NoCrash` broken | The bridge before the fix. |
 | `BridgeQuitWaiting` | `NoCrash` broken | An app that waits for its bridge to stop when it quits isn't enough: an app can die without quitting. |
 | `MachineOnline` | ok | However often a run fails inside Convex, a quiet machine goes offline, and never before 90 s. |

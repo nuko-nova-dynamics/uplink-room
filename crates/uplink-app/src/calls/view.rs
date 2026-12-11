@@ -3,7 +3,7 @@
 //! the call's conversation, mute and deafen in the user bar (`.me`), the list of who to ask to
 //! join, and an ask to join you got.
 
-use rune::{Align, El, Icon, SurfaceFit, col, el, icon, row, text};
+use rune::{Align, Beat, Easing, El, Icon, Sequence, SurfaceFit, Transition, col, el, icon, row, text};
 
 use super::{
     CameraQuality, Calls, Feed, InCall, LiveCall, NO_SHARE_SOUND, Participant, Picker, SHARE_SOUND, Share, Status,
@@ -12,11 +12,11 @@ use crate::cat::{self, Cat, Eyes};
 use crate::icons;
 use crate::look::{
     BODY, CURRENT, DOCK, FAINT, HOVER, LINE, LIVE, LIVE_BADGE, MUTED, ON_PRIMARY, PRIMARY, RAISED, SIDEBAR, SMALL, SPEAK,
-    STRONG, TEXT, WAIT, color,
+    STRONG, TEXT, WAIT, color, motion, pressable, press_row,
 };
 use crate::pop;
 use crate::people::button;
-use crate::shell::{Place, Shell, icon_button};
+use crate::shell::{Place, Shell, icon_button, nav};
 
 /// VoiceRooms.tsx: how many rooms show before "All voice rooms". The live ones, the one you're
 /// in and the open one always show.
@@ -82,9 +82,11 @@ fn room_row(calls: &Calls, id: &str, name: &str, direct: bool) -> El {
         format!("{place}, join voice")
     };
     let channel = id.to_owned();
+    // Joining opens the room's conversation, so it's a cut like any other place you go; the
+    // Voice connected panel still rises (`connected_panel`).
     line(&format!("voice/{id}"), name, &icons::VOLUME, here)
         .label(label)
-        .on_press(move |s: &mut Shell| super::join(s, &channel))
+        .on_press_tx(nav(move |s: &mut Shell| super::join(s, &channel)))
 }
 
 /// `.voice .row`, and `.row.on` for the room you're in.
@@ -106,7 +108,7 @@ fn line(key: &str, said: &str, glyph: &'static Icon, on: bool) -> El {
         .hover_fill(color(HOVER))
         .child(icon(glyph, 18.0).color(tint).group_color(color(TEXT)))
         .child(text(said).font(BODY).color(tint).group_color(color(TEXT)).grow(1.0).min_w(0.0).truncate().a11y_hidden());
-    if on { line.fill(color(CURRENT)) } else { line }
+    press_row(if on { line.fill(color(CURRENT)) } else { line })
 }
 
 /// `.vp`: who is in a room's call, each with what they have on.
@@ -144,15 +146,11 @@ fn person(calls: &Calls, channel_id: &str, p: &Participant, here: Option<&InCall
         crate::chat::face(&p.member_id, &p.name, 24.0)
     };
     let mut avatar = el().size(24.0, 24.0).child(face);
-    if speaking {
-        // `.vp.speaking img`: a ring in --speak, 2 points off the face.
-        avatar = avatar.child(
-            el().key(format!("voice/{channel_id}/{}/speaking", p.member_id))
-                .absolute(-4.0, -4.0)
-                .size(32.0, 32.0)
-                .radius(16.0)
-                .border(2.0, color(SPEAK)),
-        );
+    if here.is_some() {
+        // `.vp.speaking img`: a ring in --speak, 2 points off the face. It stays for everyone in
+        // your call and only its colour comes and goes, so speech that starts and stops often
+        // fades the ring rather than blinking it.
+        avatar = avatar.child(speaking_ring(format!("voice/{channel_id}/{}/speaking", p.member_id), speaking, 32.0, 16.0, -4.0));
     }
     let mut flags = row().gap(6.0).center_y();
     let mut said = vec![p.name.clone()];
@@ -205,12 +203,15 @@ pub fn connected_panel(s: &Shell) -> Option<El> {
         .grow(1.0)
         .min_w(0.0)
         .child(
+            // Joining turns to Voice connected when the room answers your join: the mark's colour
+            // moves from waiting to speaking and the words cross over.
             row()
                 .key("call/status")
                 .gap(6.0)
                 .center_y()
+                .motion(motion::STATE)
                 .child(icon(&icons::SIGNAL, 14.0).color(color(tint)))
-                .child(text(status).font(STRONG).color(color(tint))),
+                .child(status_words(status, tint)),
         )
         .child({
             // Where the call is, which opens its conversation from wherever you are.
@@ -225,7 +226,7 @@ pub fn connected_panel(s: &Shell) -> Option<El> {
                 .hover_group()
                 .group_color(color(TEXT))
                 .truncate()
-                .on_press(move |s: &mut Shell| super::join(s, &channel))
+                .on_press_tx(nav(move |s: &mut Shell| super::join(s, &channel)))
         });
     let noise = icon_button(
         "call/noise",
@@ -256,6 +257,11 @@ pub fn connected_panel(s: &Shell) -> Option<El> {
             .key("call")
             .role("region")
             .label("Voice connected")
+            // It rises from the window's bottom edge, where it sits, as you join; joining is a
+            // cut for the conversation it opens, so the panel plays its entrance even then.
+            .transition(rises())
+            .transition_motion(motion::REVEAL_IN, motion::REVEAL_OUT)
+            .enter_in_instant()
             .w_full()
             .pt(10.0)
             .px(10.0)
@@ -289,7 +295,7 @@ pub fn bar(s: &Shell) -> Option<El> {
     };
     let mute = if calls.silent() { ("Unmute", &icons::MIC_OFF) } else { ("Mute", &icons::MIC) };
     let channel = call.channel_id.clone();
-    let open = button("callbar/open", "Open call", false).on_press(move |s: &mut Shell| super::join(s, &channel));
+    let open = button("callbar/open", "Open call", false).on_press_tx(nav(move |s: &mut Shell| super::join(s, &channel)));
     let leave = icon_button("callbar/leave", "Leave the call", &icons::PHONE_OFF, 32.0)
         .hover_fill(color(LIVE))
         .on_press(super::disconnect);
@@ -298,6 +304,9 @@ pub fn bar(s: &Shell) -> Option<El> {
             .key("callbar")
             .role("region")
             .label(format!("{status} in {room}"))
+            // Leaving from it closes it up softly; going to another place shows it at once.
+            .transition(motion::reveal())
+            .transition_motion(motion::REVEAL_IN, motion::REVEAL_OUT)
             .w_full()
             .h(44.0)
             .px(16.0)
@@ -305,8 +314,8 @@ pub fn bar(s: &Shell) -> Option<El> {
             .center_y()
             .fill(color(DOCK))
             .border_sides([1.0, 0.0, 1.0, 0.0], color(LINE))
-            .child(icon(&icons::SIGNAL, 14.0).color(color(tint)))
-            .child(text(status).key("callbar/status").font(STRONG).color(color(tint)).a11y_hidden())
+            .child(icon(&icons::SIGNAL, 14.0).color(color(tint)).motion(motion::STATE))
+            .child(status_words(status, tint).a11y_hidden())
             .child(text(who).key("callbar/where").font(SMALL).color(color(MUTED)).truncate().min_w(0.0).shrink().a11y_hidden())
             .child(el().grow(1.0))
             .child(me_button("callbar/mute", mute, calls.silent()).help(mute.0).on_press(super::toggle_mute))
@@ -348,8 +357,11 @@ pub fn user_buttons(s: &Shell) -> [El; 2] {
     ]
 }
 
+/// Mute and deafen are pressed tens of times a call: the press shows at once, the red comes and
+/// goes on a short colour change, and the icon swaps in place.
 fn me_button(key: &str, (said, glyph): (&str, &'static Icon), on: bool) -> El {
-    el().key(key.to_owned())
+    let button = el()
+        .key(key.to_owned())
         .role("button")
         .label(said)
         .checked(on)
@@ -359,8 +371,46 @@ fn me_button(key: &str, (said, glyph): (&str, &'static Icon), on: bool) -> El {
         .radius(8.0)
         .hover_group()
         .hover_fill(color(HOVER))
-        .child(icon(glyph, 18.0).color(color(if on { LIVE } else { MUTED })).group_color(color(if on { LIVE } else { TEXT })))
+        .motion(motion::STATE)
+        .child(icon(glyph, 18.0).color(color(if on { LIVE } else { MUTED })).group_color(color(if on { LIVE } else { TEXT })));
+    pressable(button, true)
 }
+
+/// The green ring around someone speaking, kept in place while they're quiet so it fades rather
+/// than blinks: `size` across, `inset` outside the face or tile it rings.
+fn speaking_ring(key: String, speaking: bool, size: f32, radius: f32, inset: f32) -> El {
+    el().key(key)
+        .absolute(inset, inset)
+        .size(size, size)
+        .radius(radius)
+        .border(2.0, color(SPEAK).alpha(if speaking { 1.0 } else { 0.0 }))
+        .motion(motion::SPEAKING)
+        .a11y_hidden()
+}
+
+/// The call's state in words, keyed by them so a new state crosses over the old one.
+fn status_words(status: &str, tint: u32) -> El {
+    text(status)
+        .key(format!("call/status/{status}"))
+        .font(STRONG)
+        .color(color(tint))
+        .transition(Transition::opacity())
+        .transition_motion(motion::SWAP, motion::SWAP)
+}
+
+/// The Voice connected panel's entrance: up a little from the window's bottom edge, where it
+/// sits, then out as `motion::reveal` goes.
+fn rises() -> Transition {
+    Transition::asymmetric(Transition::offset(0.0, 8.0).combined(Transition::opacity()), Transition::opacity()).hold_layout()
+}
+
+/// The Join button's breath while a call rings: a green ring that brightens and dims, so a
+/// person reaching you is seen without anything moving. Reduce Motion holds its first, calm pose.
+const BREATH: &[Beat] = &[
+    Beat::new(0.0).opacity(0.35),
+    Beat::new(0.8).opacity(1.0).easing(Easing::EASE_IN_OUT),
+    Beat::new(1.6).opacity(0.35).easing(Easing::EASE_IN_OUT),
+];
 
 /// Over everything: the list of who to ask to join, and an ask to join you got.
 pub fn overlays(s: &Shell) -> Vec<El> {
@@ -438,6 +488,15 @@ fn ring(s: &Shell) -> Option<El> {
         .center()
         .radius(18.0)
         .fill(color(SPEAK))
+        .child(
+            el().key("ring/join/breath")
+                .absolute(-4.0, -4.0)
+                .size(44.0, 44.0)
+                .radius(22.0)
+                .border(2.0, color(SPEAK))
+                .sequence(Sequence::new(BREATH).repeating())
+                .a11y_hidden(),
+        )
         .child(icon(&icons::PHONE, 18.0).color(color(SIDEBAR)))
         .on_press(move |s: &mut Shell| super::accept(s, &join_id));
     Some(
@@ -445,6 +504,13 @@ fn ring(s: &Shell) -> Option<El> {
             .key("ring")
             .role("alertdialog")
             .label(format!("{asked}, in {room}"))
+            // A person reaching you is the one thing the room brings that moves: it slides in from
+            // the window's edge, beside which it's pinned, and fades when answered.
+            .transition(Transition::asymmetric(
+                Transition::offset(12.0, 0.0).combined(Transition::opacity()),
+                Transition::opacity(),
+            ))
+            .transition_motion(motion::TOAST_IN, motion::TOAST_OUT)
             .w(320.0)
             .padding(12.0)
             .gap(12.0)
@@ -461,7 +527,7 @@ fn ring(s: &Shell) -> Option<El> {
                     .child(text(room).key("ring/where").font(SMALL).color(color(MUTED)).truncate()),
             )
             .child(decline)
-            .child(join),
+            .child(pressable(join, true)),
     )
 }
 
@@ -766,16 +832,16 @@ fn camera_tile(calls: &Calls, tile: &Tile, width: f32) -> El {
             camera = camera.center().child(face.a11y_hidden());
         }
     }
-    if speaking {
-        // `.tile.speaking`: an inset line in --speak.
-        camera = camera.child(
-            el().key(format!("stage/camera/{key}/speaking"))
-                .absolute(0.0, 0.0)
-                .size(width, height)
-                .radius(10.0)
-                .border(2.0, color(SPEAK)),
-        );
-    }
+    // `.tile.speaking`: an inset line in --speak, kept in place so it fades as speech comes and goes.
+    camera = camera.child(
+        el().key(format!("stage/camera/{key}/speaking"))
+            .absolute(0.0, 0.0)
+            .size(width, height)
+            .radius(10.0)
+            .border(2.0, color(SPEAK).alpha(if speaking { 1.0 } else { 0.0 }))
+            .motion(motion::SPEAKING)
+            .a11y_hidden(),
+    );
     let muted = !tile.you && calls.call_here_muted(tile.member);
     let name = if tile.elsewhere { format!("{}, another device", tile.name) } else { tile.name.to_owned() };
     camera.child(plate(&name, muted.then_some(&icons::MIC_OFF)))

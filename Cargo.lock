@@ -6985,6 +6985,7 @@ dependencies = [
  "sha2",
  "tempfile",
  "tokio",
+ "unicode-segmentation",
  "uplink-core",
  "url",
  "vt100",

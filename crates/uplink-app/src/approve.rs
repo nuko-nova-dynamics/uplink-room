@@ -7,19 +7,23 @@ use serde::Deserialize;
 use serde_json::{Map, Value};
 
 use crate::icons;
-use crate::inbox::button;
-use crate::look::{BODY, HOVER, LINE, MUTED, RAISED, SMALL, TEXT, WAIT, color};
-use crate::runs::{FAILED, primary};
+use crate::inbox::button_with;
+use crate::look::{BODY, HOVER, LINE, MUTED, ON_PRIMARY, RAISED, SMALL, SPEAK, STRONG, TEXT, WAIT, color, motion, spinning};
+use crate::runs::{FAILED, primary_with};
 use crate::shell::Shell;
 
 /// `.decide .lbl`: 12 px at 600.
 const NEEDS_YOU: rune::TextStyle = rune::TextStyle { weight: 600.0, ..SMALL };
 
-/// Answers on their way to the room, and the last one it refused.
+/// Answers on their way to the room, the ones it took, and the last one it refused.
 #[derive(Default)]
 pub struct Approvals {
-    /// `run:prompt` for each answer on its way.
-    answering: Vec<String>,
+    /// `run:prompt` for each answer on its way, and whether it allows.
+    answering: Vec<(String, bool)>,
+    /// Answers the room took, until the run view says how they're getting there: the room
+    /// answers the call before its watch tells of the answer, and in between the buttons would
+    /// come back for a moment.
+    given: Vec<(String, bool)>,
     /// The approval the room refused an answer to, and why.
     problem: Option<(String, String)>,
 }
@@ -91,17 +95,30 @@ impl Ask<'_> {
 }
 
 impl Approvals {
-    fn answering(&self, ask: &Ask) -> bool {
-        self.answering.contains(&ask.id())
+    /// The answer on its way to this approval: whether it allows.
+    fn answering(&self, ask: &Ask) -> Option<bool> {
+        let id = ask.id();
+        self.answering.iter().find(|(answering, _)| *answering == id).map(|(_, allow)| *allow)
+    }
+
+    /// The answer the room took for this approval, while the run view doesn't yet say how it's
+    /// getting there: whether it allows.
+    fn given(&self, ask: &Ask) -> Option<bool> {
+        let id = ask.id();
+        let given = self.given.iter().find(|(given, _)| *given == id).map(|(_, allow)| *allow);
+        given.filter(|_| ask.delivery().is_none())
     }
 }
+
+/// How many answers the room took are remembered; each one only bridges a moment.
+const GIVEN_KEPT: usize = 16;
 
 /// Allows or denies an approval (`inbox.answer`). The room refuses an answer to any other
 /// approval than the one named, so a newer one waits for its own.
 fn answer(s: &mut Shell, run_id: &str, prompt_id: &str, allow: bool) {
     let id = format!("{run_id}:{prompt_id}");
     let approvals = &mut s.approvals;
-    if approvals.answering.contains(&id) {
+    if approvals.answering.iter().any(|(answering, _)| *answering == id) {
         return;
     }
     if approvals.problem.as_ref().is_some_and(|(problem, _)| *problem == id) {
@@ -113,11 +130,21 @@ fn answer(s: &mut Shell, run_id: &str, prompt_id: &str, allow: bool) {
     args.insert("runId".into(), Value::from(run_id));
     args.insert("answer".into(), Value::from(if allow { "allow" } else { "deny" }));
     args.insert("promptId".into(), Value::from(prompt_id));
-    s.approvals.answering.push(id.clone());
-    room.call("inbox.answer", args, move |s, _, answer| {
-        s.approvals.answering.retain(|answering| *answering != id);
-        if let Err(problem) = answer {
-            s.approvals.problem = Some((id, problem));
+    s.approvals.answering.push((id.clone(), allow));
+    room.call("inbox.answer", args, move |s, tx, answer| {
+        // The answer came from your press, so what it changes moves rather than cuts.
+        tx.animated();
+        let approvals = &mut s.approvals;
+        approvals.answering.retain(|(answering, _)| *answering != id);
+        approvals.given.retain(|(given, _)| *given != id);
+        match answer {
+            Ok(_) => {
+                approvals.given.push((id, allow));
+                if approvals.given.len() > GIVEN_KEPT {
+                    approvals.given.remove(0);
+                }
+            }
+            Err(problem) => approvals.problem = Some((id, problem)),
         }
     });
 }
@@ -161,7 +188,19 @@ pub fn card(approvals: &Approvals, key: &str, ask: &Ask, may_answer: bool, me: O
     if !answerable {
         return card;
     }
-    let hint = |said: String, tint: u32| text(said).key(format!("{key}/hint")).font(SMALL).color(color(tint)).wrap().mt(10.0).ml(44.0);
+    // A line that comes or goes under the question grows the card open rather than pushing what
+    // follows down in one frame.
+    let hint = |said: String, tint: u32| {
+        text(said)
+            .key(format!("{key}/hint"))
+            .font(SMALL)
+            .color(color(tint))
+            .wrap()
+            .mt(10.0)
+            .ml(44.0)
+            .transition(motion::reveal())
+            .transition_motion(motion::REVEAL_IN, motion::REVEAL_OUT)
+    };
     let delivery = ask.delivery();
     if let Some(locked) = delivery.and_then(locked_detail) {
         return card.child(hint(locked.into(), MUTED));
@@ -169,10 +208,16 @@ pub fn card(approvals: &Approvals, key: &str, ask: &Ask, may_answer: bool, me: O
     if ask.offline {
         return card.child(hint(format!("{} is offline, so an answer can't reach it.", ask.machine()), MUTED));
     }
-    if let (true, Some(last)) = (delivery == Some("pending") || approvals.answering(ask), ask.last) {
+    // Yours, once the room has it, before the run view says so: what you chose, in your words.
+    let yours = approvals.given(ask).map(|allow| ("You", allow));
+    let theirs = ask.last.filter(|_| delivery == Some("pending")).map(|last| {
         let who = if Some(last.by.member_id.as_str()) == me { "You" } else { last.by.name.as_str() };
-        let verb = if last.answer == "allow" { "allowed" } else { "denied" };
-        return card.child(hint(format!("{who} {verb} it. Waiting on {}.", ask.machine()), MUTED));
+        (who, last.answer == "allow")
+    });
+    if let Some((who, allowed)) = yours.or(theirs) {
+        let verb = if allowed { "allowed" } else { "denied" };
+        let said = format!("{who} {verb} it. Waiting on {}.", ask.machine());
+        return card.child(answered(key, said));
     }
     let refused = approvals.problem.as_ref().filter(|(id, _)| *id == ask.id()).map(|(_, problem)| problem.as_str());
     if let Some(failed) = refused.or(delivery.and_then(failed_detail)) {
@@ -181,20 +226,53 @@ pub fn card(approvals: &Approvals, key: &str, ask: &Ask, may_answer: bool, me: O
     card.child(buttons(approvals, key, ask).key(format!("{key}/buttons")).w_full().mt(12.0).justify_end())
 }
 
+/// Where the buttons were once an answer is in: a check, and who answered and what it waits
+/// on. It fades in where they leave, so the answer reads as taken.
+fn answered(key: &str, said: String) -> El {
+    row()
+        .key(format!("{key}/answered"))
+        .w_full()
+        .mt(10.0)
+        .ml(44.0)
+        .gap(6.0)
+        .center_y()
+        .transition(motion::reveal())
+        .transition_motion(motion::REVEAL_IN, motion::REVEAL_OUT)
+        .child(icon(&icons::CHECK, 14.0).color(color(SPEAK)))
+        .child(text(said).key(format!("{key}/hint")).font(SMALL).color(color(MUTED)).wrap().grow(1.0).min_w(0.0))
+}
+
 /// Deny and Allow once on their own, for a row with no room for the card: none while an answer
 /// can't be taken, which the row's state already says.
 pub fn row_buttons(approvals: &Approvals, key: &str, ask: &Ask) -> Option<El> {
     let locked = ask.delivery().is_some_and(|status| locked_detail(status).is_some() || status == "pending");
-    (ask.is_approval() && !locked && !ask.offline).then(|| buttons(approvals, key, ask))
+    let given = approvals.given(ask).is_some();
+    (ask.is_approval() && !locked && !given && !ask.offline).then(|| buttons(approvals, key, ask))
 }
 
-/// `.decide .btns`: they wait while an answer is on its way.
+/// `.decide .btns`: they wait while an answer is on its way, the one you pressed turning over
+/// in place of its words (which keep its width) and the other stepping back.
 fn buttons(approvals: &Approvals, key: &str, ask: &Ask) -> El {
-    let mut deny = button(format!("{key}/deny"), "Deny");
-    let mut allow = primary(&format!("{key}/allow"), "Allow once");
-    if approvals.answering(ask) {
+    let on_its_way = approvals.answering(ask);
+    let face = |label: &str, ink: u32, busy: bool| {
+        let spinner = el()
+            .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+            .center()
+            .child(spinning(icon(&icons::LOADING, 14.0).color(color(ink))));
+        let face = el().child(text(label).font(STRONG).color(color(ink)).opacity(if busy { 0.0 } else { 1.0 }));
+        if busy { face.child(spinner) } else { face }
+    };
+    let mut deny = button_with(format!("{key}/deny"), "Deny", face("Deny", TEXT, on_its_way == Some(false)));
+    let mut allow = primary_with(&format!("{key}/allow"), "Allow once", face("Allow once", ON_PRIMARY, on_its_way == Some(true)));
+    if let Some(allowing) = on_its_way {
         deny = deny.disabled(true);
         allow = allow.disabled(true);
+        // The one not pressed steps back.
+        if allowing {
+            deny = deny.opacity(0.4);
+        } else {
+            allow = allow.opacity(0.4);
+        }
     } else {
         let (run, prompt) = (ask.run_id.to_owned(), ask.prompt_id().to_owned());
         let (run_, prompt_) = (run.clone(), prompt.clone());
@@ -341,7 +419,7 @@ mod tests {
     fn an_answer_on_its_way_holds_every_place_that_shows_the_approval() {
         for (mut rt, key) in both(inbox::show_sample).into_iter().zip(PLACES) {
             assert!(focusable(&rt, &format!("{key}/allow")), "{key}");
-            rt.update(|s, _| s.approvals.answering.push("r-deploy:p-1".into()));
+            rt.update(|s, _| s.approvals.answering.push(("r-deploy:p-1".into(), true)));
             settle(&mut rt);
             assert!(shown(&rt, &format!("{key}/allow")), "{key}");
             assert!(!focusable(&rt, &format!("{key}/allow")), "{key}");
@@ -370,5 +448,56 @@ mod tests {
         assert_eq!(text(&in_channel, "chat/approval/r-deploy/hint"), "T3 Code refused the answer.");
         assert!(focusable(&in_channel, "chat/approval/r-deploy/allow"));
         assert!(focusable(&in_inbox, "inbox/needs-you/t-deploy/allow"));
+    }
+
+    #[test]
+    fn your_answer_shows_where_the_buttons_were_as_soon_as_the_room_takes_it() {
+        let mut rt = shell(|s| chat::show_sample(s, "ch-reef"));
+        rt.update(|s, _| inbox::show_sample(s));
+        settle(&mut rt);
+        let key = "chat/approval/r-deploy";
+        rt.update(|s, _| s.approvals.answering.push(("r-deploy:p-1".into(), true)));
+        settle(&mut rt);
+        assert!(shown(&rt, &format!("{key}/allow")), "the buttons wait while it's on its way");
+        rt.update(|s, _| {
+            s.approvals.answering.clear();
+            s.approvals.given.push(("r-deploy:p-1".into(), true));
+        });
+        settle(&mut rt);
+        assert_eq!(text(&rt, &format!("{key}/hint")), "You allowed it. Waiting on build-linux.");
+        assert!(!shown(&rt, &format!("{key}/allow")), "no gap before the run view says so");
+    }
+
+    #[test]
+    fn motion_gate() {
+        use rune::motion_gate::{self, AllowRow, Job, Recording, Run};
+        const ALLOW: &[AllowRow] = &[];
+
+        /// Allow once in the conversation: the button turns over while the answer is on its
+        /// way, then the room takes it and the answer shows where the buttons were.
+        fn allow() -> Recording {
+            let mut state = Shell::default();
+            state.teams = sample::teams(&["Nuko Nova"]);
+            chat::show_sample(&mut state, "ch-reef");
+            inbox::show_sample(&mut state);
+            let mut r = Run::new(Runtime::new(state, view, (1320.0, 840.0), Env::new(true, 1.0)), 120.0);
+            r.idle(1.0);
+            r.step();
+            // No room here: the press marks the answer on its way as `answer` would.
+            r.act("allow", |rt| {
+                Run::tap(rt, "chat/approval/r-deploy/allow");
+                rt.update(|s, _| s.approvals.answering.push(("r-deploy:p-1".into(), true)));
+            });
+            r.play(0.5);
+            r.rt.update(|s, tx| {
+                tx.animated();
+                s.approvals.answering.clear();
+                s.approvals.given.push(("r-deploy:p-1".into(), true));
+            });
+            r.play(1.5);
+            r.rec
+        }
+
+        motion_gate::gate_rows(vec![("approve/allow".into(), Box::new(allow) as Job)], ALLOW);
     }
 }

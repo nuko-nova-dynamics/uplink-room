@@ -434,6 +434,37 @@ const SCENES: &[Scene] = &[
     ("setup-machine", |s| setup::show_sample(s, setup::Step::Machine)),
     ("setup-agents", |s| setup::show_sample(s, setup::Step::Agents)),
     ("setup-done", setup::show_sample_done),
+    // Names, counts and emptiness that break layouts. Every change to a view snaps these.
+    ("stress-names", |s| {
+        s.teams = sample::teams(&[sample::LONG_TEAM, "Q"]);
+        let now_ms = inbox::wall_ms();
+        people::show_sample_with(s, sample::stress_members(), sample::stress_presence(now_ms), sample::stress_roster(), serde_json::json!([]));
+        s.chat.apply_channels(Ok(sample::stress_channels(&[0, 0, 0, 0, 3, 1, 12])));
+        s.place = shell::Place::Inbox;
+        s.members_open = true;
+    }),
+    ("stress-counts", |s| {
+        s.teams = sample::teams(&["Nuko Nova", "Miami Web"]);
+        let now_ms = inbox::wall_ms();
+        people::show_sample_with(s, sample::stress_members(), sample::stress_presence(now_ms), sample::stress_roster(), serde_json::json!([]));
+        s.chat.apply_channels(Ok(sample::stress_channels(&[1, 9, 10, 99, 100, 1284])));
+        s.inbox.apply(Ok(sample::stress_inbox(now_ms, 1284)));
+    }),
+    ("stress-counts-chat", |s| {
+        s.teams = sample::teams(&["Nuko Nova", "Miami Web"]);
+        let now_ms = inbox::wall_ms();
+        people::show_sample_with(s, sample::stress_members(), sample::stress_presence(now_ms), sample::stress_roster(), serde_json::json!([]));
+        s.chat.apply_channels(Ok(sample::stress_channels(&[1, 9, 10, 99, 100, 1284])));
+        chat::open(s, "ch-general");
+        s.chat.apply_messages("ch-general", Ok(sample::stress_messages()));
+    }),
+    ("stress-empty", |s| {
+        s.teams = sample::teams(&["Nuko Nova"]);
+        let me = serde_json::json!([{ "memberId": sample::JULIO, "name": "Julio", "kind": "person", "role": "member" }]);
+        people::show_sample_with(s, me, serde_json::json!([]), serde_json::json!([]), serde_json::json!([]));
+        s.chat.apply_channels(Ok(serde_json::json!([])));
+        s.inbox.apply(Ok(sample::empty_inbox()));
+    }),
 ];
 
 /// The call's conversation open, as joining a call opens it.
@@ -457,7 +488,9 @@ fn poll(s: &mut Shell, t: f64, tx: &mut rune::Tx) -> bool {
     spaces::poll(s);
     let agents = agents::poll(s, t, tx);
     let settings = settings::poll(s, tx);
-    people::poll(s, t, tx) || inbox || pairs || agents || settings
+    let confirm = shell::poll_confirm(s, t, tx);
+    let chat = chat::poll(s, t, tx);
+    people::poll(s, t, tx) || inbox || pairs || agents || settings || confirm || chat
 }
 
 fn main() {

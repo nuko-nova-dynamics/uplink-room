@@ -463,7 +463,7 @@ pub async fn fresh_session(
     let session = match pair(DEFAULT_URL, None, None).await {
         Ok((session, _)) => session,
         Err(reason) => {
-            println!("Couldn't pair with T3 Code by itself: {reason}");
+            say!("Couldn't pair with T3 Code by itself: {reason}");
             return None;
         }
     };
@@ -480,7 +480,7 @@ pub async fn fresh_session(
     if kept.is_some() {
         return kept;
     }
-    println!("Paired with T3 Code at {}{}.", session.url, until(&session));
+    say!("Paired with T3 Code at {}{}.", session.url, until(&session));
     Some(session)
 }
 

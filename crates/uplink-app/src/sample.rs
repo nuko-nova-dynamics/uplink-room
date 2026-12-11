@@ -576,3 +576,97 @@ pub fn activity(task_id: &str) -> Value {
         entry("task.created", task_id, at(1, 16, 0)),
     ])
 }
+
+/// The stress scenes' long team name: long enough to need truncating everywhere it shows.
+pub const LONG_TEAM: &str = "Aleksandra Wiśniewska-Kowalczyk's Extremely Long Team";
+/// A long person's name, a one-letter one and one that starts with an emoji.
+const LONG_NAME: &str = "Aleksandra Wiśniewska-Kowalczyk";
+/// An agent's name of 60 characters.
+const LONG_AGENT: &str = "Codex the Remarkably Thorough Release and Deployment Checker";
+/// A channel name of 80 characters.
+const LONG_CHANNEL: &str = "release-planning-for-the-spring-launch-across-web-ios-android-and-the-docs-sites";
+
+/// A `teams.members` answer of names that break layouts: long, one letter, an emoji first.
+pub fn stress_members() -> Value {
+    json!([
+        member(JULIO, "Julio", "person"),
+        member("maleks0001", LONG_NAME, "person"),
+        member("mq0000001", "Q", "person"),
+        member("mfox00001", "🦊 Fox", "person"),
+        member("mola000001", "🇵🇱 Ola", "person"),
+        member("mlong00001", LONG_AGENT, "agent"),
+    ])
+}
+
+/// Everyone in `stress_members` around: two using the app, one idle.
+pub fn stress_presence(now_ms: f64) -> Value {
+    json!([
+        { "memberId": "maleks0001", "lastSeenAt": now_ms - 20_000.0, "active": true },
+        { "memberId": "mq0000001", "lastSeenAt": now_ms - 20_000.0, "active": true },
+        { "memberId": "mfox00001", "lastSeenAt": now_ms - 40_000.0, "active": false },
+    ])
+}
+
+/// The long-named agent, with a long line of what it's on.
+pub fn stress_roster() -> Value {
+    json!([{
+        "kind": "agent", "memberId": "mlong00001", "name": LONG_AGENT, "state": "waiting", "runs": 1,
+        "line": "approve a deploy of every site in the spring launch, one after another",
+    }])
+}
+
+/// A `channels.list` answer whose names and counts break layouts: an 80-character channel, and
+/// direct messages with the long, short and emoji names. `mentions` gives each conversation's
+/// mention count in turn (the rest get none).
+pub fn stress_channels(mentions: &[u32]) -> Value {
+    let julio = person(JULIO, "Julio");
+    let mut channels = vec![
+        json!({ "channelId": "ch-long", "kind": "channel", "name": LONG_CHANNEL, "unread": 3, "notify": "all", "readSeq": 1, "lastSeq": 4 }),
+        json!({ "channelId": "ch-general", "kind": "channel", "name": "general", "unread": 4, "notify": "all", "readSeq": 10, "lastSeq": 14 }),
+        json!({ "channelId": "ch-web", "kind": "channel", "name": "web", "unread": 1, "notify": "all", "readSeq": 3, "lastSeq": 4 }),
+        json!({ "channelId": "ch-ops", "kind": "channel", "name": "ops", "unread": 1, "notify": "all", "readSeq": 3, "lastSeq": 4 }),
+    ];
+    for (id, member, name) in [("ch-aleks", "maleks0001", LONG_NAME), ("ch-q", "mq0000001", "Q"), ("ch-fox", "mfox00001", "🦊 Fox")] {
+        channels.push(json!({
+            "channelId": id, "kind": "direct", "name": name, "members": [julio.clone(), person(member, name)],
+            "unread": 1, "notify": "all", "readSeq": 1, "lastSeq": 2,
+        }));
+    }
+    for (channel, n) in channels.iter_mut().zip(mentions.iter().copied().chain(std::iter::repeat(0))) {
+        channel["mentions"] = json!(n);
+    }
+    Value::Array(channels)
+}
+
+/// An `inbox.get` answer with one decision waiting and `done` finished tasks.
+pub fn stress_inbox(now_ms: f64, done: usize) -> Value {
+    let mut inbox = self::inbox(now_ms);
+    inbox["needsYou"].as_array_mut().expect("needsYou is a list").truncate(1);
+    inbox["working"] = json!([]);
+    let template = inbox["done"][0].clone();
+    inbox["done"] = (0..done)
+        .map(|i| {
+            let mut row = template.clone();
+            row["taskId"] = json!(format!("t-done-{i}"));
+            row["title"] = json!(format!("Finished task {}", i + 1));
+            row
+        })
+        .collect();
+    inbox
+}
+
+/// An `inbox.get` answer with nothing in it.
+pub fn empty_inbox() -> Value {
+    json!({ "for": person(JULIO, "Julio"), "needsYou": [], "working": [], "done": [], "proposals": [] })
+}
+
+/// One message with a reaction of 1,284 and two small ones, for the counts scene.
+pub fn stress_messages() -> Value {
+    let mut busy = message("msg-busy", 1, &person("maleks0001", LONG_NAME), at(0, 9, 30), "The spring launch is live on every site.");
+    busy["reactions"] = json!([
+        { "emoji": "🎉", "count": 1284, "mine": true, "names": ["Julio"] },
+        { "emoji": "👍", "count": 9, "mine": false, "names": ["Q"] },
+        { "emoji": "🚀", "count": 1, "mine": false, "names": ["🦊 Fox"] },
+    ]);
+    json!([busy])
+}

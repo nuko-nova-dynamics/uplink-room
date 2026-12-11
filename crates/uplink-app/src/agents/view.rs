@@ -8,10 +8,10 @@ use crate::cat::{self, Cat, Eyes};
 use crate::chat::{self, AgentLook};
 use crate::look::{
     AUTHOR, BODY, COLUMN_WIDTH, CURRENT, DOING, EVENT, FAINT, HOVER, MUTED, NAME, RAISED, SIDEBAR,
-    SPEAK, TEXT, WAIT, color,
+    SPEAK, TEXT, WAIT, color, press_row, pressable,
 };
 use crate::people::Agent;
-use crate::shell::{Place, Shell, head_title};
+use crate::shell::{Place, Shell, head_title, nav};
 
 /// `@keyframes dots`: each typing dot brightens in turn.
 const DOTS: &[Beat] = &[
@@ -88,13 +88,14 @@ fn bot_row(agent: &Agent<'_>, on: bool) -> El {
         .center_y()
         .radius(10.0)
         .hover_fill(color(HOVER))
-        .on_press(move |s: &mut Shell| chat::message(s, &id))
+        // Picking an agent goes there at once, like any place in the sidebar.
+        .on_press_tx(nav(move |s: &mut Shell| chat::message(s, &id)))
         .child(avatar)
         .child(lines);
     if on {
         row = row.current(Current::Page).fill(color(CURRENT));
     }
-    row
+    press_row(row)
 }
 
 /// The main view's header for a conversation with an agent, laid out as a channel's: its cat,
@@ -208,19 +209,19 @@ fn working_line(agents: &Agents, agent: &Agent<'_>, kind: Cat) -> El {
     }
     line = line.child(el().grow(1.0));
     if agents.run_of(agent.member_id).is_some() {
-        line = line.child(
-            el().key("agent/working/stop")
-                .role("button")
-                .label(format!("Stop {}", agent.name))
-                .focusable(true)
-                .px(10.0)
-                .py(2.0)
-                .radius(99.0)
-                .hover_group()
-                .hover_fill(color(RAISED))
-                .on_press(stop)
-                .child(text("Stop").font(EVENT).color(color(MUTED)).group_color(color(TEXT)).a11y_hidden()),
-        );
+        let button = el()
+            .key("agent/working/stop")
+            .role("button")
+            .label(format!("Stop {}", agent.name))
+            .focusable(true)
+            .px(10.0)
+            .py(2.0)
+            .radius(99.0)
+            .hover_group()
+            .hover_fill(color(RAISED))
+            .on_press(stop)
+            .child(text("Stop").font(EVENT).color(color(MUTED)).group_color(color(TEXT)).a11y_hidden());
+        line = line.child(pressable(button, false));
     }
     row().w_full().justify_center().child(line)
 }

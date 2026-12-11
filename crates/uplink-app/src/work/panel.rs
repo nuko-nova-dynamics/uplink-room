@@ -3,7 +3,7 @@
 //! this run once it's done.
 
 use jiff::Timestamp;
-use rune::{El, ScrollSpec, auto_grow, col, edit_access, el, icon, row, text, text_input};
+use rune::{El, ScrollSpec, Tx, auto_grow, col, edit_access, el, icon, row, text, text_input};
 
 use super::board::{primary, run_mark, waiting_names};
 use super::{
@@ -15,9 +15,9 @@ use crate::inbox::{button, format_time, state_label};
 use crate::runs::with_icon;
 use crate::look::{
     BODY, CURRENT, FAINT, FIELD_FOCUS, HEAD_HEIGHT, HOVER, LINE, LINK, LIVE, MUTED, PANEL_WIDTH,
-    RAISED, SIDEBAR, SMALL, SPEAK, STRONG, TAG, TEXT, TITLE, WAIT, color,
+    RAISED, SIDEBAR, SMALL, SPEAK, STRONG, TAG, TEXT, TITLE, WAIT, color, press_row, pressable,
 };
-use crate::shell::{Shell, icon_button};
+use crate::shell::{Shell, icon_button, nav};
 
 const STOPPING: &str = "Stopping…";
 const OFFLINE_STOP: &str = "Stop pending, machine offline";
@@ -38,7 +38,13 @@ pub fn panel(work: &Work) -> El {
         .center_y()
         .child(icon(&icons::TASK, 18.0).color(color(TEXT)))
         .child(text(title).key("task/title").font(TITLE).color(color(TEXT)).truncate().grow(1.0).min_w(0.0))
-        .child(icon_button("task/close", "Close task", &icons::X, 28.0).on_press(|s: &mut Shell| s.work.close_task()));
+        .child(
+            // Closing answers the press, so the panel leaves on the next frame instead of sliding.
+            icon_button("task/close", "Close task", &icons::X, 28.0).on_press_tx(|s: &mut Shell, tx: &mut Tx| {
+                s.work.close_task();
+                tx.instant();
+            }),
+        );
     let panel = col()
         .key("panel")
         .role("complementary")
@@ -107,7 +113,7 @@ fn kv(name: &str, value: El) -> El {
 fn task_actions(card: &Card) -> El {
     let mut actions = row().key("task/actions").w_full().pt(12.0).gap(8.0).center_y();
     if card.all_finished() && !card.settled {
-        actions = actions.child(primary("task/settle".into(), "Settle", None).help("Settle (S in the Inbox)").on_press(settle));
+        actions = actions.child(pressable(primary("task/settle".into(), "Settle", None).help("Settle (S in the Inbox)").on_press(settle), false));
     }
     actions.child(button("task/edit".into(), "Edit").on_press(start_edit))
 }
@@ -155,7 +161,7 @@ fn editing((title_edit, description_edit): &(rune::TextEdit, rune::TextEdit)) ->
         .child(
             row()
                 .gap(8.0)
-                .child(primary("task/edit/save".into(), "Save", None).on_press(save_edit))
+                .child(pressable(primary("task/edit/save".into(), "Save", None).on_press(save_edit), false))
                 .child(button("task/edit/cancel".into(), "Cancel").on_press(|s: &mut Shell| {
                     if let Some(open) = &mut s.work.task {
                         open.edit = None;
@@ -317,7 +323,7 @@ fn facts(work: &Work, open: &Open, card: &Card) -> El {
 
 /// A fact's value, pressed to change it.
 fn picker(key: &str, label: &str, value: &str, open: bool) -> El {
-    row()
+    let picker = row()
         .key(key.to_owned())
         .role("button")
         .label(format!("{label}: {value}"))
@@ -332,7 +338,8 @@ fn picker(key: &str, label: &str, value: &str, open: bool) -> El {
         .hover_group()
         .hover_fill(color(HOVER))
         .child(text(value).key(format!("{key}/value")).font(BODY).color(color(TEXT)).truncate().a11y_hidden())
-        .child(icon(&icons::CHEVRON_DOWN, 16.0).color(color(MUTED)).group_color(color(TEXT)))
+        .child(icon(&icons::CHEVRON_DOWN, 16.0).color(color(MUTED)).group_color(color(TEXT)));
+    press_row(picker)
 }
 
 /// One of a fact's choices, the current one checked.
@@ -354,7 +361,7 @@ fn choice(key: String, said: &str, on: bool) -> El {
     if on {
         line = line.fill(color(CURRENT)).child(icon(&icons::CHECK, 16.0).color(color(TEXT)));
     }
-    line
+    press_row(line)
 }
 
 /// Where the task stands in a plan: what it waits for, its place in a machine's queue and its
@@ -559,7 +566,7 @@ fn runs(work: &Work, card: &Card) -> El {
         if let Some(space) = run.space_id.clone().filter(|_| !card.private) {
             line = line.child(
                 with_icon(&format!("{key}/space"), "Open Space", &icons::COMPUTER, true)
-                    .on_press(move |s: &mut Shell| crate::spaces::open_space(s, &space)),
+                    .on_press_tx(nav(move |s| crate::spaces::open_space(s, &space))),
             );
         }
         list = list.child(line);

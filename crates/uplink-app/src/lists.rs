@@ -8,9 +8,9 @@ use crate::cat::{self, Cat, Eyes};
 use crate::empty;
 use crate::icons;
 use crate::inbox::count;
-use crate::look::{BODY, COLUMN_WIDTH, FAINT, HOVER, MUTED, SMALL, TEXT, UNREAD, color};
+use crate::look::{BODY, COLUMN_WIDTH, FAINT, HOVER, MUTED, SMALL, TEXT, UNREAD, color, grouped, press_row};
 use crate::people::button;
-use crate::shell::Shell;
+use crate::shell::{Shell, nav};
 
 /// Threads: the room doesn't list the threads you're in yet, so this says where they are.
 pub fn threads(s: &Shell) -> El {
@@ -38,7 +38,7 @@ pub fn mentions(s: &Shell) -> El {
     }
     let rows = mentioned.into_iter().map(|(id, name, kind, n)| {
         let channel = id.to_owned();
-        let said = if n == 1 { "1 mention".to_owned() } else { format!("{n} mentions") };
+        let said = if n == 1 { "1 mention".to_owned() } else { format!("{} mentions", grouped(n)) };
         let with = (kind == "direct").then(|| s.chat.directs().find(|d| d.channel_id == id).map(|d| d.with)).flatten();
         let lead = match with {
             Some(with) => crate::chat::face(with, name, 28.0),
@@ -48,8 +48,8 @@ pub fn mentions(s: &Shell) -> El {
                 .child(icon(if kind == "private" { &icons::LOCK } else { &icons::HASH }, 18.0).color(color(MUTED))),
         };
         let name = if kind == "direct" { name.to_owned() } else { format!("#{name}") };
-        list_row(&format!("mentions/{id}"), lead, &name, Some(said.as_str()), true, n)
-        .on_press(move |s: &mut Shell| crate::chat::open_conversation(s, &channel))
+        list_row(&format!("mentions/{id}"), lead, &name, Some(Detail::Count(said.as_str())), true, n)
+            .on_press_tx(nav(move |s: &mut Shell| crate::chat::open_conversation(s, &channel)))
     });
     list("mentions", rows.collect())
 }
@@ -81,8 +81,8 @@ pub fn directs(s: &Shell) -> El {
             None => crate::chat::face(d.with, d.name, 28.0),
         };
         let channel = d.channel_id.to_owned();
-        list_row(&format!("directs/{}", d.channel_id), lead, d.name, d.news.as_deref(), d.unread, d.mentions)
-            .on_press(move |s: &mut Shell| crate::chat::open_conversation(s, &channel))
+        list_row(&format!("directs/{}", d.channel_id), lead, d.name, d.news.as_deref().map(Detail::News), d.unread, d.mentions)
+            .on_press_tx(nav(move |s: &mut Shell| crate::chat::open_conversation(s, &channel)))
     });
     list("directs", rows.collect())
 }
@@ -102,10 +102,19 @@ fn list(key: &str, rows: Vec<El>) -> El {
         .child(col().key(format!("{key}/list")).role("list").w_full().max_w(COLUMN_WIDTH).gap(2.0).children(rows))
 }
 
-/// One conversation: its face or mark, its name, a quiet line after it, and its count.
-fn list_row(key: &str, lead: El, name: &str, detail: Option<&str>, unread: bool, mentions: usize) -> El {
-    let label = match detail {
-        Some(detail) => format!("{name}, {detail}"),
+/// The quiet words after a row's name.
+enum Detail<'a> {
+    /// How many mentions: short, and read whole, so the name gives way to it.
+    Count(&'a str),
+    /// The latest news: it gives way first, then the name.
+    News(&'a str),
+}
+
+/// One conversation: its face or mark, its name, a quiet line after it, and its count. A long
+/// name truncates before the count beside it moves; the face and the count keep their size.
+fn list_row(key: &str, lead: El, name: &str, detail: Option<Detail>, unread: bool, mentions: usize) -> El {
+    let label = match &detail {
+        Some(Detail::Count(detail) | Detail::News(detail)) => format!("{name}, {detail}"),
         None => name.to_owned(),
     };
     let mut line = row()
@@ -122,13 +131,26 @@ fn list_row(key: &str, lead: El, name: &str, detail: Option<&str>, unread: bool,
         .radius(10.0)
         .hover_fill(color(HOVER))
         .child(lead)
-        .child(text(name).font(if unread { UNREAD } else { BODY }).color(color(if unread { TEXT } else { MUTED })).truncate().a11y_hidden());
-    if let Some(detail) = detail {
-        line = line.child(text(detail).font(SMALL).color(color(FAINT)).truncate().min_w(0.0).shrink().a11y_hidden());
+        .child(
+            text(name)
+                .font(if unread { UNREAD } else { BODY })
+                .color(color(if unread { TEXT } else { MUTED }))
+                .truncate()
+                .min_w(0.0)
+                .shrink()
+                .a11y_hidden(),
+        );
+    match detail {
+        Some(Detail::Count(said)) => line = line.child(text(said).font(SMALL).color(color(FAINT)).a11y_hidden()),
+        Some(Detail::News(said)) => {
+            // Far more willing to give way than the name: the name says which row it is.
+            line = line.child(text(said).font(SMALL).color(color(FAINT)).truncate().min_w(0.0).shrink_by(8.0).a11y_hidden());
+        }
+        None => {}
     }
     line = line.child(el().grow(1.0));
     if mentions > 0 {
         line = line.child(count(mentions));
     }
-    line
+    press_row(line)
 }
