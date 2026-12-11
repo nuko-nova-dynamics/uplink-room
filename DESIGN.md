@@ -62,7 +62,6 @@ The app names no font family, so text is drawn in Rune's default. Sizes and weig
 | Live badge | 11, bold | 1.45 | LIVE |
 | Name over doing | 13 semibold over 12 regular | 1.3 | A member's name over what they're doing |
 | Title | 15, semibold | 1.45 | The sidebar's team name, panel titles, rail initials |
-| Pill | 14, semibold | 1.45 | Who a direct message is with, in its header |
 | Author | 15, semibold | 1.45 | Who wrote a message |
 | Message | 15, regular | 1.5 | A message's text |
 | Compose | 15, regular | 22 px | The composer |
@@ -72,17 +71,31 @@ The app names no font family, so text is drawn in Rune's default. Sizes and weig
 `crates/uplink-app/src/shell.rs` lays the window out in four columns:
 
 - **The team rail**, 72 wide, only when you're in two or more teams: Direct messages, a short divider, each team as a 48 px button with its initials (the first letters of its first two words), then Add a team. A button rounds its corners to 16, and to 14 under the pointer or for the team you're in, which also gets the team-on fill and a 4×28 pill at the rail's edge. The change eases over 0.16 seconds.
-- **The sidebar**, 288 wide. A 56 px header holds the team's name with a chevron, Search and New message. Under it: Inbox, Threads, Mentions (with a count) and Direct messages, then the sections Agents, People, Channels (with its +), your Pairs, Projects, and Voice. At its foot: a notice or the update row, the "Voice connected" panel during a call, and the user bar (your face, your name, mute, deafen and the gear that opens Settings).
-- **The main view** on the ground color, with a 56 px header over what the place shows. A conversation's messages and composer sit in a column at most 780 wide.
+- **The sidebar**, 288 wide. A 56 px header holds the team's name with a chevron, Search and New message (which opens the quick switcher). Under it: Inbox, Threads, Mentions (with a count) and Direct messages, then the sections Agents, People, Channels, your Pairs, Projects, and Voice. Each section's + says what it adds in a tooltip: Agents and People open Settings at Agents and Members, Channels and Voice make a new channel. A section the room says is empty shows one faint row that says what goes there and adds one when pressed. The list fades at an edge with rows hidden under it, and a "More below" chip at its foot scrolls to the end. At its foot: a notice or the update row, the "Voice connected" panel during a call, and the user bar (your face, your name, mute, deafen and the gear that opens Settings).
+- **The main view** on the ground color, with a 56 px header over what the place shows. Every header starts at the left the same way: a 24 px mark (a channel's # or lock, a person's face, an agent's cat, or a place's icon), the name in Strong type, and a quiet Small line after it (a person's status, what an agent is on). A conversation's messages and composer sit in a column at most 780 wide.
+- **The call bar**, 44 tall on the dock color, sits under the main view's header during a call whenever the call's own conversation isn't the one shown: the call's state, its channel and how many are in it, mute, Open call and Leave.
 - **The side panel**, 408 wide, on the sidebar color, with a 56 px header. It shows the members, an open thread, a call's transcript, a task, a shared browser, a run with its terminal's suggestions, a Space's side, or an agent's computer. It sits beside the main view while that leaves the main view at least 408 wide, and over it when the window is narrower.
 
 Popovers sit at the window's root, so no scrolling list clips them.
+
+## Empty and loading
+
+A view with nothing in it yet says so in the middle of the main view (`crates/uplink-app/src/empty.rs`): a 48 px raised round well with the view's icon, a short title in Strong type, one or two lines of Body in the muted color on what goes there, and at most one button for the next step. Loading uses the same layout with the loading icon and no button. Threads, Mentions, Direct messages, the Inbox, a channel or direct message with no messages, and a direct message the room is still making all use it.
+
+## Quick switcher
+
+⌘K on macOS, Ctrl+K elsewhere, or New message opens a 560 wide panel 88 from the window's top over a dimmed window (`crates/uplink-app/src/switcher.rs`): a field, then up to 8 matches (agents, people, channels and the app's places), each with its face or icon, its name, a quiet detail and its kind. Typing narrows them: an exact name first, then names that start with it, words that start with it, names that contain it, and names that have its letters in order. Up and Down pick (the picked row takes the current fill), Return opens, and Escape or a press outside closes it.
+
+## Keys
+
+- Escape closes the topmost thing that's open: a dialog, a popover, the quick switcher, then the side panel.
+- Every control that does something is reachable with Tab, in reading order.
 
 ## Rows and buttons
 
 - A sidebar row is padded 8 by 6, with a 10 gap between its icon and label, rounded to 8. It takes the hover fill under the pointer and the current fill for the place the main view shows.
 - A section heading is Section type in the faint color, with its + at the right.
-- An icon button is round, holding one icon, and takes the hover fill under the pointer.
+- An icon button is round, holding one icon, and takes the hover fill under the pointer. Its tooltip names what it does.
 - Icons are MingCute (Apache-2.0), in the line style; a control that is on uses the fill style, as noise suppression does (`crates/uplink-app/src/icons.rs`).
 
 ## Conversations

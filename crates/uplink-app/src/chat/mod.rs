@@ -47,6 +47,9 @@ pub struct Chat {
     problem: Option<String>,
     /// The direct message the room just opened for you, until `channels.list` lists it.
     opening: Option<String>,
+    /// Who the direct message being opened is with, by member id and name, from the press on
+    /// their row until the conversation opens, so the main view says it's on its way.
+    pending: Option<(String, String)>,
     channels_watch: Option<Watch>,
     members_watch: Option<Watch>,
     /// Your Pairs, as conversations to open (pairs.rs keeps them up to date). A Pair is outside
@@ -558,6 +561,22 @@ impl Chat {
             .collect()
     }
 
+    /// The team's channels you can see, by id and name, each with whether it's private, in the
+    /// sidebar's order.
+    pub(crate) fn channels(&self) -> Vec<(&str, &str, bool)> {
+        self.channels
+            .iter()
+            .flatten()
+            .filter(|c| (c.kind == "channel" || c.kind == "private") && !c.closed)
+            .map(|c| (c.channel_id.as_str(), c.name.as_str(), c.kind == "private"))
+            .collect()
+    }
+
+    /// Whether `channels.list` has answered yet.
+    pub(crate) fn listed(&self) -> bool {
+        self.channels.is_some()
+    }
+
     /// Whether the team's conversations include `id`; None before their first answer.
     pub fn lists(&self, id: &str) -> Option<bool> {
         self.channels.as_ref().map(|channels| channels.iter().any(|c| c.channel_id == id))
@@ -631,6 +650,28 @@ impl Chat {
     pub fn close(&mut self) {
         self.open = None;
         self.thread = None;
+        self.pending = None;
+    }
+
+    /// Who the direct message being opened is with, by member id and name, until it opens.
+    pub fn pending(&self) -> Option<(&str, &str)> {
+        self.pending.as_ref().map(|(id, name)| (id.as_str(), name.as_str()))
+    }
+
+    /// What the room last refused, such as opening a direct message.
+    pub(crate) fn problem(&self) -> Option<&str> {
+        self.problem.as_deref()
+    }
+
+    /// The team's conversations with unread messages that mention you or reply to you, by id,
+    /// name and kind (channel, private or direct), each with how many.
+    pub(crate) fn mentioned(&self) -> Vec<(&str, &str, &str, usize)> {
+        self.channels
+            .iter()
+            .flatten()
+            .filter(|c| c.mentions > 0 && !c.closed)
+            .map(|c| (c.channel_id.as_str(), c.name.as_str(), c.kind.as_str(), c.mentions))
+            .collect()
     }
 
     fn draft(&mut self, id: &str) -> &mut TextEdit {
@@ -684,6 +725,7 @@ pub(crate) fn open(s: &mut Shell, channel_id: &str) {
     let read_at_open = channel.unread().then_some(channel.read_seq);
     s.place = Place::Conversation;
     s.chat.thread = None;
+    s.chat.pending = None;
     s.chat.open = Some(Open {
         channel_id: channel_id.to_owned(),
         messages: None,
@@ -813,6 +855,21 @@ pub fn message(s: &mut Shell, member: &str) {
         open(s, &id);
         return;
     }
+    // Until the room opens it, the main view shows who it's with and that it's on its way, and
+    // their row shows as picked.
+    let name = s
+        .chat
+        .names
+        .get(member)
+        .cloned()
+        .or_else(|| s.people.agents(&s.chat).into_iter().find(|a| a.member_id == member).map(|a| a.name.to_owned()))
+        .or_else(|| s.people.others(&s.chat).into_iter().find(|(id, ..)| id == member).map(|(_, name, _)| name))
+        .unwrap_or_default();
+    s.place = Place::Conversation;
+    s.chat.open = None;
+    s.chat.thread = None;
+    s.chat.problem = None;
+    s.chat.pending = Some((member.to_owned(), name));
     let (Some(room), Some(team)) = (&s.room, &s.chat.team) else { return };
     let mut args = team_args(team);
     args.insert("memberIds".into(), Value::Array(vec![Value::String(member.to_owned())]));

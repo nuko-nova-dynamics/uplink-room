@@ -337,6 +337,21 @@ impl People {
         people
     }
 
+    /// The team's people other than you, each with their id, name and the hint the sidebar gives
+    /// them (what they're doing, Away, or when they were last here), for the quick switcher.
+    pub(crate) fn others(&self, chat: &Chat) -> Vec<(String, String, Option<String>)> {
+        self.everyone(chat)
+            .into_iter()
+            .filter(|p| !p.me && p.member.kind != "agent")
+            .map(|p| (p.member.member_id.clone(), p.member.name.clone(), p.hint()))
+            .collect()
+    }
+
+    /// Whether the member list has answered with anyone yet.
+    pub(crate) fn known(&self, chat: &Chat) -> bool {
+        !self.everyone(chat).is_empty()
+    }
+
     /// The team's agents, by name. `chat` names the channel a call is in.
     pub fn agents<'a>(&'a self, chat: &'a Chat) -> Vec<Agent<'a>> {
         self.everyone(chat)
@@ -575,13 +590,14 @@ pub fn sidebar_rows(people: &People, chat: &Chat, place: Place) -> Vec<El> {
             .map(|d| person_row(chat, place, d.with, d.name, None, Some(d))),
     );
     rows.extend(chat::group_rows(chat, place));
-    let said = format!("{online} online");
+    // Before the member list answers, no count: "0 online" would read as everyone being away.
+    let said = if everyone.is_empty() { String::new() } else { format!("{online} online") };
     // `.row`: All members opens the member list, as Discord's does.
     rows.push(
         row()
             .key("people/all")
             .role("button")
-            .label(format!("All members, {said}"))
+            .label(if said.is_empty() { "All members".to_owned() } else { format!("All members, {said}") })
             .focusable(true)
             .w_full()
             .min_h(32.0)
@@ -606,7 +622,7 @@ pub fn sidebar_rows(people: &People, chat: &Chat, place: Place) -> Vec<El> {
                     .grow(1.0)
                     .a11y_hidden(),
             )
-            .child(text(said).key("people/all/hint").font(SMALL).color(color(FAINT)).a11y_hidden()),
+            .children((!said.is_empty()).then(|| text(said).key("people/all/hint").font(SMALL).color(color(FAINT)).a11y_hidden())),
     );
     rows
 }
@@ -622,7 +638,8 @@ fn person_row(
 ) -> El {
     let hint = person.and_then(Person::hint);
     let unread = direct.is_some_and(|d| d.unread);
-    let on = place == Place::Conversation && direct.is_some_and(|d| chat.is_open(d.channel_id));
+    let on = place == Place::Conversation
+        && (direct.is_some_and(|d| chat.is_open(d.channel_id)) || chat.pending().is_some_and(|(member, _)| member == id));
     let label = [Some(name.to_owned()), hint.clone(), direct.and_then(|d| d.news.clone())]
         .into_iter()
         .flatten()

@@ -397,3 +397,25 @@ fn the_team_just_made_or_joined_opens_when_your_teams_load() {
     assert_eq!(step(&mut rt), Some(Step::Welcome), "a computer without its first-run setup gets it next");
     assert!(said(&rt, "setup/lead").contains("Welcome to Reef Lab."));
 }
+
+/// The keys Tab visits from the start of the dialog, in order.
+fn tab_order(rt: &mut Runtime<Shell>, presses: usize) -> Vec<String> {
+    let mut order = Vec::new();
+    for _ in 0..presses {
+        rt.key(KeyEvent { key: Key::Tab, mods: Mods::default() });
+        settle(rt);
+        if let Some(key) = rt.elements().into_iter().find(|e| e.focused && !e.exiting).and_then(|e| e.key) {
+            order.push(key);
+        }
+    }
+    order
+}
+
+#[test]
+fn tab_goes_through_the_form_in_reading_order() {
+    // The name field has focus as the step opens; Tab goes on through the buttons as they read,
+    // then back round to the field.
+    let mut rt = at(Step::Machine);
+    let order = tab_order(&mut rt, 4);
+    assert_eq!(order, ["setup/back", "setup/skip", "setup/next", "setup/machine/name"]);
+}

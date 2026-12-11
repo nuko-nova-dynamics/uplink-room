@@ -13,9 +13,11 @@ mod browsers;
 mod cat;
 mod chat;
 mod desktop;
+mod empty;
 mod files;
 mod icons;
 mod inbox;
+mod lists;
 mod look;
 mod markdown;
 mod notes;
@@ -31,6 +33,7 @@ mod settings;
 mod setup;
 mod shell;
 mod spaces;
+mod switcher;
 mod work;
 
 use rune::{App, AppSpec, Chrome};
@@ -72,26 +75,92 @@ const SCENES: &[Scene] = &[
     ("voice", |s| {
         s.teams = sample::teams(&["Nuko Nova"]);
         calls::sample::show(s);
+        in_call(s);
     }),
     ("voice-cameras", |s| {
         s.teams = sample::teams(&["Nuko Nova"]);
         calls::sample::show_cameras(s);
+        in_call(s);
     }),
     ("voice-screen", |s| {
         s.teams = sample::teams(&["Nuko Nova"]);
         calls::sample::show_screen(s);
+        in_call(s);
     }),
     ("voice-share-picker", |s| {
         s.teams = sample::teams(&["Nuko Nova"]);
         calls::sample::show_share_picker(s);
+        in_call(s);
     }),
     ("voice-camera-picker", |s| {
         s.teams = sample::teams(&["Nuko Nova"]);
         calls::sample::show_camera_picker(s);
+        in_call(s);
     }),
     ("voice-ring", |s| {
         s.teams = sample::teams(&["Nuko Nova"]);
         calls::sample::show_ring(s);
+    }),
+    ("first-run", |s| {
+        s.teams = sample::teams(&["Nuko Nova"]);
+    }),
+    ("threads-empty", |s| {
+        s.teams = sample::teams(&["Nuko Nova"]);
+        people::show_sample(s);
+        chat::show_sample_channels(s);
+        s.place = shell::Place::Threads;
+    }),
+    ("mentions", |s| {
+        s.teams = sample::teams(&["Nuko Nova", "Miami Web"]);
+        people::show_sample(s);
+        chat::show_sample_channels(s);
+        s.place = shell::Place::Mentions;
+    }),
+    ("mentions-empty", |s| {
+        s.teams = sample::teams(&["Nuko Nova"]);
+        s.place = shell::Place::Mentions;
+    }),
+    ("direct-messages", |s| {
+        s.teams = sample::teams(&["Nuko Nova", "Miami Web"]);
+        people::show_sample(s);
+        chat::show_sample_channels(s);
+        s.place = shell::Place::DirectMessages;
+    }),
+    ("direct-messages-empty", |s| {
+        s.teams = sample::teams(&["Nuko Nova"]);
+        s.place = shell::Place::DirectMessages;
+    }),
+    ("channel-empty", |s| {
+        s.teams = sample::teams(&["Nuko Nova"]);
+        people::show_sample(s);
+        chat::show_sample_channels(s);
+        chat::open(s, "ch-general");
+        s.chat.apply_messages("ch-general", Ok(serde_json::json!([])));
+    }),
+    ("direct-empty", |s| {
+        s.teams = sample::teams(&["Nuko Nova"]);
+        people::show_sample(s);
+        chat::show_sample_channels(s);
+        chat::open(s, "ch-maria");
+        s.chat.apply_messages("ch-maria", Ok(serde_json::json!([])));
+    }),
+    ("agent-opening", |s| {
+        s.teams = sample::teams(&["Nuko Nova"]);
+        people::show_sample(s);
+        chat::show_sample_channels(s);
+        chat::message(s, "mhermes001");
+    }),
+    ("switcher", |s| {
+        s.teams = sample::teams(&["Nuko Nova"]);
+        people::show_sample(s);
+        chat::show_sample_channels(s);
+        switcher::show_sample(s, "he");
+    }),
+    ("voice-elsewhere", |s| {
+        s.teams = sample::teams(&["Nuko Nova"]);
+        people::show_sample(s);
+        calls::sample::show(s);
+        chat::show_sample(s, "ch-reef");
     }),
     ("inbox", |s| {
         s.teams = sample::teams(&["Nuko Nova", "Miami Web"]);
@@ -367,6 +436,12 @@ const SCENES: &[Scene] = &[
     ("setup-done", setup::show_sample_done),
 ];
 
+/// The call's conversation open, as joining a call opens it.
+fn in_call(s: &mut Shell) {
+    chat::open(s, "ch-build");
+    s.chat.apply_messages("ch-build", Ok(sample::messages("ch-build")));
+}
+
 /// Settings open at `section`, over the sample team.
 fn settings_scene(s: &mut Shell, section: settings::Section) {
     s.teams = sample::teams(&["Nuko Nova"]);
@@ -410,6 +485,8 @@ fn main() {
         ..Chrome::DEFAULT
     })
     .standard_menus()
+    // ⌘K or Ctrl+K opens the quick switcher, wherever focus is.
+    .on_key_capture(switcher::key)
     .on_open_url(desktop::open_url)
     .on_quit(desktop::on_quit);
     let handle = app.handle();

@@ -262,6 +262,17 @@ pub fn teams_loaded(s: &mut Shell, me: &str) {
 }
 
 /// Opens the first-run setup at its welcome.
+/// What this computer is called in setup's words: a Mac, a PC or a computer.
+pub(crate) fn device() -> &'static str {
+    if cfg!(target_os = "macos") {
+        "Mac"
+    } else if cfg!(target_os = "windows") {
+        "PC"
+    } else {
+        "computer"
+    }
+}
+
 pub fn first_run(s: &mut Shell) {
     let setup = &mut s.setup;
     setup.step = Some(Step::Welcome);
@@ -269,7 +280,7 @@ pub fn first_run(s: &mut Shell) {
     setup.problem = None;
     setup.permissions = permissions::read();
     setup.opened.clear();
-    let device = if cfg!(target_os = "macos") { "Mac" } else { "computer" };
+    let device = device();
     let name = match setup.first_name() {
         "" => format!("My {device}"),
         first => format!("{first}'s {device}"),

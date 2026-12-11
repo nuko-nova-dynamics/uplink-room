@@ -105,7 +105,9 @@ fn kind_said(kind: &str) -> &'static str {
 
 pub(super) fn view(s: &Shell) -> El {
     let settings = &s.settings;
-    let Some(data) = &settings.github.accounts else { return page("GitHub", None, Vec::new()) };
+    let Some(data) = &settings.github.accounts else {
+        return page("GitHub", None, vec![hint("Reading connected GitHub accounts\u{2026}").key("settings/github/loading")]);
+    };
     let now = settings.now_ms;
     // An expired connect can't be confirmed; it stops showing without waiting for the room.
     let live: Vec<&Connect> = settings.github.connects.iter().filter(|c| c.expires_at > now).collect();

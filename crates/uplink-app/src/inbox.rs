@@ -674,7 +674,20 @@ pub fn view(s: &Shell) -> El {
                 .wrap(),
         );
     }
-    let Some(data) = &inbox.data else { return body };
+    let Some(data) = &inbox.data else {
+        // Before the room's first answer, or with no room to ask.
+        return body.child(if s.room.is_some() {
+            crate::empty::loading("inbox/loading", "Loading your Inbox\u{2026}")
+        } else {
+            crate::empty::state(
+                "inbox/empty",
+                &crate::icons::INBOX,
+                "Nothing needs you yet",
+                "What agents and teammates need from you lands here, with what's working and what's done. Start by messaging an agent.",
+                Some(crate::people::button("inbox/empty/start", "Message an agent", true).on_press(crate::switcher::open)),
+            )
+        });
+    };
     let me = data.whose.as_ref().map(|w| w.member_id.as_str());
     let needs = inbox.shown(Section::NeedsYou);
     let working = inbox.shown(Section::Working);

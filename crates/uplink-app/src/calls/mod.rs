@@ -27,7 +27,7 @@ use uplink_core::room::RoomApiError;
 use crate::room::{Answer, Watch};
 use crate::shell::Shell;
 
-pub use view::{connected_panel, overlays, stage, user_buttons, voice_rooms};
+pub use view::{bar, connected_panel, overlays, stage, user_buttons, voice_rooms};
 
 /// callSession.ts: `heartbeatMs ?? 20_000`; the room keeps a join 60 seconds without one.
 const HEARTBEAT: Duration = Duration::from_secs(20);
