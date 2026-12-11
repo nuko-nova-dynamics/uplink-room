@@ -16,7 +16,7 @@ use serde_json::{Map, Value};
 use crate::room::{Answer, Room, Watch};
 use crate::shell::{Place, Shell};
 
-pub use view::{channel_rows, conversation, group_rows, head, thread_panel};
+pub use view::{approvals, channel_rows, conversation, group_rows, head, thread_panel};
 pub(crate) use view::{face, mentions};
 
 /// Messages a conversation opens with, and how many more each scroll to the top loads
@@ -97,6 +97,8 @@ struct Channel {
     /// A direct message's live runs.
     #[serde(default)]
     runs: Vec<DirectRun>,
+    /// Where tasks from its calls go.
+    project_id: Option<String>,
     /// Who created a private channel.
     created_by: Option<String>,
     /// In a Pair: your id there, which is on what you write.
@@ -477,6 +479,7 @@ impl Chat {
                 members: pair.people.into_iter().map(|(id, name)| Author { member_id: id, name, kind: "person".into() }).collect(),
                 runs: Vec::new(),
                 created_by: None,
+                project_id: None,
                 you: pair.you,
                 ended: pair.ended,
             })
@@ -625,7 +628,7 @@ fn team_args(team: &str) -> Map<String, Value> {
 }
 
 /// Opens a conversation in the main view, live.
-fn open(s: &mut Shell, channel_id: &str) {
+pub(crate) fn open(s: &mut Shell, channel_id: &str) {
     let Some(channel) = s.chat.channel(channel_id) else { return };
     let read_at_open = channel.unread().then_some(channel.read_seq);
     s.place = Place::Conversation;
@@ -640,6 +643,7 @@ fn open(s: &mut Shell, channel_id: &str) {
     });
     watch_messages(s);
     mark_read(s);
+    crate::notes::watch_channel(s, channel_id);
 }
 
 /// Opens a conversation in the main view: a channel, a direct message or a Pair.
@@ -834,6 +838,7 @@ fn mark_read(s: &mut Shell) {
 
 /// Opens the replies to `root` in the side panel, live.
 fn open_thread(s: &mut Shell, root: &str) {
+    s.notes.close_transcript();
     s.chat.thread = Some(Thread {
         root: root.to_owned(),
         replies: None,

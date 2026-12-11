@@ -6,11 +6,13 @@
 #![forbid(unsafe_code)]
 
 mod account;
+mod approve;
 mod cat;
 mod chat;
 mod icons;
 mod inbox;
 mod look;
+mod notes;
 mod pairs;
 mod pop;
 mod people;
@@ -64,6 +66,18 @@ const SCENES: &[Scene] = &[
     ("inbox", |s| {
         s.teams = sample::teams(&["Nuko Nova", "Miami Web"]);
         inbox::show_sample(s);
+    }),
+    ("approvals-channel", |s| {
+        s.teams = sample::teams(&["Nuko Nova", "Miami Web"]);
+        people::show_sample(s);
+        chat::show_sample(s, "ch-reef");
+        inbox::show_sample(s);
+    }),
+    ("approvals-sent", |s| {
+        s.teams = sample::teams(&["Nuko Nova", "Miami Web"]);
+        people::show_sample(s);
+        chat::show_sample(s, "ch-reef");
+        approve::show_sample_answered(s);
     }),
     ("runs-panel", |s| {
         s.teams = sample::teams(&["Nuko Nova", "Miami Web"]);
@@ -156,6 +170,27 @@ const SCENES: &[Scene] = &[
         people::show_sample(s);
         chat::show_sample(s, "ch-maria");
         chat::write_sample(s, "Reading them now.");
+    }),
+    ("transcripts", |s| {
+        s.teams = sample::teams(&["Nuko Nova", "Miami Web"]);
+        people::show_sample(s);
+        notes::sample::show(s);
+    }),
+    ("transcripts-panel", |s| {
+        s.teams = sample::teams(&["Nuko Nova", "Miami Web"]);
+        people::show_sample(s);
+        notes::sample::show(s);
+        notes::sample::show_transcript(s);
+    }),
+    ("transcripts-choose", |s| {
+        s.teams = sample::teams(&["Nuko Nova", "Miami Web"]);
+        people::show_sample(s);
+        notes::sample::show(s);
+        notes::sample::choose(s, "pr-loader");
+    }),
+    ("transcripts-inbox", |s| {
+        s.teams = sample::teams(&["Nuko Nova", "Miami Web"]);
+        notes::sample::show_inbox(s);
     }),
     ("private", |s| {
         s.teams = sample::teams(&["Nuko Nova", "Miami Web"]);

@@ -84,17 +84,17 @@ fn the_run_line_in_a_channel_opens_the_run_in_the_side_panel() {
 #[test]
 fn allow_once_and_deny_are_offered_only_to_whoever_drives_the_run() {
     let mut rt = shell(|s| show_sample_run(s, "r-deploy"));
-    assert!(shown(&rt, "run/allow"));
-    assert!(shown(&rt, "run/deny"));
+    assert!(shown(&rt, "run/decide/allow"));
+    assert!(shown(&rt, "run/decide/deny"));
     rt.update(|s, _| {
         if let Some(run) = s.runs.run.as_mut().and_then(|open| open.run.as_mut()) {
             run.driver = parse(Ok(serde_json::json!({ "memberId": MARIA, "name": "Maria" }))).ok();
         }
     });
     settle(&mut rt);
-    assert!(shown(&rt, "run/question"), "the question still shows");
-    assert!(!shown(&rt, "run/allow"));
-    assert!(!shown(&rt, "run/deny"));
+    assert!(shown(&rt, "run/decide/question"), "the question still shows");
+    assert!(!shown(&rt, "run/decide/allow"));
+    assert!(!shown(&rt, "run/decide/deny"));
 }
 
 #[test]
