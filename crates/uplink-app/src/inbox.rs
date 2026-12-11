@@ -11,12 +11,13 @@ use rune::{Current, El, Icon, Tx, WakeKey, col, el, icon, row, text};
 use serde::Deserialize;
 use serde_json::{Map, Value};
 
+use crate::approve::{self, Ask, Attempt, LastAnswer, Prompt};
 use crate::icons;
 use crate::look::{
     BUTTON_HOVER, COLUMN_WIDTH, CURRENT, EVENT, FAINT, HEAD_HEIGHT, HOVER, LINE, LIVE, MUTED, ON_PRIMARY,
     RAISED, SECTION, SMALL, SPEAK, STRONG, TAG, TEXT, WAIT, color,
 };
-use crate::notes::{self, Notes, Proposal};
+use crate::notes::{self, Proposal};
 use crate::room::{Answer, Room, Watch};
 use crate::shell::Shell;
 
@@ -81,6 +82,7 @@ struct Row {
     #[serde(default)]
     private: bool,
     state: String,
+    owner: Option<Member>,
     #[serde(default)]
     waiting_on: Vec<Member>,
     changed_at: f64,
@@ -100,21 +102,24 @@ struct Member {
 #[derive(Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Run {
+    run_id: String,
     harness: String,
     state: String,
     prompt: Option<Prompt>,
+    approval_attempt: Option<Attempt>,
+    last_answer: Option<LastAnswer>,
     driver: Option<Member>,
-    machine: Option<Named>,
+    machine: Option<Machine>,
     /// The agent a run was sent to over A2A (ADR 0012) or given to (ADR 0044).
     a2a: Option<Sent>,
     given: Option<Sent>,
 }
 
 #[derive(Clone, Deserialize)]
-struct Prompt {
-    kind: Option<String>,
-    text: String,
-    action: Option<String>,
+#[serde(rename_all = "camelCase")]
+struct Machine {
+    machine_id: String,
+    name: String,
 }
 
 #[derive(Clone, Deserialize)]
@@ -466,6 +471,23 @@ impl Run {
 }
 
 impl Row {
+    /// The approval the row shows, when you may answer it: its lead run's, as only the lead run's
+    /// question shows (views/Inbox.tsx, `approvalRun`). Its driver and the task's owner may
+    /// answer; the room also takes an admin's answer.
+    fn ask<'a>(&'a self, s: &Shell, me: Option<&str>) -> Option<Ask<'a>> {
+        let run = self.lead(me).filter(|run| run.waiting())?;
+        let ask = Ask {
+            run_id: &run.run_id,
+            prompt: run.prompt.as_ref()?,
+            attempt: run.approval_attempt.as_ref(),
+            last: run.last_answer.as_ref(),
+            machine: run.machine.as_ref().map(|m| m.name.as_str()),
+            offline: s.runs.machine_offline(run.machine.as_ref().map(|m| m.machine_id.as_str())),
+        };
+        let whose = |member: Option<&Member>| member.is_some_and(|m| Some(m.member_id.as_str()) == me);
+        (ask.is_approval() && (whose(run.driver.as_ref()) || whose(self.owner.as_ref()))).then_some(ask)
+    }
+
     /// The run the row speaks for: a waiting approval first, then any waiting run, then the first
     /// working one. Waiting runs `me` drives come first, since they put the row in Needs you.
     fn lead(&self, me: Option<&str>) -> Option<&Run> {
@@ -627,8 +649,22 @@ fn snooze(s: &mut Shell, id: &str, until: f64) {
     }
 }
 
+/// A run's approval that waits on you, as `.decide` in the conversation it reports to, with the
+/// run's driver, whose messages it follows.
+pub(crate) fn approval_card<'a>(s: &'a Shell, run_id: &str, key: &str) -> Option<(El, Option<&'a str>)> {
+    let data = s.inbox.data.as_ref()?;
+    let me = data.whose.as_ref().map(|w| w.member_id.as_str());
+    data.needs_you.iter().find_map(|row| {
+        let ask = row.ask(s, me).filter(|ask| ask.run_id == run_id)?;
+        let run = row.runs.iter().find(|run| run.run_id == run_id)?;
+        Some((approve::card(&s.approvals, key, &ask, true, me), run.driver.as_ref().map(|d| d.member_id.as_str())))
+    })
+}
+
 /// The main view's body while the Inbox is open.
-pub fn view(inbox: &Inbox, calls: &Notes) -> El {
+pub fn view(s: &Shell) -> El {
+    let inbox = &s.inbox;
+    let calls = &s.notes;
     let mut body = col().key("inbox").w_full().grow(1.0).min_h(0.0);
     if let Some(problem) = &inbox.problem {
         return body.center().padding(24.0).child(
@@ -652,20 +688,20 @@ pub fn view(inbox: &Inbox, calls: &Notes) -> El {
         .child(summary(needs.len() + proposals.len(), working.len(), done.len()));
     if !needs.is_empty() || !proposals.is_empty() {
         column = column.child(
-            section(inbox, Section::NeedsYou, &needs, me, proposals.len())
+            section(s, Section::NeedsYou, &needs, me, proposals.len())
                 .children(notes::from_calls(calls, proposals)),
         );
     }
     if !working.is_empty() {
         column = column.child(if inbox.working_open {
-            section(inbox, Section::Working, &working, me, 0)
+            section(s, Section::Working, &working, me, 0)
         } else {
             fold(Section::Working, &working, me)
         });
     }
     if !done.is_empty() {
         column = column.child(if inbox.done_open {
-            section(inbox, Section::Done, &done, me, 0)
+            section(s, Section::Done, &done, me, 0)
         } else {
             fold(Section::Done, &done, me)
         });
@@ -770,7 +806,8 @@ fn icon_button(key: String, label: &str, glyph: &'static Icon, size: f32) -> El 
 
 /// A section's heading, as the sidebar's `.sec`, over its rows. `more` counts what's added under
 /// them: Needs you's proposed tasks.
-fn section(inbox: &Inbox, section: Section, rows: &[&Row], me: Option<&str>, more: usize) -> El {
+fn section(s: &Shell, section: Section, rows: &[&Row], me: Option<&str>, more: usize) -> El {
+    let inbox = &s.inbox;
     let key = section.key();
     let mut head = row()
         .key(format!("inbox/{key}/head"))
@@ -809,7 +846,7 @@ fn section(inbox: &Inbox, section: Section, rows: &[&Row], me: Option<&str>, mor
         .w_full()
         .child(head);
     for item in rows {
-        list = list.child(row_view(inbox, section, item, me));
+        list = list.child(row_view(s, section, item, me));
         if inbox.snoozing.as_deref() == Some(item.id()) {
             list = list.child(snooze_choices(section, item, inbox.now_ms));
         }
@@ -834,7 +871,8 @@ fn mark(section: Section, state: &str) -> El {
 }
 
 /// `.bot`: the mark, who or what over why, then its state and what you can do with it.
-fn row_view(inbox: &Inbox, section: Section, item: &Row, me: Option<&str>) -> El {
+fn row_view(s: &Shell, section: Section, item: &Row, me: Option<&str>) -> El {
+    let inbox = &s.inbox;
     let id = item.id().to_owned();
     let key = format!("inbox/{}/{id}", section.key());
     // A decision starts with who's asking; other work with its task.
@@ -885,6 +923,12 @@ fn row_view(inbox: &Inbox, section: Section, item: &Row, me: Option<&str>) -> El
         .hover_fill(color(HOVER))
         .child(mark(section, &item.state))
         .child(words)
+        .children(
+            (section == Section::NeedsYou)
+                .then(|| item.ask(s, me))
+                .flatten()
+                .and_then(|ask| approve::row_buttons(&s.approvals, &key, &ask)),
+        )
         .child(text(state).font(SMALL).color(color(FAINT)));
     if section == Section::NeedsYou {
         // On a decision the question is what to read; its task is the tooltip.
