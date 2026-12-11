@@ -518,7 +518,7 @@ impl Chat {
         match messages {
             Ok(messages) => {
                 // A message you sent hands its row to the room's in this same commit.
-                hand_over(&mut self.sent, &mut self.landed, &messages);
+                hand_over(&mut self.sent, &mut self.landed, channel_id, &messages);
                 open.messages = Some(messages);
                 open.listed = true;
             }
@@ -530,7 +530,7 @@ impl Chat {
         let Some(thread) = self.thread.as_mut().filter(|thread| thread.root == root) else { return };
         match answer.and_then(|v| serde_json::from_value::<Vec<Message>>(v).map_err(|e| e.to_string())) {
             Ok(replies) => {
-                hand_over(&mut self.sent, &mut self.landed, &replies);
+                hand_over(&mut self.sent, &mut self.landed, root, &replies);
                 thread.replies = Some(replies);
             }
             Err(problem) => self.problem = Some(problem),
@@ -1199,18 +1199,28 @@ fn send_next(s: &mut Shell) {
     });
 }
 
-/// Hands each sent message the room now lists over to its row there (`Chat::landed`).
-fn hand_over(sent: &mut Vec<Outgoing>, landed: &mut HashMap<String, u64>, messages: &[Message]) {
+/// How far this computer's clock may run ahead of the room's before a sent message is retired
+/// too soon (`hand_over`).
+const CLOCK_SLACK_MS: f64 = 5.0 * 60_000.0;
+
+/// Hands each sent message the room now lists over to its row there (`Chat::landed`). `draft` is
+/// the conversation (or thread) `messages` are from.
+fn hand_over(sent: &mut Vec<Outgoing>, landed: &mut HashMap<String, u64>, draft: &str, messages: &[Message]) {
     // Only a moment's worth matter; past this the oldest ones' rows are long settled.
     if landed.len() > LANDED_KEPT {
         landed.clear();
     }
+    // A page that starts after a posted message was written can't list it: you left before the
+    // room's answer came, and enough newer messages came while you were gone to push it off the
+    // page. It's in the room, so its row goes rather than wait under the newest ones.
+    let oldest = messages.iter().map(|m| m.posted_at).reduce(f64::min);
     sent.retain(|out| {
         let listed = lists(messages, out);
         if let (true, Some(id)) = (listed, &out.posted) {
             landed.insert(id.clone(), out.id);
         }
-        !listed
+        let passed = out.draft == draft && out.posted.is_some() && oldest.is_some_and(|t| t > out.at + CLOCK_SLACK_MS);
+        !listed && !passed
     });
 }
 
@@ -1298,6 +1308,43 @@ mod tests {
     use super::show_sample_channels;
     use crate::sample;
     use crate::shell::{Shell, view};
+
+    /// A send the room took while you were away, and that 50 newer messages pushed off the page,
+    /// leaves when you come back instead of showing as still sending under the newest ones.
+    #[test]
+    fn a_send_the_page_has_passed_is_retired() {
+        let out = |id: u64, draft: &str, at: f64| super::Outgoing {
+            id,
+            draft: draft.into(),
+            body: "hi".into(),
+            function: "messages.post",
+            args: Default::default(),
+            at,
+            wait: Default::default(),
+            posted: Some(format!("m-{id}")),
+        };
+        let message = |id: &str, posted_at: f64| -> super::Message {
+            serde_json::from_value(serde_json::json!({
+                "messageId": id,
+                "author": { "memberId": "me", "name": "Me" },
+                "postedAt": posted_at,
+            }))
+            .unwrap()
+        };
+        let hour = 3_600_000.0;
+        let mut sent = vec![out(1, "ch-a", 0.0), out(2, "ch-b", 0.0), out(3, "ch-a", hour)];
+        let mut landed = std::collections::HashMap::new();
+        // The page for ch-a starts an hour on: the first send is past, the third is listed.
+        let page = vec![message("x", hour - 1.0 + 60_000.0 * 10.0), message("m-3", hour + 1.0)];
+        super::hand_over(&mut sent, &mut landed, "ch-a", &page);
+        let left: Vec<u64> = sent.iter().map(|o| o.id).collect();
+        assert_eq!(left, vec![2], "another conversation's send stays");
+        assert_eq!(landed.get("m-3"), Some(&3));
+        // A page that may still reach back to when it was written keeps it.
+        let mut sent = vec![out(4, "ch-a", hour)];
+        super::hand_over(&mut sent, &mut landed, "ch-a", &[message("y", hour + 60_000.0)]);
+        assert_eq!(sent.len(), 1);
+    }
 
     fn chat() -> Runtime<Shell> {
         let mut state = Shell::default();
