@@ -11,6 +11,7 @@ mod chat;
 mod icons;
 mod inbox;
 mod look;
+mod notes;
 mod pairs;
 mod pop;
 mod people;
@@ -155,6 +156,27 @@ const SCENES: &[Scene] = &[
         people::show_sample(s);
         chat::show_sample(s, "ch-maria");
         chat::write_sample(s, "Reading them now.");
+    }),
+    ("transcripts", |s| {
+        s.teams = sample::teams(&["Nuko Nova", "Miami Web"]);
+        people::show_sample(s);
+        notes::sample::show(s);
+    }),
+    ("transcripts-panel", |s| {
+        s.teams = sample::teams(&["Nuko Nova", "Miami Web"]);
+        people::show_sample(s);
+        notes::sample::show(s);
+        notes::sample::show_transcript(s);
+    }),
+    ("transcripts-choose", |s| {
+        s.teams = sample::teams(&["Nuko Nova", "Miami Web"]);
+        people::show_sample(s);
+        notes::sample::show(s);
+        notes::sample::choose(s, "pr-loader");
+    }),
+    ("transcripts-inbox", |s| {
+        s.teams = sample::teams(&["Nuko Nova", "Miami Web"]);
+        notes::sample::show_inbox(s);
     }),
     ("private", |s| {
         s.teams = sample::teams(&["Nuko Nova", "Miami Web"]);
