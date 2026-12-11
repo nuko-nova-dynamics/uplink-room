@@ -11,6 +11,10 @@ mod terminal;
 #[cfg(test)]
 mod tests;
 
+// An agent's computer panel draws a run's terminal with this screen, and its facts as the run panel does.
+pub(crate) use panel::kv;
+pub(crate) use screen::{BACKGROUND, FOREGROUND, Screen};
+
 use std::collections::VecDeque;
 use std::time::Duration;
 
@@ -22,12 +26,10 @@ use serde_json::{Map, Value};
 use crate::approve::{Attempt, LastAnswer, Prompt};
 use crate::room::{Answer, Watch};
 use crate::shell::{Place, Shell};
-use screen::Screen;
 
 pub use terminal::{head, view};
 pub(crate) use terminal::{Level, Surface, access_control, access_line, cap, field, title, watching, with_icon};
 pub(crate) use panel::{FAILED, primary};
-pub(crate) use screen::BACKGROUND;
 
 /// How often a watching screen tells the room it's still open (views/TerminalView.tsx,
 /// `WATCH_EVERY_MS`).

@@ -12,6 +12,7 @@ mod calls;
 mod browsers;
 mod cat;
 mod chat;
+mod desktop;
 mod files;
 mod icons;
 mod inbox;
@@ -205,6 +206,10 @@ const SCENES: &[Scene] = &[
         s.teams = sample::teams(&["Nuko Nova", "Miami Web"]);
         agents::show_sample_typing(s);
     }),
+    ("agent-computer", |s| {
+        s.teams = sample::teams(&["Nuko Nova", "Miami Web"]);
+        agents::show_sample_computer(s);
+    }),
     ("direct", |s| {
         s.teams = sample::teams(&["Nuko Nova", "Miami Web"]);
         people::show_sample(s);
@@ -266,6 +271,11 @@ const SCENES: &[Scene] = &[
         pairs::show_sample_pair(s);
         pairs::show_sample_code(s);
     }),
+    ("update-ready", |s| {
+        s.teams = sample::teams(&["Nuko Nova"]);
+        inbox::show_sample(s);
+        desktop::show_sample_ready(s, "0.3.1");
+    }),
     ("settings-members", |s| settings_scene(s, settings::Section::Members)),
     ("settings-agents", |s| settings_scene(s, settings::Section::Agents)),
     ("settings-connectors", |s| settings_scene(s, settings::Section::Connectors)),
@@ -295,12 +305,24 @@ fn settings_scene(s: &mut Shell, section: settings::Section) {
 fn poll(s: &mut Shell, t: f64, tx: &mut rune::Tx) -> bool {
     let inbox = inbox::poll(s, t, tx);
     let pairs = pairs::poll(s, tx);
+    desktop::poll(s);
     let agents = agents::poll(s, t, tx);
     settings::leave(s);
     people::poll(s, t, tx) || inbox || pairs || agents
 }
 
 fn main() {
+    // Links on the app's scheme reach the running app: a second launch hands its link over and
+    // ends (Windows and Linux; macOS hands links to the running app itself). The installers
+    // register the scheme: CFBundleURLTypes in the bundle's Info.plist, HKCU\Software\Classes\
+    // uplink-room on Windows, and MimeType=x-scheme-handler/uplink-room with Exec=... %u in the
+    // Linux desktop entry.
+    if !rune::is_headless() {
+        rune::url_schemes([desktop::link::SCHEME]);
+        if !rune::single_instance(desktop::instance_id()) {
+            return;
+        }
+    }
     let app = App::new(AppSpec {
         min_size: Some(MIN_SIZE),
         scenes: SCENES,
@@ -312,8 +334,14 @@ fn main() {
     .chrome(Chrome {
         full_size_content: false,
         ..Chrome::DEFAULT
-    });
+    })
+    .standard_menus()
+    .on_open_url(desktop::open_url)
+    .on_quit(desktop::on_quit);
     let handle = app.handle();
-    app.on_ready(move |_| account::connect(handle.clone()))
+    app.on_ready(move |_| {
+        desktop::start(handle.clone());
+        account::connect(handle.clone());
+    })
     .run();
 }

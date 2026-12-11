@@ -557,6 +557,11 @@ impl Chat {
             .collect()
     }
 
+    /// Whether the team's conversations include `id`; None before their first answer.
+    pub fn lists(&self, id: &str) -> Option<bool> {
+        self.channels.as_ref().map(|channels| channels.iter().any(|c| c.channel_id == id))
+    }
+
     /// A conversation's name, such as the channel a call is in.
     pub fn channel_name(&self, id: &str) -> Option<&str> {
         self.channel(id).map(|c| c.name.as_str())

@@ -13,6 +13,7 @@ use crate::browsers::{self, Browsers};
 use crate::runs::{self, Runs};
 use crate::spaces::{self, Spaces};
 use crate::chat::{self, Chat};
+use crate::desktop::Desktop;
 use crate::files::{self, Files};
 use crate::icons;
 use crate::inbox::{self, Inbox, count};
@@ -62,6 +63,8 @@ pub struct Shell {
     pub browsers: Browsers,
     /// The line to the room, once signed in.
     pub room: Option<Room>,
+    /// Updates, links into the app, and the menus.
+    pub desktop: Desktop,
 }
 
 pub struct Team {
@@ -208,11 +211,11 @@ pub fn view(s: &Shell, cx: &mut Cx<Shell>) -> El {
     if rail {
         shell = shell.child(team_rail(s));
     }
-    shell = shell.child(sidebar(s)).child(main_view(s));
+    // A side panel sits beside the main view while that leaves it at least the panel's width; over
+    // it when the window is narrower, so the conversation keeps its width at the smallest size.
+    let docked = width - beside - PANEL_WIDTH >= PANEL_WIDTH;
+    shell = shell.child(sidebar(s)).child(main_view(s, docked));
     if s.members_open || s.chat.thread_open() || work::panel_open(s) || notes::panel_open(s) || browsers::panel_open(s) {
-        // Beside the main view while that leaves it at least the panel's width; over it when the
-        // window is narrower, so the conversation keeps its width at the smallest window size.
-        let docked = width - beside - PANEL_WIDTH >= PANEL_WIDTH;
         // A thread takes the panel while it's open; closing it brings the members back.
         let panel = if s.chat.thread_open() {
             chat::thread_panel(&s.chat)
@@ -231,10 +234,15 @@ pub fn view(s: &Shell, cx: &mut Cx<Shell>) -> El {
             panel.pin(None, Some(0.0), Some(0.0), Some(0.0))
         });
     }
-    // A run and a terminal's suggestions take the panel when neither of the above wants it.
+    // A run and a terminal's suggestions (or a Space's side) take the panel when neither of the
+    // above wants it, and an agent's computer when nothing else does.
     let panel = if s.place == Place::Space { spaces::side(s) } else { runs::panel(s) };
-    if !s.members_open && !s.chat.thread_open() && !notes::panel_open(s) && !browsers::panel_open(s) && let Some(panel) = panel {
-        let docked = width - beside - PANEL_WIDTH >= PANEL_WIDTH;
+    if !s.members_open
+        && !s.chat.thread_open()
+        && !notes::panel_open(s)
+        && !browsers::panel_open(s)
+        && let Some(panel) = panel.or_else(|| agents::computer_panel(s, docked))
+    {
         shell = shell.child(if docked { panel } else { panel.pin(None, Some(0.0), Some(0.0), Some(0.0)) });
     }
     // Popovers, at the root so no scrolling list clips them.
@@ -387,6 +395,7 @@ fn sidebar(s: &Shell) -> El {
         .fill(color(SIDEBAR))
         .child(head)
         .child(list)
+        .children(crate::desktop::foot(s))
         .children(calls::connected_panel(s))
         .child(me_bar(s))
 }
@@ -488,7 +497,7 @@ fn members_shown(s: &Shell) -> bool {
 }
 
 /// `.main`: its header row over what the place shows.
-fn main_view(s: &Shell) -> El {
+fn main_view(s: &Shell, docked: bool) -> El {
     let members = icon_button(
         "main/members",
         if s.members_open { "Hide members" } else { "Show members" },
@@ -519,7 +528,7 @@ fn main_view(s: &Shell) -> El {
     } else if s.place == Place::Space {
         spaces::head(s)
     } else if s.place == Place::Conversation {
-        agents::head(s).unwrap_or_else(|| chat::head(s))
+        agents::head(s, docked).unwrap_or_else(|| chat::head(s))
     } else if s.place == Place::Board {
         let (start, _) = work::head(&s.work);
         (start, files::tabs(s))
