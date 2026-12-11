@@ -10,6 +10,7 @@ use crate::approve::Approvals;
 use crate::runs::{self, Runs};
 use crate::spaces::{self, Spaces};
 use crate::chat::{self, Chat};
+use crate::desktop::Desktop;
 use crate::icons;
 use crate::inbox::{self, Inbox, count};
 use crate::notes::{self, Notes};
@@ -50,6 +51,8 @@ pub struct Shell {
     pub notes: Notes,
     /// The line to the room, once signed in.
     pub room: Option<Room>,
+    /// Updates, links into the app, and the menus.
+    pub desktop: Desktop,
 }
 
 pub struct Team {
@@ -351,6 +354,7 @@ fn sidebar(s: &Shell) -> El {
         .fill(color(SIDEBAR))
         .child(head)
         .child(list)
+        .children(crate::desktop::foot(s))
 }
 
 /// `.row`, and `.row.on` for the place the main view shows.

@@ -9,6 +9,7 @@ mod account;
 mod approve;
 mod cat;
 mod chat;
+mod desktop;
 mod icons;
 mod inbox;
 mod look;
@@ -225,16 +226,33 @@ const SCENES: &[Scene] = &[
         pairs::show_sample_pair(s);
         pairs::show_sample_code(s);
     }),
+    ("update-ready", |s| {
+        s.teams = sample::teams(&["Nuko Nova"]);
+        inbox::show_sample(s);
+        desktop::show_sample_ready(s, "0.3.1");
+    }),
 ];
 
 /// Runs at the start of every frame, for each view that keeps time.
 fn poll(s: &mut Shell, t: f64, tx: &mut rune::Tx) -> bool {
     let inbox = inbox::poll(s, t, tx);
     let pairs = pairs::poll(s, tx);
+    desktop::poll(s);
     people::poll(s, t, tx) || inbox || pairs
 }
 
 fn main() {
+    // Links on the app's scheme reach the running app: a second launch hands its link over and
+    // ends (Windows and Linux; macOS hands links to the running app itself). The installers
+    // register the scheme: CFBundleURLTypes in the bundle's Info.plist, HKCU\Software\Classes\
+    // uplink-room on Windows, and MimeType=x-scheme-handler/uplink-room with Exec=... %u in the
+    // Linux desktop entry.
+    if !rune::is_headless() {
+        rune::url_schemes([desktop::link::SCHEME]);
+        if !rune::single_instance(desktop::instance_id()) {
+            return;
+        }
+    }
     let app = App::new(AppSpec {
         min_size: Some(MIN_SIZE),
         scenes: SCENES,
@@ -246,15 +264,21 @@ fn main() {
     .chrome(Chrome {
         full_size_content: false,
         ..Chrome::DEFAULT
-    });
+    })
+    .standard_menus()
+    .on_open_url(desktop::open_url)
+    .on_quit(desktop::on_quit);
     let handle = app.handle();
-    app.on_ready(move |_| match Room::connect(handle.clone()) {
-        Ok(room) => {
-            let kept = room.clone();
-            handle.update(move |s, _| s.room = Some(kept));
-            account::load_teams(&room);
+    app.on_ready(move |_| {
+        desktop::start(handle.clone());
+        match Room::connect(handle.clone()) {
+            Ok(room) => {
+                let kept = room.clone();
+                handle.update(move |s, _| s.room = Some(kept));
+                account::load_teams(&room);
+            }
+            Err(problem) => handle.update(move |s, _| s.problem = Some(problem)),
         }
-        Err(problem) => handle.update(move |s, _| s.problem = Some(problem)),
     })
     .run();
 }

@@ -6141,10 +6141,16 @@ dependencies = [
 name = "uplink-app"
 version = "0.0.0"
 dependencies = [
+ "base64 0.23.1",
  "jiff",
+ "reqwest 0.13.5",
+ "ring",
  "rune",
+ "semver",
  "serde",
  "serde_json",
+ "sha2",
+ "tempfile",
  "tokio",
  "uplink-core",
  "url",

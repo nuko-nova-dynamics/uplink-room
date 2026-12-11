@@ -8,9 +8,16 @@ publish.workspace = true
 [dependencies]
 uplink-core.workspace = true
 rune.workspace = true
+base64 = "0.23.1"
 jiff = "1.1.1"
+reqwest = "0.13.5"
+ring = "0.17.14"
+semver = "1.0.28"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = { version = "1.0.157", features = ["arbitrary_precision", "preserve_order"] }
+sha2 = "0.11.3"
 tokio = { version = "1.54.1", features = ["io-util", "net", "rt", "rt-multi-thread", "time"] }
 url = "2.5.9"
 vt100 = "0.18.1"
+[dev-dependencies]
+tempfile = "3.27.0"
