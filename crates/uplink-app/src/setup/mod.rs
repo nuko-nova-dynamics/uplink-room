@@ -394,9 +394,21 @@ fn accept_invite(s: &mut Shell) {
     let Some(room) = &s.room else { return };
     setup.busy = true;
     setup.problem = None;
+    let token = joining.token.clone();
     let mut args = Map::new();
-    args.insert("token".into(), Value::String(joining.token.clone()));
-    room.call("invites.accept", args, |s, _, answer| joined(s, answer));
+    args.insert("token".into(), Value::String(token.clone()));
+    room.call("invites.accept", args, move |s, _, answer| accepted(s, &token, answer));
+}
+
+/// The room's answer to joining with the invite `token`. Once that invite was put away, or
+/// another opened in its place, the answer leaves the invite shown now alone: a refusal is
+/// dropped, and a join only loads your teams again, so the team is listed.
+fn accepted(s: &mut Shell, token: &str, answer: Answer) {
+    if s.setup.joining.as_ref().is_some_and(|j| j.token == token) {
+        joined(s, answer);
+    } else if let (Ok(_), Some(room)) = (answer, &s.room) {
+        account::load_teams(room);
+    }
 }
 
 /// Opens the team an invite is for that you're already in, and puts the invite away.

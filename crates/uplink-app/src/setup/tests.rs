@@ -275,6 +275,33 @@ fn a_refused_join_says_why_and_offers_try_again() {
 }
 
 #[test]
+fn joining_with_an_invite_since_replaced_or_put_away_leaves_the_one_shown_alone() {
+    let mut rt = invite(sample_preview(), &[]);
+    let first = "uri_0123456789abcdef";
+    rt.update(|s, _| {
+        s.setup.busy = true;
+        super::open_invite(s, "uri_fedcba9876543210".into());
+        super::accepted(s, first, Ok(json!("t-reef")));
+    });
+    settle(&mut rt);
+    let mut shown_now = (None, None);
+    rt.update(|s, _| shown_now = (s.setup.joining.as_ref().map(|j| j.token.clone()), s.setup.joined.clone()));
+    assert_eq!(shown_now, (Some("uri_fedcba9876543210".to_owned()), None), "the newer invite stays, and no team opens");
+    rt.update(|s, _| super::accepted(s, first, Err("This invite was already used.".into())));
+    settle(&mut rt);
+    assert!(!shown(&rt, "setup/problem"), "the older invite's refusal isn't the newer one's");
+    rt.update(|s, _| super::accepted(s, "uri_fedcba9876543210", Err("This invite was already used.".into())));
+    settle(&mut rt);
+    assert_eq!(said(&rt, "setup/problem"), "This invite was already used.");
+
+    let mut rt = invite(sample_preview(), &["Nuko Nova"]);
+    escape(&mut rt);
+    rt.update(|s, _| super::accepted(s, first, Err("This invite was already used.".into())));
+    settle(&mut rt);
+    assert_eq!(step(&mut rt), None, "an invite put away stays away");
+}
+
+#[test]
 fn an_invite_for_another_account_offers_signing_in_again() {
     let mut preview = sample_preview();
     preview["account"] = json!("other");

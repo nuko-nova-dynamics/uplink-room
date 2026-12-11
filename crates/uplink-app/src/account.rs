@@ -4,8 +4,8 @@ use rune::AppHandle;
 use serde_json::Value;
 
 use crate::room::Room;
-use crate::setup;
 use crate::shell::{Shell, Team};
+use crate::{pairs, setup};
 
 /// Connects to the room with this computer's sign-in and loads your teams; with no sign-in it
 /// can use, the setup asks you to sign in.
@@ -17,6 +17,9 @@ pub fn connect(handle: AppHandle<Shell>) {
             handle.update(move |s, _| {
                 s.room = Some(kept);
                 s.problem = None;
+                // Your Pairs are watched once for the account, not per team: a new sign-in
+                // watches them afresh.
+                pairs::forget(s);
                 setup::connected(s, app);
             });
             load_teams(&room);
