@@ -73,6 +73,22 @@ const SCENES: &[Scene] = &[
         s.teams = sample::teams(&["Nuko Nova"]);
         calls::sample::show(s);
     }),
+    ("voice-cameras", |s| {
+        s.teams = sample::teams(&["Nuko Nova"]);
+        calls::sample::show_cameras(s);
+    }),
+    ("voice-screen", |s| {
+        s.teams = sample::teams(&["Nuko Nova"]);
+        calls::sample::show_screen(s);
+    }),
+    ("voice-share-picker", |s| {
+        s.teams = sample::teams(&["Nuko Nova"]);
+        calls::sample::show_share_picker(s);
+    }),
+    ("voice-camera-picker", |s| {
+        s.teams = sample::teams(&["Nuko Nova"]);
+        calls::sample::show_camera_picker(s);
+    }),
     ("voice-ring", |s| {
         s.teams = sample::teams(&["Nuko Nova"]);
         calls::sample::show_ring(s);
