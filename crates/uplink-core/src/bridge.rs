@@ -89,7 +89,10 @@ async fn pair_within(
     let result = tokio::time::timeout(wait, paired).await.map_err(|_| {
         RoomApiError::new(
             "network_error",
-            format!("The room at {url} didn't answer in {} seconds.", wait.as_secs()),
+            format!(
+                "The room at {url} didn't answer in {} seconds.",
+                wait.as_secs()
+            ),
             0,
         )
     })??;
@@ -211,7 +214,9 @@ mod tests {
     /// handshake panicked in the Convex client's task and pairing waited forever (0.3.1 on macOS).
     #[tokio::test]
     async fn pairing_with_a_room_that_never_answers_ends_with_why() {
-        let listener = TcpListener::bind("127.0.0.1:0").await.expect("a local port");
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("a local port");
         let port = listener.local_addr().expect("its address").port();
         tokio::spawn(async move {
             let _held = listener.accept().await;
@@ -220,13 +225,22 @@ mod tests {
         let url = format!("https://127.0.0.1:{port}");
         let paired = tokio::time::timeout(
             Duration::from_secs(20),
-            pair_within(&url, "TEST-CODE", "test-host", "macos", Duration::from_secs(2)),
+            pair_within(
+                &url,
+                "TEST-CODE",
+                "test-host",
+                "macos",
+                Duration::from_secs(2),
+            ),
         )
         .await
         .expect("pairing ends instead of waiting for good");
         assert!(rustls::crypto::CryptoProvider::get_default().is_some());
         let refused = paired.expect_err("nothing paired");
         assert_eq!(refused.code, "network_error");
-        assert_eq!(refused.message, format!("The room at {url} didn't answer in 2 seconds."));
+        assert_eq!(
+            refused.message,
+            format!("The room at {url} didn't answer in 2 seconds.")
+        );
     }
 }
