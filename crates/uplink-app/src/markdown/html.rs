@@ -309,6 +309,9 @@ fn end_tag(open: &mut Open, name: &str) {
         "li" => open.close(&["li"], Stop::ListItem),
         "td" | "th" | "tr" | "tbody" | "thead" | "tfoot" | "table" => open.close(&[name], Stop::Table),
         "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => open.close(&["h1", "h2", "h3", "h4", "h5", "h6"], Stop::Scope),
+        // HTML takes a form out of the open elements without closing what is open inside it, so
+        // the count only drops it when nothing is: otherwise it keeps the form, reading one deeper.
+        "form" => open.close_if_current(&["form"]),
         name if SPECIAL.contains(&name) => open.close(&[name], Stop::Scope),
         // Any other element, a link or `b` among them: not past a special element.
         name => open.close(&[name], Stop::Special),
