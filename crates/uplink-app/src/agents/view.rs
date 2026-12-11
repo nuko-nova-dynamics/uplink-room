@@ -7,11 +7,11 @@ use super::{Agents, computer, stop, urgency};
 use crate::cat::{self, Cat, Eyes};
 use crate::chat::{self, AgentLook};
 use crate::look::{
-    AUTHOR, BODY, COLUMN_WIDTH, CURRENT, DOING, EVENT, FAINT, HOVER, LINE, MUTED, NAME, PILL, RAISED, SIDEBAR,
+    AUTHOR, BODY, COLUMN_WIDTH, CURRENT, DOING, EVENT, FAINT, HOVER, MUTED, NAME, RAISED, SIDEBAR,
     SPEAK, TEXT, WAIT, color,
 };
 use crate::people::Agent;
-use crate::shell::{Place, Shell};
+use crate::shell::{Place, Shell, head_title};
 
 /// `@keyframes dots`: each typing dot brightens in turn.
 const DOTS: &[Beat] = &[
@@ -29,7 +29,9 @@ pub(super) fn open_agent(s: &Shell) -> Option<Agent<'_>> {
     if s.place != Place::Conversation {
         return None;
     }
-    let (id, name) = s.chat.open_agent()?;
+    // An agent whose direct message the room is still opening shows as open already.
+    let pending = || s.chat.pending().filter(|(id, _)| s.people.agents(&s.chat).iter().any(|a| a.member_id == *id));
+    let (id, name) = s.chat.open_agent().or_else(pending)?;
     let agent = s.people.agents(&s.chat).into_iter().find(|a| a.member_id == id);
     // Before the member list answers, the conversation still knows who it's with.
     Some(agent.unwrap_or(Agent { member_id: id, name, state: "idle", line: None, doing: String::new() }))
@@ -95,31 +97,26 @@ fn bot_row(agent: &Agent<'_>, on: bool) -> El {
     row
 }
 
-/// The main view's header for a conversation with an agent: `.pill` with its cat, its name, and
-/// `.cdot` in its color while its computer is on, which shows and hides the computer's panel.
-/// `docked` says whether the side panel fits beside the conversation.
+/// The main view's header for a conversation with an agent, laid out as a channel's: its cat,
+/// its name and what it's on, then `.cdot` in its color while its computer is on, which shows and
+/// hides the computer's panel. `docked` says whether the side panel fits beside the conversation.
 pub fn head(s: &Shell, docked: bool) -> Option<(Option<El>, Option<El>)> {
     let agent = open_agent(s)?;
     let kind = Cat::of(agent.member_id, agent.name);
-    let mut pill = row()
-        .key("main/pill")
-        .gap(8.0)
-        .center_y()
-        .pl(6.0)
-        // `.cdot`'s 8 points sit in a 16-point target, which takes 4 of the pill's 14 at its end.
-        .pr(if s.agents.computer_on(agent.member_id) { 10.0 } else { 14.0 })
-        .py(4.0)
-        .radius(99.0)
-        .fill(color(RAISED))
-        .border(1.0, color(LINE))
-        .child(cat::face(kind, Eyes::of(agent.state), 28.0))
-        .child(text(agent.name).key("main/title").font(PILL).color(color(TEXT)));
+    // What it's on, in the wait color while it waits on someone, as its sidebar row says it.
+    let waiting = agent.state == "waiting";
+    let detail = (!agent.doing.is_empty() && !waiting).then_some(agent.doing.as_str());
+    let mut title = head_title(cat::face(kind, Eyes::of(agent.state), 24.0), agent.name, detail);
+    if waiting && !agent.doing.is_empty() {
+        title = title.child(text(agent.doing.as_str()).key("main/head/detail").font(DOING).color(color(WAIT)).truncate().min_w(0.0));
+    }
     if s.agents.computer_on(agent.member_id) {
         let shown = s.agents.computer_shown(agent.member_id, docked);
-        pill = pill.child(
+        title = title.child(
             el().key("main/pill/computer")
                 .role("button")
                 .label(format!("{} {}'s computer", if shown { "Hide" } else { "Show" }, agent.name))
+                .help(format!("{} {}'s computer", if shown { "Hide" } else { "Show" }, agent.name))
                 .focusable(true)
                 .checked(shown)
                 .size(16.0, 16.0)
@@ -128,7 +125,7 @@ pub fn head(s: &Shell, docked: bool) -> Option<(Option<El>, Option<El>)> {
                 .child(el().size(8.0, 8.0).radius(4.0).fill(color(kind.color()))),
         );
     }
-    Some((None, Some(pill)))
+    Some((Some(title), None))
 }
 
 /// What a conversation with an agent adds to a plain one, while one is open.

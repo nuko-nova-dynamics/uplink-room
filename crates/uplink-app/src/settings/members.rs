@@ -119,8 +119,13 @@ pub(super) fn view(s: &Shell) -> El {
         children.push(invite_form(inviting));
     }
     let team = s.teams.get(s.team).map_or("", |t| t.name.as_str());
-    let rows = settings.members.iter().flatten().map(|m| member_row(settings, m, admin, team)).collect();
-    children.push(panel("settings/members/list", rows));
+    match &settings.members {
+        Some(members) => {
+            let rows = members.iter().map(|m| member_row(settings, m, admin, team)).collect();
+            children.push(panel("settings/members/list", rows));
+        }
+        None => children.push(hint("Reading the team's members\u{2026}").key("settings/members/loading")),
+    }
     if !admin {
         children.push(hint("Only admins can manage members and invites."));
     }

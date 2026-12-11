@@ -193,6 +193,8 @@ pub(super) fn view(s: &Shell) -> El {
     if agents.is_empty() {
         if settings.members.is_some() {
             children.push(panel("settings/agents/none", vec![block().child(hint("No agents yet. Add one to give it a key."))]));
+        } else {
+            children.push(hint("Reading the team's agents\u{2026}").key("settings/agents/loading"));
         }
         return page("Agents", Some(add), children);
     }

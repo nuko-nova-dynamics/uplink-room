@@ -84,8 +84,6 @@ pub const AUTHOR: TextStyle = TextStyle::new(15.0, 600.0).lh(15.0 * LINE_HEIGHT)
 pub const MESSAGE: TextStyle = TextStyle::new(15.0, 400.0).lh(15.0 * 1.5);
 /// `.field textarea`.
 pub const COMPOSE: TextStyle = TextStyle::new(15.0, 400.0).lh(22.0);
-/// `.pill`: the person a direct message is with, in the header.
-pub const PILL: TextStyle = TextStyle::new(14.0, 600.0).lh(14.0 * LINE_HEIGHT);
 
 /// `.person`: a member's name over what they're doing, at `line-height:1.3`.
 pub const NAME: TextStyle = TextStyle::new(13.0, 600.0).lh(13.0 * 1.3);

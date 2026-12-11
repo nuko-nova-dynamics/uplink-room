@@ -29,6 +29,8 @@ pub(crate) fn pop(key: &str, label: &str, anchor: &str, align: Align, close: fn(
         .fill(color(RAISED))
         .border(1.0, color(LINE))
         .anchored_fit(anchor, Side::Bottom, align, 6.0)
+        // Escape closes it, as a press outside does.
+        .on_escape(move |s: &mut Shell, _| close(s))
         .child(
             col()
                 .w_full()

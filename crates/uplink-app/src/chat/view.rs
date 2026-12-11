@@ -15,11 +15,11 @@ use crate::inbox::count;
 use crate::markdown;
 use crate::look::{
     AUTHOR, BODY, COMPOSE, CURRENT, EVENT, FACES, FAINT, FIELD_FOCUS, HEAD_HEIGHT, HOVER, LINE,
-    LINK, LIVE, MESSAGE, MESSAGE_HOVER, MUTED, ON_PRIMARY, PANEL_WIDTH, PILL, PRIMARY, RAISED,
+    LINK, LIVE, MESSAGE, MESSAGE_HOVER, MUTED, ON_PRIMARY, PANEL_WIDTH, PRIMARY, RAISED,
     REACTED, SIDEBAR, SMALL, TAG, TEXT, TITLE, UNREAD, WAIT, color, COLUMN_WIDTH,
 };
 use crate::notes::{Notes, Timeline, notes_body, timeline};
-use crate::shell::{Place, Shell, icon_button, initials};
+use crate::shell::{Place, Shell, head_title, icon_button, initials};
 
 /// The team's channels under Channels: a private one (ADR 0016) with a lock where a team
 /// channel has its #.
@@ -135,32 +135,24 @@ impl Chat {
 /// Pair's own header.
 pub fn head(s: &Shell) -> (Option<El>, Option<El>) {
     let chat = &s.chat;
-    let Some(channel) = chat.open_channel() else { return (None, None) };
+    let hint = |id: &str| s.people.others(chat).into_iter().find(|(member, ..)| member == id).and_then(|(.., hint)| hint);
+    let Some(channel) = chat.open_channel() else {
+        // A direct message on its way: who it's with, as it will show once open.
+        let Some((id, name)) = chat.pending() else { return (None, None) };
+        return (Some(head_title(face(id, name, 24.0), name, hint(id).as_deref())), None);
+    };
     if channel.is_pair() {
         return crate::pairs::head(s);
     }
     if channel.kind == "direct" {
-        let pill = row()
-            .key("main/pill")
-            .gap(8.0)
-            .center_y()
-            .pl(6.0)
-            .pr(14.0)
-            .py(4.0)
-            .radius(99.0)
-            .fill(color(RAISED))
-            .border(1.0, color(LINE))
-            .child(face(channel.other(chat.me.as_deref()), &channel.name, 28.0))
-            .child(text(channel.name.as_str()).key("main/title").font(PILL).color(color(TEXT)));
-        return (None, Some(pill));
+        // Who it's with, with what they're doing, where a channel has its # and name.
+        let other = channel.other(chat.me.as_deref());
+        let detail = channel.one_to_one(chat.me.as_deref()).then(|| hint(other)).flatten();
+        return (Some(head_title(face(other, &channel.name, 24.0), &channel.name, detail.as_deref())), None);
     }
     let private = channel.kind == "private";
-    let mut name = row()
-        .gap(6.0)
-        .min_w(0.0)
-        .center_y()
-        .child(icon(if private { &icons::LOCK } else { &icons::HASH }, 18.0).color(color(TEXT)))
-        .child(text(channel.name.as_str()).key("main/title").font(BODY).color(color(TEXT)).truncate());
+    let glyph = el().size(24.0, 24.0).center().child(icon(if private { &icons::LOCK } else { &icons::HASH }, 18.0).color(color(TEXT)));
+    let mut name = head_title(glyph, &channel.name, None);
     if private {
         name = name.label(format!("Private channel {}", channel.name)).child(crate::private::members_button(s));
     }
@@ -208,7 +200,24 @@ pub fn approvals(s: &Shell) -> HashMap<String, El> {
 /// The open conversation: its messages and calls over the composer, with `approvals` under theirs.
 pub fn conversation(chat: &Chat, notes: &Notes, approvals: HashMap<String, El>, mut agent: Option<AgentLook>) -> El {
     let mut body = col().key("chat").w_full().grow(1.0).min_h(0.0);
-    let (Some(open), Some(channel)) = (&chat.open, chat.open_channel()) else { return body };
+    let (Some(open), Some(channel)) = (&chat.open, chat.open_channel()) else {
+        // A direct message the room is still opening, or couldn't.
+        let Some((id, name)) = chat.pending() else { return body };
+        let who = if name.is_empty() { "them" } else { name };
+        let shown = match chat.problem() {
+            Some(problem) => {
+                let member = id.to_owned();
+                let again = crate::people::button("chat/pending/again", "Try again", true)
+                    .on_press(move |s: &mut Shell| super::message(s, &member));
+                crate::empty::state("chat/pending", &icons::ALERT, &format!("Couldn't open your conversation with {who}"), problem, Some(again))
+            }
+            None => crate::empty::loading("chat/pending", &format!("Opening your conversation with {who}\u{2026}")),
+        };
+        return body.child(shown);
+    };
+    // Nothing written here yet: what the place is for, where the messages would be.
+    let mut start = None;
+    let agent_after = agent.as_ref().is_some_and(|a| !a.after.is_empty());
     let mut column = col().key("chat/column").w_full().max_w(COLUMN_WIDTH);
     // Opened at an older message: the ones around it, until you jump to the newest.
     let around = open.around_shown();
@@ -230,7 +239,11 @@ pub fn conversation(chat: &Chat, notes: &Notes, approvals: HashMap<String, El>, 
         let shown: Vec<(&str, f64)> = messages.iter().map(|m| (m.message_id.as_str(), m.posted_at)).collect();
         let all = open.messages.as_ref().is_some_and(|m| m.len() < open.limit);
         let calls = timeline(notes, &channel.channel_id, &shown, all, around, channel.project_id.as_deref());
-        column = column.children(feed(chat, "chat", messages, None, new_at, open.read_at_open, Among { calls, approvals }));
+        let items = feed(chat, "chat", messages, None, new_at, open.read_at_open, Among { calls, approvals });
+        if items.is_empty() && !around {
+            start = Some(first_words(channel, agent.is_some()));
+        }
+        column = column.children(items);
         // Your newest message to an agent says it arrived, under it as iMessage does, until the
         // agent answers.
         if agent.is_some()
@@ -262,7 +275,14 @@ pub fn conversation(chat: &Chat, notes: &Notes, approvals: HashMap<String, El>, 
     if let Some(agent) = &mut agent {
         column = column.children(std::mem::take(&mut agent.after));
     }
-    body = body.child(
+    let quiet = start.is_some() && !agent_after;
+    body = if open.shown().is_none() {
+        // The first page of messages is on its way.
+        body.child(crate::empty::loading("chat/loading", "Loading messages\u{2026}"))
+    } else if let (true, Some(start)) = (quiet, start) {
+        body.child(start)
+    } else {
+        body.child(
         col()
             .key("chat/feed")
             .w_full()
@@ -274,7 +294,8 @@ pub fn conversation(chat: &Chat, notes: &Notes, approvals: HashMap<String, El>, 
             .items_center()
             .scroll(ScrollSpec { stick_bottom: true })
             .child(column),
-    );
+        )
+    };
     // An ended Pair can be read, not written in (lib/pairs.ts, `pairEndedLine`).
     if let Some(ended) = &channel.ended {
         return body.child(
@@ -300,6 +321,36 @@ pub fn conversation(chat: &Chat, notes: &Notes, approvals: HashMap<String, El>, 
     };
     let body = body.children(agent.working);
     body.child(composer(chat, "composer", &channel.channel_id, &agent.placeholder, &warnings, false, agent.tint))
+}
+
+/// What an empty conversation says where its messages will be: whose start it is, and what to
+/// write. `agent` says it's a conversation with an agent.
+fn first_words(channel: &Channel, agent: bool) -> El {
+    let key = "chat/empty";
+    let (glyph, title, said) = match channel.kind.as_str() {
+        "direct" if agent => (
+            &icons::MESSAGE_CIRCLE,
+            format!("This is the start of your conversation with {}", channel.name),
+            format!("Ask {} for something, or hand it a task. It answers here.", channel.name),
+        ),
+        "direct" => (
+            &icons::MESSAGE_CIRCLE,
+            format!("This is the start of your conversation with {}", channel.name),
+            format!("Only you and {} see what's written here. Say hello below.", channel.name),
+        ),
+        "pair" => (&icons::LINK, "Nothing written in this Pair yet".to_owned(), "What you and the others in it write shows up here.".to_owned()),
+        "private" => (
+            &icons::LOCK,
+            format!("This is the start of #{}", channel.name),
+            "Only the people in this channel see what's written here. Say hello below.".to_owned(),
+        ),
+        _ => (
+            &icons::HASH,
+            format!("This is the start of #{}", channel.name),
+            "Everyone in the team can read and write here. Say hello, or share what you're working on.".to_owned(),
+        ),
+    };
+    crate::empty::state(key, glyph, &title, &said, None)
 }
 
 /// `.sent-note`: "Delivered" under your newest message to an agent. An agent the room reaches by

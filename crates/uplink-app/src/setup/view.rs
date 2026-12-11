@@ -311,9 +311,10 @@ fn welcome(setup: &Setup, team: &str) -> (String, Vec<El>) {
         "" => "Hi.".to_owned(),
         first => format!("Hi {first}."),
     };
+    let allow = format!("Allow what calls use on this {}", super::device());
     let plan = setup.steps().into_iter().filter_map(|step| {
         let (key, glyph, said) = match step {
-            Step::Permissions => ("permissions", &icons::LOCK, "Allow what calls use on this Mac"),
+            Step::Permissions => ("permissions", &icons::LOCK, allow.as_str()),
             Step::Machine => ("machine", &icons::COMPUTER, "Link this computer"),
             Step::Agents => ("agents", &icons::TERMINAL, "Add Uplink Room to your agents"),
             _ => return None,
@@ -366,7 +367,7 @@ fn permissions(setup: &Setup) -> (String, Vec<El>) {
     });
     let mut body = vec![lead("setup/lead", "Calls use these. I'll never ask for anything else.")];
     body.extend(rows);
-    ("What I need on this Mac".into(), body)
+    (format!("What I need on this {}", super::device()), body)
 }
 
 fn machine(setup: &Setup) -> (String, Vec<El>) {

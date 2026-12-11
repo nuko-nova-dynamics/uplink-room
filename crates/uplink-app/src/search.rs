@@ -380,7 +380,7 @@ pub fn view(s: &Shell) -> El {
                     .anchored_backdrop(filter.key())
                     .on_press(|s: &mut Shell| s.search.menu = None),
             )
-            .child(menu(s, filter));
+            .child(menu(s, filter).on_escape(|s: &mut Shell, _| s.search.menu = None));
     }
     body
 }

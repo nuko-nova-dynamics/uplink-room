@@ -213,6 +213,13 @@ pub fn open(s: &mut Shell) {
     go(s, section);
 }
 
+/// Opens Settings at `section`, as the sidebar's + for agents does.
+pub fn open_at(s: &mut Shell, section: Section) {
+    s.place = Place::Settings;
+    s.chat.close();
+    go(s, section);
+}
+
 /// Shows `section`, live.
 pub fn go(s: &mut Shell, section: Section) {
     let team = s.team_id().map(str::to_owned);

@@ -212,7 +212,21 @@ pub fn connected_panel(s: &Shell) -> Option<El> {
                 .child(icon(&icons::SIGNAL, 14.0).color(color(tint)))
                 .child(text(status).font(STRONG).color(color(tint))),
         )
-        .child(text(format!("{room} in {team}")).key("call/where").font(SMALL).color(color(MUTED)).truncate());
+        .child({
+            // Where the call is, which opens its conversation from wherever you are.
+            let channel = call.channel_id.clone();
+            text(format!("{room} in {team}"))
+                .key("call/where")
+                .role("button")
+                .help("Open the call")
+                .focusable(true)
+                .font(SMALL)
+                .color(color(MUTED))
+                .hover_group()
+                .group_color(color(TEXT))
+                .truncate()
+                .on_press(move |s: &mut Shell| super::join(s, &channel))
+        });
     let noise = icon_button(
         "call/noise",
         "Noise suppression",
@@ -250,6 +264,54 @@ pub fn connected_panel(s: &Shell) -> Option<El> {
             .border_sides([1.0, 0.0, 0.0, 0.0], color(LINE))
             .child(top)
             .child(col().w_full().mt(8.0).equal_columns(2).gap(8.0).children([camera, screen])),
+    )
+}
+
+/// The call you're in, over the main view while it shows anything but the call's own
+/// conversation, so the call stays in reach: where it is and who's in it, mute, Open call and
+/// Leave.
+pub fn bar(s: &Shell) -> Option<El> {
+    let calls = &s.calls;
+    let call = calls.call.as_ref()?;
+    if s.place == Place::Conversation && s.chat.is_open(&call.channel_id) {
+        return None;
+    }
+    let (status, tint) = match call.status {
+        Status::Connected => ("Voice connected", SPEAK),
+        Status::Joining => ("Joining", WAIT),
+        Status::Reconnecting => ("Reconnecting", WAIT),
+    };
+    let room = s.chat.channel_name(&call.channel_id).unwrap_or("the call");
+    let here = calls.call_in(&call.channel_id).map_or(0, |live| live.participants.len());
+    let who = match here {
+        0 | 1 => format!("#{room}"),
+        n => format!("#{room} \u{b7} {n} in the call"),
+    };
+    let mute = if calls.silent() { ("Unmute", &icons::MIC_OFF) } else { ("Mute", &icons::MIC) };
+    let channel = call.channel_id.clone();
+    let open = button("callbar/open", "Open call", false).on_press(move |s: &mut Shell| super::join(s, &channel));
+    let leave = icon_button("callbar/leave", "Leave the call", &icons::PHONE_OFF, 32.0)
+        .hover_fill(color(LIVE))
+        .on_press(super::disconnect);
+    Some(
+        row()
+            .key("callbar")
+            .role("region")
+            .label(format!("{status} in {room}"))
+            .w_full()
+            .h(44.0)
+            .px(16.0)
+            .gap(10.0)
+            .center_y()
+            .fill(color(DOCK))
+            .border_sides([1.0, 0.0, 1.0, 0.0], color(LINE))
+            .child(icon(&icons::SIGNAL, 14.0).color(color(tint)))
+            .child(text(status).key("callbar/status").font(STRONG).color(color(tint)).a11y_hidden())
+            .child(text(who).key("callbar/where").font(SMALL).color(color(MUTED)).truncate().min_w(0.0).shrink().a11y_hidden())
+            .child(el().grow(1.0))
+            .child(me_button("callbar/mute", mute, calls.silent()).help(mute.0).on_press(super::toggle_mute))
+            .child(open)
+            .child(leave),
     )
 }
 

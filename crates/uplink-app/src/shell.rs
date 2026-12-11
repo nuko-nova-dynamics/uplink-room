@@ -28,7 +28,7 @@ use crate::setup::{self, Setup};
 use crate::work::{self, Work};
 use crate::look::{
     BODY, CURRENT, DOCK, FAINT, GROUND, HEAD_HEIGHT, HOVER, LINE, MUTED, PANEL_WIDTH, RAIL, RAIL_WIDTH,
-    RAISED, SECTION, SIDEBAR, SIDEBAR_WIDTH, STRONG, TEAM_ON, TEXT, TITLE, color,
+    RAISED, SECTION, SIDEBAR, SIDEBAR_WIDTH, SMALL, STRONG, TEAM_ON, TEXT, TITLE, color,
 };
 
 #[derive(Default)]
@@ -65,6 +65,10 @@ pub struct Shell {
     pub room: Option<Room>,
     /// Updates, links into the app, and the menus.
     pub desktop: Desktop,
+    /// The quick switcher, which ⌘K or Ctrl+K opens over everything.
+    pub switcher: crate::switcher::Switcher,
+    /// Whether the sidebar's list has more under its bottom edge, which shows "More below".
+    sidebar_more: bool,
 }
 
 pub struct Team {
@@ -112,7 +116,7 @@ impl Shell {
 }
 
 /// What the main view shows, picked in the sidebar.
-#[derive(Clone, Copy, Default, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub enum Place {
     /// The app opens to the Inbox, as the Electron app did (Shell.tsx).
     #[default]
@@ -137,7 +141,7 @@ pub enum Place {
 }
 
 impl Place {
-    fn label(self) -> &'static str {
+    pub(crate) fn label(self) -> &'static str {
         match self {
             Place::Inbox => "Inbox",
             Place::Terminal => "Terminal",
@@ -153,14 +157,14 @@ impl Place {
         }
     }
 
-    fn icon(self) -> &'static Icon {
+    pub(crate) fn icon(self) -> &'static Icon {
         match self {
             Place::Inbox => &icons::INBOX,
             Place::Terminal => &icons::TERMINAL,
             Place::Space => &icons::COMPUTER,
             Place::Threads => &icons::MESSAGES_SQUARE,
             Place::Mentions => &icons::AT_SIGN,
-            Place::DirectMessages => &icons::INBOX,
+            Place::DirectMessages => &icons::MESSAGE_CIRCLE,
             Place::Conversation => &icons::MESSAGE_CIRCLE,
             Place::Board => &icons::FOLDER,
             Place::Files => &icons::FOLDER,
@@ -228,6 +232,7 @@ pub fn view(s: &Shell, cx: &mut Cx<Shell>) -> El {
         } else {
             side_panel(s)
         };
+        let panel = panel.on_escape(|s: &mut Shell, _| close_panel(s));
         shell = shell.child(if docked {
             panel
         } else {
@@ -246,7 +251,13 @@ pub fn view(s: &Shell, cx: &mut Cx<Shell>) -> El {
         shell = shell.child(if docked { panel } else { panel.pin(None, Some(0.0), Some(0.0), Some(0.0)) });
     }
     // Popovers, at the root so no scrolling list clips them.
-    shell.children(private::overlays(s)).children(pairs::overlays(s)).children(calls::overlays(s)).children(setup::overlay(s))
+    shell
+        .children(private::overlays(s))
+        .children(pairs::overlays(s))
+        .children(calls::overlays(s))
+        .children(setup::overlay(s))
+        // The quick switcher, over everything else.
+        .children(crate::switcher::overlay(s).into_iter().flatten())
 }
 
 /// `.rail`: Direct messages, then each team by its initials, then Add a team.
@@ -254,6 +265,7 @@ fn team_rail(s: &Shell) -> El {
     let teams = s.teams.iter().enumerate().map(|(i, team)| {
         let on = i == s.team;
         let mut button = rail_button(s, format!("team/{i}"), &team.name, on)
+            .help(team.name.as_str())
             .on_press(move |s: &mut Shell| s.open_team(i))
             .child(text(initials(&team.name)).font(TITLE).color(color(TEXT)).a11y_hidden());
         if on {
@@ -277,13 +289,19 @@ fn team_rail(s: &Shell) -> El {
         .items_center()
         .fill(color(RAIL))
         .child(
-            rail_button(s, "rail/direct-messages".into(), "Direct messages", false)
+            rail_button(s, "rail/direct-messages".into(), "Direct messages", s.place == Place::DirectMessages)
+                .help("Direct messages")
+                .on_press(|s: &mut Shell| {
+                    s.place = Place::DirectMessages;
+                    s.chat.close();
+                })
                 .child(icon(&icons::MESSAGE_CIRCLE, 18.0).color(color(TEXT))),
         )
         .child(el().key("rail/sep").size(32.0, 2.0).radius(2.0).fill(color(LINE)))
         .children(teams)
         .child(
             rail_button(s, "rail/add-team".into(), "Add a team", false)
+                .help("Add a team")
                 .child(icon(&icons::PLUS, 18.0).color(color(TEXT))),
         )
 }
@@ -354,7 +372,11 @@ fn sidebar(s: &Shell) -> El {
                 .on_press(search::open);
             if s.place == Place::Search { search.fill(color(CURRENT)) } else { search }
         })
-        .child(icon_button("sidebar/new-message", "New message", &icons::SQUARE_PEN, 28.0));
+        .child(
+            icon_button("sidebar/new-message", "New message", &icons::SQUARE_PEN, 28.0)
+                .help(format!("New message ({})", crate::switcher::SHORTCUT))
+                .on_press(crate::switcher::open),
+        );
     let mentions = s.chat.mentions();
     let places = [Place::Inbox, Place::Threads, Place::Mentions, Place::DirectMessages].map(|place| {
         let row = place_row(place, place == s.place);
@@ -364,6 +386,19 @@ fn sidebar(s: &Shell) -> El {
             row
         }
     });
+    // An empty section says what goes in it and how to add one; only once the room has said it's
+    // empty, so a team that's still loading doesn't flash them.
+    let people_known = s.room.is_none() || s.people.known(&s.chat);
+    let chat_known = s.room.is_none() || s.chat.listed();
+    let agents = agents::sidebar_rows(s);
+    let agent_hint = (agents.is_empty() && people_known).then(|| hint_row("agents", "Add an agent to work with", add_agent));
+    // Its rows end with All members, so a section with only that one has no one else in it.
+    let people = people::sidebar_rows(&s.people, &s.chat, s.place);
+    let people_hint = (people_known && people.len() <= 1).then(|| hint_row("people", "Invite a teammate", invite_someone));
+    let channels = chat::channel_rows(&s.chat, s.place);
+    let channel_hint = (channels.is_empty() && chat_known).then(|| hint_row("channels", "Create a channel", private::open_new));
+    let rooms = calls::voice_rooms(s);
+    let room_hint = (rooms.is_empty() && chat_known).then(|| hint_row("voice", "Every channel is a room to talk in", private::open_new));
     let list = col()
         .key("sidebar/list")
         .w_full()
@@ -373,28 +408,74 @@ fn sidebar(s: &Shell) -> El {
         .px(8.0)
         .pb(12.0)
         .scroll(ScrollSpec { stick_bottom: false })
+        .scroll_edge_fade(24.0)
+        .on_scroll_tail_gap_if(8.0, |s: &mut Shell, far| {
+            let changed = s.sidebar_more != far;
+            s.sidebar_more = far;
+            changed
+        })
         .children(places)
-        .child(section("agents", "Agents", "Add an agent"))
-        .children(agents::sidebar_rows(s))
-        .child(section("people", "People", "Invite someone"))
-        .children(people::sidebar_rows(&s.people, &s.chat, s.place))
+        .child(section_with(
+            "agents",
+            "Agents",
+            add_button("agents", "Add an agent", "Add an agent: opens Settings, Agents").on_press(add_agent),
+        ))
+        .children(agents)
+        .children(agent_hint)
+        .child(section_with(
+            "people",
+            "People",
+            add_button("people", "Invite someone", "Invite someone to the team").on_press(invite_someone),
+        ))
+        .children(people)
+        .children(people_hint)
         .child(section_with(
             "channels",
             "Channels",
-            icon_button("section/channels/add", "Add a channel", &icons::PLUS, 22.0).on_press(private::open_new),
+            add_button("channels", "Add a channel", "Create a channel").on_press(private::open_new),
         ))
-        .children(chat::channel_rows(&s.chat, s.place))
+        .children(channels)
+        .children(channel_hint)
         .children(pairs::sidebar(s))
         .children(work::sidebar(&s.work, s.place))
-        .child(section("voice", "Voice", "Add a voice room"))
-        .children(calls::voice_rooms(s));
+        .child(section_with(
+            "voice",
+            "Voice",
+            add_button("voice", "Add a voice room", "Add a voice room: a new channel").on_press(private::open_new),
+        ))
+        .children(rooms)
+        .children(room_hint);
+    // `More below` while the list hides rows under its bottom edge; pressing it scrolls there.
+    let more = s.sidebar_more.then(|| {
+        row()
+            .key("sidebar/more")
+            .role("button")
+            .label("More below: scroll the sidebar down")
+            .focusable(true)
+            .pin(None, None, Some(0.0), Some(8.0))
+            .w_full()
+            .justify_center()
+            .child(
+                row()
+                    .h(24.0)
+                    .px(10.0)
+                    .gap(4.0)
+                    .center_y()
+                    .radius(12.0)
+                    .fill(color(RAISED))
+                    .border(1.0, color(LINE))
+                    .child(icon(&icons::CHEVRON_DOWN, 14.0).color(color(MUTED)))
+                    .child(text("More below").key("sidebar/more/label").font(SMALL).color(color(MUTED))),
+            )
+            .on_press_tx(|_: &mut Shell, tx| tx.scroll_to_bottom("sidebar/list"))
+    });
     col()
         .key("sidebar")
         .w(SIDEBAR_WIDTH)
         .h_full()
         .fill(color(SIDEBAR))
         .child(head)
-        .child(list)
+        .child(col().key("sidebar/scroller").w_full().grow(1.0).min_h(0.0).child(list).children(more))
         .children(crate::desktop::foot(s))
         .children(calls::connected_panel(s))
         .child(me_bar(s))
@@ -403,7 +484,14 @@ fn sidebar(s: &Shell) -> El {
 /// `.me`: you, at the sidebar's foot, with your mute and deafen and the gear that opens Settings.
 fn me_bar(s: &Shell) -> El {
     let me = s.teams.get(s.team).and_then(|team| team.me.as_deref()).unwrap_or("");
-    let name = s.chat.names().get(me).map_or("You", String::as_str);
+    let known = s.chat.names().get(me).map(String::as_str);
+    let name = known.unwrap_or("You");
+    // Before the room has said who you are, a line under "You" says why it's only that.
+    let status = match (known, &s.room) {
+        (Some(_), _) => None,
+        (None, Some(_)) => Some("Connecting\u{2026}"),
+        (None, None) => Some("Not signed in"),
+    };
     let gear = icon_button("me/settings", "User settings", &icons::SETTINGS, 32.0)
         .checked(s.place == Place::Settings)
         .on_press(settings::open);
@@ -417,7 +505,13 @@ fn me_bar(s: &Shell) -> El {
         .fill(color(DOCK))
         .border_sides([1.0, 0.0, 0.0, 0.0], color(LINE))
         .child(chat::face(me, name, 32.0))
-        .child(text(name).key("me/name").font(STRONG).color(color(TEXT)).truncate().grow(1.0).min_w(0.0))
+        .child(
+            col()
+                .grow(1.0)
+                .min_w(0.0)
+                .child(text(name).key("me/name").font(STRONG).color(color(TEXT)).truncate())
+                .children(status.map(|said| text(said).key("me/status").font(SMALL).color(color(FAINT)).truncate())),
+        )
         .children(calls::user_buttons(s))
         .child(if s.place == Place::Settings { gear.fill(color(CURRENT)) } else { gear })
 }
@@ -458,9 +552,40 @@ fn place_row(place: Place, on: bool) -> El {
     row
 }
 
-/// `.sec`: a section's heading and its +. The section's rows come with the views that fill it.
-fn section(key: &str, title: &str, add: &str) -> El {
-    section_with(key, title, icon_button(&format!("section/{key}/add"), add, &icons::PLUS, 22.0))
+/// A section's +, with a tooltip that says what it does.
+fn add_button(key: &str, label: &str, help: &str) -> El {
+    icon_button(&format!("section/{key}/add"), label, &icons::PLUS, 22.0).help(help)
+}
+
+/// The + under Agents: Settings, at Agents, where you add one.
+fn add_agent(s: &mut Shell) {
+    settings::open_at(s, settings::Section::Agents);
+}
+
+/// The + under People: Settings, at Members, where you invite someone.
+fn invite_someone(s: &mut Shell) {
+    settings::open_at(s, settings::Section::Members);
+}
+
+/// An empty section's one row: what goes in it, which adds one when pressed.
+fn hint_row(key: &str, said: &str, on_press: fn(&mut Shell)) -> El {
+    row()
+        .key(format!("section/{key}/hint"))
+        .role("button")
+        .label(said)
+        .focusable(true)
+        .w_full()
+        .min_h(32.0)
+        .px(8.0)
+        .py(6.0)
+        .gap(10.0)
+        .center_y()
+        .radius(8.0)
+        .hover_group()
+        .hover_fill(color(HOVER))
+        .on_press(on_press)
+        .child(icon(&icons::PLUS, 16.0).color(color(FAINT)).group_color(color(MUTED)))
+        .child(text(said).font(BODY).color(color(FAINT)).group_color(color(MUTED)).truncate().grow(1.0).a11y_hidden())
 }
 
 /// A section's heading with its own button, which a view gives what to do.
@@ -488,6 +613,7 @@ pub(crate) fn icon_button(key: &str, label: &str, glyph: &'static Icon, size: f3
         .radius(size / 2.0)
         .hover_group()
         .hover_fill(color(HOVER))
+        .help(label)
         .child(icon(glyph, 18.0).color(color(MUTED)).group_color(color(TEXT)))
 }
 
@@ -537,8 +663,8 @@ fn main_view(s: &Shell, docked: bool) -> El {
     } else if s.place == Place::Search {
         search::head(&s.search)
     } else {
-        let title = text(s.place.label()).key("main/title").font(BODY).color(color(TEXT)).truncate();
-        (Some(title), None)
+        let lead = icon(s.place.icon(), 18.0).color(color(MUTED));
+        (Some(head_title(lead, s.place.label(), None)), None)
     };
     // `.mhead` is a grid of `1fr auto 1fr`: two equal sides around what sits in the middle.
     let head = row()
@@ -586,6 +712,12 @@ fn main_view(s: &Shell, docked: bool) -> El {
         body = body.child(spaces::view(s));
     } else if s.place == Place::Inbox {
         body = body.child(inbox::view(s));
+    } else if s.place == Place::Threads {
+        body = body.child(crate::lists::threads(s));
+    } else if s.place == Place::Mentions {
+        body = body.child(crate::lists::mentions(s));
+    } else if s.place == Place::DirectMessages {
+        body = body.child(crate::lists::directs(s));
     } else if s.place == Place::Conversation {
         body = body.children(calls::stage(s));
         body = body.child(chat::conversation(&s.chat, &s.notes, chat::approvals(s), agents::look(s)));
@@ -605,7 +737,39 @@ fn main_view(s: &Shell, docked: bool) -> El {
         .h_full()
         .border_sides([0.0, 0.0, 0.0, 1.0], color(LINE))
         .child(head)
+        // A call you're in, from wherever you are, with its mute, leave and a way back to it.
+        .children(calls::bar(s))
         .child(body)
+}
+
+/// The main view's title, the same for every place: a face or a mark, the name, and a quiet
+/// line after it (a person's status, what an agent's on).
+pub(crate) fn head_title(lead: El, name: &str, detail: Option<&str>) -> El {
+    row()
+        .key("main/head/title")
+        .min_w(0.0)
+        .gap(8.0)
+        .center_y()
+        .child(lead)
+        .child(text(name).key("main/title").font(STRONG).color(color(TEXT)).truncate())
+        .children(detail.map(|detail| {
+            text(detail).key("main/head/detail").font(SMALL).color(color(FAINT)).truncate().min_w(0.0).shrink()
+        }))
+}
+
+/// Escape on a side panel closes it, whichever it shows.
+pub(crate) fn close_panel(s: &mut Shell) {
+    if s.chat.thread_open() {
+        s.chat.close_thread();
+    } else if notes::panel_open(s) {
+        s.notes.close_transcript();
+    } else if work::panel_open(s) {
+        s.work.close_task();
+    } else if browsers::panel_open(s) {
+        browsers::close_panel(s);
+    } else {
+        s.members_open = false;
+    }
 }
 
 /// `.panel`: the members, beside or over the main view.
@@ -646,9 +810,9 @@ fn side_panel(s: &Shell) -> El {
 
 #[cfg(test)]
 mod tests {
-    use rune::{Env, Runtime};
+    use rune::{Env, Key, KeyEvent, Mods, Runtime};
 
-    use super::{Shell, view};
+    use super::{Place, Shell, view};
     use crate::sample;
 
     fn shell(teams: &[&str], members_open: bool, size: (f32, f32)) -> Runtime<Shell> {
@@ -722,6 +886,115 @@ mod tests {
         rt.click("place/mentions");
         settle(&mut rt);
         assert_eq!(shown_text(&rt, "main/title"), "Mentions");
+    }
+
+    fn press_key(rt: &mut Runtime<Shell>, key: Key) {
+        rt.key(KeyEvent { key, mods: Mods::default() });
+        settle(rt);
+    }
+
+    #[test]
+    fn an_empty_place_says_what_goes_there_and_offers_the_next_step() {
+        let mut rt = shell(&["Nuko Nova"], false, (1320.0, 840.0));
+        rt.click("place/threads");
+        settle(&mut rt);
+        assert_eq!(shown_text(&rt, "threads/empty/title"), "No threads yet");
+        rt.click("threads/empty/open");
+        settle(&mut rt);
+        assert!(rt.state.switcher.open);
+        rt.update(|s, _| crate::switcher::close(s));
+        rt.click("place/direct-messages");
+        settle(&mut rt);
+        assert_eq!(shown_text(&rt, "directs/empty/title"), "No direct messages yet");
+        rt.click("place/mentions");
+        settle(&mut rt);
+        assert_eq!(shown_text(&rt, "mentions/empty/title"), "No new mentions");
+    }
+
+    #[test]
+    fn mentions_and_direct_messages_list_what_they_have() {
+        let mut rt = shell(&["Nuko Nova"], false, (1320.0, 840.0));
+        rt.update(|s, _| {
+            crate::people::show_sample(s);
+            crate::chat::show_sample_channels(s);
+        });
+        rt.click("place/direct-messages");
+        settle(&mut rt);
+        assert!(rt.presented("directs/ch-maria").is_some());
+        rt.click("place/mentions");
+        settle(&mut rt);
+        rt.click("mentions/ch-maria");
+        settle(&mut rt);
+        assert_eq!(rt.state.place, Place::Conversation);
+        assert_eq!(rt.state.chat.open_id(), Some("ch-maria"));
+    }
+
+    #[test]
+    fn the_rail_s_direct_messages_opens_them() {
+        let mut rt = shell(&["Nuko Nova", "Miami Web"], false, (1320.0, 840.0));
+        rt.click("rail/direct-messages");
+        settle(&mut rt);
+        assert_eq!(rt.state.place, Place::DirectMessages);
+    }
+
+    #[test]
+    fn an_empty_section_offers_to_add_one() {
+        let mut rt = shell(&["Nuko Nova"], false, (1320.0, 840.0));
+        assert!(rt.presented("section/channels/hint").is_some());
+        rt.click("section/agents/hint");
+        settle(&mut rt);
+        assert_eq!(rt.state.place, Place::Settings);
+        assert!(rt.state.settings.section == crate::settings::Section::Agents);
+        rt.click("section/people/add");
+        settle(&mut rt);
+        assert!(rt.state.settings.section == crate::settings::Section::Members);
+    }
+
+    #[test]
+    fn escape_closes_the_side_panel() {
+        let mut rt = shell(&["Nuko Nova"], true, (1920.0, 1080.0));
+        assert!(rt.presented("panel").is_some());
+        press_key(&mut rt, Key::Escape);
+        assert!(!rt.state.members_open);
+    }
+
+    #[test]
+    fn a_call_shows_its_bar_away_from_its_conversation() {
+        let mut rt = shell(&["Nuko Nova"], false, (1320.0, 840.0));
+        rt.update(|s, _| {
+            crate::calls::sample::show(s);
+            crate::chat::show_sample(s, "ch-build");
+        });
+        settle(&mut rt);
+        assert!(rt.presented("callbar").is_none());
+        rt.click("place/inbox");
+        settle(&mut rt);
+        assert!(rt.presented("callbar").is_some());
+        rt.click("callbar/open");
+        settle(&mut rt);
+        assert_eq!(rt.state.chat.open_id(), Some("ch-build"));
+        assert!(rt.presented("callbar").is_none());
+    }
+
+    #[test]
+    fn an_agent_picked_opens_at_once_while_the_room_makes_its_conversation() {
+        let mut rt = shell(&["Nuko Nova"], false, (1320.0, 840.0));
+        rt.update(|s, _| {
+            crate::people::show_sample(s);
+            crate::chat::show_sample_channels(s);
+        });
+        settle(&mut rt);
+        rt.click("agents/mhermes001");
+        settle(&mut rt);
+        assert_eq!(rt.state.place, Place::Conversation);
+        assert_eq!(shown_text(&rt, "main/title"), "Hermes");
+        assert!(rt.presented("chat/pending").is_some());
+    }
+
+    #[test]
+    fn your_name_waits_with_why() {
+        let rt = shell(&["Nuko Nova"], false, (1320.0, 840.0));
+        assert_eq!(shown_text(&rt, "me/status"), "Not signed in");
     }
 
     #[test]
