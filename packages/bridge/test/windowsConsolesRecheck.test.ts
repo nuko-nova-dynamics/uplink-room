@@ -29,7 +29,14 @@ const run = promisify(execFile);
  * out, a scan that stayed uncertain) kept the console host until the next one, 60 s later.
  */
 const RECHECK_MS = 1000;
-const host = ptyHost(newConsoleCleanup({ recheckMs: RECHECK_MS }));
+/**
+ * Later looks come at most 4 s apart instead of doubling to 64 s and beyond. With doubling, the looks
+ * after the unlock came about 16, 32 and 64 s after the shell exited, and if those three couldn't
+ * settle on a busy runner the next came at 128 s, after the 90 s wait below had ended (it failed so
+ * on main and on PRs #119, #122 and #130).
+ */
+const RECHECK_MAX_MS = 4000;
+const host = ptyHost(newConsoleCleanup({ recheckMs: RECHECK_MS, recheckMaxMs: RECHECK_MAX_MS }));
 
 /** `conhost.exe --headless` processes whose parent is `parent` (this process by default), by pid (CIM). */
 async function consoleHosts(parent = process.pid): Promise<number[]> {
@@ -79,8 +86,8 @@ test.skipIf(!windows)(
       await run("powershell.exe", ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", join(import.meta.dirname, "tools/lock-process.ps1"), String(program), "-Unlock"], { windowsHide: true });
       if (alive(program)) process.kill(program);
     }
-    // A later recheck finds nothing attached and ends it. Once unlocked, rechecks come 8, 16, 32 and
-    // 64 s after the shell exited, so 90 s leaves room for some that can't settle.
+    // A later recheck finds nothing attached and ends it. Once unlocked, rechecks come every 4 s, so
+    // 90 s leaves room for many that can't settle.
     await expect.poll(() => alive(conhost!), { timeout: 90_000 }).toBe(false);
   },
   150_000,
