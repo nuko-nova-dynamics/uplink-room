@@ -56,6 +56,9 @@ pub fn overlay(s: &Shell) -> Option<El> {
     // The step's heading and body, keyed by the step: a new step replaces the old in place and
     // comes in from the side you went, Continue from the right and Back from the left.
     let enter = match setup.turn {
+        // All set's lines come in one after another on their own. Rune plays a child's entrance
+        // only when its new parent has none of its own, so this step's box shows whole at once.
+        _ if step == Step::Done => Transition::none(),
         Turn::Opened => Transition::none(),
         Turn::Forward => Transition::offset(16.0, 0.0).combined(Transition::opacity()),
         Turn::Back => Transition::offset(-16.0, 0.0).combined(Transition::opacity()),

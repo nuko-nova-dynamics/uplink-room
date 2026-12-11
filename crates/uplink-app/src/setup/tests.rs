@@ -420,6 +420,25 @@ fn tab_goes_through_the_form_in_reading_order() {
     assert_eq!(order, ["setup/skip", "setup/back", "setup/next", "setup/machine/name"]);
 }
 
+#[test]
+fn all_set_comes_in_line_by_line() {
+    let mut state = Shell::default();
+    state.teams = sample::teams(&["Nuko Nova"]);
+    show_sample(&mut state, Step::Agents);
+    state.setup.link = Link::Linked("Julio's Mac".into());
+    let mut rt = run(state);
+    rt.click("setup/next");
+    // A few frames in, each line is further along than the one after it.
+    for _ in 0..4 {
+        rt.frame(1.0 / 120.0);
+    }
+    let shown = |rt: &Runtime<Shell>, i: usize| rt.presented(&format!("setup/done/{i}")).expect("the line shows").1;
+    let (first, last) = (shown(&rt, 0), shown(&rt, 2));
+    assert!(first > last, "the first line leads the last: {first} against {last}");
+    settle(&mut rt);
+    assert!(shown(&rt, 2) > 0.99, "and all three land");
+}
+
 /// The motion gate: each step slides in from the side it comes from, the dots move with it, and
 /// the last step's lines come in one after another.
 #[test]
@@ -433,6 +452,8 @@ fn motion_gate() {
         // The old step goes the frame the new one comes in from the side, so the two never overlap.
         AllowRow::new("pop-out", "setup%2Fstep%2F", "setup/steps", "the new step replaces the old in place as it slides in").max(4),
         AllowRow::new("pop-out", "setup%2Fstep%2F", "setup/done", "the new step replaces the old in place as it slides in").max(1),
+        // All set's box shows whole so that its lines, each with its own entrance, come in one by one.
+        AllowRow::new("pop-in", "setup%2Fstep%2FDone", "setup/done", "the box shows at once; what is in it comes in line by line").max(1),
     ];
 
     fn app(scene: fn(&mut Shell)) -> Run<Shell> {
