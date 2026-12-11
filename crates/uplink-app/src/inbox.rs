@@ -260,11 +260,6 @@ impl Inbox {
         self.data = Some(data);
     }
 
-    /// Whether the Inbox's live answer hasn't come because the room can't be reached.
-    pub fn unreachable(&self) -> bool {
-        self.problem.as_deref() == Some(crate::room::UNREACHABLE)
-    }
-
     fn held(&self, id: &str) -> bool {
         self.held.iter().any(|held| held.id == id)
     }

@@ -3,6 +3,7 @@
 //! app's state. Live queries are the same `live:query` watches `uplink mcp` and `uplink wait` use.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use rune::{AppHandle, Tx};
@@ -17,13 +18,16 @@ use crate::shell::Shell;
 /// The room URL a desktop build ships with, as the `uplink` CLI takes it.
 const BUILT_IN_URL: Option<&str> = option_env!("UPLINK_BUILT_IN_URL");
 
-/// How long a live query waits for its first answer before saying it can't reach the room.
-const SLOW_TO_HEAR: Duration = Duration::from_secs(15);
+/// How long a live query waits for its first answer before calls over HTTP stand in for it.
+const LIVE_GRACE: Duration = Duration::from_secs(6);
 
-/// What a live query says when the room hasn't answered it in [`SLOW_TO_HEAR`]: the calls got
-/// through, so it's the live line that's blocked, most often by a firewall, VPN or network filter.
-pub const UNREACHABLE: &str = "Can't reach the room's live updates. Uplink Room keeps trying. If this \
-    stays, a firewall, VPN or network filter on this computer may be blocking it.";
+/// How often a stand-in call asks again while the live line is still quiet.
+const ASK_EVERY: Duration = Duration::from_secs(4);
+
+/// Whether any watch has had to fall back to HTTP, and whether any has since heard live; each is
+/// logged once, so someone running the app from a terminal can see which line works.
+static FELL_BACK: AtomicBool = AtomicBool::new(false);
+static HEARD_LIVE: AtomicBool = AtomicBool::new(false);
 
 /// What a call or a live query answers: its result, or the room's message for why not.
 pub type Answer = Result<Value, String>;
@@ -111,48 +115,54 @@ impl Room {
         args: Map<String, Value>,
         each: impl Fn(&mut Shell, &mut Tx, Answer) + Send + Sync + 'static,
     ) -> Watch {
-        self.watch_with(function, args, None, each)
+        self.watch_with(function, args, false, each)
     }
 
-    /// As [`Room::watch`], but if the first answer hasn't come in [`SLOW_TO_HEAR`], hands `each`
-    /// an [`UNREACHABLE`] error once and keeps waiting. Only for a view that clears an error when
-    /// a later answer arrives, so a recovered line leaves no stale warning.
+    /// As [`Room::watch`], but while the live line is slow, also hands `each` the stand-in calls'
+    /// errors (once), so a screen with nothing to show can say why. Only for a view that clears an
+    /// error when a later answer arrives, so a recovered line leaves no stale warning.
     pub fn watch_saying_when_slow(
         &self,
         function: &'static str,
         args: Map<String, Value>,
         each: impl Fn(&mut Shell, &mut Tx, Answer) + Send + Sync + 'static,
     ) -> Watch {
-        self.watch_with(function, args, Some(SLOW_TO_HEAR), each)
+        self.watch_with(function, args, true, each)
     }
 
     fn watch_with(
         &self,
         function: &'static str,
         args: Map<String, Value>,
-        slow: Option<Duration>,
+        say_when_slow: bool,
         each: impl Fn(&mut Shell, &mut Tx, Answer) + Send + Sync + 'static,
     ) -> Watch {
         let (client, app) = (self.client.clone(), self.app.clone());
         let each = Arc::new(each);
         let task = self.runtime.spawn(async move {
-            let mut deadline = slow.map(|slow| tokio::time::Instant::now() + slow);
-            let late = || {
+            let deliver = |answer: Answer| {
                 let each = each.clone();
-                app.update(move |s, tx| each(s, tx, Err(UNREACHABLE.into())));
+                app.update(move |s, tx| each(s, tx, answer));
             };
-            let mut watch = match patiently(client.watch(function, args), &mut deadline, &late).await {
-                Ok(watch) => watch,
-                Err(e) => {
-                    let each = each.clone();
-                    app.update(move |s, tx| each(s, tx, Err(e.to_string())));
-                    return;
-                }
+            let first = async {
+                let mut watch = client.watch(function, args.clone()).await?;
+                let answer = watch.next().await;
+                Ok::<_, RoomApiError>((watch, answer))
             };
-            while let Some(answer) = patiently(watch.next(), &mut deadline, &late).await {
-                deadline = None;
-                let each = each.clone();
-                app.update(move |s, tx| each(s, tx, answer.map_err(|e| e.to_string())));
+            // Calls over HTTP stand in until the live line gives its first answer, for a
+            // network that lets plain requests through but holds WebSockets.
+            let fallback = asking_over_http(&client, function, &args, say_when_slow, &deliver);
+            let (mut watch, answer) = match meanwhile_after(first, LIVE_GRACE, fallback).await {
+                Ok(first) => first,
+                Err(e) => return deliver(Err(e.to_string())),
+            };
+            if !HEARD_LIVE.swap(true, Ordering::Relaxed) && FELL_BACK.load(Ordering::Relaxed) {
+                eprintln!("uplink-app: live updates answered after all; each watch stops asking over HTTP as it hears");
+            }
+            let Some(answer) = answer else { return };
+            deliver(answer.map_err(|e| e.to_string()));
+            while let Some(answer) = watch.next().await {
+                deliver(answer.map_err(|e| e.to_string()));
             }
         });
         Watch(task)
@@ -211,24 +221,56 @@ impl Drop for Watch {
     }
 }
 
-/// Awaits `work`. If `deadline` comes first, calls `late` once, clears `deadline`, and keeps
-/// awaiting.
-async fn patiently<T>(
-    work: impl Future<Output = T>,
-    deadline: &mut Option<tokio::time::Instant>,
-    late: impl FnOnce(),
-) -> T {
-    tokio::pin!(work);
-    if let Some(at) = *deadline {
-        tokio::select! {
-            done = &mut work => return done,
-            () = tokio::time::sleep_until(at) => {
-                *deadline = None;
-                late();
+/// Awaits `first`. If it hasn't finished within `grace`, runs `meanwhile` beside it until it
+/// does; `first`'s result is what this returns.
+async fn meanwhile_after<T>(first: impl Future<Output = T>, grace: Duration, meanwhile: impl Future<Output = ()>) -> T {
+    tokio::pin!(first);
+    tokio::select! {
+        done = &mut first => return done,
+        () = tokio::time::sleep(grace) => {}
+    }
+    tokio::select! {
+        biased;
+        done = &mut first => done,
+        () = meanwhile => first.await,
+    }
+}
+
+/// Asks the room for `function` over HTTP every [`ASK_EVERY`], handing on each answer that
+/// differs from the last. Errors go on only when `say_errors`, and only before any answer, once.
+async fn asking_over_http(
+    client: &RoomClient,
+    function: &'static str,
+    args: &Map<String, Value>,
+    say_errors: bool,
+    deliver: &impl Fn(Answer),
+) {
+    if !FELL_BACK.swap(true, Ordering::Relaxed) {
+        eprintln!(
+            "uplink-app: live updates from {} haven't answered in {}s; asking over HTTP every {}s meanwhile",
+            client.deployment_url().unwrap_or_default(),
+            LIVE_GRACE.as_secs(),
+            ASK_EVERY.as_secs(),
+        );
+    }
+    let (mut last, mut said) = (None, false);
+    loop {
+        match client.call(function, args.clone()).await {
+            Ok(value) if last.as_ref() != Some(&value) => {
+                last = Some(value.clone());
+                deliver(Ok(value));
+            }
+            Ok(_) => {}
+            Err(e) => {
+                eprintln!("uplink-app: {function} over HTTP: {e}");
+                if say_errors && last.is_none() && !said {
+                    said = true;
+                    deliver(Err(e.to_string()));
+                }
             }
         }
+        tokio::time::sleep(ASK_EVERY).await;
     }
-    work.await
 }
 
 #[cfg(test)]
@@ -236,34 +278,36 @@ mod tests {
     use std::cell::Cell;
     use std::time::Duration;
 
-    use tokio::time::{sleep, Instant};
+    use tokio::time::sleep;
 
-    use super::patiently;
+    use super::meanwhile_after;
 
     #[tokio::test]
-    async fn a_slow_answer_says_so_once_and_still_arrives() {
-        let told = Cell::new(0);
-        let mut deadline = Some(Instant::now() + Duration::from_millis(20));
-        let late = || told.set(told.get() + 1);
-        let slow = async {
-            sleep(Duration::from_millis(80)).await;
-            7
-        };
-        let answer = patiently(slow, &mut deadline, &late).await;
-        assert_eq!(answer, 7);
-        assert_eq!(told.get(), 1);
-        assert!(deadline.is_none());
-        // Once said, later waits stay quiet however long they take.
-        patiently(sleep(Duration::from_millis(40)), &mut deadline, &late).await;
-        assert_eq!(told.get(), 1);
+    async fn a_quick_first_answer_needs_no_stand_in() {
+        let ran = Cell::new(false);
+        let answer = meanwhile_after(async { 3 }, Duration::from_millis(50), async { ran.set(true) }).await;
+        assert_eq!((answer, ran.get()), (3, false));
     }
 
     #[tokio::test]
-    async fn a_quick_answer_says_nothing() {
-        let told = Cell::new(0);
-        let mut deadline = Some(Instant::now() + Duration::from_secs(5));
-        let answer = patiently(async { 3 }, &mut deadline, || told.set(1)).await;
-        assert_eq!((answer, told.get()), (3, 0));
-        assert!(deadline.is_some());
+    async fn a_slow_first_answer_has_a_stand_in_until_it_comes() {
+        let asked = Cell::new(0);
+        let slow = async {
+            sleep(Duration::from_millis(150)).await;
+            7
+        };
+        let stand_in = async {
+            loop {
+                asked.set(asked.get() + 1);
+                sleep(Duration::from_millis(20)).await;
+            }
+        };
+        let answer = meanwhile_after(slow, Duration::from_millis(30), stand_in).await;
+        assert_eq!(answer, 7);
+        assert!(asked.get() >= 3, "asked {} times", asked.get());
+        // The stand-in stops with the first answer.
+        let then = asked.get();
+        sleep(Duration::from_millis(60)).await;
+        assert_eq!(asked.get(), then);
     }
 }
