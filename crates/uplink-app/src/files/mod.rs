@@ -334,6 +334,17 @@ impl Files {
         open.file = Some(file);
     }
 
+    /// A save of the open doc went through: the editor closes, unless more was written meanwhile.
+    fn saved_doc(&mut self, file_id: &str, sent: &str, version: u64) {
+        let Some(open) = self.open.as_mut().filter(|open| open.file_id == file_id) else { return };
+        let Some(doc) = &mut open.doc else { return };
+        if doc.edit.text == sent {
+            open.doc = None;
+        } else {
+            doc.saved(sent, version);
+        }
+    }
+
     fn apply_scene(&mut self, file_id: &str, answer: Answer) {
         let Some(open) = self.open.as_mut().filter(|open| open.file_id == file_id) else { return };
         let scene = answer.and_then(|value| canvas::elements(&value["elements"]));
@@ -361,6 +372,15 @@ impl Files {
 }
 
 impl DocEdit {
+    /// The room took `sent` as `version`. What was written while it saved stays in the editor, on
+    /// top of that version, for the next save.
+    fn saved(&mut self, sent: &str, version: u64) {
+        self.original = sent.to_owned();
+        self.base = version;
+        self.saving = false;
+        self.conflict = None;
+    }
+
     fn of(content: &str, version: u64) -> DocEdit {
         let mut edit = TextEdit::new(content);
         edit.focused = true;
@@ -608,12 +628,12 @@ fn save_doc(s: &mut Shell) {
     let Some(doc) = open.doc.as_mut().filter(|doc| !doc.saving) else { return };
     doc.saving = true;
     let (content, base) = (doc.edit.text.clone(), doc.base);
-    let fields = vec![file_field(open), ("content", Value::String(content)), ("baseVersion", Value::from(base))];
+    let fields =
+        vec![file_field(open), ("content", Value::String(content.clone())), ("baseVersion", Value::from(base))];
     let id = open.file_id.clone();
-    act(s, "files.edit", fields, move |s, _| {
-        if let Some(open) = s.files.open.as_mut().filter(|open| open.file_id == id) {
-            open.doc = None;
-        }
+    act(s, "files.edit", fields, move |s, answer| {
+        let version = answer["version"].as_u64().unwrap_or(base + 1);
+        s.files.saved_doc(&id, &content, version);
     });
 }
 

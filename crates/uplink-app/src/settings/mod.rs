@@ -229,6 +229,35 @@ pub fn leave(s: &mut Shell) {
     }
 }
 
+/// Runs at the start of every frame: closes Settings when you leave it and, while it's open,
+/// keeps its clock running, so "5 minutes ago", an invite running out and a stalled GitHub sync
+/// stay true without reopening the page.
+pub fn poll(s: &mut Shell, tx: &mut rune::Tx) -> bool {
+    leave(s);
+    let settings = &mut s.settings;
+    if !settings.open {
+        return false;
+    }
+    tx.wake_after_key(TICK, std::time::Duration::from_secs(TICK_SECONDS));
+    settings.tick(wall_ms())
+}
+
+impl Settings {
+    /// Moves the clock to `now` once it's a tick on; says whether it moved.
+    fn tick(&mut self, now: f64) -> bool {
+        let tick = |ms: f64| (ms / 1000.0 / TICK_SECONDS as f64).floor();
+        let moved = tick(now) != tick(self.now_ms);
+        if moved {
+            self.now_ms = now;
+        }
+        moved
+    }
+}
+
+/// How often Settings' clock moves: times there are said to the minute.
+const TICK_SECONDS: u64 = 10;
+const TICK: rune::WakeKey = rune::WakeKey::new(10);
+
 /// Starts the watches the page shown reads.
 fn start(s: &mut Shell) {
     let Some(room) = s.room.clone() else { return };
