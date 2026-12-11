@@ -143,6 +143,22 @@ fn words_written_while_a_doc_saves_stay_for_the_next_save() {
     settle(&mut rt);
     assert!(!shown(&rt, "doc/conflict"));
 
+    // Someone saved after that save, and their version came before its answer: the words
+    // written meanwhile stay, and their version is offered.
+    let maria = json!({ "memberId": "m2", "name": "Maria" });
+    rt.update(move |s, _| {
+        let open = s.files.open.as_mut().unwrap();
+        open.doc.as_mut().unwrap().saving = true;
+        s.files.apply_file(DOC, Ok(sample::file(DOC, 7, maria, now_ms())));
+        let sent = "# Launch plan\n\nShip on Friday. Tell the team.\n";
+        s.files.open.as_mut().unwrap().doc.as_mut().unwrap().edit = TextEdit::new("# Launch plan\n\nShip on Friday. Tell the team. Today.\n");
+        s.files.saved_doc(DOC, sent, 6);
+    });
+    settle(&mut rt);
+    assert!(says(&rt, "doc/conflict", "Maria saved a newer version while you were editing. Your edits aren't saved."));
+    press(&mut rt, "doc/load-theirs");
+    assert!(!shown(&rt, "doc/conflict"));
+
     // A save with nothing written meanwhile closes the editor.
     let text = rt.state.files.open.as_ref().unwrap().doc.as_ref().unwrap().edit.text.clone();
     rt.update(move |s, _| s.files.saved_doc(DOC, &text, 6));

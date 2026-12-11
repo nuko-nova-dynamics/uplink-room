@@ -86,6 +86,9 @@ struct Open {
     choosing: Option<Choice>,
     /// The title and description being edited.
     edit: Option<(TextEdit, TextEdit)>,
+    /// While a save of them waits on the room: one save at a time, so an older one can't land
+    /// after a newer one.
+    saving: bool,
     /// Recent handoffs, read only while their list is open.
     handoffs: Option<Handoffs>,
     _watch: Option<Watch>,
@@ -95,6 +98,7 @@ impl Open {
     /// The room took the title and description `sent`: the editor closes, unless more was
     /// written meanwhile.
     fn saved_edit(&mut self, sent: &(String, String)) {
+        self.saving = false;
         if self.edit.as_ref().is_some_and(|(title, description)| (&title.text, &description.text) == (&sent.0, &sent.1)) {
             self.edit = None;
         }
@@ -543,6 +547,7 @@ pub fn open_task(s: &mut Shell, task_id: &str) {
         problem: None,
         choosing: None,
         edit: None,
+        saving: false,
         handoffs: None,
         _watch: None,
     };
@@ -616,7 +621,10 @@ fn act_then(
         let Some(open) = s.work.task.as_mut().filter(|open| open.task_id == id) else { return };
         match answer {
             Ok(_) => done(open),
-            Err(problem) => open.problem = Some(problem),
+            Err(problem) => {
+                open.problem = Some(problem);
+                open.saving = false;
+            }
         }
     });
 }
@@ -653,9 +661,10 @@ fn save_edit(s: &mut Shell) {
     let Some((title, description)) = &open.edit else { return };
     let sent = (title.text.clone(), description.text.clone());
     let title = title.text.trim().to_owned();
-    if title.is_empty() {
+    if title.is_empty() || open.saving || s.room.is_none() || s.work.team.is_none() {
         return;
     }
+    open.saving = true;
     open.problem = None;
     let fields = Map::from_iter([
         ("title".into(), Value::String(title)),

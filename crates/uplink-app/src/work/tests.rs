@@ -250,8 +250,14 @@ fn a_task_edit_stays_open_until_the_room_takes_it_and_keeps_later_words() {
     // Words written before the room answers stay for the next save.
     rt.update(|s, _| s.work.task.as_mut().unwrap().edit.as_mut().unwrap().0 = rune::TextEdit::new("Tiles, again"));
     let earlier = sent.clone();
-    rt.update(move |s, _| s.work.task.as_mut().unwrap().saved_edit(&earlier));
+    rt.update(move |s, _| {
+        let open = s.work.task.as_mut().unwrap();
+        open.saving = true;
+        open.saved_edit(&earlier);
+    });
     assert_eq!(title(&rt).as_deref(), Some("Tiles, again"));
+    // That save is done, so the next one may go.
+    assert!(!rt.state.work.task.as_ref().unwrap().saving);
 
     // The room taking what the editor holds closes it.
     let description = rt.state.work.task.as_ref().unwrap().edit.as_ref().unwrap().1.text.clone();

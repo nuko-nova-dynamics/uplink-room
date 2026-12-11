@@ -340,8 +340,15 @@ impl Files {
         let Some(doc) = &mut open.doc else { return };
         if doc.edit.text == sent {
             open.doc = None;
-        } else {
-            doc.saved(sent, version);
+            return;
+        }
+        doc.saved(sent, version);
+        // Someone may have saved after this, while it was pending: their version has come
+        // already and showed no conflict then, so it shows one now.
+        if let Some(Ok(file)) = &open.file
+            && file.version.is_some_and(|latest| latest > version)
+        {
+            doc.conflict = Some(format!("{} saved a newer version while you were editing.", file.updated_by.name));
         }
     }
 
