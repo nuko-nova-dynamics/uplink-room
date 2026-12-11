@@ -6142,6 +6142,7 @@ name = "uplink-app"
 version = "0.0.0"
 dependencies = [
  "jiff",
+ "livekit",
  "rune",
  "serde",
  "serde_json",

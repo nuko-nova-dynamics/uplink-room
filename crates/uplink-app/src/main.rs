@@ -6,6 +6,7 @@
 #![forbid(unsafe_code)]
 
 mod account;
+mod calls;
 mod cat;
 mod chat;
 mod icons;
@@ -60,6 +61,14 @@ const SCENES: &[Scene] = &[
         s.members_open = true;
         people::show_sample(s);
         people::edit_sample_status(s, "Reviewing PRs");
+    }),
+    ("voice", |s| {
+        s.teams = sample::teams(&["Nuko Nova"]);
+        calls::sample::show(s);
+    }),
+    ("voice-ring", |s| {
+        s.teams = sample::teams(&["Nuko Nova"]);
+        calls::sample::show_ring(s);
     }),
     ("inbox", |s| {
         s.teams = sample::teams(&["Nuko Nova", "Miami Web"]);
