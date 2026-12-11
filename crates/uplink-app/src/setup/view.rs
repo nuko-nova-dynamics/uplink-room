@@ -4,7 +4,7 @@
 
 use rune::{El, Icon, TextStyle, col, el, icon, row, text};
 
-use super::{Link, Outcome, Permission, Setup, Shell, Status, Step, TOOLS, Tool};
+use super::{Link, Outcome, Permission, Preview, Setup, Shell, Status, Step, TOOLS, Tool, Tried};
 use crate::cat::{self, Cat, Eyes};
 use crate::icons;
 use crate::look::{BODY, FAINT, GROUND, LINE, MUTED, SIDEBAR, SMALL, SPEAK, STRONG, TEXT, WAIT, color};
@@ -24,6 +24,7 @@ pub fn overlay(s: &Shell) -> Option<El> {
     let (heading, mut body) = match step {
         Step::SignIn => sign_in(setup),
         Step::Team => team_step(setup),
+        Step::Join => join_step(setup, crate::inbox::wall_ms()),
         Step::Welcome => welcome(setup, team),
         Step::Permissions => permissions(setup),
         Step::Machine => machine(setup),
@@ -33,7 +34,12 @@ pub fn overlay(s: &Shell) -> Option<El> {
     if let Some(problem) = &setup.problem {
         body.push(note("setup/problem", &icons::ALERT, problem, WAIT));
     }
-    let eyes = if setup.busy || setup.link == Link::Checking && step == Step::Machine { Eyes::Working } else { Eyes::Idle };
+    let checking = match step {
+        Step::Machine => setup.link == Link::Checking,
+        Step::Join => setup.problem.is_none() && setup.joining.as_ref().is_some_and(|j| j.preview.is_none()),
+        _ => false,
+    };
+    let eyes = if setup.busy || checking { Eyes::Working } else { Eyes::Idle };
     let face = col()
         .key("setup/face")
         .w(236.0)
@@ -51,7 +57,7 @@ pub fn overlay(s: &Shell) -> Option<El> {
         .gap(12.0)
         .child(text(heading.as_str()).key("setup/title").font(HEADING).color(color(TEXT)).wrap().w_full())
         .children(body)
-        .child(nav(setup, step));
+        .child(nav(setup, step, !s.teams.is_empty()));
     let mut dialog = row()
         .key("setup/dialog")
         .role("dialog")
@@ -65,12 +71,13 @@ pub fn overlay(s: &Shell) -> Option<El> {
         .border(1.0, color(LINE))
         .child(face)
         .child(main);
-    // Signing in and a team come before anything else can open; the first-run setup closes
-    // with Escape, as skipping the rest of it.
-    dialog = if matches!(step, Step::SignIn | Step::Team) {
-        dialog.modal_trap()
-    } else {
-        dialog.modal(false, super::finish)
+    // Signing in and a team come before anything else can open; an invite closes with Escape
+    // once you have a team, and the first-run setup closes with it, as skipping the rest of it.
+    dialog = match step {
+        Step::SignIn | Step::Team => dialog.modal_trap(),
+        Step::Join if s.teams.is_empty() => dialog.modal_trap(),
+        Step::Join => dialog.modal(false, super::put_invite_away),
+        _ => dialog.modal(false, super::finish),
     };
     Some(
         el().key("setup")
@@ -154,14 +161,21 @@ fn sign_in(setup: &Setup) -> (String, Vec<El>) {
 }
 
 fn team_step(setup: &Setup) -> (String, Vec<El>) {
-    let ready = |edit: &rune::TextEdit| !edit.text.trim().is_empty() && !setup.busy;
-    let mut create = button("setup/team/create", "Create", true);
-    if ready(&setup.team_name) {
-        create = create.on_press(|s: &mut Shell| super::join_team(s, true));
+    let creating = setup.busy && setup.tried == Some(Tried::Create);
+    let said = if creating {
+        "Creating"
+    } else if setup.problem.is_some() && setup.tried == Some(Tried::Create) {
+        "Try again"
+    } else {
+        "Create"
+    };
+    let mut create = button("setup/team/create", said, true);
+    if !setup.busy && !setup.team_name.text.trim().is_empty() {
+        create = create.on_press(super::create_team);
     }
-    let mut join = button("setup/team/join", "Join", false);
-    if ready(&setup.invite) {
-        join = join.on_press(|s: &mut Shell| super::join_team(s, false));
+    let mut join = button("setup/team/join", "Continue", false);
+    if !setup.busy && !setup.invite.text.trim().is_empty() {
+        join = join.on_press(super::paste_invite);
     }
     let body = vec![
         lead("setup/lead", "Teams add channels, calls, projects and shared agents. Pairs work without a team."),
@@ -170,36 +184,126 @@ fn team_step(setup: &Setup) -> (String, Vec<El>) {
             .w_full()
             .gap(8.0)
             .center_y()
-            .child(
-                el().grow(1.0).min_w(0.0).child(field(
-                    &setup.team_name,
-                    "setup/team/name",
-                    "Team name",
-                    "Team name",
-                    |s| &mut s.setup.team_name,
-                    Some(|s| super::join_team(s, true)),
-                )),
-            )
+            .child(el().grow(1.0).min_w(0.0).child(field(
+                &setup.team_name,
+                "setup/team/name",
+                "Team name",
+                "Team name",
+                |s| &mut s.setup.team_name,
+                Some(super::create_team),
+            )))
             .child(create),
-        hint("You'll be its first admin."),
-        label("Join with an invite token"),
+        hint("You'll be its first admin. It starts with a #general channel."),
+        label("Join a team"),
         row()
             .w_full()
             .gap(8.0)
             .center_y()
-            .child(
-                el().grow(1.0).min_w(0.0).child(field(
-                    &setup.invite,
-                    "setup/team/invite",
-                    "Invite token",
-                    "Paste invite token",
-                    |s| &mut s.setup.invite,
-                    Some(|s| super::join_team(s, false)),
-                )),
-            )
+            .child(el().grow(1.0).min_w(0.0).child(field(
+                &setup.invite,
+                "setup/team/invite",
+                "Invite link or code",
+                "Paste the link or code from your invite",
+                |s| &mut s.setup.invite,
+                Some(super::paste_invite),
+            )))
             .child(join),
+        hint("The link is in your invite email. Whoever invited you can send the code instead."),
     ];
-    ("No team yet".into(), body)
+    ("Make or join a team".into(), body)
+}
+
+/// What an invite joins (the Electron app's Join dialog): the team and who invited you, or why
+/// it can't be used and what to do about that.
+fn join_step(setup: &Setup, now_ms: f64) -> (String, Vec<El>) {
+    let Some(preview) = setup.joining.as_ref().and_then(|j| j.preview.as_ref()) else {
+        let said = if setup.problem.is_some() { "Check your connection, then try again." } else { "Checking the invite…" };
+        return ("Join a team".into(), vec![lead("setup/lead", said)]);
+    };
+    let team = preview.team_name.as_str();
+    let from = preview.inviter_name.as_deref().unwrap_or("whoever invited you");
+    if preview.state == "invalid" {
+        return (
+            "This invite doesn't work".into(),
+            vec![lead(
+                "setup/lead",
+                "The link or code may be incomplete, or a newer invite replaced it. Ask whoever invited you for a new one.",
+            )],
+        );
+    }
+    if preview.already_member {
+        return (format!("You're already in {team}"), vec![lead("setup/lead", "This invite stays unused.")]);
+    }
+    match preview.state.as_str() {
+        "expired" => return ("This invite expired".into(), vec![lead("setup/lead", &format!("Ask {from} for a new invite to join {team}."))]),
+        "used" => {
+            return (
+                "This invite was already used".into(),
+                vec![lead("setup/lead", &format!("An invite works once. Ask {from} for a new one to join {team}."))],
+            );
+        }
+        "revoked" => return ("This invite was revoked".into(), vec![lead("setup/lead", &format!("Ask {from} for a new invite to join {team}."))]),
+        _ => {}
+    }
+    match preview.account.as_str() {
+        "other" => {
+            let you = preview.signed_in_as.as_deref().unwrap_or("another address");
+            return (
+                "This invite is for another account".into(),
+                vec![
+                    lead("setup/lead", &format!("It's for {}, and you're signed in as {you}.", preview.invite_for)),
+                    hint(&format!("Sign in again with {} to join {team}. The invite waits here meanwhile.", preview.invite_for)),
+                ],
+            );
+        }
+        "unverified" => {
+            return (
+                "Sign in again to join".into(),
+                vec![
+                    lead("setup/lead", &format!("This invite to {team} is for {}, and this computer's sign-in doesn't show that address as verified.", preview.invite_for)),
+                    hint("Sign in again with that address. The invite waits here meanwhile."),
+                ],
+            );
+        }
+        _ => {}
+    }
+    let role = if preview.role == "admin" { "an admin" } else { "a member" };
+    let mut body = vec![lead("setup/lead", &format!("{from} invited you to join as {role}."))];
+    if let Some(email) = &preview.email {
+        body.push(note("setup/join/for", &icons::USERS, &format!("For {email}"), MUTED));
+    }
+    if let Some(at) = preview.expires_at {
+        body.push(note("setup/join/expires", &icons::CALENDAR_CLOCK, &format!("Expires {}", crate::settings::day(at, now_ms)), MUTED));
+    }
+    body.push(hint("You'll see its channels, projects and agents. You can leave a team any time."));
+    (format!("Join {team}?"), body)
+}
+
+/// The nav's buttons on the invite step: put it away, and the one thing to do next.
+fn join_nav(setup: &Setup, has_teams: bool) -> Vec<El> {
+    let away = if has_teams { "Not now" } else { "Back" };
+    let mut buttons = vec![button("setup/join/away", away, false).on_press(super::put_invite_away)];
+    let preview: Option<&Preview> = setup.joining.as_ref().and_then(|j| j.preview.as_ref());
+    let primary = match preview {
+        None if setup.problem.is_some() => Some(("Try again", Some(super::look_up as fn(&mut Shell)))),
+        None => Some(("Checking", None)),
+        Some(p) if p.state == "invalid" => None,
+        Some(p) if p.already_member => Some(("Open the team", Some(super::open_invited_team as fn(&mut Shell)))),
+        Some(p) if p.state != "valid" => None,
+        Some(p) if p.account != "match" && setup.busy => Some(("Waiting for the browser", None)),
+        Some(p) if p.account != "match" => Some(("Sign in again", Some(super::start_sign_in as fn(&mut Shell)))),
+        Some(_) if setup.busy => Some(("Joining", None)),
+        Some(_) if setup.problem.is_some() => Some(("Try again", Some(super::accept_invite as fn(&mut Shell)))),
+        Some(_) => Some(("Join the team", Some(super::accept_invite as fn(&mut Shell)))),
+    };
+    if let Some((said, press)) = primary {
+        let next = button("setup/next", said, true);
+        buttons.push(match press {
+            Some(press) => next.on_press(press),
+            None => next.disabled(true),
+        });
+    }
+    buttons
 }
 
 fn welcome(setup: &Setup, team: &str) -> (String, Vec<El>) {
@@ -386,7 +490,7 @@ fn done(setup: &Setup) -> (String, Vec<El>) {
 }
 
 /// `.ob-nav`: the dots, Back, Skip for now, and the step's own button.
-fn nav(setup: &Setup, step: Step) -> El {
+fn nav(setup: &Setup, step: Step, has_teams: bool) -> El {
     let steps = setup.steps();
     let at = steps.iter().position(|each| *each == step);
     let mut nav = row().key("setup/nav").w_full().mt(10.0).gap(8.0).center_y();
@@ -401,6 +505,9 @@ fn nav(setup: &Setup, step: Step) -> El {
             })),
         None => el().grow(1.0),
     });
+    if step == Step::Join {
+        return nav.children(join_nav(setup, has_teams));
+    }
     if at.is_some_and(|at| at > 0) {
         nav = nav.child(button("setup/back", "Back", false).on_press(super::back));
     }

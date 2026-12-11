@@ -2,17 +2,18 @@
 //! comments on the right, as the Electron app laid them out (styles.css, `.files-layout`).
 
 use jiff::Timestamp;
-use rune::{El, Icon, ScrollSpec, auto_grow, col, edit_access, el, icon, row, text, text_input};
+use rune::{El, Icon, ScrollSpec, TextStyle, auto_grow, col, edit_access, el, icon, row, text, text_input};
 
 use super::canvas::{self, ShapeKind};
 use super::glyphs;
 use super::{
     Draft, File, Files, Format, Member, NewKind, Open, Pin, Row, Thread, add_shape, comment_on_shape,
     create, delete_file, delete_shape, download, full_name, load_theirs, new_kind, open, save_doc, save_mine,
-    select, send_comment, send_reply, settle_comment, show_project, show_resolved, start_comment,
+    select, send_comment, send_reply, settle_comment, show_project, show_resolved, show_source, start_comment,
     start_doc_edit, start_new, start_shape, upload,
 };
 use crate::icons;
+use crate::markdown;
 use crate::inbox::{ago, button, count};
 use crate::look::{
     BODY, CURRENT, FAINT, FIELD_FOCUS, HOVER, LINE, LIVE, MESSAGE, MUTED, ON_PRIMARY, PRIMARY,
@@ -20,6 +21,9 @@ use crate::look::{
 };
 use crate::shell::{Place, Shell, icon_button};
 use crate::work::{self, Scope};
+
+/// A doc's or page's source: the mono face, as code reads (DESIGN.md, Type).
+const SOURCE: TextStyle = TextStyle::new(13.0, 400.0).lh(20.0).mono();
 
 /// `.files-layout`'s outer columns: the list and the comments (styles.css).
 const LIST_WIDTH: f32 = 220.0;
@@ -431,16 +435,63 @@ fn viewer_head(open: &Open, file: &File) -> El {
     }))
 }
 
+/// A doc's or HTML page's two views: how it reads, and its source. A segmented control: the
+/// chosen one lifted on `raised` in a `current` track (DESIGN.md, Window chrome).
+fn source_toggle(source: bool) -> El {
+    let segment = |key: &str, label: &str, on: bool| {
+        row()
+            .key(format!("file/view/{key}"))
+            .role("radio")
+            .label(label)
+            .checked(on)
+            .focusable(true)
+            .h(24.0)
+            .px(10.0)
+            .center_y()
+            .radius(99.0)
+            .fill(color(if on { RAISED } else { CURRENT }))
+            .child(text(label).font(SMALL).color(color(if on { TEXT } else { MUTED })).a11y_hidden())
+    };
+    row()
+        .key("file/view")
+        .role("radiogroup")
+        .label("Show the file")
+        .padding(2.0)
+        .gap(2.0)
+        .radius(99.0)
+        .fill(color(CURRENT))
+        .child(segment("rendered", "Preview", !source).on_press(|s: &mut Shell| show_source(s, false)))
+        .child(segment("source", "Source", source).on_press(|s: &mut Shell| show_source(s, true)))
+}
+
 /// A doc's Markdown or an HTML page's source, as it reads or being edited.
 fn doc(open: &Open, file: &File) -> El {
     let mut body = col().key("doc").w_full().grow(1.0).min_h(0.0);
     let Some(editing) = &open.doc else {
-        let mut page = col().key("doc/page").w_full().grow(1.0).min_h(0.0).px(32.0).py(24.0).gap(12.0).scroll(ScrollSpec { stick_bottom: false });
-        if file.format == Format::Html {
-            page = page.child(text("Rune draws no web pages, so an HTML page shows its source.").font(SMALL).color(color(FAINT)));
-        }
         let content = file.content.as_deref().unwrap_or("");
-        page = page.child(text(content).key("doc/text").font(MESSAGE).color(color(TEXT)).wrap().selectable(true).w_full());
+        let mut page = col().key("doc/page").w_full().grow(1.0).min_h(0.0).px(32.0).py(16.0).gap(12.0).scroll(ScrollSpec { stick_bottom: false });
+        let mut bar = row().key("doc/bar").w_full().gap(8.0).center_y();
+        if file.format == Format::Html && !open.source {
+            bar = bar.child(
+                text("The page as text: its scripts, styles and pictures don't load here.")
+                    .key("doc/note")
+                    .font(SMALL)
+                    .color(color(FAINT))
+                    .wrap()
+                    .grow(1.0)
+                    .min_w(0.0),
+            );
+        } else {
+            bar = bar.child(el().grow(1.0));
+        }
+        page = page.child(bar.child(source_toggle(open.source)));
+        page = if open.source {
+            page.child(text(content).key("doc/text").font(SOURCE).color(color(TEXT)).wrap().selectable(true).w_full())
+        } else if file.format == Format::Html {
+            page.child(markdown::doc("doc/rendered", &markdown::from_html(content)))
+        } else {
+            page.child(markdown::doc("doc/rendered", content))
+        };
         return body.child(page);
     };
     if let Some(conflict) = &editing.conflict {

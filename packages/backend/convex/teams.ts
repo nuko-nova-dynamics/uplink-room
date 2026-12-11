@@ -1,9 +1,9 @@
 import { compareValues, v } from "convex/values";
-import { publicMutation, publicQuery } from "./lib/refusals";
+import { publicQuery } from "./lib/refusals";
 import { personForIdentity, requireAdmin } from "./lib/actor";
 import { audit } from "./lib/members";
 import { roomError } from "./lib/errors";
-import { roomMutation, roomQuery } from "./lib/room";
+import { accountMutation, roomMutation, roomQuery } from "./lib/room";
 import { runTitleFor, taskIsHidden, taskState, taskTitleFor } from "./lib/states";
 import { runIsHidden, takesWorkFrom } from "./lib/a2a/runs";
 import type { Doc } from "./_generated/dataModel";
@@ -13,13 +13,15 @@ import { seesRun } from "./lib/runLabels";
 
 /**
  * Creates a team. Whoever creates it is its first admin, and it starts with
- * #general. Only people create teams: agent keys belong to one team.
+ * #general. Only people create teams: agent keys belong to one team. An account
+ * function, so the app's Clerk session and a CLI sign-in (the Rust app's) both make one.
  */
-export const create = publicMutation({
+export const { person: create, signIn: createBySignIn } = accountMutation({
+  name: "teams.create",
+  description:
+    "Make a team as the signed-in person, who becomes its first admin. It starts with #general. Returns the new team's id.",
   args: { name: v.string() },
-  handler: async (ctx, { name }) => {
-    const person = await personForIdentity(ctx);
-    if (!person) throw roomError("unauthenticated", "Sign in to use Uplink Room.");
+  handler: async (ctx, { person }, { name }) => {
     const trimmed = name.trim();
     if (!trimmed) throw roomError("invalid", "A team needs a name.");
     const teamId = await ctx.db.insert("teams", { name: trimmed, createdAt: Date.now() });

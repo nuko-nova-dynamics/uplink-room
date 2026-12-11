@@ -59,6 +59,8 @@ export type IdTokenClaims = {
   nonce?: string;
   name?: string;
   email?: string;
+  /** Whether Clerk verified `email`: only then may the sign-in accept an invite to it. */
+  email_verified?: boolean;
   picture?: string;
 };
 

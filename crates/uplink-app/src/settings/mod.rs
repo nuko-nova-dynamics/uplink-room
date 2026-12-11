@@ -2,14 +2,16 @@
 //! in a list beside it, as the Electron app's Settings view groups them (views/Settings.tsx). Each
 //! page reads the room live while it's shown and acts through the Room API: members and invites,
 //! agents with their keys, scopes, webhook, MCP Events and A2A endpoint, the hosted assistants
-//! that join through the connector, GitHub, your notifications, privacy, command line sign-ins and
-//! diagnostics. A secret the room shows once (a new agent key, an invite's token) is held only
+//! that join through the connector, GitHub, the team's machines and your profiles on them, your
+//! notifications, privacy, command line sign-ins and diagnostics. A secret the room shows once (a new agent key, an invite's token) is held only
 //! while its page shows it, with a Copy button, and goes when the page closes.
 
 mod agents;
 mod connectors;
 mod github;
+mod machines;
 mod members;
+mod profiles;
 mod sample;
 mod you;
 
@@ -27,7 +29,7 @@ use crate::people::button;
 use crate::room::{Answer, Room, Watch};
 use crate::shell::{Place, Shell, icon_button};
 
-pub use sample::show_sample;
+pub use sample::{show_sample, show_sample_cloud, show_sample_new_profile, show_sample_pairing};
 
 /// The pane's widest, so a page's lines stay readable on a wide window.
 const PANE_WIDTH: f32 = 760.0;
@@ -125,9 +127,13 @@ pub struct Settings {
     pub(crate) agents: agents::Page,
     pub(crate) connectors: connectors::Page,
     pub(crate) github: github::Page,
+    pub(crate) machines: machines::Page,
+    pub(crate) profiles: profiles::Page,
     pub(crate) you: you::Page,
     /// The room's MCP address, for hosted assistants to add.
     address: Option<String>,
+    /// The room's Convex address, which a machine's bridge pairs with.
+    convex_url: Option<String>,
     /// What the room said about the last thing you did here, when it refused.
     problem: Option<String>,
     /// The wall clock in milliseconds, for "made 3d ago" and what has expired.
@@ -139,10 +145,26 @@ pub struct Settings {
     /// Counts the times the Agents page started watching an agent, so an answer about the agent
     /// shown before is dropped.
     pick: u64,
+    /// Counts the requests a form sent, so a form takes only the answer to its own.
+    asked: u64,
     watches: Vec<Watch>,
 }
 
+/// One request a form sent: its answer reaches only the form that still waits on it, not one
+/// opened after that form was cancelled, nor a form once Settings reopened.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub(crate) struct Asked {
+    generation: u64,
+    n: u64,
+}
+
 impl Settings {
+    /// Names a request a form is about to send.
+    fn ask(&mut self) -> Asked {
+        self.asked += 1;
+        Asked { generation: self.generation, n: self.asked }
+    }
+
     /// Whether you're an admin of the team shown.
     fn admin(&self) -> bool {
         self.member(self.me.as_deref()).is_some_and(|m| m.role == "admin")
@@ -197,6 +219,7 @@ pub fn go(s: &mut Shell, section: Section) {
     let me = s.teams.get(s.team).and_then(|team| team.me.clone());
     let keep_members = s.settings.team == team;
     let address = s.room.as_ref().map(Room::mcp_address);
+    let convex_url = s.room.as_ref().and_then(|room| room.deployment_url().ok());
     let settings = &mut s.settings;
     let members = if keep_members { settings.members.take() } else { None };
     *settings = Settings {
@@ -205,6 +228,7 @@ pub fn go(s: &mut Shell, section: Section) {
         me,
         members,
         address,
+        convex_url,
         open: true,
         now_ms: wall_ms(),
         generation: settings.generation + 1,
@@ -269,7 +293,7 @@ fn start(s: &mut Shell) {
     let settings = &mut s.settings;
     let team = settings.team.clone();
     let mut queries: Vec<(&'static str, bool, Apply)> = Vec::new();
-    if matches!(settings.section, Section::Members | Section::Agents) {
+    if matches!(settings.section, Section::Members | Section::Agents | Section::Machines | Section::Profiles) {
         queries.push(("teams.members", true, |s, a| s.members = s.take(a).or(s.members.take())));
     }
     match settings.section {
@@ -286,8 +310,16 @@ fn start(s: &mut Shell) {
         Section::Notifications => {
             queries.push(("members.emailNotifications", true, |s, a| s.you.email = s.take(a)));
         }
+        Section::Machines => {
+            queries.push(("machines.list", true, |s, a| s.machines.list = s.take(a)));
+            queries.push(("cloudMachines.settings", true, |s, a| s.machines.cloud = s.take(a)));
+        }
+        Section::Profiles => {
+            queries.push(("profiles.mine", true, |s, a| s.profiles.mine = s.take(a)));
+            queries.push(("machines.list", true, |s, a| s.machines.list = s.take(a)));
+        }
         Section::CommandLine => queries.push(("people.signIns", false, |s, a| s.you.sign_ins = s.take(a))),
-        Section::Machines | Section::Profiles | Section::Privacy | Section::Diagnostics => {}
+        Section::Privacy | Section::Diagnostics => {}
     }
     for (function, in_team, apply) in queries {
         let args = if in_team {
@@ -359,6 +391,21 @@ fn call_tx(
     });
 }
 
+/// Calls a team function with `args` and hands its answer to `done` as it is, refused or not, for
+/// a page that shows its own progress and a Try again. An answer that comes once Settings shows
+/// another team, or is closed, is dropped.
+fn call_answer(s: &mut Shell, function: &'static str, extra: Map<String, Value>, done: impl FnOnce(&mut Shell, Answer) + Send + 'static) {
+    let (Some(room), Some(team)) = (&s.room, &s.settings.team) else { return };
+    let mut args = team_args(team);
+    args.extend(extra);
+    let team = team.clone();
+    room.call(function, args, move |s, _, answer| {
+        if s.settings.team.as_ref() == Some(&team) {
+            done(s, answer);
+        }
+    });
+}
+
 /// Calls an account function (one outside any team, as `connectors.remove`).
 fn call_account(s: &mut Shell, function: &'static str, args: Map<String, Value>) {
     let Some(room) = &s.room else { return };
@@ -394,14 +441,8 @@ pub fn view(s: &Shell) -> El {
         Section::Agents => agents::view(s),
         Section::Connectors => connectors::view(s),
         Section::GitHub => github::view(s),
-        Section::Machines => coming(
-            "Machines",
-            "Linking computers and cloud machines, who may use each one, its slots, and the T3 Code threads and Rex tabs it shares come to this page in a later version of the app.",
-        ),
-        Section::Profiles => coming(
-            "Profiles",
-            "Run profiles, the commands and environment a machine starts a run with, come to this page in a later version of the app.",
-        ),
+        Section::Machines => machines::view(s),
+        Section::Profiles => profiles::view(s),
         Section::Notifications => you::notifications(s),
         Section::Privacy => you::privacy(),
         Section::CommandLine => you::command_line(s),
@@ -462,13 +503,6 @@ fn nav_row(section: Section, on: bool) -> El {
         line = line.current(rune::Current::Page).fill(color(CURRENT));
     }
     line
-}
-
-/// A page that isn't built yet: what will be on it.
-fn coming(title: &str, what: &str) -> El {
-    page(title, None, vec![panel("settings/coming", vec![
-        block().child(text("Coming soon").font(STRONG).color(color(TEXT))).child(hint(what)),
-    ])])
 }
 
 /// `.pane-title` and what's under it.
@@ -677,7 +711,7 @@ fn ago(at_ms: f64, now_ms: f64) -> String {
 
 /// "Dec 3", or "Dec 3, 2027" outside this year: a day, as invites and sign-ins show when they
 /// expire.
-fn day(at_ms: f64, now_ms: f64) -> String {
+pub(crate) fn day(at_ms: f64, now_ms: f64) -> String {
     let local = |ms: f64| {
         jiff::Timestamp::from_millisecond(ms as i64).ok().map(|t| t.to_zoned_datetime(jiff::tz::TimeZone::system()))
     };
@@ -738,9 +772,12 @@ mod tests {
     }
 
     #[test]
-    fn a_page_not_built_yet_says_what_is_coming() {
+    fn the_machines_and_profiles_pages_show_the_room_live() {
         let rt = app(Section::Machines);
         assert_eq!(shown_text(&rt, "settings/title"), "Machines");
-        assert!(rt.presented("settings/coming").is_some());
+        assert!(rt.presented("settings/machines/list").is_some());
+        let rt = app(Section::Profiles);
+        assert_eq!(shown_text(&rt, "settings/title"), "Profiles");
+        assert!(rt.presented("settings/profiles/list").is_some());
     }
 }

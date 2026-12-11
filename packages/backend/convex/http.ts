@@ -297,6 +297,7 @@ http.route({
         subject: claims.sub,
         name: text(claims.name),
         email: text(claims.email),
+        emailVerified: claims.email_verified === true,
         avatarUrl: text(claims.picture),
         signInName: name || "Command line",
       });
