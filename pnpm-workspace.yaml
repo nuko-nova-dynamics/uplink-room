@@ -25,6 +25,12 @@ minimumReleaseAgeExclude:
   - "@vercel/drives@1.2.5"
   - "@vercel/oidc@6.0.0"
   - "@vercel/sandbox@5.3.1"
+  - "@sentry/bundler-plugins@11.27.0"
+  - "@sentry/core@11.27.0"
+  - "@sentry/node@11.27.0"
+  - "@sentry/opentelemetry@11.27.0"
+  - "@sentry/server-runtime-injection@11.27.0"
+  - "@sentry/server-utils@11.27.0"
 patchedDependencies:
   convex@1.51.2: patches/convex@1.51.2.patch
   node-pty@1.1.0: patches/node-pty@1.1.0.patch

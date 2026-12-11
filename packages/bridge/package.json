@@ -30,8 +30,8 @@
     "node-pty": "1.1.0"
   },
   "devDependencies": {
-    "@sentry/bundler-plugins": "11.26.0",
-    "@sentry/node": "11.26.0",
+    "@sentry/bundler-plugins": "11.27.0",
+    "@sentry/node": "11.27.0",
     "@types/ws": "8.18.2",
     "@uplink-room/protocol": "workspace:*",
     "@vercel/blob": "2.9.0",
