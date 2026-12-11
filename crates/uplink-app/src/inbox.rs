@@ -21,8 +21,7 @@ use crate::notes::{self, Proposal};
 use crate::room::{Answer, Room, Watch};
 use crate::shell::Shell;
 
-/// How long Undo stays on a Settled or Snoozed toast before the action is sent
-/// (apps/desktop/src/renderer/lib/pendingActions.ts, `UNDO_MS`).
+/// How long Undo stays on a Settled or Snoozed toast before the action is sent.
 const UNDO: f64 = 6.0;
 /// How long a toast without Undo stays: every such Inbox toast is a problem (lib/session.tsx).
 const PROBLEM: f64 = 7.0;

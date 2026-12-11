@@ -280,7 +280,7 @@ mod systemd {
 mod launchd {
     use super::{Path, PathBuf, installer_path, remove, run, this_program, write};
 
-    /// The desktop app's bundle id (apps/desktop/electron-builder.yml), with `.bridge`.
+    /// The desktop app's bundle id, with `.bridge`.
     const LABEL: &str = "com.nukonovadynamics.uplinkroom.bridge";
 
     fn home() -> Result<PathBuf, String> {

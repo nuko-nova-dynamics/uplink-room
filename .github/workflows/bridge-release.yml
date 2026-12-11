@@ -48,8 +48,6 @@ jobs:
           node-version: 24
       # On Linux this compiles node-pty, which has no Linux prebuild.
       - run: pnpm install --frozen-lockfile
-        env:
-          ELECTRON_SKIP_BINARY_DOWNLOAD: "1"
       - name: Build, upload, check and point prod at the bridge
         run: node packages/bridge/scripts/release.ts
         env:

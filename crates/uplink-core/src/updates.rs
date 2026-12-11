@@ -3,7 +3,7 @@
 //! (`crates/uplink-release`), which checks every signature it makes the same way before it
 //! uploads anything, so a key the app doesn't trust is caught there.
 //!
-//! The format is the Electron app's (`apps/desktop/src/main/updateSignature.ts`), byte for byte:
+//! The format is the Electron app's, byte for byte:
 //! installed Electron apps check the signatures of the Rust app's installers when they update into
 //! it.
 

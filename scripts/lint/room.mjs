@@ -27,7 +27,7 @@
  *   reads its `error`. A program that can't start (not found, or ENOEXEC: a file with no `#!` line,
  *   as a half-installed pnpm was on the release Mac) has status null, and a check on status alone
  *   says only "exit null" (the 0.2.22 release, docs/releases.md).
- * - room/no-hardcoded-secrets: code outside tests and the UI gym never embeds a literal secret in a
+ * - room/no-hardcoded-secrets: code outside tests never embeds a literal secret in a
  *   string: the room's own keys and tokens (`urk_`, `urs_`, `urt_`, `urj_`, `ubt_`, `uri_`, `hbw_`,
  *   `hbt_`, from lib/crypto.ts randomSecret and the bridge's run keys), webhook secrets (`whsec_`),
  *   common vendor keys (GitHub, Anthropic, OpenAI, Stripe-style `sk_live_`, AWS, Slack), PEM private
@@ -299,7 +299,7 @@ export function checkRoom(program, file, source) {
     }
   }
 
-  if (!isTest(file) && !/(^|\/)(_generated|gym)\//.test(file)) {
+  if (!isTest(file) && !/(^|\/)_generated\//.test(file)) {
     const checkSecrets = (node) => {
       if (!node || typeof node.type !== "string") return;
       if (

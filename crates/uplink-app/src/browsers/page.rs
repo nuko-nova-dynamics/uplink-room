@@ -13,11 +13,10 @@ use tokio::sync::mpsc::UnboundedSender;
 
 const PAGE: &str = include_str!("page.html");
 const SCRIPT: &str = include_str!("page.js");
-/// `@hyperbeam/web` 0.0.39's own bundle (`dist/index.js`, MIT), the version the Electron app used
-/// (apps/desktop/package.json).
+/// `@hyperbeam/web` 0.0.39's own bundle (`dist/index.js`, MIT), the version the Electron app used.
 const SDK: &str = include_str!("hyperbeam.js");
 
-/// Hyperbeam only, as the Electron frame allowed (apps/desktop/src/main/browserFrame.ts), plus this
+/// Hyperbeam only, as the Electron app's browser frame allowed, plus this
 /// page's own origin for its connect details and reports. It blocks the SDK's fallback host too.
 const POLICY: &str = "default-src 'none'; script-src 'self' blob:; style-src 'self' 'unsafe-inline'; \
 connect-src 'self' https://*.hyperbeam.com wss://*.hyperbeam.com; img-src data: blob: https://*.hyperbeam.com; \
@@ -55,7 +54,7 @@ pub struct Page {
 }
 
 /// Binds a port for a page that joins the browser at `embed_url` with `ticket`. Only Hyperbeam
-/// session pages are opened (apps/desktop/src/renderer/lib/browserFrameMessage.ts, `EMBED_URL`).
+/// session pages are opened.
 pub fn open(embed_url: &str, ticket: &str, title: &str) -> io::Result<Page> {
     if !hyperbeam_page(embed_url) {
         return Err(io::Error::new(io::ErrorKind::InvalidData, "Invalid browser URL."));

@@ -176,8 +176,8 @@ export function inRexRefusal(harness: string, prompt?: string): string | undefin
 }
 
 /**
- * What people call each harness, as the desktop app shows it (`apps/desktop/src/renderer/lib/format.ts`,
- * `HARNESS_LABELS`). A live run is named by this and its driver, such as Claude Code (Julio) (ADR 0026).
+ * What people call each harness, as the desktop app shows it. A live run is named by this and its
+ * driver, such as Claude Code (Julio) (ADR 0026).
  */
 const HARNESS_NAMES: Record<string, string> = {
   "claude-code": "Claude Code",

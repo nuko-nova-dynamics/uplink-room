@@ -16,18 +16,16 @@ on:
           - Check the TLA+ models
           - linux (backend-1)
           - linux (backend-2)
-          - linux (desktop)
           - linux (bridge)
-          - linux (client)
+          - linux (site)
           - windows (win-bridge-1)
           - windows (win-bridge-2)
           - windows (win-bridge-3)
           - windows (win-bridge-4)
-          - windows (win-desktop)
           - windows (win-packages)
           - check (macos-latest)
       test:
-        description: "Test files to run instead of the job's usual set, space-separated and relative to the package (bridge, backend or desktop jobs), e.g. test/runMessages.test.ts"
+        description: "Test files to run instead of the job's usual set, space-separated and relative to the package (bridge or backend jobs), e.g. test/runMessages.test.ts"
         type: string
         default: ""
 
@@ -65,9 +63,9 @@ jobs:
           TEST_FILES: ${{ inputs.test }}
         run: |
           set -euo pipefail
-          all_linux='["backend-1","backend-2","desktop","bridge","client"]'
+          all_linux='["backend-1","backend-2","bridge","site"]'
           all_windows='["win-bridge-1","win-bridge-2","win-bridge-3","win-bridge-4"]'
-          full_windows='["win-bridge-1","win-bridge-2","win-bridge-3","win-bridge-4","win-desktop","win-packages"]'
+          full_windows='["win-bridge-1","win-bridge-2","win-bridge-3","win-bridge-4","win-packages"]'
 
           write() {
             {
@@ -81,20 +79,20 @@ jobs:
           if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
             if [ -n "$TEST_FILES" ]; then
               case "$ONLY_JOB" in
-                "linux (backend-1)"|"linux (backend-2)"|"linux (desktop)"|"linux (bridge)"|"windows (win-bridge-"[1-4]")"|"windows (win-desktop)") ;;
+                "linux (backend-1)"|"linux (backend-2)"|"linux (bridge)"|"windows (win-bridge-"[1-4]")") ;;
                 *)
-                  echo "::error::The test input needs one bridge, backend or desktop job, not '${ONLY_JOB}'."
+                  echo "::error::The test input needs one bridge or backend job, not '${ONLY_JOB}'."
                   exit 1
                   ;;
               esac
             fi
             case "$ONLY_JOB" in
               ""|all) write true "$all_linux" true "$full_windows" ;;
-              "linux (backend-1)"|"linux (backend-2)"|"linux (desktop)"|"linux (bridge)"|"linux (client)")
+              "linux (backend-1)"|"linux (backend-2)"|"linux (bridge)"|"linux (site)")
                 suite=${ONLY_JOB#linux (}
                 write true "[\"${suite%)}\"]" false '[]'
                 ;;
-              "windows (win-bridge-"[1-4]")"|"windows (win-desktop)"|"windows (win-packages)")
+              "windows (win-bridge-"[1-4]")"|"windows (win-packages)")
                 suite=${ONLY_JOB#windows (}
                 write false '[]' true "[\"${suite%)}\"]"
                 ;;
@@ -148,11 +146,9 @@ jobs:
           fi
 
           need_backend=false
-          need_desktop=false
           need_bridge=false
-          need_client=false
+          need_site=false
           need_win_bridge=false
-          need_win_other=false
           need_all=false
 
           while IFS= read -r file; do
@@ -160,33 +156,18 @@ jobs:
             case "$file" in
               packages/backend/*)
                 need_backend=true
-                need_client=true
-                need_desktop=true
                 ;;
               packages/bridge/*)
                 need_bridge=true
-                need_desktop=true
                 need_win_bridge=true
                 ;;
-              packages/room-client/*)
-                need_client=true
-                need_desktop=true
-                need_win_other=true
-                ;;
-              packages/notetaker/*|apps/site/*|scripts/ui-lint/*|scripts/lint/*)
-                need_client=true
-                ;;
-              apps/desktop/src/main/*)
-                need_desktop=true
-                need_win_other=true
-                ;;
-              apps/desktop/*)
-                need_desktop=true
+              apps/site/*|scripts/lint/*)
+                need_site=true
                 ;;
               packages/protocol/*)
                 need_all=true
                 ;;
-              *.md|docs/*|specs/*|concept/*|design/*|research/*|.github/workflows/package.yml|.github/workflows/bridge-release.yml|.oxlintrc.json)
+              *.md|docs/*|specs/*|concept/*|design/*|research/*|.github/workflows/bridge-release.yml|.oxlintrc.json)
                 # Static lint/typecheck and TLA+ specs still run unconditionally.
                 ;;
               *)
@@ -202,14 +183,11 @@ jobs:
           else
             linux=()
             [ "$need_backend" = "true" ] && linux+=('"backend-1"' '"backend-2"')
-            [ "$need_desktop" = "true" ] && linux+=('"desktop"')
             [ "$need_bridge" = "true" ] && linux+=('"bridge"')
-            [ "$need_client" = "true" ] && linux+=('"client"')
+            [ "$need_site" = "true" ] && linux+=('"site"')
             linux_out="[$(IFS=,; echo "${linux[*]}")]"
             if [ "$need_win_bridge" = "true" ]; then
               windows_out=$all_windows
-            elif [ "$need_win_other" = "true" ]; then
-              windows_out='["win-other"]'
             else
               windows_out='[]'
             fi
@@ -225,7 +203,6 @@ jobs:
     if: ${{ !inputs.job || inputs.job == 'all' || inputs.job == 'check (linux-static)' }}
     runs-on: ubuntu-latest
     env:
-      ELECTRON_SKIP_BINARY_DOWNLOAD: "1"
       UPLINK_NO_TELEMETRY: "1"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -249,8 +226,8 @@ jobs:
       - run: pnpm install --frozen-lockfile
       - run: pnpm lint
       # The lint-rule tests, including the check that every path AGENTS.md cites exists. They run
-      # here, on every pull request and push, because a docs-only change skips the client suite.
-      - run: pnpm exec vitest run --config scripts/ui-lint/vitest.config.mjs
+      # here, on every pull request and push, because a docs-only change runs no test suite.
+      - run: pnpm exec vitest run --config scripts/lint/vitest.config.mjs
       - run: pnpm typecheck
       - name: Bundle the bridge and run the bundle
         run: |
@@ -267,7 +244,6 @@ jobs:
         suite: ${{ fromJSON(needs.changes.outputs.linux_suites) }}
     runs-on: ubuntu-latest
     env:
-      ELECTRON_SKIP_BINARY_DOWNLOAD: "1"
       UPLINK_NO_TELEMETRY: "1"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -283,9 +259,9 @@ jobs:
           node-version: 24
       - uses: ./.github/actions/setup-pnpm
         with:
-          # Measured on instabox: only desktop (~750 packages) benefited from actions/cache (~12 s
-          # warm vs ~34 s cold); smaller filtered slices installed faster straight from npmjs.
-          cache: ${{ matrix.suite == 'desktop' }}
+          # Measured on instabox: these filtered slices installed faster straight from npmjs than
+          # from actions/cache.
+          cache: "false"
           cache-scope: linux-${{ startsWith(matrix.suite, 'backend-') && 'backend' || matrix.suite }}
       - name: Install dependencies for ${{ matrix.suite }}
         shell: bash
@@ -295,14 +271,11 @@ jobs:
             backend-*)
               pnpm --filter @uplink-room/backend... install --frozen-lockfile --trust-lockfile
               ;;
-            desktop)
-              pnpm --filter @uplink-room/desktop... install --frozen-lockfile --trust-lockfile
-              ;;
             bridge)
               pnpm --filter uplink-room --filter @uplink-room/bridge... install --frozen-lockfile --trust-lockfile
               ;;
-            client)
-              pnpm --filter uplink-room --filter @uplink-room/room-client... --filter @uplink-room/notetaker... --filter @uplink-room/site... install --frozen-lockfile --trust-lockfile
+            site)
+              pnpm --filter uplink-room --filter @uplink-room/site... install --frozen-lockfile --trust-lockfile
               ;;
           esac
       - name: Restore the Convex local backend download
@@ -323,7 +296,6 @@ jobs:
               read -r -a tests <<< "$TEST_FILES"
               case "${{ matrix.suite }}" in
                 backend-*) pkg=@uplink-room/backend dir=packages/backend ;;
-                desktop) pkg=@uplink-room/desktop dir=apps/desktop ;;
                 bridge) pkg=@uplink-room/bridge dir=packages/bridge ;;
               esac
               # Vitest passes when it runs none of the named files (a typo, or a file its config
@@ -349,14 +321,11 @@ jobs:
               backend-2)
                 pnpm --filter @uplink-room/backend exec vitest run --shard=2/2
                 ;;
-              desktop)
-                pnpm --filter @uplink-room/desktop test
-                ;;
               bridge)
                 pnpm --filter @uplink-room/bridge test
                 ;;
-              client)
-                pnpm --filter @uplink-room/room-client --filter @uplink-room/notetaker --filter @uplink-room/site --parallel --no-bail test
+              site)
+                pnpm --filter @uplink-room/site test
                 ;;
             esac
           }
@@ -428,7 +397,6 @@ jobs:
         suite: ${{ fromJSON(needs.changes.outputs.windows_suites) }}
     runs-on: windows-latest
     env:
-      ELECTRON_SKIP_BINARY_DOWNLOAD: "1"
       UPLINK_NO_TELEMETRY: "1"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -452,11 +420,8 @@ jobs:
         run: |
           set -euo pipefail
           case "${{ matrix.suite }}" in
-            win-desktop)
-              pnpm --filter @uplink-room/desktop... install --frozen-lockfile --trust-lockfile
-              ;;
             win-packages)
-              pnpm --filter uplink-room --filter @uplink-room/backend... --filter @uplink-room/room-client... --filter @uplink-room/notetaker... --filter @uplink-room/site... install --frozen-lockfile --trust-lockfile
+              pnpm --filter uplink-room --filter @uplink-room/backend... --filter @uplink-room/site... install --frozen-lockfile --trust-lockfile
               ;;
             *)
               pnpm --filter @uplink-room/bridge... install --frozen-lockfile --trust-lockfile
@@ -464,7 +429,7 @@ jobs:
           esac
       # Windows keeps its own shell: Git's bash would put its own whoami.exe ahead of Windows'.
       # Heavy ConPTY/console files are balanced across 3 shards; shard 4 runs every remaining
-      # (and any newly added) bridge test plus the Windows-sensitive non-bridge tests and bundle check.
+      # (and any newly added) bridge test and the bundle check.
       - name: Run Windows console recheck test
         if: matrix.suite == 'win-bridge-1' && !inputs.test
         run: pnpm --filter @uplink-room/bridge exec vitest run test/windowsConsolesRecheck.test.ts
@@ -477,24 +442,21 @@ jobs:
       - name: Run remaining bridge tests
         if: matrix.suite == 'win-bridge-4' && !inputs.test
         run: pnpm --filter @uplink-room/bridge exec vitest run --exclude test/windowsConsolesRecheck.test.ts --exclude test/windowsConsoles.test.ts --exclude test/runMessages.test.ts --exclude test/bridge.test.ts --exclude test/spaces.test.ts --exclude test/bridgeProfiles.test.ts
-      - name: Run Windows-sensitive non-bridge tests
-        if: (matrix.suite == 'win-bridge-4' || matrix.suite == 'win-other') && !inputs.test
-        run: pnpm --filter @uplink-room/bridge exec vitest run --root ../.. packages/room-client/test/processes.test.ts apps/desktop/src/main/bridgeCli.test.ts apps/desktop/src/main/shellQuote.test.ts
       - name: Bundle the bridge
         if: matrix.suite == 'win-bridge-4' && !inputs.test
         run: pnpm --filter @uplink-room/bridge build
       - name: Smoke-test the bridge bundle
         if: matrix.suite == 'win-bridge-4' && !inputs.test
         run: node packages/bridge/dist/uplink-bridge.mjs limits
-      # A manual run's test input runs only those files, in the suite's package. The detect job
-      # allows it only for the bridge and desktop suites.
+      # A manual run's test input runs only those files, in the bridge. The detect job allows it
+      # only for the bridge suites on Windows.
       - name: Run the tests named in the test input
         if: inputs.test
         shell: pwsh
         env:
           TEST_FILES: ${{ inputs.test }}
-          TEST_PACKAGE: ${{ startsWith(matrix.suite, 'win-bridge-') && '@uplink-room/bridge' || '@uplink-room/desktop' }}
-          TEST_DIR: ${{ startsWith(matrix.suite, 'win-bridge-') && 'packages/bridge' || 'apps/desktop' }}
+          TEST_PACKAGE: "@uplink-room/bridge"
+          TEST_DIR: packages/bridge
         run: |
           $tests = @($env:TEST_FILES -split '\s+' | Where-Object { $_ })
           # Vitest passes when it runs none of the named files (a typo, or a file its config
@@ -513,18 +475,15 @@ jobs:
       # Pushes to main and manual runs also run every other suite on Windows, as before the PR
       # routing, so a Windows-only failure outside the bridge still shows up after merge.
       # One command per step: PowerShell reports only the last command's exit code.
-      - name: Run desktop tests
-        if: matrix.suite == 'win-desktop' && !inputs.test
-        run: pnpm --filter @uplink-room/desktop test
       - name: Lint
         if: matrix.suite == 'win-packages'
         run: pnpm lint
       - name: Run lint-rule tests
         if: matrix.suite == 'win-packages'
-        run: pnpm exec vitest run --config scripts/ui-lint/vitest.config.mjs
-      - name: Run backend, client, notetaker and site tests
+        run: pnpm exec vitest run --config scripts/lint/vitest.config.mjs
+      - name: Run backend and site tests
         if: matrix.suite == 'win-packages'
-        run: pnpm --filter @uplink-room/backend --filter @uplink-room/room-client --filter @uplink-room/notetaker --filter @uplink-room/site --no-bail test
+        run: pnpm --filter @uplink-room/backend --filter @uplink-room/site --no-bail test
 
   check-windows:
     name: "${{ inputs.job && inputs.job != 'all' && 'manual: check (windows)' || 'check (windows)' }}"
@@ -549,7 +508,6 @@ jobs:
     if: github.event_name == 'workflow_dispatch' && (inputs.job == 'all' || inputs.job == 'check (macos-latest)')
     runs-on: macos-latest
     env:
-      ELECTRON_SKIP_BINARY_DOWNLOAD: "1"
       UPLINK_NO_TELEMETRY: "1"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

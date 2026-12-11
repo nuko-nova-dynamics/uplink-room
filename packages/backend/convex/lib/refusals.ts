@@ -10,8 +10,8 @@
  * Who gets a returned refusal:
  * - The internal functions the HTTP endpoint, `live:query` and the remote MCP connector call. Their
  *   only callers ship with the backend and already answer a returned refusal as its error.
- * - A public function's caller that sends `acceptsRefusals: true`: the app, the bridge and
- *   room-client turn the refusal back into the `ConvexError` their code handles. A caller that
+ * - A public function's caller that sends `acceptsRefusals: true`: the app, the bridge and the
+ *   command line turn the refusal back into the error their code handles. A caller that
  *   doesn't send it (an older app, bridge or command line) gets the thrown error, as before.
  *
  * A mutation answers a refusal only when it has written nothing yet: no document, scheduled

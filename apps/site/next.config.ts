@@ -6,8 +6,8 @@ const config: NextConfig = {
   typescript: { ignoreBuildErrors: true },
   poweredByHeader: false,
   /**
-   * The update feed: installed apps read `https://uplinkroom.com/updates/<channel>/<file>` (the
-   * desktop app's electron-builder.yml `publish` URL), and the download page links to the same
+   * The update feed: installed apps read `https://uplinkroom.com/updates/<channel>/<file>` (`FEED_BASE`
+   * in crates/uplink-app/src/desktop/update.rs), and the download page links to the same
    * addresses. Only the two channels pass; anything else is a 404 here.
    *
    * vercel.json turns off Vercel's caching of these external rewrites

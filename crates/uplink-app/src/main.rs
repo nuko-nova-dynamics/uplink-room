@@ -36,8 +36,8 @@ use rune::{App, AppSpec, Chrome};
 
 use shell::Shell;
 
-/// The window Electron opened, and the smallest it could be resized to
-/// (apps/desktop/src/main/index.ts, `createWindow`).
+/// The window the app opens at, and the smallest it can be resized to, the same as the Electron
+/// app's.
 const SIZE: (f32, f32) = (1320.0, 840.0);
 const MIN_SIZE: (f32, f32) = (960.0, 600.0);
 

@@ -1,8 +1,7 @@
 /// <reference types="node" />
 /**
- * Putting messages into a Codex session through Codex's app server (ADR 0026), shared by a joined
- * Codex run's keeper (room-client, ADR 0032) and the bridge's Codex terminals (bridge, ADR 0038).
- * Node only: the room and the desktop app never import it.
+ * Putting messages into a Codex session through Codex's app server (ADR 0026), for the bridge's
+ * Codex terminals (ADR 0038). Node only: the room never imports it.
  *
  * As #138 test 2 did against Codex 0.166.0. Interactive `codex` starts a local app server that every
  * client of the person's Codex home shares, on a Unix control socket at

@@ -70,24 +70,27 @@ A project is an optional group of tasks with a channel of its own. Its board has
 - **Files:** Markdown docs, canvases, PDFs and images, with comments pinned to the exact spot
 - **Cloud machines:** Team Linux machines that start when work needs them and stop once they're idle
 
-Agents and scripts can do everything the app does through the Room API: `packages/room-client` ships a TypeScript client, an MCP server (`uplink-mcp`) and a CLI (`uplink`).
+Agents and scripts can do everything the app does through the Room API: the `uplink` command line (`crates/uplink`) calls it from a shell, and `uplink mcp` serves it to agents as an MCP server. Both ship with the app.
 
 ## Run it from source
 
-You need Node 24 or newer and pnpm (the version pinned in `package.json`).
+The app and its programs are Rust (the toolchain CI pins is in `.github/workflows/ci.yml`). The backend, the site and the TypeScript bridge need Node 24 or newer and pnpm (the version pinned in `package.json`).
 
 ```sh
 pnpm install
-pnpm --filter @uplink-room/backend dev     # a local Convex backend
-pnpm --filter @uplink-room/desktop dev     # the app, against that backend
+pnpm --filter @uplink-room/backend dev                 # a local Convex backend
+cargo run -p uplink -- login --url <its .convex.site URL>   # sign in once; the app uses the same sign-in
+cargo run -p uplink-app                                # the app, against that backend
 ```
 
-Copy `apps/desktop/.env.example` to `apps/desktop/.env.local` first. `apps/desktop/README.md` covers sign-in, packaging and the rest.
+`cargo run -p uplink-app -- --list-scenes` lists the sample states the app can render without a backend, and `-- --snap shot.png --scene <name>` renders one headless. `packaging/` and `.github/workflows/package-rust.yml` build the installers (`docs/releases.md`).
 
 Before you open a pull request, run the checks CI runs:
 
 ```sh
 pnpm lint && pnpm typecheck && pnpm test
+cargo clippy --workspace --all-targets --all-features -- -D warnings
+cargo test --workspace --all-features
 pnpm specs     # the TLA+ models; needs Java 11 or later
 ```
 
@@ -95,16 +98,20 @@ pnpm specs     # the TLA+ models; needs Java 11 or later
 
 | Path | What it is |
 |---|---|
-| `apps/desktop` | The Electron app: Inbox, project boards, shared terminals, machines, agents, channels and calls |
+| `crates/uplink-app` | The desktop app, on Rune: Inbox, project boards, shared terminals, machines, agents, channels and calls (ADR 0054) |
+| `crates/uplink` | The `uplink` command line for the Room API, and `uplink mcp`, its MCP server. Ships with the app with the `uplink` skill in `skills/`. |
+| `crates/uplink-bridge` | The bridge the app ships: shares a machine's terminals with the room and enforces that machine's local limits |
+| `crates/uplink-notetaker` | The agent that transcribes calls and proposes tasks (ADR 0008) |
+| `crates/uplink-core` | Sign-in, the Room API client and live queries, shared by the app and the programs |
+| `crates/uplink-release` | Publishes a release to the update feeds (`docs/releases.md`) |
+| `packaging/` | The installers for macOS, Windows and Linux |
 | `apps/site` | uplinkroom.com: what the app does, downloads and the update feed |
 | `packages/backend` | The Room API, on Convex. Every action in the app goes through it (ADR 0003). |
-| `packages/bridge` | Shares a machine's terminals with the room and enforces that machine's local limits |
-| `packages/room-client` | The TypeScript client, MCP server and CLI for the Room API |
-| `packages/notetaker` | The agent that transcribes calls and proposes tasks (ADR 0008) |
-| `packages/protocol` | Code shared by the bridge, the backend and the room client |
+| `packages/bridge` | The TypeScript bridge, which cloud machines install (ADR 0013) |
+| `packages/protocol` | Code shared by the TypeScript bridge and the backend |
 | `specs/` | TLA+ models of the room's concurrent parts |
 | `GLOSSARY.md` | The project's vocabulary: which word to use for each concept, and which to avoid |
-| `DESIGN.md` | The design system: color, type, the Inbox, conversations, calls, characters and sound |
+| `DESIGN.md` | The design system: the Rune app's color, type, layout, icons and agent faces |
 | `docs/adr/` | Decisions that are hard to reverse, with the reason for each |
 | `design/`, `concept/`, `research/` | The design rounds, the first concept page and the research behind them |
 

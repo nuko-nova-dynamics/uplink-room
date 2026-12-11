@@ -6,7 +6,7 @@ use futures_util::StreamExt;
 use serde_json::{Map, Number, Value as Json, json};
 use std::collections::BTreeMap;
 
-// Mirror room-client's clientUrlFor: hosted HTTP-action and query hosts differ;
+// Hosted HTTP-action and query hosts differ;
 // a deployment with an explicit non-default port serves sync on the preceding port.
 fn deployment_url(site: &str) -> Result<String, RoomApiError> {
     let mut url = secure_url(site)?;
