@@ -517,7 +517,11 @@ fn says_what_is_missing() {
         "",
     );
     let error: Value = serde_json::from_slice(&output.stderr).unwrap();
-    assert_eq!(error["error"]["code"], "not_yet");
+    assert_eq!(error["error"]["code"], "usage");
+    assert_eq!(
+        error["error"]["message"],
+        "required option '--board-url <url>' not specified"
+    );
 
     let output = uplink(home.path(), &room, None, &["guide"], "");
     assert!(text(&output.stdout).starts_with("Start here."));

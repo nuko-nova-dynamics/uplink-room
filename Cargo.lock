@@ -6147,6 +6147,7 @@ dependencies = [
  "serde_json",
  "tokio",
  "uplink-core",
+ "url",
  "vt100",
 ]
 
