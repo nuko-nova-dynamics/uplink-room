@@ -3,8 +3,8 @@ use serde_json::{Value, json};
 use uplink_core::room::RoomApiError;
 
 use super::{
-    CameraQuality, Feed, MAX_REJOINS, NO_SHARE_SOUND, Picker, REMOVED, SHARE_SOUND, SPEAKING_HOLD, Share, Status, beaten,
-    joined, limit_changed, parse, sample,
+    CameraQuality, Feed, MAX_REJOINS, NO_SHARE_SOUND, Picker, REMOVED, SHARE_SOUND, SPEAKING_HOLD, Share, Source,
+    SourceKind, Sources, Status, beaten, joined, limit_changed, name_sources, parse, sample, sources_listed,
 };
 use crate::shell::{Place, Shell, view};
 
@@ -298,6 +298,141 @@ fn share_sound_is_picked_in_the_share_picker_where_the_computer_can_send_it() {
     press(&mut rt, "call/share/sound");
     press(&mut rt, "call/share/start");
     assert_eq!(screen(&rt), (Some(Share::Balanced), false));
+}
+
+/// What the running share sends: its kind and id, or none for the first screen or the one the
+/// computer's own picker asks for.
+fn shared(rt: &Runtime<Shell>) -> Option<(SourceKind, u64)> {
+    rt.state.calls.call.as_ref().unwrap().shared.as_ref().map(|source| (source.kind, source.id))
+}
+
+/// You in Build with the share picker open, once the computer has listed `sources`.
+fn share_picker_listing(sources: Sources) -> Runtime<Shell> {
+    let mut rt = in_build(None);
+    press(&mut rt, "call/screen");
+    rt.update(|s, _| sources_listed(s, sources));
+    settle(&mut rt);
+    rt
+}
+
+#[test]
+fn screens_are_numbered_and_windows_go_by_their_title() {
+    let screens = vec![(7, String::new()), (9, " HDMI-1 ".into())];
+    let windows = vec![(40, "Release notes - Editor".into()), (41, "  ".into()), (42, "Terminal".into())];
+    let named = name_sources(screens, windows);
+    let screen = |id, name: &str, detail: Option<&str>| Source {
+        kind: SourceKind::Screen,
+        id,
+        name: name.into(),
+        detail: detail.map(str::to_owned),
+    };
+    let window = |id, name: &str| Source { kind: SourceKind::Window, id, name: name.into(), detail: None };
+    // A window with no title is left out: nothing would say which window it is.
+    assert_eq!(
+        named,
+        vec![
+            screen(7, "Screen 1", None),
+            screen(9, "Screen 2", Some("HDMI-1")),
+            window(40, "Release notes - Editor"),
+            window(42, "Terminal"),
+        ]
+    );
+}
+
+#[test]
+fn several_screens_and_windows_are_listed_in_the_share_picker_with_the_first_screen_marked() {
+    let rt = share_picker_listing(sample::sources());
+    assert!(shown(&rt, "call/share/picker"));
+    assert_eq!(said(&rt, "call/share/screen/0"), "Screen 1, DP-1");
+    assert_eq!(said(&rt, "call/share/screen/1"), "Screen 2, HDMI-1");
+    assert_eq!(said(&rt, "call/share/window/0"), "Release notes - Editor");
+    assert_eq!(said(&rt, "call/share/window/2"), "Terminal");
+    // Screens before windows, and both before the share's quality.
+    assert!(top(&rt, "call/share/screen/1") < top(&rt, "call/share/window/0"));
+    assert!(top(&rt, "call/share/window/2") < top(&rt, "call/share/sharp"));
+    let picked = rt.state.calls.source_to_send().map(|source| (source.kind, source.id));
+    assert_eq!(picked, Some((SourceKind::Screen, 1)));
+}
+
+#[test]
+fn one_screen_and_no_windows_shares_it_without_a_choice() {
+    let one = Sources::Listed(name_sources(vec![(5, String::new())], Vec::new()));
+    let mut rt = share_picker_listing(one);
+    assert!(!shown(&rt, "call/share/screen/0"));
+    assert!(shown(&rt, "call/share/sharp"));
+    press(&mut rt, "call/share/start");
+    assert_eq!(screen(&rt).0, Some(Share::Balanced));
+    assert_eq!(shared(&rt), Some((SourceKind::Screen, 5)));
+    // Nothing else to share, so nothing to change to.
+    assert!(!shown(&rt, "call/share/change"));
+}
+
+#[test]
+fn cancelling_the_share_picker_shares_nothing() {
+    let mut rt = share_picker_listing(sample::sources());
+    press(&mut rt, "call/share/window/1");
+    press(&mut rt, "call/share/cancel");
+    assert!(!shown(&rt, "call/share/picker"));
+    assert_eq!(screen(&rt), (None, false));
+    assert_eq!(shared(&rt), None);
+    assert!(!shown(&rt, "call/share/what"));
+}
+
+#[test]
+fn picking_a_window_shares_that_window_and_says_so() {
+    let mut rt = share_picker_listing(sample::sources());
+    press(&mut rt, "call/share/window/1");
+    assert!(shown(&rt, "call/share/picker"));
+    press(&mut rt, "call/share/start");
+    assert_eq!(screen(&rt).0, Some(Share::Balanced));
+    assert_eq!(shared(&rt), Some((SourceKind::Window, 102)));
+    assert_eq!(said(&rt, "call/share/what"), "Sharing Build dashboard - Browser");
+    // The pick is kept for the next share, while that window is still listed.
+    press(&mut rt, "call/screen");
+    press(&mut rt, "call/screen");
+    press(&mut rt, "call/share/start");
+    assert_eq!(shared(&rt), Some((SourceKind::Window, 102)));
+}
+
+#[test]
+fn what_you_share_changes_while_sharing() {
+    let mut rt = share_picker_listing(sample::sources());
+    press(&mut rt, "call/share/start");
+    assert_eq!(shared(&rt), Some((SourceKind::Screen, 1)));
+    assert_eq!(said(&rt, "call/share/what"), "Sharing Screen 1");
+    press(&mut rt, "call/share/change");
+    assert_eq!(said(&rt, "call/share/picker"), "Change what you share");
+    press(&mut rt, "call/share/screen/1");
+    press(&mut rt, "call/share/start");
+    assert_eq!(screen(&rt).0, Some(Share::Balanced));
+    assert_eq!(shared(&rt), Some((SourceKind::Screen, 2)));
+    assert_eq!(said(&rt, "call/share/what"), "Sharing Screen 2");
+    // The team's limit coming down keeps what's shared.
+    rt.update(|s, _| {
+        s.calls.limit = Some("standard".into());
+        limit_changed(s);
+    });
+    assert_eq!(screen(&rt).0, Some(Share::Sharp));
+    assert_eq!(shared(&rt), Some((SourceKind::Screen, 2)));
+    // A window that closed since is no longer listed: the next share falls back to the first screen.
+    press(&mut rt, "call/screen");
+    rt.update(|s, _| s.calls.source = Some((SourceKind::Window, 999)));
+    press(&mut rt, "call/screen");
+    press(&mut rt, "call/share/start");
+    assert_eq!(shared(&rt), Some((SourceKind::Screen, 1)));
+}
+
+#[test]
+fn where_the_computer_asks_which_screen_the_share_picker_says_so() {
+    let mut rt = share_picker_listing(Sources::SystemPicks);
+    assert!(shown(&rt, "call/share/system-picks"));
+    assert!(!shown(&rt, "call/share/screen/0"));
+    press(&mut rt, "call/share/start");
+    assert_eq!(screen(&rt).0, Some(Share::Balanced));
+    assert_eq!(shared(&rt), None);
+    // Still listing: the picker says so, and Share sends the first screen as before.
+    let rt = share_picker_listing(Sources::Listing);
+    assert!(shown(&rt, "call/share/listing"));
 }
 
 #[test]

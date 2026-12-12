@@ -6,7 +6,8 @@
 use rune::{Align, Beat, Easing, El, Icon, Sequence, SurfaceFit, Transition, col, el, icon, row, text};
 
 use super::{
-    CameraQuality, Calls, Feed, InCall, LiveCall, NO_SHARE_SOUND, Participant, Picker, SHARE_SOUND, Share, Status,
+    CameraQuality, Calls, Feed, InCall, LiveCall, NO_SHARE_SOUND, Participant, Picker, SHARE_SOUND, Share, SourceKind,
+    Sources, Status,
 };
 use crate::cat::{self, Cat, Eyes};
 use crate::icons;
@@ -255,6 +256,8 @@ pub fn connected_panel(s: &Shell) -> Option<El> {
         ("Stop sharing", &icons::SCREEN_SHARE_OFF),
     )
     .on_press(super::toggle_screen);
+    let mut panel_acts = vec![col().w_full().mt(8.0).equal_columns(2).gap(8.0).children([camera, screen])];
+    panel_acts.extend(sharing(&s.calls, call));
     Some(
         col()
             .key("call")
@@ -272,7 +275,42 @@ pub fn connected_panel(s: &Shell) -> Option<El> {
             .fill(color(DOCK))
             .border_sides([1.0, 0.0, 0.0, 0.0], color(LINE))
             .child(top)
-            .child(col().w_full().mt(8.0).equal_columns(2).gap(8.0).children([camera, screen])),
+            .children(panel_acts),
+    )
+}
+
+/// Under Camera and Share screen while you share one of several screens and windows: what you're
+/// sending, so it's never a surprise, and Change, to send another instead.
+fn sharing(calls: &Calls, call: &InCall) -> Option<El> {
+    let shared = call.shared.as_ref().filter(|_| call.screen.is_some() && calls.source_choice().is_some())?;
+    let change = text("Change")
+        .key("call/share/change")
+        .role("button")
+        .help("Share another screen or window")
+        .focusable(true)
+        .font(SMALL)
+        .color(color(MUTED))
+        .hover_group()
+        .group_color(color(TEXT))
+        .on_press(super::change_share);
+    Some(
+        row()
+            .w_full()
+            .mt(8.0)
+            .px(2.0)
+            .gap(8.0)
+            .center_y()
+            .child(
+                text(format!("Sharing {}", shared.name))
+                    .key("call/share/what")
+                    .font(SMALL)
+                    .color(color(MUTED))
+                    .truncate()
+                    .min_w(0.0)
+                    .shrink(),
+            )
+            .child(el().grow(1.0))
+            .child(change),
     )
 }
 
@@ -582,9 +620,11 @@ fn camera_picker(s: &Shell) -> [El; 2] {
     pop::pop("call/camera/picker", "Turn on camera", "call/camera", Align::Start, super::close_picker, children)
 }
 
-/// The share picker: the share's quality, whether it sends the computer's sound, then Share.
+/// The share picker: which screen or window when there's a choice, the share's quality, whether
+/// it sends the computer's sound, then Share. While you share, it changes what's shared.
 fn share_picker(calls: &Calls) -> [El; 2] {
-    let mut children = vec![pop::title("Quality")];
+    let mut children = sources_to_pick(calls);
+    children.push(pop::title("Quality"));
     let picked = calls.share_to_send();
     for (share, key, said, detail) in [
         (Share::Sharp, "sharp", "Sharp", "1080p at 15 fps, for text and detail"),
@@ -616,7 +656,48 @@ fn share_picker(calls: &Calls) -> [El; 2] {
             .child(button("call/share/cancel", "Cancel", false).on_press(super::close_picker))
             .child(button("call/share/start", "Share", true).on_press(super::start_share)),
     );
-    pop::pop("call/share/picker", "Share your screen", "call/screen", Align::End, super::close_picker, children)
+    let sharing = calls.call.as_ref().is_some_and(|call| call.screen.is_some());
+    let label = if sharing { "Change what you share" } else { "Share your screen" };
+    pop::pop("call/share/picker", label, "call/screen", Align::End, super::close_picker, children)
+}
+
+/// The share picker's screens and windows to choose from, with the one to share marked. With one
+/// screen and no window there's nothing to choose: Share sends it, as before. Where the
+/// computer's own picker asks once the share starts, the picker says so instead.
+fn sources_to_pick(calls: &Calls) -> Vec<El> {
+    let mut children = Vec::new();
+    match &calls.sources {
+        Sources::SystemPicks => {
+            children.push(pop::title("Screen or window"));
+            children.push(pop::note(
+                "call/share/system-picks",
+                "Your computer asks which screen or window to share once you press Share.",
+            ));
+        }
+        Sources::Listing => {
+            children.push(pop::title("Screen or window"));
+            children.push(pop::note("call/share/listing", "Looking for your screens and windows\u{2026}"));
+        }
+        Sources::Listed(_) | Sources::Unlisted => {}
+    }
+    let Some(sources) = calls.source_choice() else { return children };
+    let picked = calls.source_to_send().map(|source| (source.kind, source.id));
+    for (kind, title, key) in [(SourceKind::Screen, "Screens", "screen"), (SourceKind::Window, "Windows", "window")] {
+        let of_kind: Vec<_> = sources.iter().filter(|source| source.kind == kind).collect();
+        if of_kind.is_empty() {
+            continue;
+        }
+        children.push(pop::title(title));
+        for (i, source) in of_kind.into_iter().enumerate() {
+            let id = source.id;
+            let on = picked == Some((kind, id));
+            children.push(
+                choice(&format!("call/share/{key}/{i}"), &source.name, source.detail.as_deref(), on, true)
+                    .on_press(move |s: &mut Shell| super::pick_source(s, kind, id)),
+            );
+        }
+    }
+    children
 }
 
 /// One of a picker's choices: a round mark, its name and what it means. One the team's limit

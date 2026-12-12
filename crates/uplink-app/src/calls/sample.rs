@@ -4,7 +4,7 @@
 use rune::Pixels;
 use serde_json::{Value, json};
 
-use super::{Camera, CameraQuality, Feed, Picker, Status, joined, parse, start};
+use super::{Camera, CameraQuality, Feed, Picker, Share, SourceKind, Sources, Status, joined, name_sources, parse, set_share, sources_listed, start};
 use crate::sample::JULIO;
 use crate::shell::Shell;
 
@@ -104,6 +104,37 @@ pub fn show_share_picker(s: &mut Shell) {
     show_screen(s);
     s.calls.share_sound = true;
     s.calls.picker = Some(Picker::Share);
+}
+
+/// What a computer with two screens lists to share, with made-up names: two screens by their
+/// connectors and three windows.
+pub fn sources() -> Sources {
+    let screens = vec![(1, "DP-1".into()), (2, "HDMI-1".into())];
+    let windows = vec![
+        (101, "Release notes - Editor".into()),
+        (102, "Build dashboard - Browser".into()),
+        (103, "Terminal".into()),
+    ];
+    Sources::Listed(name_sources(screens, windows))
+}
+
+/// You in Build, about to share, with two screens and three windows to choose from.
+pub fn show_share_picker_sources(s: &mut Shell) {
+    show_screen(s);
+    sources_listed(s, sources());
+    s.calls.picker = Some(Picker::Share);
+}
+
+/// You in Build sharing a window, picked from two screens and three windows.
+pub fn show_sharing_window(s: &mut Shell) {
+    show(s);
+    crate::chat::show_sample(s, "ch-build");
+    sources_listed(s, sources());
+    s.calls.source = Some((SourceKind::Window, 101));
+    let source = s.calls.source_to_send();
+    set_share(s, Some(Share::Balanced), source);
+    let me = s.calls.me.clone().unwrap_or_default();
+    s.calls.set_video(&me, Feed::Screen, Some(screen_frame()));
 }
 
 /// You in Build, about to turn your camera on, with two cameras to choose from.
