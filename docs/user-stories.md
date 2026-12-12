@@ -21,12 +21,12 @@ Legend:
 7. As a teammate, I want to show as Away automatically when I stop using the app, so that nobody expects an instant answer. — **Works** (`people.rs` `input`, `members.heartbeat`, Away group in the Members panel)
 8. As a teammate, I want to set Do not disturb by hand or on a schedule (quiet hours), so that I can focus or sleep without the app pulling me back. — **Missing** (status is free text only; no presence choice or schedule in `people.rs` or Settings)
 9. As a teammate, I want to change my display name and add a profile picture, so that people recognize me in the sidebar and in calls. — **Missing** (no name field in the app and no rename call in the room; faces are initials, DESIGN.md "People are faces drawn as their initials")
-10. As someone who uses the command line, I want to see which computers are signed in as me and revoke one, so that a lost laptop can't act for me. — **Works** (`settings/you.rs` `command_line`, `people.revokeSignIn`)
+10. As someone who uses the command line, I want to see which computers are signed in as me and revoke one, so that a lost laptop can't act for me. — **Works** (`settings/you.rs` `command_line`, `people.revokeSignIn`; a sign-in or revoke older than a week now reads "Signed in on Nov 28, 4:51 AM" rather than "Signed in Nov 28, 4:51 AM ago", `inbox.rs` `ago_said`)
 11. As a person leaving the product, I want to delete my account from the app, so that I don't have to email anyone. — **Missing** (deletion only through the Clerk webhook, `packages/backend/convex/accounts.ts` `deleteFromClerk`; no UI)
 
 ## Teams, members and roles
 
-12. As someone in two teams, I want to switch teams from the rail and add another team there, so that moving between clients takes one click. — **Works** (`shell.rs` team rail, "Add a team")
+12. As someone in two teams, I want to switch teams from the rail and add another team there, so that moving between clients takes one click. — **Works** (`shell.rs` team rail; its "Add a team" had no press and now opens the setup's "Make or join a team" step, which Not now closes, `setup/mod.rs` `add_team`. The rail shows only with two teams or more, so someone in one team has no Add a team button and joins another by an invite link)
 13. As an admin, I want to invite by email or link with a role, resend, regenerate or revoke a waiting invite, change roles, remove members and turn invite reminders on or off, so that I run the team without the command line. — **Works** (`settings/members.rs`: `invites.create`, `invites.resend`, `invites.regenerate`, `invites.revoke`, `members.setRole`, `members.remove`, `teams.setInviteReminders`)
 14. As a member, I want to leave a team myself, so that I don't have to ask an admin to remove me. — **Works** (Settings, Account, Leave asks once more naming the team, then calls the room's `members.leave` (`packages/backend/convex/members.ts`, tested in `packages/backend/tests/membersLeave.test.ts`), which does what `members.remove` does for yourself and refuses the team's only admin; the page says so up front and opens Members instead. The app then opens your next team, or the setup's team step when it was your last, `settings/account.rs`, `account.rs` `left_team`)
 15. As an admin, I want a Team page where I can rename the team and see its settings in one place, so that a typo in the team name isn't permanent. — **Missing** (no team rename in the room or the app; Settings has Members but no Team page, `settings/mod.rs` `Section::ALL`)
@@ -92,7 +92,7 @@ Legend:
 
 ## Tasks and projects
 
-57. As a lead, I want to create projects and tasks, see a board, and edit a task's title, owner, project and what it waits for in the side panel, so that work is tracked where we talk. — **Works** (`work/mod.rs` `projects.create`, `tasks.create`, `tasks.board`, `tasks.update`; `work/panel.rs`)
+57. As a lead, I want to create projects and tasks, see a board, and edit a task's title, owner, project and what it waits for in the side panel, so that work is tracked where we talk. — **Partial** (`work/mod.rs` `projects.create`, `tasks.create`, `tasks.board`, `tasks.update`; the side panel edits title, description, owner and project, but what a task waits for is shown read-only, `work/panel.rs` `plan_line`, and the app never sends `needs`, `addNeeds` or `removeNeeds`, though the room's `tasks.update` takes them)
 58. As a meeting attendee, I want to read a call's transcript and notes and accept the tasks the notetaker proposes, so that action items don't vanish. — **Works** (`notes/mod.rs` `calls.transcript`, `calls.acceptProposal`, `calls.dismissProposal`)
 59. As a lead, I want to rename or archive a project, so that finished work leaves the list. — **Partial** (room has `projects.rename` and `projects.archive`, no UI)
 60. As a lead, I want to queue a task for a machine, so that it starts when a machine is free. — **Partial** (room has `tasks.queue` and `tasks.unqueue`; the panel only shows the queue state, `work/panel.rs` "Queued for a machine")
@@ -163,7 +163,7 @@ Legend:
 
 ## Gaps by priority
 
-Totals: 63 Works, 22 Partial, 15 Missing.
+Totals: 62 Works, 23 Partial, 15 Missing.
 
 ### P1: daily annoyance or broken expectation for a Slack, Discord or Zoom user (4)
 
@@ -172,9 +172,9 @@ Totals: 63 Works, 22 Partial, 15 Missing.
 - 70: Volume sliders (the mic meter and test are done).
 - 75: Pick which screen or window to share.
 
-### P2 (22)
+### P2 (23)
 
-4, 8, 9, 19, 20, 21, 22, 23, 25, 27, 36, 37, 38, 39, 67, 76, 78, 82, 84, 88, 92, 95
+4, 8, 9, 19, 20, 21, 22, 23, 25, 27, 36, 37, 38, 39, 57, 67, 76, 78, 82, 84, 88, 92, 95
 
 - 4: Camera row in the macOS permission step (needs a camera permission in Rune).
 - 8: Do not disturb and quiet hours.
@@ -188,6 +188,7 @@ Totals: 63 Works, 22 Partial, 15 Missing.
 - 37: Mark unread.
 - 38: Typing indicators for people.
 - 39: Drafts that survive a restart.
+- 57: Edit what a task waits for in its side panel (the room's `tasks.update` takes it).
 - 67: Per-person volume.
 - 76: Share sound on macOS.
 - 78: Background blur (the camera preview is done).
