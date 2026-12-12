@@ -2,22 +2,28 @@
 //! conversation's messages, a thread in the side panel, reactions and the composer. Live from
 //! `channels.list`, `messages.list` and `messages.replies`.
 
+mod attach;
+mod emoji;
+mod lists;
+mod mention;
 mod view;
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use jiff::Timestamp;
 use jiff::tz::TimeZone;
-use rune::{TextEdit, Tx};
+use rune::{El, TextEdit, Tx};
 use serde::Deserialize;
 use serde_json::{Map, Value};
 
 use crate::room::{Answer, Room, Watch};
 use crate::shell::{Place, Shell};
 
+pub(crate) use lists::{open_thread_at, show_sample_mentions, show_sample_threads};
+use lists::{Mentioned, UnreadThread, watch_mentions, watch_threads};
 pub use view::{AgentLook, approvals, channel_rows, conversation, group_rows, head, thread_panel};
-pub(crate) use view::{face, mentions, tag};
+pub(crate) use view::{face, list_time, mentions, tag};
 
 /// Messages a conversation opens with, and how many more each scroll to the top loads.
 const PAGE: usize = 50;
@@ -81,6 +87,45 @@ pub struct Chat {
     /// Your Pairs, as conversations to open (pairs.rs keeps them up to date). A Pair is outside
     /// every team, so they stay when you switch teams.
     pairs: Vec<Channel>,
+    /// The team's agents, by member id, for the mention popover's cats.
+    agents: HashSet<String>,
+    /// Whether you're one of the team's admins, who may delete anyone's message.
+    admin: bool,
+    /// Who added each agent, by the agent's member id: they may delete what it posts.
+    added_by: HashMap<String, String>,
+    /// The emoji picker, while it's open.
+    picker: Option<emoji::Picker>,
+    /// The people picked by @-mention in each composer, by draft: their id and name as written.
+    picked: HashMap<String, Vec<(String, String)>>,
+    /// Which person the mention popover has picked.
+    mention_pick: usize,
+    /// The mention Escape put away, by draft and where its @ is, so it stays away.
+    mention_hidden: Option<(String, usize)>,
+    /// Your message being edited in place.
+    editing: Option<Editing>,
+    /// The message whose Delete asks to be sure, by id, with its button's key.
+    deleting: Option<(String, String)>,
+    /// The files picked in each composer, by draft.
+    attached: HashMap<String, Vec<attach::Attaching>>,
+    /// A file being saved; dropping it stops the download.
+    _download: Option<Watch>,
+    /// The messages that mention you or reply to you, for Mentions (`messages.mentions`).
+    mentioned_list: Option<Result<Vec<Mentioned>, String>>,
+    mentioned_watch: Option<Watch>,
+    /// The threads with replies you haven't read, by conversation, for Threads
+    /// (`messages.unreadThreads`): each conversation's watch and its last answer.
+    threads: HashMap<String, (Option<Watch>, Option<Vec<UnreadThread>>)>,
+}
+
+/// Your message being edited in place: what's written, who it names, and why the room refused
+/// the last save.
+struct Editing {
+    message_id: String,
+    edit: TextEdit,
+    picked: Vec<(String, String)>,
+    /// The message's revision when editing started, so an edit that landed since isn't lost.
+    revision: Option<f64>,
+    problem: Option<String>,
 }
 
 /// A direct message with one other member, which the People section shows on that member's row.
@@ -216,9 +261,11 @@ impl PairMessage {
             pinned: None,
             system: None,
             edited_at: None,
+            revision: None,
             deleted_at: None,
             posted_at: self.at,
             deliveries: Vec::new(),
+            attachments: Vec::new(),
         }
     }
 }
@@ -256,8 +303,13 @@ struct Message {
     #[serde(default)]
     deliveries: Vec<Delivery>,
     edited_at: Option<f64>,
+    /// How many times it was edited, which `messages.edit` checks so an edit isn't lost.
+    revision: Option<f64>,
     deleted_at: Option<f64>,
     posted_at: f64,
+    /// The files it carries, from a person or an agent.
+    #[serde(default)]
+    attachments: Vec<attach::Attachment>,
 }
 
 #[derive(Clone, Deserialize)]
@@ -314,6 +366,16 @@ struct System {
 struct Member {
     member_id: String,
     name: String,
+    #[serde(default)]
+    kind: String,
+    role: Option<String>,
+    added_by: Option<AddedBy>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct AddedBy {
+    member_id: String,
 }
 
 struct Open {
@@ -371,6 +433,8 @@ struct Outgoing {
     wait: Wait,
     /// The room's id for it, once posted.
     posted: Option<String>,
+    /// The files it carries, shown on its row while it's on its way.
+    files: Vec<attach::Attachment>,
 }
 
 /// Something on its way: when it started, on the frame clock (stamped by `poll`), and whether it
@@ -506,6 +570,8 @@ impl Chat {
                 }
                 open_opening(s);
                 mark_read(s);
+                watch_threads(s);
+                watch_mentions(s);
             }
         }));
         self.watch_members(room);
@@ -526,6 +592,10 @@ impl Chat {
     pub(crate) fn apply_members(&mut self, answer: Answer) {
         match answer.and_then(|v| serde_json::from_value::<Vec<Member>>(v).map_err(|e| e.to_string())) {
             Ok(members) => {
+                let me = self.me.as_deref();
+                self.admin = members.iter().any(|m| Some(m.member_id.as_str()) == me && m.role.as_deref() == Some("admin"));
+                self.agents = members.iter().filter(|m| m.kind == "agent").map(|m| m.member_id.clone()).collect();
+                self.added_by = members.iter().filter_map(|m| Some((m.member_id.clone(), m.added_by.as_ref()?.member_id.clone()))).collect();
                 self.names = members.into_iter().map(|m| (m.member_id, m.name)).collect();
                 self.members_problem = None;
             }
@@ -602,8 +672,13 @@ impl Chat {
         listed.into_iter().chain(replies).any(|messages| lists(messages, out))
     }
 
-    /// Leaves the open conversation, keeping its messages to show if you come back.
+    /// Leaves the open conversation, keeping its messages to show if you come back. What was
+    /// open over its messages (the emoji picker, an edit, a delete's question) closes.
     fn leave_open(&mut self) {
+        self.picker = None;
+        self.editing = None;
+        self.deleting = None;
+        self.mention_hidden = None;
         let Some(open) = self.open.take() else { return };
         let (Some(mut messages), None) = (open.messages, open.target) else { return };
         // The newest page is what opening shows.
@@ -844,17 +919,6 @@ impl Chat {
     /// What the room last refused, such as opening a direct message.
     pub(crate) fn problem(&self) -> Option<&str> {
         self.problem.as_deref()
-    }
-
-    /// The team's conversations with unread messages that mention you or reply to you, by id,
-    /// name and kind (channel, private or direct), each with how many.
-    pub(crate) fn mentioned(&self) -> Vec<(&str, &str, &str, usize)> {
-        self.channels
-            .iter()
-            .flatten()
-            .filter(|c| c.mentions > 0 && !c.closed)
-            .map(|c| (c.channel_id.as_str(), c.name.as_str(), c.kind.as_str(), c.mentions))
-            .collect()
     }
 
     fn draft(&mut self, id: &str) -> &mut TextEdit {
@@ -1180,6 +1244,149 @@ fn react(s: &mut Shell, message_id: &str, emoji: &str) {
     });
 }
 
+/// Adds your reaction with `emoji` from the picker. One you already gave stays as it is.
+fn react_with(s: &mut Shell, message_id: &str, emoji: &str) {
+    let Some(message) = s.chat.message_mut(message_id) else { return };
+    if message.reactions.iter().any(|r| r.emoji == emoji && r.mine) {
+        return;
+    }
+    react(s, message_id, emoji);
+}
+
+/// Whether you may edit `message`: one you wrote that the room didn't, and that's still there
+/// (messages.ts, `editable`). A run's message is its own, not yours.
+fn may_edit(message: &Message, me: Option<&str>) -> bool {
+    message.wrote(me) && message.system.is_none() && message.deleted_at.is_none()
+}
+
+/// Whether you may delete `message`: yours, one a run you drive posted, one an agent you added
+/// posted, or anyone's when you're an admin (messages.ts, `mayDelete`).
+fn may_delete(message: &Message, me: Option<&str>, admin: bool, added_by: &HashMap<String, String>) -> bool {
+    if message.system.is_some() || message.deleted_at.is_some() {
+        return false;
+    }
+    let author = message.author.member_id.as_str();
+    admin || Some(author) == me || (me.is_some() && added_by.get(author).map(String::as_str) == me)
+}
+
+impl Chat {
+    /// Whether you may edit or delete a message, in the team's conversations (not a Pair's,
+    /// whose messages the room keeps elsewhere).
+    fn may(&self, message: &Message) -> (bool, bool) {
+        if self.open_pair().is_some() || message.message_id.starts_with("sending-") {
+            return (false, false);
+        }
+        let me = self.me.as_deref();
+        (may_edit(message, me), may_delete(message, me, self.admin, &self.added_by))
+    }
+
+    /// Who can be @-mentioned in the open conversation: its members in a private channel or
+    /// direct message, the whole team in a channel. Not you.
+    fn mentionable(&self) -> Vec<mention::Person> {
+        let me = self.me.as_deref();
+        let Some(channel) = self.open_channel() else { return Vec::new() };
+        let mut people: Vec<mention::Person> = if channel.kind == "channel" {
+            self.names.iter().map(|(id, name)| mention::Person { id: id.clone(), name: name.clone(), agent: self.agents.contains(id) }).collect()
+        } else {
+            channel.members.iter().map(|m| mention::Person { id: m.member_id.clone(), name: m.name.clone(), agent: m.kind == "agent" }).collect()
+        };
+        people.retain(|p| Some(p.id.as_str()) != me && !p.name.is_empty());
+        people
+    }
+}
+
+/// Starts editing your message in place: its words with their mentions as names.
+fn start_edit(s: &mut Shell, message_id: &str) {
+    let Some(message) = s.chat.message_mut(message_id) else { return };
+    let (body, revision) = (message.body.clone(), message.revision);
+    let (text, picked) = mention::decode(&body, &s.chat.names);
+    let mut edit = TextEdit::new(text);
+    let end = edit.text.len();
+    edit.set_caret(end);
+    edit.focused = true;
+    s.chat.editing = Some(Editing { message_id: message_id.to_owned(), edit, picked, revision, problem: None });
+}
+
+fn cancel_edit(s: &mut Shell) {
+    s.chat.editing = None;
+}
+
+/// Saves the message being edited (`messages.edit`). It shows the new words at once; a refusal
+/// opens the editor again with them and says why.
+fn save_edit(s: &mut Shell) {
+    let Some(editing) = s.chat.editing.take() else { return };
+    let written = editing.edit.text.trim().to_owned();
+    let body = mention::encode(&written, &editing.picked);
+    let Some(message) = s.chat.message_mut(&editing.message_id) else { return };
+    if body == message.body {
+        return;
+    }
+    if written.is_empty() && message.attachments.is_empty() {
+        // Nothing left to keep: that's a delete, which asks first.
+        s.chat.editing = Some(Editing { problem: Some("A message needs words or a file. To take it back, delete it.".into()), ..editing });
+        return;
+    }
+    let before = (message.body.clone(), message.edited_at, message.revision);
+    message.body = body.clone();
+    message.edited_at = Some(now_ms());
+    message.revision = message.revision.map(|r| r + 1.0);
+    let (Some(room), Some(team)) = (&s.room, &s.chat.team) else { return };
+    let mut args = team_args(team);
+    args.insert("messageId".into(), Value::String(editing.message_id.clone()));
+    args.insert("body".into(), Value::String(body));
+    if let Some(revision) = editing.revision {
+        args.insert("expectedRevision".into(), Value::from(revision as u64));
+    }
+    room.call("messages.edit", args, move |s, tx, answer| {
+        let Err(problem) = answer else { return };
+        if let Some(message) = s.chat.message_mut(&editing.message_id) {
+            (message.body, message.edited_at, message.revision) = before;
+        }
+        s.chat.editing = Some(Editing { problem: Some(problem), ..editing });
+        tx.animated();
+    });
+}
+
+/// Asks to be sure before deleting a message, from its Delete button `anchor`.
+fn ask_delete(s: &mut Shell, message_id: &str, anchor: &str) {
+    s.chat.deleting = Some((message_id.to_owned(), anchor.to_owned()));
+}
+
+/// Deletes the message Delete asked about (`messages.delete`): it shows as deleted at once.
+fn delete(s: &mut Shell) {
+    let Some((message_id, _)) = s.chat.deleting.take() else { return };
+    let Some(message) = s.chat.message_mut(&message_id) else { return };
+    message.deleted_at = Some(now_ms());
+    message.body.clear();
+    message.reactions.clear();
+    message.attachments.clear();
+    if s.chat.editing.as_ref().is_some_and(|e| e.message_id == message_id) {
+        s.chat.editing = None;
+    }
+    let (Some(room), Some(team)) = (&s.room, &s.chat.team) else { return };
+    let mut args = team_args(team);
+    args.insert("messageId".into(), Value::String(message_id));
+    room.call("messages.delete", args, |s, _, answer| {
+        if let Err(problem) = answer {
+            s.chat.problem = Some(problem);
+        }
+    });
+}
+
+/// The popovers the conversation shows, for the shell's root: the emoji picker, the people to
+/// @-mention, and the question before a delete.
+pub fn overlays(s: &Shell) -> Vec<El> {
+    let mut shown = Vec::new();
+    if let Some(picker) = emoji::overlay(s) {
+        shown.extend(picker);
+    }
+    shown.extend(mention::overlay(s));
+    if let Some((_, anchor)) = &s.chat.deleting {
+        shown.extend(view::delete_pop(anchor));
+    }
+    shown
+}
+
 /// Sends what's written in a composer: the open conversation's, or with `reply` the thread's.
 /// The composer clears at once; a refused message goes back into it (Composer.tsx, `restore`).
 fn send(s: &mut Shell, reply: bool) {
@@ -1206,15 +1413,30 @@ fn send(s: &mut Shell, reply: bool) {
     if chat.open_channel().is_some_and(|c| c.runs.iter().any(|r| r.warning.is_some())) {
         args.insert("acknowledgeWarning".into(), Value::Bool(true));
     }
-    let draft = chat.draft(&key);
-    let body = draft.text.trim().to_owned();
-    if body.is_empty() {
+    let written = chat.draft(&key).text.trim().to_owned();
+    let files = chat.attached.get(&key).map(Vec::as_slice).unwrap_or_default();
+    // A file still uploading holds the message back; Send waits for it.
+    let Some(uploads) = attach::ready(files) else { return };
+    if written.is_empty() && uploads.is_empty() {
         return;
     }
+    let shown: Vec<attach::Attachment> = files
+        .iter()
+        .filter(|f| matches!(f.state, attach::State::Ready { .. }))
+        .enumerate()
+        .map(|(index, f)| attach::Attachment { index, name: f.name.clone(), size: f.size as f64 })
+        .collect();
+    let body = mention::encode(&written, chat.picked.get(&key).map(Vec::as_slice).unwrap_or_default());
+    chat.picked.remove(&key);
+    chat.attached.remove(&key);
+    let draft = chat.draft(&key);
     let focused = draft.focused;
     *draft = TextEdit::new("");
     draft.focused = focused;
     args.insert(if pair { "text" } else { "body" }.into(), Value::String(body.clone()));
+    if !uploads.is_empty() {
+        args.insert("attachments".into(), Value::Array(uploads));
+    }
     if let Some(root) = reply_to {
         args.insert("replyTo".into(), Value::String(root));
     }
@@ -1222,7 +1444,7 @@ fn send(s: &mut Shell, reply: bool) {
     let function = if pair { "pairs.post" } else { "messages.post" };
     let id = chat.next_out;
     chat.next_out += 1;
-    chat.outbox.push_back(Outgoing { id, draft: key, body, function, args, at: now_ms(), wait: Wait::default(), posted: None });
+    chat.outbox.push_back(Outgoing { id, draft: key, body, function, args, at: now_ms(), wait: Wait::default(), posted: None, files: shown });
     send_next(s);
 }
 
@@ -1240,12 +1462,7 @@ fn send_next(s: &mut Shell) {
             (Some(sent), Err(problem)) => {
                 // Its row leaves, its words go back to be sent again, and why grows open above
                 // the composer: the user's own send caused this answer, so it moves.
-                let draft = s.chat.draft(&sent.draft);
-                draft.text = if draft.text.is_empty() {
-                    sent.body
-                } else {
-                    format!("{}\n{}", sent.body, draft.text)
-                };
+                restore(&mut s.chat, sent);
                 s.chat.problem = Some(problem);
                 tx.animated();
             }
@@ -1269,6 +1486,32 @@ fn send_next(s: &mut Shell) {
         }
         send_next(s);
     });
+}
+
+/// Puts a message the room refused back in its composer: its words with their mentions as
+/// names, and its files, which stay uploaded for an hour.
+fn restore(chat: &mut Chat, sent: Outgoing) {
+    let (text, picked) = mention::decode(&sent.body, &chat.names);
+    let draft = chat.draft(&sent.draft);
+    let joined = if draft.text.is_empty() { text } else { format!("{text}\n{}", draft.text) };
+    draft.replace_text(joined);
+    let caret = draft.text.len();
+    draft.set_caret(caret);
+    let mine = chat.picked.entry(sent.draft.clone()).or_default();
+    for one in picked {
+        if !mine.iter().any(|(id, _)| *id == one.0) {
+            mine.push(one);
+        }
+    }
+    let uploads = sent.args.get("attachments").and_then(Value::as_array).cloned().unwrap_or_default();
+    for (upload, file) in uploads.iter().zip(&sent.files) {
+        let (Some(upload_id), Some(storage_id)) = (upload["uploadId"].as_str(), upload["storageId"].as_str()) else { continue };
+        let id = chat.next_out;
+        chat.next_out += 1;
+        let state = attach::State::Ready { upload_id: upload_id.to_owned(), storage_id: storage_id.to_owned() };
+        let back = attach::Attaching { id, name: file.name.clone(), size: file.size as u64, state, _work: None };
+        chat.attached.entry(sent.draft.clone()).or_default().push(back);
+    }
 }
 
 /// How far this computer's clock may run ahead of the room's before a sent message is retired
@@ -1316,6 +1559,9 @@ pub fn poll(s: &mut Shell, t: f64, tx: &mut Tx) -> bool {
     for out in chat.outbox.iter_mut().chain(&mut chat.sent) {
         changed |= out.wait.tick(t, SENDING_SAYS, tx);
     }
+    // Mentions and Threads watch the room only while they're shown, however you got there.
+    watch_mentions(s);
+    watch_threads(s);
     changed
 }
 
@@ -1348,9 +1594,7 @@ pub fn show_sample_channels(s: &mut Shell) {
     s.chat.team = s.team_id().map(str::to_owned);
     s.chat.me = Some(crate::sample::JULIO.into());
     s.chat.apply_channels(Ok(crate::sample::channels()));
-    s.chat.names = [("mjulio0001", "Julio"), ("mmaria0001", "Maria"), ("mcodex0001", "Codex")]
-        .map(|(id, name)| (id.to_owned(), name.to_owned()))
-        .into();
+    s.chat.apply_members(Ok(crate::sample::members()));
 }
 
 /// Fills the sidebar's conversations and opens one of them, for headless renders.
@@ -1364,6 +1608,39 @@ pub fn show_sample(s: &mut Shell, open_id: &str) {
 pub fn show_sample_thread(s: &mut Shell) {
     open_thread(s, "msg-maria");
     s.chat.apply_replies("msg-maria", Ok(crate::sample::replies()));
+}
+
+/// Opens the emoji picker from the open conversation's composer, for headless renders.
+pub fn show_sample_picker(s: &mut Shell) {
+    let Some(draft) = s.chat.open.as_ref().map(|o| o.channel_id.clone()) else { return };
+    emoji::toggle(s, emoji::Target::Composer { draft, key: "composer".into() });
+}
+
+/// Opens the emoji picker to react to `message_id` in the open conversation, for headless renders.
+pub fn show_sample_reacting(s: &mut Shell, message_id: &str) {
+    let anchor = format!("{}/add-reaction", s.chat.row_key("chat", message_id));
+    emoji::toggle(s, emoji::Target::React { message_id: message_id.to_owned(), anchor });
+}
+
+/// Starts editing `message_id` in place, for headless renders.
+pub fn show_sample_editing(s: &mut Shell, message_id: &str) {
+    start_edit(s, message_id);
+}
+
+/// Asks whether to delete `message_id`, for headless renders.
+pub fn show_sample_deleting(s: &mut Shell, message_id: &str) {
+    let anchor = format!("{}/delete", s.chat.row_key("chat", message_id));
+    ask_delete(s, message_id, &anchor);
+}
+
+/// Writes `text` in the open conversation's composer with the caret after it, as if typed, for
+/// headless renders: an @ in it opens the mention list.
+pub fn type_sample(s: &mut Shell, text: &str) {
+    let Some(id) = s.chat.open.as_ref().map(|o| o.channel_id.clone()) else { return };
+    let draft = s.chat.draft(&id);
+    draft.replace_text(text.to_owned());
+    draft.set_caret(text.len());
+    draft.focused = true;
 }
 
 /// Writes `text` in the open conversation's composer, for headless renders.
@@ -1394,6 +1671,7 @@ mod tests {
             at,
             wait: Default::default(),
             posted: Some(format!("m-{id}")),
+            files: Vec::new(),
         };
         let message = |id: &str, posted_at: f64| -> super::Message {
             serde_json::from_value(serde_json::json!({
@@ -1465,6 +1743,146 @@ mod tests {
 
     fn top(rt: &Runtime<Shell>, key: &str) -> f32 {
         rt.presented(key).unwrap_or_else(|| panic!("{key} is not shown")).0[1]
+    }
+
+    /// Whether a button takes presses: it's focusable only then.
+    fn sendable(rt: &Runtime<Shell>, key: &str) -> bool {
+        rt.elements().into_iter().find(|e| e.key.as_deref() == Some(key)).unwrap_or_else(|| panic!("{key} is not shown")).focusable
+    }
+
+    fn press(rt: &mut Runtime<Shell>, key: Key) {
+        rt.key(KeyEvent { key, mods: Mods::default() });
+        settle(rt);
+    }
+
+    fn body(rt: &Runtime<Shell>, id: &str) -> String {
+        let shown = rt.state.chat.open.as_ref().and_then(|o| o.shown()).expect("messages are shown");
+        shown.iter().find(|m| m.message_id == id).map(|m| m.body.clone()).unwrap_or_default()
+    }
+
+    #[test]
+    fn you_may_edit_your_own_and_delete_yours_your_agents_or_any_as_an_admin() {
+        let message = |author: &str| -> super::Message {
+            serde_json::from_value(serde_json::json!({ "messageId": "m", "author": { "memberId": author, "name": "A" }, "postedAt": 1.0 })).unwrap()
+        };
+        let mine = Some("me");
+        let added: std::collections::HashMap<String, String> = [("agent".to_owned(), "me".to_owned())].into();
+        assert!(super::may_edit(&message("me"), mine));
+        assert!(!super::may_edit(&message("other"), mine));
+        assert!(!super::may_edit(&message("agent"), mine), "an agent's words stay its own");
+        assert!(super::may_delete(&message("me"), mine, false, &added));
+        assert!(super::may_delete(&message("agent"), mine, false, &added), "an agent you added");
+        assert!(!super::may_delete(&message("other"), mine, false, &added));
+        assert!(super::may_delete(&message("other"), mine, true, &added), "an admin may");
+        assert!(!super::may_delete(&message("me"), None, false, &added));
+        let mut gone = message("me");
+        gone.deleted_at = Some(2.0);
+        assert!(!super::may_edit(&gone, mine) && !super::may_delete(&gone, mine, true, &added));
+    }
+
+    #[test]
+    fn the_hover_bar_offers_edit_and_delete_only_on_what_you_may_change() {
+        let mut rt = chat();
+        open(&mut rt, "channel/ch-reef", "ch-reef");
+        assert!(rt.presented("chat/message/msg-julio/edit").is_some());
+        assert!(rt.presented("chat/message/msg-julio/delete").is_some());
+        assert!(rt.presented("chat/message/msg-maria/edit").is_none());
+        assert!(rt.presented("chat/message/msg-maria/delete").is_none());
+        assert!(rt.presented("chat/message/msg-maria/add-reaction").is_some());
+    }
+
+    #[test]
+    fn any_emoji_from_the_picker_reacts_to_a_message() {
+        let mut rt = chat();
+        open(&mut rt, "channel/ch-reef", "ch-reef");
+        rt.click("chat/message/msg-maria/add-reaction");
+        settle(&mut rt);
+        assert!(rt.presented("emoji/picker").is_some());
+        type_text(&mut rt, "rocket");
+        settle(&mut rt);
+        rt.click("emoji/🚀");
+        settle(&mut rt);
+        assert!(rt.presented("emoji/picker").is_none());
+        assert_eq!(label(&rt, "chat/message/msg-maria/react/🚀"), "🚀 1");
+    }
+
+    #[test]
+    fn the_composer_s_emoji_button_puts_one_at_the_caret() {
+        let mut rt = chat();
+        open(&mut rt, "channel/ch-reef", "ch-reef");
+        rt.update(|s, _| s.chat.draft("ch-reef").focused = true);
+        type_text(&mut rt, "Ship it ");
+        rt.click("composer/emoji");
+        settle(&mut rt);
+        type_text(&mut rt, "tada");
+        press(&mut rt, Key::Enter);
+        assert!(rt.presented("emoji/picker").is_none());
+        assert_eq!(rt.state.chat.drafts["ch-reef"].text, "Ship it 🎉");
+    }
+
+    #[test]
+    fn an_at_sign_offers_teammates_and_sends_the_one_picked_as_a_mention() {
+        let mut rt = chat();
+        open(&mut rt, "channel/ch-reef", "ch-reef");
+        rt.update(|s, _| s.chat.draft("ch-reef").focused = true);
+        type_text(&mut rt, "Thanks @mar");
+        settle(&mut rt);
+        assert!(rt.presented("mention/mmaria0001").is_some());
+        press(&mut rt, Key::Enter);
+        assert_eq!(rt.state.chat.drafts["ch-reef"].text, "Thanks @Maria ");
+        assert!(rt.presented("mention/list").is_none());
+        type_text(&mut rt, "and @cod");
+        settle(&mut rt);
+        rt.click("mention/mcodex0001");
+        settle(&mut rt);
+        type_text(&mut rt, "!");
+        enter(&mut rt, false);
+        assert_eq!(rt.state.chat.outbox_bodies(), vec!["Thanks <@mmaria0001> and <@mcodex0001> !".to_owned()]);
+    }
+
+    #[test]
+    fn your_message_edits_in_place_return_saves_and_escape_cancels() {
+        let mut rt = chat();
+        open(&mut rt, "channel/ch-reef", "ch-reef");
+        rt.click("chat/message/msg-julio/edit");
+        settle(&mut rt);
+        assert!(rt.presented("chat/message/msg-julio/edit/field").is_some());
+        type_text(&mut rt, " Thanks!");
+        press(&mut rt, Key::Escape);
+        assert!(rt.presented("chat/message/msg-julio/edit/field").is_none());
+        assert_eq!(body(&rt, "msg-julio"), "Can you take this one? Ship it after the test run.");
+        rt.click("chat/message/msg-julio/edit");
+        settle(&mut rt);
+        type_text(&mut rt, " Thanks!");
+        press(&mut rt, Key::Enter);
+        assert!(rt.presented("chat/message/msg-julio/edit/field").is_none());
+        assert_eq!(body(&rt, "msg-julio"), "Can you take this one? Ship it after the test run. Thanks!");
+    }
+
+    #[test]
+    fn deleting_asks_first_then_takes_the_message_away() {
+        let mut rt = chat();
+        open(&mut rt, "channel/ch-reef", "ch-reef");
+        rt.click("chat/message/msg-julio/delete");
+        settle(&mut rt);
+        rt.click("chat/delete/cancel");
+        settle(&mut rt);
+        assert!(rt.presented("chat/delete").is_none());
+        rt.click("chat/message/msg-julio/delete");
+        settle(&mut rt);
+        rt.click("chat/delete/confirm");
+        settle(&mut rt);
+        let shown = rt.state.chat.open.as_ref().and_then(|o| o.shown()).unwrap();
+        assert!(shown.iter().find(|m| m.message_id == "msg-julio").is_some_and(|m| m.deleted_at.is_some()));
+    }
+
+    #[test]
+    fn an_agent_s_file_shows_with_its_size_and_ways_to_open_it() {
+        let mut rt = chat();
+        open(&mut rt, "channel/ch-reef", "ch-reef");
+        assert!(texts_in(&rt, "chat/message/msg-codex/files").contains(&"test-report.html".to_owned()));
+        assert!(rt.presented("chat/message/msg-codex/file/0/open").is_some());
+        assert!(rt.presented("chat/message/msg-codex/file/0/download").is_some());
     }
 
     fn type_text(rt: &mut Runtime<Shell>, text: &str) {
@@ -1571,17 +1989,18 @@ mod tests {
     fn return_sends_what_is_written_and_shift_return_starts_a_new_line() {
         let mut rt = chat();
         open(&mut rt, "channel/ch-reef", "ch-reef");
-        assert!(rt.presented("composer/mic").is_some());
+        assert!(rt.presented("composer/mic").is_none(), "no voice messages");
+        assert!(!sendable(&rt, "composer/send"));
         rt.update(|s, _| s.chat.draft("ch-reef").focused = true);
         type_text(&mut rt, "Shipping");
         enter(&mut rt, true);
         type_text(&mut rt, "now");
         settle(&mut rt);
         assert_eq!(rt.state.chat.drafts["ch-reef"].text, "Shipping\nnow");
-        assert!(rt.presented("composer/send").is_some(), "send takes the mic's place");
+        assert!(sendable(&rt, "composer/send"), "send turns on with words to send");
         enter(&mut rt, false);
         assert_eq!(rt.state.chat.drafts["ch-reef"].text, "");
-        assert!(rt.presented("composer/mic").is_some());
+        assert!(!sendable(&rt, "composer/send"));
         let sent = &rt.state.chat.outbox[0].args;
         assert_eq!(sent["channelId"], "ch-reef");
         assert_eq!(sent["body"], "Shipping\nnow");
@@ -1711,8 +2130,8 @@ mod tests {
         const ALLOW: &[AllowRow] = &[
             AllowRow::new("pop-in", "chat%2Fyours%2F0", "chat/send", "your message is in the feed the frame you send it").max(1),
             AllowRow::new("jump", "chat%2Fcolumn", "chat/send", "the feed grows by your message at once, as it lands").max(1),
-            AllowRow::new("pop-out", "composer%2Fsend", "chat/send", "the send button gives way to the mic as the field empties").max(1),
-            AllowRow::new("fade-snap", "chat%2Fmessage%2Fmsg-codex/#2", "chat/react", "the reply button shows at once on hover").max(1),
+            AllowRow::new("flash", "composer%2Fsend", "chat/send", "the send button's press fades as it dims with the field emptied").max(1),
+            AllowRow::new("fade-snap", "chat%2Fmessage%2Fmsg-codex%2Factions", "chat/react", "the message's actions show at once on hover").max(1),
             AllowRow::new("pop-out", "chat%2Ffeed", "nav/channel", "going to another conversation is a cut").max(2),
             AllowRow::new("jump", "main%2Fhead%2Ftitle", "nav/channel", "the header takes the new conversation's name at once").max(4),
             AllowRow::new("text-swap", "main%2Ftitle", "nav/channel", "the header names the new conversation at once").max(2),

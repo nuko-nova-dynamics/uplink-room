@@ -243,6 +243,7 @@ pub fn messages(channel_id: &str) -> Value {
             run["system"] = json!({ "kind": "run", "runId": "r-deploy", "tone": "info", "text": "Codex started a run in #reef-runner on build-linux" });
             let mut done = message("msg-codex", 4, &codex, at(0, 10, 26), "Tests pass: 214 of 214. The build is ready to deploy.");
             done["reactions"] = json!([{ "emoji": "👍", "count": 1, "mine": false, "names": ["Maria"] }]);
+            done["attachments"] = json!([{ "index": 0, "name": "test-report.html", "kind": "file", "contentType": "text/html", "size": 48_213, "restricted": false }]);
             json!([
                 question,
                 message("msg-julio", 2, &julio, at(0, 10, 23), "Can you take this one? Ship it after the test run."),
@@ -388,6 +389,39 @@ pub fn replies() -> Value {
         message("reply-1", 5, &julio, at(0, 10, 22), "<@mcodex0001> can you take this after the test run?"),
         message("reply-2", 6, &codex, at(0, 10, 24), "On it. Starting a run on build-linux."),
     ])
+}
+
+/// A `messages.mentions` answer: a reply in #reef-runner, an @mention in a direct message, and an
+/// agent's @mention in #website, newest first.
+pub fn mentioned() -> Value {
+    let maria = person("mmaria0001", "Maria");
+    let codex = json!({ "memberId": "mcodex0001", "name": "Codex", "kind": "agent" });
+    let reef = json!({ "kind": "channel", "label": "#reef-runner" });
+    json!([
+        { "messageId": "msg-codex", "channelId": "ch-reef", "channel": reef, "author": codex, "asRun": null, "reason": "reply", "preview": "Tests pass: 214 of 214. The build is ready to deploy.", "at": at(0, 10, 26) },
+        { "messageId": "dm-3", "channelId": "ch-maria", "channel": { "kind": "direct", "label": "Maria" }, "author": maria, "asRun": null, "reason": "mention", "preview": "@Julio can you read the 1.4 release notes before lunch?", "at": at(0, 9, 58) },
+        { "messageId": "web-0", "channelId": "ch-website", "channel": { "kind": "channel", "label": "#website" }, "author": codex, "asRun": null, "reason": "mention", "preview": "@Julio the pricing page fix is ready for review.", "at": at(1, 15, 12) },
+    ])
+}
+
+/// `messages.unreadThreads` answers, by conversation: a thread in #general with new replies, and
+/// one in #website with more than a page of them.
+pub fn unread_threads() -> Vec<(&'static str, Value)> {
+    let (maria, sam) = (person("mmaria0001", "Maria"), person("msam00001", "Sam"));
+    let codex = json!({ "memberId": "mcodex0001", "name": "Codex", "kind": "agent" });
+    let mut notes = message("gen-9", 9, &sam, at(0, 8, 40), "Release notes for 1.4 are drafted. Comments welcome before noon.");
+    notes["replyCount"] = json!(5);
+    notes["lastReplyAt"] = json!(at(0, 11, 5));
+    let mut perf = message("web-1", 1, &maria, at(0, 10, 40), WEBSITE_ASK);
+    perf["replyCount"] = json!(31);
+    perf["lastReplyAt"] = json!(at(0, 10, 58));
+    let mut run = message("gen-11", 11, &codex, at(0, 9, 15), "Nightly build finished. 3 flaky tests retried, all green.");
+    run["replyCount"] = json!(1);
+    run["lastReplyAt"] = json!(at(0, 9, 30));
+    vec![
+        ("ch-general", json!({ "page": [{ "message": notes, "newReplies": 3, "moreNew": false }, { "message": run, "newReplies": 1, "moreNew": false }], "continueCursor": "", "isDone": true })),
+        ("ch-website", json!({ "page": [{ "message": perf, "newReplies": 25, "moreNew": true }], "continueCursor": "", "isDone": true })),
+    ]
 }
 
 /// A `messages.search` answer for "test run", best match first: a reply in a thread, messages in

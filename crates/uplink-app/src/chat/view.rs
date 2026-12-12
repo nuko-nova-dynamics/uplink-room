@@ -4,11 +4,12 @@
 use std::collections::{HashMap, HashSet};
 
 use rune::{
-    Current, El, ScrollSpec, Transition, Tx, auto_grow, col, edit_access, el, icon, row, text,
+    Align, Current, El, Key, ScrollSpec, Transition, Tx, auto_grow, col, edit_access, el, icon, row, text,
     text_input,
 };
 
-use super::{Author, Channel, Chat, Delivery, Message, send};
+use super::emoji::{self, Target};
+use super::{Author, Channel, Chat, Delivery, Editing, Message, attach, mention, send};
 use crate::cat::{self, Cat, Eyes};
 use crate::icons;
 use crate::inbox::count;
@@ -399,8 +400,10 @@ fn sending(chat: &Chat, draft: &str, shown: &[Message]) -> Vec<Sending> {
                 system: None,
                 deliveries: Vec::new(),
                 edited_at: None,
+                revision: None,
                 deleted_at: None,
                 posted_at: out.at,
+                attachments: out.files.clone(),
             },
             id: out.id,
             slow: out.wait.slow,
@@ -581,6 +584,12 @@ fn day_label(ms: f64) -> String {
     }
 }
 
+/// When a message in a list came: "10:23" today, and its day before that ("Yesterday, 15:12").
+pub(crate) fn list_time(ms: f64) -> String {
+    let (day, time) = (day_label(ms), time(ms));
+    if day == "Today" || day.is_empty() { time } else { format!("{day}, {time}") }
+}
+
 /// A message's time, as the mockup writes it: "10:23".
 fn time(ms: f64) -> String {
     super::local(ms).map_or_else(String::new, |at| at.strftime("%-H:%M").to_string())
@@ -654,11 +663,19 @@ fn message_view(chat: &Chat, scope: &str, message: &Message, shown: Shown<'_>) -
         }
         content = content.child(meta.child(text(time(message.posted_at)).font(SMALL).color(color(FAINT))));
     }
-    content = content.child(if notes && message.deleted_at.is_none() {
+    let editing = chat.editing.as_ref().filter(|e| e.message_id == message.message_id && sending.is_none());
+    content = content.child(if let Some(editing) = editing {
+        editor(&key, editing)
+    } else if notes && message.deleted_at.is_none() {
         notes_body(&format!("{key}/body"), &message.body)
     } else {
         body_view(&format!("{key}/body"), chat, message, sending.is_some(), copied)
     });
+    // Its files, from a person or an agent; one of yours on its way can't be opened yet.
+    let opens = sending.is_none().then_some(message.message_id.as_str());
+    if let Some(files) = attach::message_files(&key, opens, &message.attachments) {
+        content = content.child(files);
+    }
     // A message that's slow to reach the room says so, so it doesn't look stuck. Most get there
     // well before this shows.
     if sending.is_some_and(|sending| sending.slow) {
@@ -700,23 +717,126 @@ fn message_view(chat: &Chat, scope: &str, message: &Message, shown: Shown<'_>) -
     if chat.target() == Some(message.message_id.as_str()) {
         item = item.fill(color(REACTED));
     }
-    // A Pair has no threads.
-    if scope == "chat" && message.deleted_at.is_none() && chat.open_pair().is_none() {
-        // Replying starts a thread, or adds to one; it shows while the pointer is on the message.
-        let root = message.message_id.clone();
-        item = item.child(
-            el().pin(None, Some(-12.0), Some(8.0), None)
-                .radius(8.0)
-                .fill(color(RAISED))
-                .border(1.0, color(LINE))
-                .group_opacity(0.0, 1.0)
-                .child(
-                    icon_button(&format!("{key}/reply"), "Reply in thread", &icons::MESSAGES_SQUARE, 28.0)
-                        .on_press_tx(nav(move |s: &mut Shell| super::open_thread(s, &root))),
-                ),
-        );
+    // What you can do with it shows while the pointer is on it: react, reply in a thread, and
+    // edit or delete it when it's yours to. One on its way, and a Pair's messages,
+    // have none of these.
+    if message.deleted_at.is_none() && editing.is_none() && sending.is_none() && chat.open_pair().is_none() {
+        item = item.child(actions(chat, scope, &key, message));
     }
     item
+}
+
+/// The bar over a message under the pointer: Add a reaction, Reply in thread (in the
+/// conversation, not in a thread), and Edit and Delete on what's yours to change. It stays shown
+/// while the emoji picker or a delete's question it opened is up.
+fn actions(chat: &Chat, scope: &str, key: &str, message: &Message) -> El {
+    let id = message.message_id.clone();
+    let react_key = format!("{key}/add-reaction");
+    let (anchor, react_id) = (react_key.clone(), id.clone());
+    let mut bar = row()
+        .key(format!("{key}/actions"))
+        .pin(None, Some(-12.0), Some(8.0), None)
+        .radius(8.0)
+        .fill(color(RAISED))
+        .border(1.0, color(LINE))
+        .child(
+            icon_button(&react_key, "Add a reaction", &icons::SMILE, 28.0).on_press_tx(move |s: &mut Shell, tx: &mut Tx| {
+                emoji::toggle(s, Target::React { message_id: react_id.clone(), anchor: anchor.clone() });
+                tx.focus_when_shown("emoji/search", false);
+                tx.instant();
+            }),
+        );
+    if scope == "chat" {
+        let root = id.clone();
+        bar = bar.child(
+            icon_button(&format!("{key}/reply"), "Reply in thread", &icons::MESSAGES_SQUARE, 28.0)
+                .on_press_tx(nav(move |s: &mut Shell| super::open_thread(s, &root))),
+        );
+    }
+    let (may_edit, may_delete) = chat.may(message);
+    if may_edit {
+        let (edit_id, field) = (id.clone(), format!("{key}/edit/field"));
+        bar = bar.child(
+            icon_button(&format!("{key}/edit"), "Edit message", &icons::SQUARE_PEN, 28.0).on_press_tx(move |s: &mut Shell, tx: &mut Tx| {
+                super::start_edit(s, &edit_id);
+                tx.focus_when_shown(field.clone(), false);
+                tx.instant();
+            }),
+        );
+    }
+    let delete_key = format!("{key}/delete");
+    if may_delete {
+        let (delete_id, anchor) = (id.clone(), delete_key.clone());
+        bar = bar.child(
+            icon_button(&delete_key, "Delete message", &icons::TRASH, 28.0)
+                .on_press(move |s: &mut Shell| super::ask_delete(s, &delete_id, &anchor)),
+        );
+    }
+    let picking = chat.picker.as_ref().is_some_and(|p| matches!(&p.target, Target::React { message_id, .. } if *message_id == id));
+    let asking = chat.deleting.as_ref().is_some_and(|(asked, _)| *asked == id);
+    if picking || asking { bar } else { bar.group_opacity(0.0, 1.0) }
+}
+
+/// Your message edited in place: a field with its words, Return to save and Escape to cancel,
+/// and why the room refused the last save.
+fn editor(key: &str, editing: &Editing) -> El {
+    let field = text_input(&editing.edit, COMPOSE)
+        .key(format!("{key}/edit/field"))
+        .label("Edit message")
+        .w_full()
+        .color(color(TEXT))
+        .caret(color(TEXT), color(REACTED))
+        .on_edit(edit_access(|s: &mut Shell| &mut s.chat.editing.as_mut().expect("a message is being edited").edit))
+        .on_submit(|s: &mut Shell, tx| {
+            super::save_edit(s);
+            tx.instant();
+        });
+    let field_box = row()
+        .key(format!("{key}/edit/box"))
+        .w_full()
+        .min_h(40.0)
+        .px(12.0)
+        .py(5.0)
+        .radius(10.0)
+        .fill(color(RAISED))
+        .border(1.0, color(if editing.edit.focused { FIELD_FOCUS } else { LINE }))
+        .on_key_preview(|s: &mut Shell, ev: &rune::KeyEvent, tx: &mut Tx| {
+            if ev.key != Key::Escape {
+                return false;
+            }
+            super::cancel_edit(s);
+            tx.instant();
+            true
+        })
+        .child(col().grow(1.0).min_w(0.0).child(auto_grow(field, 1, 12)));
+    let cancel = crate::people::button(&format!("{key}/edit/cancel"), "Cancel", false).on_press(super::cancel_edit);
+    let save = crate::people::button(&format!("{key}/edit/save"), "Save", true).on_press(super::save_edit);
+    let mut editor = col().key(format!("{key}/edit")).w_full().mt(4.0).gap(6.0).child(field_box).child(
+        row()
+            .w_full()
+            .gap(8.0)
+            .center_y()
+            .child(text("Escape to cancel, Return to save").font(SMALL).color(color(FAINT)).grow(1.0).min_w(0.0))
+            .child(cancel)
+            .child(save),
+    );
+    if let Some(problem) = &editing.problem {
+        editor = editor.child(text(problem.as_str()).key(format!("{key}/edit/problem")).font(SMALL).color(color(WAIT)).wrap());
+    }
+    editor
+}
+
+/// The question before a delete, by the Delete button `anchor` it came from.
+pub(super) fn delete_pop(anchor: &str) -> [El; 2] {
+    let children = vec![
+        crate::pop::title("Delete this message?"),
+        crate::pop::note("chat/delete/note", "It's gone for everyone, and can't be brought back."),
+        crate::pop::foot(vec![
+            crate::people::button("chat/delete/cancel", "Cancel", false).on_press(|s: &mut Shell| s.chat.deleting = None),
+            crate::people::button("chat/delete/confirm", "Delete", true).on_press(super::delete),
+        ]),
+    ];
+    crate::pop::pop("chat/delete", "Delete this message?", anchor, Align::End, |s| s.chat.deleting = None, children)
 }
 
 /// `.msg .tag`.
@@ -912,32 +1032,36 @@ fn composer(chat: &Chat, key: &str, draft: &str, placeholder: &str, notes: &[&st
         .caret(color(TEXT), color(REACTED))
         .on_edit(edit_access(move |s: &mut Shell| s.chat.draft(&owner)))
         .on_submit(move |s: &mut Shell, tx| send_now(s, reply, tx));
-    let send_button = if written {
-        let button = el()
-            .key(format!("{key}/send"))
-            .role("button")
-            .label("Send")
-            .focusable(true)
-            .size(30.0, 30.0)
-            .center()
-            .radius(15.0)
+    // Send shows once there's something to send: words, or files that finished uploading. A
+    // file still on its way holds it back.
+    let files = chat.attached.get(draft).map(Vec::as_slice).unwrap_or_default();
+    let uploads = attach::ready(files);
+    let sendable = uploads.as_ref().is_some_and(|u| written || !u.is_empty());
+    let send_button = el()
+        .key(format!("{key}/send"))
+        .role("button")
+        .label("Send")
+        .focusable(sendable)
+        .disabled(!sendable)
+        .size(30.0, 30.0)
+        .center()
+        .radius(15.0);
+    let send_button = if sendable {
+        let button = send_button
             .fill(color(tint))
             .on_press_tx(move |s: &mut Shell, tx| send_now(s, reply, tx))
             .child(icon(&icons::ARROW_UP, 20.0).color(color(if tint == PRIMARY { ON_PRIMARY } else { AGENT_ARROW })));
         // The button answers the press; what it sends simply appears.
         pressable(button, true)
     } else {
-        el().key(format!("{key}/mic"))
-            .role("button")
-            .label("Record a voice message")
-            .focusable(true)
-            .size(30.0, 30.0)
-            .center()
-            .radius(15.0)
-            .hover_group()
-            .hover_fill(color(HOVER))
-            .child(icon(&icons::MIC, 20.0).color(color(MUTED)).group_color(color(TEXT)))
+        send_button.child(icon(&icons::ARROW_UP, 20.0).color(color(FAINT)))
     };
+    let target = Target::Composer { draft: draft.to_owned(), key: key.to_owned() };
+    let emoji_button = icon_button(&format!("{key}/emoji"), "Add an emoji", &icons::SMILE, 30.0).on_press_tx(move |s: &mut Shell, tx: &mut Tx| {
+        emoji::toggle(s, target.clone());
+        tx.focus_when_shown("emoji/search", false);
+        tx.instant();
+    });
     let field_box = row()
         .key(format!("{key}/box"))
         .grow(1.0)
@@ -951,21 +1075,13 @@ fn composer(chat: &Chat, key: &str, draft: &str, placeholder: &str, notes: &[&st
         .radius(20.0)
         .fill(color(RAISED))
         .border(1.0, color(if focused { FIELD_FOCUS } else { LINE }))
+        // The @-mention list under the caret takes the arrows, Return, Tab and Escape first.
+        .on_key_preview(mention::steer)
         .child(col().grow(1.0).min_w(0.0).child(auto_grow(field, 1, 8)))
-        .child(icon_button(&format!("{key}/emoji"), "Add an emoji", &icons::SMILE, 30.0))
+        .child(emoji_button)
         .child(send_button);
-    let plus = el()
-        .key(format!("{key}/plus"))
-        .role("button")
-        .label("Add")
-        .focusable(true)
-        .size(40.0, 40.0)
-        .center()
-        .radius(20.0)
-        .fill(color(RAISED))
-        .hover_group()
-        .hover_fill(color(HOVER))
-        .child(icon(&icons::PLUS, 20.0).color(color(MUTED)).group_color(color(TEXT)));
+    // A Pair takes words only.
+    let plus = if chat.open_pair().is_some() { attach::no_plus() } else { attach::plus(key, draft) };
     let mut lines = col().key(key.to_owned()).w_full().max_w(COLUMN_WIDTH).gap(6.0);
     for note in notes {
         lines = lines.child(text(*note).font(SMALL).color(color(WAIT)).wrap());
@@ -981,6 +1097,9 @@ fn composer(chat: &Chat, key: &str, draft: &str, placeholder: &str, notes: &[&st
                 .transition(motion::reveal())
                 .transition_motion(motion::REVEAL_IN, motion::REVEAL_OUT),
         );
+    }
+    if let Some(files) = attach::composer_files(key, draft, files) {
+        lines = lines.child(files);
     }
     lines = lines.child(row().w_full().gap(10.0).items_end().child(plus).child(field_box));
     row().w_full().px(24.0).pb(20.0).justify_center().child(lines)

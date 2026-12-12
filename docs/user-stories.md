@@ -53,12 +53,12 @@ Legend:
 
 28. As a writer, I want Return to send, Shift+Return for a new line, Markdown to render, links to open in my browser and code blocks to copy, so that chat feels normal. — **Works** (`chat/view.rs` `composer`; `markdown/mod.rs` `open_link` and the code block Copy)
 29. As a teammate, I want to reply in a thread that opens beside the conversation, so that side topics don't bury the channel. — **Works** (`chat/view.rs` "Reply in thread", `messages.replies`, `thread_panel`)
-30. As a teammate, I want to add a reaction with any emoji to any message, so that I can acknowledge without writing. — **Partial** (you can only toggle a reaction someone already added, `chat/view.rs` `reactions`; the hover bar has only Reply, so the first reaction can't be added from the app)
-31. As a writer, I want an emoji picker in the composer, so that I can add emoji without memorizing codes. — **Missing** (the "Add an emoji" button in `chat/view.rs` `composer` has no press handler)
-32. As a teammate, I want to @-mention someone with autocomplete, so that they're notified and it counts in their Mentions. — **Missing** (no mention picker; the app never writes the `<@memberId>` tokens that `messages.post` needs, so a typed "@Maria" stays plain text)
-33. As a writer, I want to edit or delete my own message, so that I can fix a typo or pull something sent to the wrong place. — **Partial** (room has `messages.edit` and `messages.delete`; the app has no UI and only draws "Message deleted" and the edited mark)
-34. As a teammate, I want to attach a file or screenshot with the + button, and see files others and agents attached, so that I can share logs and images in chat. — **Partial** (the + button in `chat/view.rs` has no handler; the room stores attachments, `schema.ts` `attachments`, `messages.attachUrl`, but the app's message model has no attachments, so files agents post don't show)
-35. As a teammate, I want to record a voice message with the mic button, so that I can explain something faster than typing. — **Missing** (the "Record a voice message" button in `chat/view.rs` has no handler; the room has no voice messages)
+30. As a teammate, I want to add a reaction with any emoji to any message, so that I can acknowledge without writing. — **Works** (the hover bar's Add a reaction opens the emoji picker for that message, `chat/view.rs` `actions`, `chat/emoji.rs`, `messages.react`; pressing a reaction already there adds or takes back yours, `chat/view.rs` `reactions`)
+31. As a writer, I want an emoji picker in the composer, so that I can add emoji without memorizing codes. — **Works** (Add an emoji opens a picker with a search field and grouped emoji, and puts the one picked at the caret, `chat/emoji.rs` `overlay` and `pick`, built on `pop.rs`; Return picks the first match. The set is a curated few hundred common emoji, not the full Unicode list)
+32. As a teammate, I want to @-mention someone with autocomplete, so that they're notified and it counts in their Mentions. — **Works** (typing @ in the composer lists the conversation's people and agents to pick with the arrows, Return, Tab or a press, `chat/mention.rs` `overlay` and `steer`; the pick is written as @Name and sent as the `<@memberId>` token, `mention::encode`, and the feed draws it as the name, `chat/view.rs` `mentions`. In a channel it offers the whole team, in a private channel or direct message its members)
+33. As a writer, I want to edit or delete my own message, so that I can fix a typo or pull something sent to the wrong place. — **Works** (the hover bar has Edit and Delete on messages you may change, `chat/view.rs` `actions`, `chat/mod.rs` `may_edit` and `may_delete`; editing happens in place with Return to save and Escape to cancel, `messages.edit` with `expectedRevision`, and says why if the room refuses; Delete asks first, `delete_pop`, then calls `messages.delete`. An admin, or whoever added the agent, may delete it too; only the author edits)
+34. As a teammate, I want to attach a file or screenshot with the + button, and see files others and agents attached, so that I can share logs and images in chat. — **Partial** (the + button picks a file and uploads it with `messages.attachUrl`, its chip shows above the field until sent, `chat/attach.rs` `choose`, `upload`, `composer_files`; every message shows its files, agents' included, with name, size, Open and Download, `message_files`, through `messages.attachmentLink`. Pictures show as file cards with no preview, a screenshot can't be pasted or dropped in, and a Pair takes no files)
+35. As a teammate, I want to record a voice message with the mic button, so that I can explain something faster than typing. — **Missing** (not built: the dead "Record a voice message" button was removed from the composer, whose round button is now Send, dimmed until there is something to send, `chat/view.rs` `composer`; the room has no voice messages)
 36. As a reader, I want link previews under shared links, and admins to turn them off, so that I can tell what a link is before opening it. — **Partial** (room builds `linkPreviews` and has `teams.setLinkPreviews` and `messages.hidePreview`; the app draws no previews and has no setting)
 37. As a teammate, I want to mark a message unread, so that I come back to it later. — **Partial** (room has `channels.markUnread`, no UI)
 38. As a teammate, I want to see "Ana is typing" and have others see when I am, so that we don't talk over each other. — **Partial** (the app never sends `channels.typing`; it reads `channels.whoIsTyping` only for agents, `agents/mod.rs`)
@@ -67,8 +67,8 @@ Legend:
 ## Inbox, mentions and notifications
 
 40. As someone who works with agents, I want an Inbox of what needs me, what's working and what's done, with Settle and Snooze that I can Undo, so that I clear my queue fast. — **Works** (`inbox.rs`: "Needs you", "Working", "Done", "Snooze until", "Undo")
-41. As a teammate, I want Mentions to list the messages that mention me, so that I can answer each one. — **Partial** (`lists.rs` `mentions` lists channels with an unread mention count, not the messages themselves)
-42. As a teammate, I want Threads to list the threads I'm in with new replies, so that replies don't get lost. — **Partial** (`lists.rs` `threads` always shows the empty state, saying the room doesn't list them; the room does have `messages.unreadThreads`)
+41. As a teammate, I want Mentions to list the messages that mention me, so that I can answer each one. — **Works** (`lists.rs` `mentions` lists each message that mentions you, @everyone or replies to you, newest first, with who wrote it, where and a line of it, and opens it at that message; from the room's `messages.mentions`, `chat/lists.rs` `watch_mentions`, watched only while Mentions is shown. It reaches back a week, as long as the room keeps mention alerts, at most 30 messages; a direct message shows only when it mentions you or replies to you)
+42. As a teammate, I want Threads to list the threads I'm in with new replies, so that replies don't get lost. — **Works** (`lists.rs` `threads` lists the threads with replies you haven't read, newest reply first, with how many are new, and opens one beside its conversation; from `messages.unreadThreads` for each conversation with unread messages, `chat/lists.rs` `watch_threads`, watched only while Threads is shown, the first 25 threads of each)
 43. As a teammate, I want a system notification banner for a DM or mention while the app is in the background, so that I don't miss someone waiting on me. — **Works** (`notify/mod.rs` watches the room's `messages.addressed` in each of your teams and posts through `rune-notify` while the window is in the background, quiet while sounds are paused or Focus is on; a click brings the window forward at the conversation, `notify::clicked`; Settings > Notifications has Desktop banners and Show message text in banners, `settings/you.rs` `banners`. A call ask rings but shows no banner; macOS posts only from the bundled app)
 44. As a teammate, I want an unread count on the Dock or taskbar icon, so that I can see at a glance that something is waiting. — **Partial** (`notify::poll` sets the count with `WindowHandle::set_taskbar`: unread direct messages plus what each channel's level lets through, for the team shown. Rune has no launcher count for Linux, so nothing shows there)
 45. As a teammate, I want to choose all messages, mentions only, or nothing for each channel, so that I can mute a noisy channel. — **Works** (`notify/level.rs`: a button in a channel's header picks All messages, Mentions only or Nothing, `channels.setNotify`; a channel set to nothing is marked Muted in the sidebar, `chat/view.rs` `channel_rows`; banners, sounds and the icon's count follow it)
@@ -163,26 +163,21 @@ Legend:
 
 ## Gaps by priority
 
-Totals: 51 Works, 29 Partial, 20 Missing.
+Totals: 57 Works, 25 Partial, 18 Missing.
 
-### P1: daily annoyance or broken expectation for a Slack, Discord or Zoom user (12)
+### P1: daily annoyance or broken expectation for a Slack, Discord or Zoom user (7)
 
 - 5: Sign out or switch account.
 - 14: Leave a team (the setup promises it).
 - 16: Call quality limit; there's no page to set it.
-- 30: Add a new reaction to a message.
-- 31: Emoji picker (the button does nothing).
-- 32: @-mention with autocomplete (mentions can't be made from the app at all).
-- 33: Edit or delete my own message.
-- 34: Attach files with + (the button does nothing) and see files agents attach.
-- 42: Threads view (always empty).
+- 34: Paste or drop a screenshot, and image thumbnails (attaching with + works).
 - 44: Unread count on Linux launchers (macOS and Windows have it).
 - 70: Volume sliders (the mic meter and test are done).
 - 75: Pick which screen or window to share.
 
-### P2 (28)
+### P2 (25)
 
-4, 8, 9, 19, 20, 21, 22, 23, 25, 27, 35, 36, 37, 38, 39, 41, 50, 66, 67, 76, 78, 82, 84, 88, 90, 91, 92, 95
+4, 8, 9, 19, 20, 21, 22, 23, 25, 27, 36, 37, 38, 39, 66, 67, 76, 78, 82, 84, 88, 90, 91, 92, 95
 
 - 4: Camera row in the macOS permission step.
 - 8: Do not disturb and quiet hours.
@@ -192,13 +187,10 @@ Totals: 51 Works, 29 Partial, 20 Missing.
 - 23: Pins.
 - 25: Group DMs.
 - 27: Files in Pairs.
-- 35: Voice messages (the mic button does nothing; hide it or build it).
 - 36: Link previews.
 - 37: Mark unread.
 - 38: Typing indicators for people.
 - 39: Drafts that survive a restart.
-- 41: Mentions that list the messages.
-- 50: Sound when an agent needs approval or a run finishes.
 - 66: Mute shortcut (push to talk is done).
 - 67: Per-person volume.
 - 76: Share sound on macOS.

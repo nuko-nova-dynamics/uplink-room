@@ -379,6 +379,24 @@ test("an @everyone alert a later fan-out step delivers comes after a direct mess
   expect((await cleo.as.query(api.messages.addressed, { teamId, after: direct!.seq })).map((a) => a.reason)).toEqual(["everyone"]);
 });
 
+test("messages.mentions lists the messages that mention you or reply to you, newest first, and not a direct message that only reaches you", async () => {
+  const { teamId, julio, ana, ben, general } = await team();
+  await say(julio, teamId, general, `<@${ana.memberId}> can you check the build?`);
+  await say(ben, teamId, general, "Morning, all");
+  const asked = await say(ana, teamId, general, "Who has the release notes?");
+  await say(ben, teamId, general, "I do", { replyTo: asked });
+  const dm = (await ben.as.mutation(api.channels.openDirect, { teamId, memberIds: [ana.memberId] })).channelId;
+  await say(ben, teamId, dm, "Lunch?");
+
+  const list = await ana.as.query(api.messages.mentions, { teamId });
+  expect(list.map((m) => m.reason)).toEqual(["reply", "mention"]);
+  expect(list[1]).toMatchObject({ channelId: general, channel: { label: "#general" }, author: { name: "Julio" }, preview: "@Ana can you check the build?" });
+  expect(await ana.as.query(api.messages.mentions, { teamId, limit: 1 })).toHaveLength(1);
+  // The direct message is addressed to Ana, but it doesn't mention her.
+  expect((await ana.as.query(api.messages.addressed, { teamId })).map((m) => m.reason)).toContain("direct");
+  expect(await julio.as.query(api.messages.mentions, { teamId })).toEqual([]);
+});
+
 test("a reply seen in its thread stops counting as a mention without marking the channel's unseen messages read", async () => {
   const { teamId, julio, ana, general } = await team();
   const parent = await say(ana, teamId, general, "Can someone check the deploy?");
