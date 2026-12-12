@@ -878,18 +878,22 @@ fn pick_camera(s: &mut Shell, id: &str) {
     crate::av::pick_camera(s, Some(choice));
 }
 
+/// The cameras as last listed, by Settings or by the call's picker: Settings' list takes each
+/// listing, the picker's too, so it's the newest; the picker's alone stands where Settings has
+/// listed none.
+fn cameras_listed(s: &Shell) -> Vec<crate::av::Device> {
+    if s.av.cameras.is_empty() {
+        s.calls.cameras.iter().map(|c| crate::av::Device { id: c.id.clone(), name: c.name.clone() }).collect()
+    } else {
+        s.av.cameras.clone()
+    }
+}
+
 /// The camera picked's id now, or none for the first. One picked that isn't plugged in gives way
 /// to the first.
 pub(crate) fn camera_device(s: &Shell) -> Option<String> {
     let prefs = s.av.prefs();
-    let listed: Vec<crate::av::Device>;
-    let cameras = if s.calls.cameras.is_empty() {
-        &s.av.cameras
-    } else {
-        listed = s.calls.cameras.iter().map(|c| crate::av::Device { id: c.id.clone(), name: c.name.clone() }).collect();
-        &listed
-    };
-    match crate::av::resolve(prefs.camera.as_ref(), cameras) {
+    match crate::av::resolve(prefs.camera.as_ref(), &cameras_listed(s)) {
         crate::av::Pick::Device(device) => Some(device.id.clone()),
         crate::av::Pick::Default | crate::av::Pick::Missing(_) => None,
     }
@@ -897,11 +901,7 @@ pub(crate) fn camera_device(s: &Shell) -> Option<String> {
 
 /// The camera picked, when it's listed as not plugged in: its name.
 fn camera_missing(s: &Shell) -> Option<String> {
-    let cameras: Vec<crate::av::Device> = if s.calls.cameras.is_empty() {
-        s.av.cameras.clone()
-    } else {
-        s.calls.cameras.iter().map(|c| crate::av::Device { id: c.id.clone(), name: c.name.clone() }).collect()
-    };
+    let cameras = cameras_listed(s);
     if cameras.is_empty() {
         return None;
     }
@@ -1005,7 +1005,26 @@ fn limit_changed(s: &mut Shell) {
 fn toggle_noise(s: &mut Shell) {
     let Some(call) = s.calls.call.as_ref() else { return };
     let on = !call.noise;
+    set_noise(s, on);
+}
+
+/// Turns noise suppression on or off: in the call you're in, and kept in Settings. A Music call
+/// starts with it off whatever Settings says, so the call is set by what it has, not by Settings.
+pub(crate) fn set_noise(s: &mut Shell, on: bool) {
+    noise_to(s, on);
     crate::av::change(s, |p| p.noise_suppression = on);
+}
+
+/// The call you're in suppresses noise or not, as `on` says, if it doesn't already.
+fn noise_to(s: &mut Shell, on: bool) {
+    let Some(call) = s.calls.call.as_mut().filter(|call| call.noise != on) else { return };
+    call.noise = on;
+    #[cfg(feature = "livekit")]
+    if let Some(media) = s.calls.media.as_ref()
+        && let Err(problem) = media.set_noise(on)
+    {
+        s.calls.problem = Some(problem);
+    }
 }
 
 /// Noise suppression in the call you're in, now: as its button shows it.
@@ -1015,18 +1034,13 @@ pub(crate) fn noise_now(s: &Shell) -> Option<bool> {
 
 /// Settings, Audio & video changed: the call you're in follows at once.
 pub(crate) fn prefs_changed(s: &mut Shell, before: &crate::av::Prefs, after: &crate::av::Prefs) {
-    if let Some(call) = s.calls.call.as_mut()
-        && before.noise_suppression != after.noise_suppression
-    {
-        call.noise = after.noise_suppression;
+    if before.noise_suppression != after.noise_suppression {
+        noise_to(s, after.noise_suppression);
     }
     #[cfg(feature = "livekit")]
     {
         let Some(media) = s.calls.media.as_ref() else { return };
         let mut done = Ok(());
-        if before.noise_suppression != after.noise_suppression {
-            done = done.and_then(|()| media.set_noise(after.noise_suppression));
-        }
         if before.echo_cancellation != after.echo_cancellation {
             done = done.and_then(|()| media.set_echo(after.echo_cancellation));
         }
@@ -1121,15 +1135,23 @@ pub(crate) fn list_cameras() -> Vec<crate::av::Device> {
 pub(crate) struct CameraPreview {
     stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
     heard: tokio::sync::mpsc::UnboundedReceiver<media::Heard>,
+    /// The capture's thread, which ends once it has let go of the camera.
+    capture: Option<std::thread::JoinHandle<()>>,
 }
 
 #[cfg(feature = "livekit")]
 impl CameraPreview {
-    /// Opens the camera (`device`, or the first) off the UI thread.
-    pub(crate) fn start(device: Option<String>) -> Self {
+    /// Opens the camera (`device`, or the first) off the UI thread, once `before`, the capture of
+    /// the preview before (from [`CameraPreview::stop`]), has let go of it.
+    pub(crate) fn start(device: Option<String>, before: Option<std::thread::JoinHandle<()>>) -> Self {
         let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let heard = media::preview_camera(device, stop.clone());
-        CameraPreview { stop, heard }
+        let (heard, capture) = media::preview_camera(device, stop.clone(), before);
+        CameraPreview { stop, heard, capture: Some(capture) }
+    }
+
+    /// Stops the preview, and gives its capture's thread, for the next preview to wait on.
+    pub(crate) fn stop(mut self) -> Option<std::thread::JoinHandle<()>> {
+        self.capture.take()
     }
 
     /// What came since last asked: the picture once it starts (it changes in place after), or why

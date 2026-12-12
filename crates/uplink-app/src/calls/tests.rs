@@ -691,3 +691,36 @@ fn motion_gate() {
         ALLOW,
     );
 }
+
+#[test]
+fn a_camera_settings_listed_since_the_picker_is_the_one_that_opens() {
+    let mut s = Shell::default();
+    sample::show_camera_picker(&mut s);
+    s.calls.cameras.truncate(1);
+    // Settings lists the cameras again after a USB one is plugged in, and it's picked there.
+    let device = |id: &str, name: &str| crate::av::Device { id: id.into(), name: name.into() };
+    crate::av::listed(&mut s, Vec::new(), Vec::new(), vec![device("cam-built-in", "Built-in camera"), device("cam-usb", "USB camera")]);
+    crate::av::pick_camera(&mut s, Some(crate::av::Choice { id: "cam-usb".into(), name: "USB camera".into() }));
+    assert_eq!(super::camera_device(&s).as_deref(), Some("cam-usb"));
+    assert_eq!(super::camera_missing(&s), None);
+}
+
+#[test]
+fn noise_suppression_turns_on_in_a_music_call_that_started_without_it() {
+    let mut s = Shell::default();
+    sample::show_team(&mut s);
+    super::start(&mut s, "ch-build", None, Status::Joining, true);
+    let answer = json!({ "callId": "call-build", "participationId": "p-julio", "callQuality": "music", "url": "", "token": "" });
+    let generation = s.calls.generation;
+    joined(&mut s, generation, Ok(answer));
+    assert!(crate::av::prefs(&mut s).noise_suppression, "Settings keeps it on");
+    assert_eq!(super::noise_now(&s), Some(false), "music starts without it");
+    super::toggle_noise(&mut s);
+    assert_eq!(super::noise_now(&s), Some(true), "the call's button turns it on");
+    super::toggle_noise(&mut s);
+    assert_eq!(super::noise_now(&s), Some(false));
+    assert!(!crate::av::prefs(&mut s).noise_suppression);
+    // And from Settings, which shows the call's.
+    super::set_noise(&mut s, true);
+    assert_eq!(super::noise_now(&s), Some(true));
+}
