@@ -94,20 +94,26 @@ fn the_header_says_when_the_agents_computer_is_on() {
     assert!(!shown(&rt, "main/pill/computer"));
 }
 
+/// Whether the composer's send button takes presses: it's focusable only with something to send.
+fn send_on(rt: &Runtime<Shell>) -> bool {
+    rt.elements().into_iter().find(|e| e.key.as_deref() == Some("composer/send")).is_some_and(|e| e.focusable)
+}
+
 #[test]
 fn the_send_button_takes_the_agents_color_and_return_sends() {
     let mut rt = shell(show_sample);
-    assert!(shown(&rt, "composer/mic"));
+    assert!(!shown(&rt, "composer/mic"), "no voice messages");
     assert_eq!(label(&rt, "composer/field"), "Message Codex");
     rt.click("composer/field");
     rt.key(KeyEvent { key: Key::Text("Deploy".into()), mods: Mods::default() });
     press(&mut rt, Key::Enter, true);
     rt.key(KeyEvent { key: Key::Text("then tell me".into()), mods: Mods::default() });
     settle(&mut rt);
-    let send = rt.elements().into_iter().find(|e| e.key.as_deref() == Some("composer/send")).expect("send takes the mic's place");
+    assert!(send_on(&rt));
+    let send = rt.elements().into_iter().find(|e| e.key.as_deref() == Some("composer/send")).expect("send is shown");
     assert_eq!(send.fill, color(Cat::Codex.color()));
     press(&mut rt, Key::Enter, false);
-    assert!(shown(&rt, "composer/mic"), "the composer clears");
+    assert!(!send_on(&rt), "the composer clears");
     let mut sent = None;
     rt.update(|s, _| sent = s.chat.outbox_bodies().first().cloned());
     assert_eq!(sent.as_deref(), Some("Deploy\nthen tell me"));

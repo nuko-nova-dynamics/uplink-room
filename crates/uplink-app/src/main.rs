@@ -117,7 +117,13 @@ const SCENES: &[Scene] = &[
         s.teams = sample::teams(&["Nuko Nova", "Miami Web"]);
         people::show_sample(s);
         chat::show_sample_channels(s);
-        s.place = shell::Place::Mentions;
+        chat::show_sample_mentions(s);
+    }),
+    ("threads", |s| {
+        s.teams = sample::teams(&["Nuko Nova", "Miami Web"]);
+        people::show_sample(s);
+        chat::show_sample_channels(s);
+        chat::show_sample_threads(s);
     }),
     ("mentions-empty", |s| {
         s.teams = sample::teams(&["Nuko Nova"]);
@@ -291,6 +297,36 @@ const SCENES: &[Scene] = &[
         people::show_sample(s);
         chat::show_sample(s, "ch-reef");
         chat::show_sample_thread(s);
+    }),
+    ("emoji-picker", |s| {
+        s.teams = sample::teams(&["Nuko Nova", "Miami Web"]);
+        people::show_sample(s);
+        chat::show_sample(s, "ch-reef");
+        chat::show_sample_picker(s);
+    }),
+    ("reaction-picker", |s| {
+        s.teams = sample::teams(&["Nuko Nova", "Miami Web"]);
+        people::show_sample(s);
+        chat::show_sample(s, "ch-reef");
+        chat::show_sample_reacting(s, "msg-codex");
+    }),
+    ("message-editing", |s| {
+        s.teams = sample::teams(&["Nuko Nova", "Miami Web"]);
+        people::show_sample(s);
+        chat::show_sample(s, "ch-reef");
+        chat::show_sample_editing(s, "msg-julio");
+    }),
+    ("message-deleting", |s| {
+        s.teams = sample::teams(&["Nuko Nova", "Miami Web"]);
+        people::show_sample(s);
+        chat::show_sample(s, "ch-reef");
+        chat::show_sample_deleting(s, "msg-julio");
+    }),
+    ("mention-picker", |s| {
+        s.teams = sample::teams(&["Nuko Nova", "Miami Web"]);
+        people::show_sample(s);
+        chat::show_sample(s, "ch-reef");
+        chat::type_sample(s, "Can you check the loader, @");
     }),
     ("search", |s| {
         s.teams = sample::teams(&["Nuko Nova", "Miami Web"]);

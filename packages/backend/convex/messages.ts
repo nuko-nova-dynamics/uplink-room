@@ -1413,39 +1413,73 @@ export const { person: addressed, agent: addressedAgent } = roomQuery({
     const out = [];
     for (const alert of alerts) {
       if (out.length === limit) break;
-      const message = await ctx.db.get(alert.messageId);
-      const channel = await ctx.db.get(alert.channelId);
-      if (!message || !channel || message.deletedAt !== undefined || !(await canSee(ctx, actor, channel))) continue;
-      const names = new Map<string, string>();
-      for (const id of mentionTokens(message.body)) {
-        const memberId = ctx.db.normalizeId("members", id);
-        if (memberId) names.set(id, await nameOf(ctx, viewer, memberId));
-      }
-      await runNamesIn(ctx, actor.teamId, message.body, viewer.runName, names);
-      const direct = isDirect(channel);
-      const others = direct
-        ? (await Promise.all((await directMemberIds(ctx, channel)).filter((id) => id !== actor.member._id).map((id) => nameOf(ctx, viewer, id))))
-        : [];
-      out.push({
-        messageId: message._id,
-        channelId: channel._id,
-        channel: {
-          kind: kindOf(channel),
-          /** `#name` (a private channel's too), or the other members' names for a direct message. */
-          label: direct ? others.join(", ") || "Direct message" : `#${channel.name}`,
-        },
-        author: await memberView(ctx, message.authorId),
-        /** Posted by a live run as itself: its banner names the run. author is its driver, who answers for it. */
-        asRun: message.asRun,
-        reason: alert.reason,
-        preview:
-          plainPreview(message.body, message.format, (id) => names.get(id)) ||
-          (message.attachmentCount ? `${message.attachmentCount} attachment${message.attachmentCount === 1 ? "" : "s"}` : ""),
-        replyTo: message.replyTo,
-        /** When it reached you, and its place in the order it did (0 on alerts from before seqs). */
-        at: alert.at,
-        seq: alert.seq ?? 0,
-      });
+      const item = await alertView(ctx, actor, viewer, alert);
+      if (item) out.push(item);
+    }
+    return out;
+  },
+});
+
+/** An alert as messages.addressed and messages.mentions give it: null for a message gone or out of your sight. */
+async function alertView(ctx: QueryCtx, actor: Actor, viewer: Viewer, alert: Doc<"messageAlerts">) {
+  const message = await ctx.db.get(alert.messageId);
+  const channel = await ctx.db.get(alert.channelId);
+  if (!message || !channel || message.deletedAt !== undefined || !(await canSee(ctx, actor, channel))) return null;
+  const names = new Map<string, string>();
+  for (const id of mentionTokens(message.body)) {
+    const memberId = ctx.db.normalizeId("members", id);
+    if (memberId) names.set(id, await nameOf(ctx, viewer, memberId));
+  }
+  await runNamesIn(ctx, actor.teamId, message.body, viewer.runName, names);
+  const direct = isDirect(channel);
+  const others = direct
+    ? (await Promise.all((await directMemberIds(ctx, channel)).filter((id) => id !== actor.member._id).map((id) => nameOf(ctx, viewer, id))))
+    : [];
+  return {
+    messageId: message._id,
+    channelId: channel._id,
+    channel: {
+      kind: kindOf(channel),
+      /** `#name` (a private channel's too), or the other members' names for a direct message. */
+      label: direct ? others.join(", ") || "Direct message" : `#${channel.name}`,
+    },
+    author: await memberView(ctx, message.authorId),
+    /** Posted by a live run as itself: its banner names the run. author is its driver, who answers for it. */
+    asRun: message.asRun,
+    reason: alert.reason,
+    preview:
+      plainPreview(message.body, message.format, (id) => names.get(id)) ||
+      (message.attachmentCount ? `${message.attachmentCount} attachment${message.attachmentCount === 1 ? "" : "s"}` : ""),
+    replyTo: message.replyTo,
+    /** When it reached you, and its place in the order it did (0 on alerts from before seqs). */
+    at: alert.at,
+    seq: alert.seq ?? 0,
+  };
+}
+
+/** How many of your newest alerts messages.mentions looks through for the ones that name you or answer you. */
+export const MENTIONS_SCAN = 200;
+
+export const { person: mentions, agent: mentionsAgent } = roomQuery({
+  name: "messages.mentions",
+  description:
+    "The messages that mention you (or @everyone) or reply to your messages, newest first: what the app's Mentions lists. Each is as messages.addressed gives it, with its reason (mention, everyone or reply). From your newest 200 alerts, kept for 7 days; at most limit (default 30, at most 50).",
+  scope: "room.read",
+  args: { limit: v.optional(v.number()) },
+  handler: async (ctx, actor, args) => {
+    const limit = Math.min(Math.max(args.limit ?? 30, 1), 50);
+    const alerts = await ctx.db
+      .query("messageAlerts")
+      .withIndex("by_member_seq", (q) => q.eq("memberId", actor.member._id).gt("seq", 0))
+      .order("desc")
+      .take(MENTIONS_SCAN);
+    const viewer = await viewerFor(ctx, actor);
+    const out = [];
+    for (const alert of alerts) {
+      if (out.length === limit) break;
+      if (alert.reason !== "mention" && alert.reason !== "everyone" && alert.reason !== "reply") continue;
+      const item = await alertView(ctx, actor, viewer, alert);
+      if (item) out.push(item);
     }
     return out;
   },

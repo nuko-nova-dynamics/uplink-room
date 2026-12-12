@@ -297,6 +297,7 @@ pub fn view(s: &Shell, cx: &mut Cx<Shell>) -> El {
         .children(crate::notify::overlays(s))
         .children(pairs::overlays(s))
         .children(calls::overlays(s))
+        .children(crate::chat::overlays(s))
         .children(setup::overlay(s))
         // The quick switcher, over everything else.
         .children(crate::switcher::overlay(s).into_iter().flatten())
@@ -1031,11 +1032,32 @@ mod tests {
         settle(&mut rt);
         assert!(rt.presented("directs/ch-maria").is_some());
         rt.click("place/mentions");
+        rt.update(|s, _| crate::chat::show_sample_mentions(s));
         settle(&mut rt);
-        rt.click("mentions/ch-maria");
+        assert!(rt.presented("mentions/msg-codex").is_some());
+        rt.click("mentions/dm-3");
         settle(&mut rt);
         assert_eq!(rt.state.place, Place::Conversation);
         assert_eq!(rt.state.chat.open_id(), Some("ch-maria"));
+    }
+
+    #[test]
+    fn threads_lists_threads_with_new_replies_and_opens_one_beside_its_conversation() {
+        let mut rt = shell(&["Nuko Nova"], false, (1320.0, 840.0));
+        rt.update(|s, _| {
+            crate::people::show_sample(s);
+            crate::chat::show_sample_channels(s);
+        });
+        rt.click("place/threads");
+        rt.update(|s, _| crate::chat::show_sample_threads(s));
+        settle(&mut rt);
+        let rows: Vec<String> = rt.elements().into_iter().filter_map(|e| e.key).filter(|k| k.starts_with("threads/gen-") || k.starts_with("threads/web-")).collect();
+        assert_eq!(rows, ["threads/gen-9", "threads/web-1", "threads/gen-11"], "newest reply first");
+        rt.click("threads/web-1");
+        settle(&mut rt);
+        assert_eq!(rt.state.place, Place::Conversation);
+        assert_eq!(rt.state.chat.open_id(), Some("ch-website"));
+        assert!(rt.state.chat.thread_open());
     }
 
     #[test]

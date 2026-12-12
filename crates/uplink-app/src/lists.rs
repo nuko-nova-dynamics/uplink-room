@@ -2,7 +2,7 @@
 //! what each has in it as rows that open it, or, with nothing in it yet, what goes there and the
 //! one thing to do about it.
 
-use rune::{El, ScrollSpec, col, el, icon, row, text};
+use rune::{El, ScrollSpec, col, el, row, text};
 
 use crate::cat::{self, Cat, Eyes};
 use crate::empty;
@@ -12,46 +12,110 @@ use crate::look::{BODY, COLUMN_WIDTH, FAINT, HOVER, MUTED, SMALL, TEXT, UNREAD, 
 use crate::people::button;
 use crate::shell::{Shell, nav};
 
-/// Threads: the room doesn't list the threads you're in yet, so this says where they are.
+/// Threads: each thread with replies you haven't read, in the conversations that have something
+/// unread, newest reply first (`messages.unreadThreads`). A row opens the thread beside its
+/// conversation.
 pub fn threads(s: &Shell) -> El {
-    let _ = s;
-    empty::state(
-        "threads/empty",
-        &icons::MESSAGES_SQUARE,
-        "No threads yet",
-        "Reply to a message to start a thread. Threads you're in show up here, and open beside the conversation.",
-        Some(button("threads/empty/open", "Jump to a channel", true).on_press(crate::switcher::open)),
-    )
+    let (threads, answered) = s.chat.thread_rows();
+    if threads.is_empty() {
+        if !answered && s.room.is_some() {
+            return empty::loading("threads/loading", "Loading your threads\u{2026}");
+        }
+        return empty::state(
+            "threads/empty",
+            &icons::MESSAGES_SQUARE,
+            "No threads yet",
+            "Reply to a message to start a thread. Threads with replies you haven't read show up here, and open beside the conversation.",
+            Some(button("threads/empty/open", "Jump to a channel", true).on_press(crate::switcher::open)),
+        );
+    }
+    let rows = threads.into_iter().map(|thread| {
+        let said = match (thread.new_replies, thread.more_new) {
+            (n, true) => format!("{}+ new replies", grouped(n)),
+            (1, false) => "1 new reply".to_owned(),
+            (n, false) => format!("{} new replies", grouped(n)),
+        };
+        let lead = author_face(&thread.author_id, &thread.name, thread.agent);
+        let key = format!("threads/{}", thread.root);
+        let (channel, root) = (thread.channel_id, thread.root);
+        message_row(&key, lead, &thread.name, &thread.where_, thread.at, &thread.words, Some(said.as_str()))
+            .on_press_tx(nav(move |s: &mut Shell| crate::chat::open_thread_at(s, &channel, &root)))
+    });
+    list("threads", rows.collect())
 }
 
-/// Mentions: each channel with unread messages that mention you or reply to you.
+/// Mentions: the messages that mention you or reply to you, newest first
+/// (`messages.mentions`). A row opens its conversation at that message.
 pub fn mentions(s: &Shell) -> El {
-    let mentioned = s.chat.mentioned();
+    let mentioned = match s.chat.mentioned_list() {
+        Some(Ok(list)) => list,
+        Some(Err(problem)) => return empty::state("mentions/problem", &icons::AT_SIGN, "Mentions didn't load", problem, None),
+        None if s.room.is_some() => return empty::loading("mentions/loading", "Loading your mentions\u{2026}"),
+        None => &[],
+    };
     if mentioned.is_empty() {
         return empty::state(
             "mentions/empty",
             &icons::AT_SIGN,
             "No new mentions",
-            "When someone @mentions you or replies to you, the channel shows up here until you read it.",
+            "When someone @mentions you or replies to you, the message shows up here.",
             None,
         );
     }
-    let rows = mentioned.into_iter().map(|(id, name, kind, n)| {
-        let channel = id.to_owned();
-        let said = if n == 1 { "1 mention".to_owned() } else { format!("{} mentions", grouped(n)) };
-        let with = (kind == "direct").then(|| s.chat.directs().find(|d| d.channel_id == id).map(|d| d.with)).flatten();
-        let lead = match with {
-            Some(with) => crate::chat::face(with, name, 28.0),
-            None => el()
-                .size(28.0, 28.0)
-                .center()
-                .child(icon(if kind == "private" { &icons::LOCK } else { &icons::HASH }, 18.0).color(color(MUTED))),
-        };
-        let name = if kind == "direct" { name.to_owned() } else { format!("#{name}") };
-        list_row(&format!("mentions/{id}"), lead, &name, Some(Detail::Count(said.as_str())), true, n)
-            .on_press_tx(nav(move |s: &mut Shell| crate::chat::open_conversation(s, &channel)))
+    let rows = mentioned.iter().map(|m| {
+        let name = m.as_run.as_ref().map_or(m.author.name.as_str(), |run| run.label.as_str());
+        let lead = author_face(&m.author.member_id, name, m.author.kind == "agent" && m.as_run.is_none());
+        let where_ = if m.channel.kind == "direct" { "Direct message".to_owned() } else { m.channel.label.clone() };
+        let reason = (m.reason == "reply").then_some("Replied to you");
+        let (channel, message) = (m.channel_id.clone(), m.message_id.clone());
+        message_row(&format!("mentions/{}", m.message_id), lead, name, &where_, m.at, &m.preview, reason)
+            .on_press_tx(nav(move |s: &mut Shell| crate::chat::open_at(s, &channel, &message)))
     });
     list("mentions", rows.collect())
+}
+
+/// Who wrote a message, as the feed draws them: an agent's cat, or a person's face.
+fn author_face(id: &str, name: &str, agent: bool) -> El {
+    if agent { cat::face(Cat::of(id, name), Eyes::Idle, 32.0) } else { crate::chat::face(id, name, 32.0) }
+}
+
+/// One message in a list: who wrote it, where, when, a line of its words, and a quiet note
+/// (how many new replies, or that it replied to you).
+fn message_row(key: &str, lead: El, name: &str, where_: &str, at: f64, words: &str, note: Option<&str>) -> El {
+    let when = crate::chat::list_time(at);
+    let mut label = format!("{name} in {where_}, {when}: {words}");
+    if let Some(note) = note {
+        label = format!("{label}, {note}");
+    }
+    let mut head = row()
+        .w_full()
+        .gap(8.0)
+        .center_y()
+        .child(text(name).font(UNREAD).color(color(TEXT)).truncate().min_w(0.0).shrink().a11y_hidden())
+        .child(text(where_).font(SMALL).color(color(MUTED)).truncate().min_w(0.0).shrink_by(4.0).a11y_hidden())
+        .child(el().grow(1.0));
+    if let Some(note) = note {
+        head = head.child(text(note).font(SMALL).color(color(FAINT)).a11y_hidden());
+    }
+    head = head.child(text(when).font(SMALL).color(color(FAINT)).a11y_hidden());
+    let line = row()
+        .key(key.to_owned())
+        .role("button")
+        .label(label)
+        .focusable(true)
+        .w_full()
+        .px(10.0)
+        .py(8.0)
+        .gap(12.0)
+        .radius(10.0)
+        .hover_fill(color(HOVER))
+        .child(lead)
+        .child(
+            col().grow(1.0).min_w(0.0).gap(2.0).child(head).child(
+                text(words).font(BODY).color(color(MUTED)).truncate().w_full().min_w(0.0).a11y_hidden(),
+            ),
+        );
+    press_row(line)
 }
 
 /// Direct messages: your conversations with one other member each, people and agents.
@@ -104,8 +168,6 @@ fn list(key: &str, rows: Vec<El>) -> El {
 
 /// The quiet words after a row's name.
 enum Detail<'a> {
-    /// How many mentions: short, and read whole, so the name gives way to it.
-    Count(&'a str),
     /// The latest news: it gives way first, then the name.
     News(&'a str),
 }
@@ -114,7 +176,7 @@ enum Detail<'a> {
 /// name truncates before the count beside it moves; the face and the count keep their size.
 fn list_row(key: &str, lead: El, name: &str, detail: Option<Detail>, unread: bool, mentions: usize) -> El {
     let label = match &detail {
-        Some(Detail::Count(detail) | Detail::News(detail)) => format!("{name}, {detail}"),
+        Some(Detail::News(detail)) => format!("{name}, {detail}"),
         None => name.to_owned(),
     };
     let mut line = row()
@@ -141,7 +203,6 @@ fn list_row(key: &str, lead: El, name: &str, detail: Option<Detail>, unread: boo
                 .a11y_hidden(),
         );
     match detail {
-        Some(Detail::Count(said)) => line = line.child(text(said).font(SMALL).color(color(FAINT)).a11y_hidden()),
         Some(Detail::News(said)) => {
             // Far more willing to give way than the name: the name says which row it is.
             line = line.child(text(said).font(SMALL).color(color(FAINT)).truncate().min_w(0.0).shrink_by(8.0).a11y_hidden());
