@@ -397,6 +397,31 @@ test("messages.mentions lists the messages that mention you or reply to you, new
   expect(await julio.as.query(api.messages.mentions, { teamId })).toEqual([]);
 });
 
+test("messages.mentions lists mentions and replies in a conversation set to none, which raise no alert, as its count counts them", async () => {
+  const { t, teamId, julio, ana, general } = await team();
+  await ana.as.mutation(api.channels.setNotify, { teamId, channelId: general, level: "none" });
+  const asked = await say(ana, teamId, general, "Who has the release notes?");
+  const named = await say(julio, teamId, general, `<@${ana.memberId}> can you check the build?`);
+  const answered = await say(julio, teamId, general, "I do", { replyTo: asked });
+  await say(julio, teamId, general, "@everyone release at 5", { mentionEveryone: true });
+  await settleScheduled(t);
+
+  expect(await counts(ana, teamId, general)).toMatchObject({ mentions: 2 });
+  // Nothing banners her there.
+  expect(await ana.as.query(api.messages.addressed, { teamId })).toEqual([]);
+  const list = await ana.as.query(api.messages.mentions, { teamId });
+  expect(list.map((m) => [m.messageId, m.reason])).toEqual([
+    [answered, "reply"],
+    [named, "mention"],
+  ]);
+  expect(list[1]).toMatchObject({ channelId: general, author: { name: "Julio" }, seq: 0, at: expect.any(Number) });
+
+  // A mention taken out by an edit leaves the list with the count.
+  await julio.as.mutation(api.messages.edit, { teamId, messageId: named, body: "can someone check the build?" });
+  expect((await ana.as.query(api.messages.mentions, { teamId })).map((m) => m.messageId)).toEqual([answered]);
+  expect(await counts(ana, teamId, general)).toMatchObject({ mentions: 1 });
+});
+
 test("a reply seen in its thread stops counting as a mention without marking the channel's unseen messages read", async () => {
   const { teamId, julio, ana, general } = await team();
   const parent = await say(ana, teamId, general, "Can someone check the deploy?");

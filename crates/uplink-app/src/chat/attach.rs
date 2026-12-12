@@ -263,6 +263,9 @@ fn download(message_id: &str, index: usize, name: &str, tx: &mut Tx) {
 fn save(s: &mut Shell, message_id: &str, index: usize, path: PathBuf) {
     let (Some(room), Some(args)) = (s.room.clone(), link_args(s, message_id, index, true)) else { return };
     let client = room.client();
+    // Each download keeps its own handle, so starting another leaves this one going.
+    let id = s.chat.next_out;
+    s.chat.next_out += 1;
     let work = room.spawn(
         async move {
             let link = client.call("messages.attachmentLink", args).await.map_err(|e| e.to_string())?;
@@ -270,14 +273,14 @@ fn save(s: &mut Shell, message_id: &str, index: usize, path: PathBuf) {
             let bytes = client.download(url).await.map_err(|e| e.to_string())?;
             std::fs::write(&path, bytes).map_err(|e| format!("Couldn't save {}: {e}", path.display()))
         },
-        |s, _, saved| {
-            s.chat._download = None;
+        move |s, _, saved| {
+            s.chat.downloads.remove(&id);
             if let Err(problem) = saved {
                 s.chat.problem = Some(problem);
             }
         },
     );
-    s.chat._download = Some(work);
+    s.chat.downloads.insert(id, work);
 }
 
 /// A row that keeps the + button's place for a conversation that takes no files: a Pair.

@@ -682,7 +682,7 @@ export const { person: edit, agent: editAgent } = roomMutation({
     if (message.seq !== undefined) {
       const counted = { _id: message._id, seq: message.seq };
       for (const id of after) {
-        if (!before.has(id) && id !== message.authorId) await addMention(ctx, channel, id as Id<"members">, counted);
+        if (!before.has(id) && id !== message.authorId) await addMention(ctx, channel, id as Id<"members">, counted, "mention");
       }
       // Whoever it no longer addresses loses it from their count. A reply still addresses the author
       // of its message, and @everyone still addresses everyone whose level lets it count (#70).
@@ -1421,8 +1421,14 @@ export const { person: addressed, agent: addressedAgent } = roomQuery({
 });
 
 /** An alert as messages.addressed and messages.mentions give it: null for a message gone or out of your sight. */
-async function alertView(ctx: QueryCtx, actor: Actor, viewer: Viewer, alert: Doc<"messageAlerts">) {
-  const message = await ctx.db.get(alert.messageId);
+async function alertView(
+  ctx: QueryCtx,
+  actor: Actor,
+  viewer: Viewer,
+  alert: Pick<Doc<"messageAlerts">, "messageId" | "channelId" | "reason" | "at" | "seq">,
+  found?: Doc<"messages"> | null,
+) {
+  const message = found === undefined ? await ctx.db.get(alert.messageId) : found;
   const channel = await ctx.db.get(alert.channelId);
   if (!message || !channel || message.deletedAt !== undefined || !(await canSee(ctx, actor, channel))) return null;
   const names = new Map<string, string>();
@@ -1457,28 +1463,46 @@ async function alertView(ctx: QueryCtx, actor: Actor, viewer: Viewer, alert: Doc
   };
 }
 
-/** How many of your newest alerts messages.mentions looks through for the ones that name you or answer you. */
+/** How many of your newest mentions messages.mentions looks through for the ones you can still see. */
 export const MENTIONS_SCAN = 200;
 
 export const { person: mentions, agent: mentionsAgent } = roomQuery({
   name: "messages.mentions",
   description:
-    "The messages that mention you (or @everyone) or reply to your messages, newest first: what the app's Mentions lists. Each is as messages.addressed gives it, with its reason (mention, everyone or reply). From your newest 200 alerts, kept for 7 days; at most limit (default 30, at most 50).",
+    "The messages that mention you (or @everyone) or reply to your messages, newest first: what the app's Mentions lists, and what its mention counts count, including in a conversation whose notifications you set to none. Each is as messages.addressed gives it, with its reason (mention, everyone or reply); at is when it reached you, and seq its alert's place among your alerts (0 when it raised none). From your newest 200 mentions; at most limit (default 30, at most 50).",
   scope: "room.read",
   args: { limit: v.optional(v.number()) },
   handler: async (ctx, actor, args) => {
     const limit = Math.min(Math.max(args.limit ?? 30, 1), 50);
-    const alerts = await ctx.db
-      .query("messageAlerts")
-      .withIndex("by_member_seq", (q) => q.eq("memberId", actor.member._id).gt("seq", 0))
+    const me = actor.member._id;
+    // From the mention records the counts come from, not from alerts: a conversation set to none
+    // raises no alert for a mention or reply, but still counts it (lib/chat.ts, reach).
+    const rows = await ctx.db
+      .query("mentions")
+      .withIndex("by_member", (q) => q.eq("memberId", me))
       .order("desc")
       .take(MENTIONS_SCAN);
     const viewer = await viewerFor(ctx, actor);
     const out = [];
-    for (const alert of alerts) {
+    for (const row of rows) {
       if (out.length === limit) break;
-      if (alert.reason !== "mention" && alert.reason !== "everyone" && alert.reason !== "reply") continue;
-      const item = await alertView(ctx, actor, viewer, alert);
+      const message = await ctx.db.get(row.messageId);
+      if (!message) continue;
+      const alert = await ctx.db
+        .query("messageAlerts")
+        .withIndex("by_message_member", (q) => q.eq("messageId", row.messageId).eq("memberId", me))
+        .first();
+      const alerted = alert && (alert.reason === "mention" || alert.reason === "reply" || alert.reason === "everyone") ? alert.reason : undefined;
+      // Rows from before the reason was kept: what the message says of it.
+      const reason =
+        row.reason ?? alerted ?? (message.mentionedMembers?.includes(me) ? "mention" : message.replyTo !== undefined ? "reply" : "everyone");
+      const item = await alertView(
+        ctx,
+        actor,
+        viewer,
+        { messageId: row.messageId, channelId: row.channelId, reason, at: alert?.at ?? row._creationTime, seq: alert?.seq },
+        message,
+      );
       if (item) out.push(item);
     }
     return out;

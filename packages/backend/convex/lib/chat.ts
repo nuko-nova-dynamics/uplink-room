@@ -159,7 +159,7 @@ export async function reach(
   const level = await levelOf(ctx, channel, memberId);
   // @everyone doesn't reach someone who set the channel to nothing (story 12b).
   if (reason === "mention" || reason === "reply" || (reason === "everyone" && level !== "none")) {
-    await addMention(ctx, channel, memberId, message);
+    await addMention(ctx, channel, memberId, message, reason);
   }
   if (alertsAt(level, reason)) await alertOnce(ctx, channel, message, memberId, reason);
 }

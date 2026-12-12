@@ -379,6 +379,7 @@ export async function addMention(
   channel: Doc<"channels">,
   memberId: Id<"members">,
   message: Pick<Doc<"messages">, "_id" | "seq">,
+  reason: "mention" | "reply" | "everyone",
 ) {
   if (message.seq === undefined) return;
   const seen = await ctx.db
@@ -387,7 +388,7 @@ export async function addMention(
     .first();
   if (seen) return;
   const row = await ensureRead(ctx, channel, memberId);
-  await ctx.db.insert("mentions", { channelId: channel._id, memberId, messageId: message._id, seq: message.seq });
+  await ctx.db.insert("mentions", { channelId: channel._id, memberId, messageId: message._id, seq: message.seq, reason });
   await ctx.db.patch(row._id, {
     mentionTotal: (row.mentionTotal ?? 0) + 1,
     mentionsThrough: (row.mentionsThrough ?? 0) + (message.seq <= row.readSeq ? 1 : 0),
