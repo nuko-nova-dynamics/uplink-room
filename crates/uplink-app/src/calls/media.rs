@@ -37,7 +37,7 @@ use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio::task::JoinHandle;
 
 use super::tracks::{InTurn, Supplies};
-use super::{Camera, CameraQuality, Feed, Share, Voice};
+use super::{Camera, CameraQuality, Feed, Share, Source, SourceKind, Sources, Voice};
 use crate::av::{self, Choice};
 
 /// lib/call.tsx, `FINAL_DISCONNECTS`: endings that joining again wouldn't undo.
@@ -56,6 +56,10 @@ const SHARE_SIZE: (u32, u32) = (1920, 1080);
 
 const CAPTURE_REFUSED: &str =
     "Couldn't capture your screen. Check that Uplink Room may record it in your system's privacy settings.";
+/// A window shared that the system stops letting the app capture, most often because it closed.
+const WINDOW_GONE: &str = "Couldn't capture the window you shared. It may have closed, so sharing stopped.";
+/// The screen or window picked went away between the share picker and the share.
+const SOURCE_GONE: &str = "The screen or window you picked isn't there any more. Share again to pick another.";
 
 /// The most of someone else's camera turned into pixels: a tile is never bigger.
 const REMOTE_CAMERA: (u32, u32) = (640, 360);
@@ -99,6 +103,9 @@ pub(super) struct ShareWanted {
     pub quality: Share,
     /// With the computer's own sound.
     pub sound: bool,
+    /// The screen or window picked in the share picker; none for the first screen, or for the
+    /// one the computer's own picker asks for.
+    pub source: Option<Source>,
 }
 
 pub(super) struct Settings {
@@ -567,7 +574,9 @@ async fn publish_screen(room: Arc<Room>, wanted: ShareWanted, stop: Arc<AtomicBo
     let sound = wanted.sound.then(|| tokio::spawn(publish_sound(room.clone(), stop.clone(), heard.clone())));
     let preview = heard.clone();
     let capturing = stop.clone();
-    let captured = tokio::task::spawn_blocking(move || capture(&source, share, &capturing, &preview)).await;
+    let picked = wanted.source;
+    let captured =
+        tokio::task::spawn_blocking(move || capture(&source, share, picked.as_ref(), &capturing, &preview)).await;
     // A share that failed stops its sound too.
     stop.store(true, Ordering::Relaxed);
     if let Some(sound) = sound {
@@ -679,12 +688,58 @@ async fn publish_camera(room: Arc<Room>, wanted: CameraWanted, stop: Arc<AtomicB
     }
 }
 
-/// Captures the screen at the share's frame rate until `stop`, and shows it back to you now and
-/// then. On macOS the system asks which screen, so none is picked here; elsewhere it's the first.
-fn capture(source: &NativeVideoSource, share: Share, stop: &AtomicBool, heard: &UnboundedSender<Heard>) -> Result<(), String> {
-    let options = DesktopCapturerOptions::new(DesktopCaptureSourceType::Screen);
-    let mut capturer = DesktopCapturer::new(options).ok_or(CAPTURE_REFUSED)?;
-    let screen = capturer.get_source_list().into_iter().next();
+/// Whether the computer's own picker asks which screen or window to share, so the share picker
+/// lists none: on macOS, ScreenCaptureKit's picker (the capturer's default, which libwebrtc
+/// lists nothing for to choose from), and on Linux under Wayland, the desktop portal's, which
+/// libwebrtc lists as one untitled placeholder. libwebrtc's `IsRunningUnderWayland` reads the
+/// same two variables.
+fn system_picks() -> bool {
+    if cfg!(target_os = "macos") {
+        return true;
+    }
+    let wayland = std::env::var("XDG_SESSION_TYPE").is_ok_and(|kind| kind.starts_with("wayland"))
+        && std::env::var_os("WAYLAND_DISPLAY").is_some();
+    cfg!(target_os = "linux") && wayland
+}
+
+/// The screens and windows a share can send, for the share picker. Blocks while the system lists
+/// them. The capture library gives no thumbnail of a screen or window without capturing it, so
+/// the picker lists them by name.
+pub(super) fn sources() -> Sources {
+    if system_picks() {
+        return Sources::SystemPicks;
+    }
+    let list = |kind| {
+        DesktopCapturer::new(DesktopCapturerOptions::new(kind))
+            .map(|capturer| capturer.get_source_list().into_iter().map(|s| (s.id(), s.title())).collect())
+            .unwrap_or_default()
+    };
+    let screens = list(DesktopCaptureSourceType::Screen);
+    let windows = list(DesktopCaptureSourceType::Window);
+    Sources::Listed(super::name_sources(screens, windows))
+}
+
+/// Captures the screen or window `picked` at the share's frame rate until `stop`, and shows it
+/// back to you now and then. With none picked it's the first screen, or on macOS and under
+/// Wayland whatever the computer's own picker asks for (`system_picks`).
+fn capture(
+    source: &NativeVideoSource,
+    share: Share,
+    picked: Option<&Source>,
+    stop: &AtomicBool,
+    heard: &UnboundedSender<Heard>,
+) -> Result<(), String> {
+    let kind = match picked.map(|p| p.kind) {
+        Some(SourceKind::Window) => DesktopCaptureSourceType::Window,
+        Some(SourceKind::Screen) | None => DesktopCaptureSourceType::Screen,
+    };
+    let refused = if kind == DesktopCaptureSourceType::Window { WINDOW_GONE } else { CAPTURE_REFUSED };
+    let mut capturer = DesktopCapturer::new(DesktopCapturerOptions::new(kind)).ok_or(refused)?;
+    let listed = capturer.get_source_list();
+    let screen = match picked {
+        Some(picked) => Some(listed.into_iter().find(|s| s.id() == picked.id).ok_or(SOURCE_GONE)?),
+        None => listed.into_iter().next(),
+    };
     let failed = Arc::new(AtomicBool::new(false));
     let (frames, failing, previews) = (source.clone(), failed.clone(), heard.clone());
     let mut preview = Preview::default();
@@ -701,7 +756,7 @@ fn capture(source: &NativeVideoSource, share: Share, stop: &AtomicBool, heard: &
     let every = Duration::from_secs_f64(1.0 / share.encoding().max_framerate);
     while !stop.load(Ordering::Relaxed) {
         if failed.load(Ordering::Relaxed) {
-            return Err(CAPTURE_REFUSED.into());
+            return Err(refused.into());
         }
         capturer.capture_frame();
         std::thread::sleep(every);

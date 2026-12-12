@@ -95,6 +95,16 @@ const SCENES: &[Scene] = &[
         calls::sample::show_share_picker(s);
         in_call(s);
     }),
+    ("voice-share-picker-sources", |s| {
+        s.teams = sample::teams(&["Nuko Nova"]);
+        calls::sample::show_share_picker_sources(s);
+        in_call(s);
+    }),
+    ("voice-sharing-window", |s| {
+        s.teams = sample::teams(&["Nuko Nova"]);
+        calls::sample::show_sharing_window(s);
+        in_call(s);
+    }),
     ("voice-camera-picker", |s| {
         s.teams = sample::teams(&["Nuko Nova"]);
         calls::sample::show_camera_picker(s);

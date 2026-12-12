@@ -1,5 +1,6 @@
 //! Calls: the team's voice rooms in the sidebar with who is in each, joining and leaving one, the
-//! Voice connected panel, your mute and deafen, your camera and screen share with their pickers,
+//! Voice connected panel, your mute and deafen, your camera and screen share with their pickers
+//! (the share picker with which screen or window to send),
 //! the stage of cameras and shared screens, and asking someone to join (`calls.invite`) or being
 //! asked (`calls.invitations`). This side is the room's: it works, and is tested, without sound
 //! or pictures. The sound, the camera and the screen go over LiveKit in `media`, built with the
@@ -95,6 +96,14 @@ pub struct Calls {
     share_sound: bool,
     /// The camera or share picker, open over the Voice connected panel.
     picker: Option<Picker>,
+    /// The screens and windows a share can send, as last listed for the share picker
+    /// (`media::sources`).
+    sources: Sources,
+    /// The screen or window picked in the share picker, by kind and id: kept while it's listed.
+    source: Option<(SourceKind, u64)>,
+    /// Listing the screens and windows, off the UI thread.
+    #[cfg(feature = "livekit")]
+    sources_work: Option<Watch>,
     /// The pictures on the stage: your camera's preview and what LiveKit sends of the others'.
     videos: Vec<Video>,
     watches: Vec<Watch>,
@@ -115,6 +124,9 @@ struct InCall {
     /// Your camera, at the quality it was turned on with, while it's on.
     camera: Option<CameraQuality>,
     screen: Option<Share>,
+    /// The screen or window the share running now sends, where the share picker named it; none
+    /// for the first screen, or the one the computer's own picker asked for.
+    shared: Option<Source>,
     /// Whether the share running now sends the computer's sound.
     sound: bool,
     /// Noise suppression, which a call at Music quality starts without (lib/callQuality.ts).
@@ -164,6 +176,42 @@ enum CameraQuality {
 pub(crate) struct Camera {
     id: String,
     name: String,
+}
+
+/// What a screen share sends: a whole screen or one window.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub(crate) enum SourceKind {
+    Screen,
+    Window,
+}
+
+/// A screen or window on this computer that a share can send, named for the share picker.
+#[derive(Clone, PartialEq, Debug)]
+pub(crate) struct Source {
+    kind: SourceKind,
+    /// The system's id for it, as the capturer lists it.
+    id: u64,
+    /// What the picker calls it: "Screen 1", or the window's title.
+    name: String,
+    /// The system's own name for a screen, where it has one.
+    detail: Option<String>,
+}
+
+/// What the share picker can offer to send.
+#[cfg_attr(not(feature = "livekit"), allow(dead_code))]
+#[derive(Clone, PartialEq, Debug, Default)]
+pub(crate) enum Sources {
+    /// Not listed: before the share picker first opens, or in a build without call media.
+    #[default]
+    Unlisted,
+    /// Being listed for the share picker.
+    Listing,
+    /// The computer's own picker asks which screen or window once the share starts: macOS's
+    /// ScreenCaptureKit picker, and the desktop portal's on Linux under Wayland. The capturer
+    /// lists nothing to choose from there (`media::system_picks`).
+    SystemPicks,
+    /// The screens, then the windows, in the system's order.
+    Listed(Vec<Source>),
 }
 
 /// Which picker is open over the Voice connected panel.
@@ -299,6 +347,23 @@ impl Calls {
         if self.share_allowed(self.share_quality) { self.share_quality } else { Share::Sharp }
     }
 
+    /// The screens and windows to choose from in the share picker: there's a choice only with
+    /// more than one screen, or a window.
+    fn source_choice(&self) -> Option<&[Source]> {
+        match &self.sources {
+            Sources::Listed(sources) if sources.len() > 1 => Some(sources),
+            _ => None,
+        }
+    }
+
+    /// The screen or window a share sends: the one picked while it's still listed, or else the
+    /// first screen. None when nothing is listed, or the computer's own picker asks.
+    fn source_to_send(&self) -> Option<Source> {
+        let Sources::Listed(sources) = &self.sources else { return None };
+        let picked = self.source.and_then(|(kind, id)| sources.iter().find(|s| s.kind == kind && s.id == id));
+        picked.or_else(|| sources.iter().find(|s| s.kind == SourceKind::Screen)).or(sources.first()).cloned()
+    }
+
     /// callQuality.ts, `cameraAllowed`: 1080p is above the Standard limit.
     fn camera_allowed(&self, quality: CameraQuality) -> bool {
         quality == CameraQuality::P720 || !self.standard_limit()
@@ -378,6 +443,27 @@ impl Calls {
         self.rejoins.retain(|at| at.elapsed() <= REJOIN_WINDOW);
         self.rejoins.len() < MAX_REJOINS
     }
+}
+
+/// The screens and windows as the capturer lists them, by id and title, named for the share
+/// picker. Screens are numbered in the system's order, since a screen's title is empty on
+/// Windows and a connector's name ("DP-1") on Linux; that name goes beside the number. Windows go
+/// by their title, and one with none is left out, since nothing would say which window it is.
+fn name_sources(screens: Vec<(u64, String)>, windows: Vec<(u64, String)>) -> Vec<Source> {
+    let screens = screens.into_iter().enumerate().map(|(i, (id, title))| {
+        let title = title.trim();
+        Source {
+            kind: SourceKind::Screen,
+            id,
+            name: format!("Screen {}", i + 1),
+            detail: (!title.is_empty()).then(|| title.to_owned()),
+        }
+    });
+    let windows = windows.into_iter().filter_map(|(id, title)| {
+        let title = title.trim();
+        (!title.is_empty()).then(|| Source { kind: SourceKind::Window, id, name: title.to_owned(), detail: None })
+    });
+    screens.chain(windows).collect()
 }
 
 /// Where your pictures from another device in the call are kept, apart from this device's under
@@ -512,6 +598,7 @@ fn start(s: &mut Shell, channel_id: &str, call_id: Option<String>, status: Statu
         voice: Voice::Standard,
         camera: None,
         screen: None,
+        shared: None,
         sound: false,
         noise,
         stopped_unheard: false,
@@ -614,7 +701,8 @@ fn connect(s: &mut Shell, joined: Joined) {
                 if let Some(call) = s.calls.call.as_ref()
                     && let Some(quality) = call.screen
                 {
-                    media.share(Some(media::ShareWanted { quality, sound: call.sound }));
+                    let source = call.shared.clone();
+                    media.share(Some(media::ShareWanted { quality, sound: call.sound, source }));
                 }
                 s.calls.media = Some(media);
                 if let Err(problem) = processed {
@@ -672,6 +760,7 @@ fn listen(s: &mut Shell, generation: u64, mut heard: tokio::sync::mpsc::Unbounde
             media::Heard::ShareEnded(problem) => {
                 if let Some(call) = s.calls.call.as_mut() {
                     call.screen = None;
+                    call.shared = None;
                     call.sound = false;
                     call.stopped_unheard = true;
                 }
@@ -721,10 +810,15 @@ fn hang_up(s: &mut Shell, leave: bool) {
     calls.inviting = false;
     calls.picker = None;
     calls.videos.clear();
+    // A listing stopped half way is listed again when the share picker next opens.
+    if calls.sources == Sources::Listing {
+        calls.sources = Sources::Unlisted;
+    }
     #[cfg(feature = "livekit")]
     {
         calls.media = None;
         calls.media_work = None;
+        calls.sources_work = None;
     }
     let Some(call) = calls.call.take() else { return };
     if let (true, Some(participation)) = (leave, call.participation_id) {
@@ -866,24 +960,65 @@ fn toggle_camera(s: &mut Shell) {
 fn toggle_screen(s: &mut Shell) {
     let Some(call) = s.calls.call.as_ref() else { return };
     if call.screen.is_some() {
-        set_share(s, None);
+        set_share(s, None, None);
     } else {
         open_picker(s, Picker::Share);
     }
 }
 
+/// "Change" beside what you're sharing: the share picker again, on what's shared now, to send
+/// another screen or window instead.
+fn change_share(s: &mut Shell) {
+    if let Some(shared) = s.calls.call.as_ref().and_then(|call| call.shared.as_ref()) {
+        s.calls.source = Some((shared.kind, shared.id));
+    }
+    open_picker(s, Picker::Share);
+}
+
 /// Opens a picker, or closes it when it's the one open. The camera picker lists the cameras
-/// again, since one may have been plugged in since.
+/// again, since one may have been plugged in since, and the share picker the screens and
+/// windows, since windows open and close.
 fn open_picker(s: &mut Shell, picker: Picker) {
     let calls = &mut s.calls;
     calls.inviting = false;
     calls.picker = if calls.picker == Some(picker) { None } else { Some(picker) };
     #[cfg(feature = "livekit")]
-    if calls.picker == Some(Picker::Camera)
-        && let Some(media) = calls.media.as_ref()
-    {
-        media.list_cameras();
+    match calls.picker {
+        Some(Picker::Camera) => {
+            if let Some(media) = calls.media.as_ref() {
+                media.list_cameras();
+            }
+        }
+        Some(Picker::Share) => list_sources(s),
+        None => {}
     }
+}
+
+/// Lists the screens and windows for the share picker, off the UI thread. A list from before
+/// stays shown until the new one comes; it takes a moment.
+#[cfg(feature = "livekit")]
+fn list_sources(s: &mut Shell) {
+    let Some(room) = s.room.clone() else { return };
+    if !matches!(s.calls.sources, Sources::Listed(_)) {
+        s.calls.sources = Sources::Listing;
+    }
+    let generation = s.calls.generation;
+    let listing = async { tokio::task::spawn_blocking(media::sources).await.unwrap_or_default() };
+    s.calls.sources_work = Some(room.spawn(listing, move |s, _, sources| {
+        if generation == s.calls.generation {
+            sources_listed(s, sources);
+        }
+    }));
+}
+
+/// The screens and windows a share can send, as just listed.
+fn sources_listed(s: &mut Shell, sources: Sources) {
+    s.calls.sources = sources;
+}
+
+/// Picks the screen or window to share in the share picker.
+fn pick_source(s: &mut Shell, kind: SourceKind, id: u64) {
+    s.calls.source = Some((kind, id));
 }
 
 fn close_picker(s: &mut Shell) {
@@ -981,18 +1116,27 @@ fn toggle_share_sound(s: &mut Shell) {
     }
 }
 
-/// "Share" in the share picker.
+/// "Share" in the share picker: the screen or window picked, or another one instead of what's
+/// shared now.
 fn start_share(s: &mut Shell) {
     s.calls.picker = None;
     let share = s.calls.share_to_send();
-    set_share(s, Some(share));
+    let source = s.calls.source_to_send();
+    set_share(s, Some(share), source);
 }
 
-/// Shares your screen at `share`, with the computer's sound if picked, or stops with none.
-fn set_share(s: &mut Shell, share: Option<Share>) {
+/// Shares `source` (the first screen, or the one the computer's own picker asks for, with none)
+/// at `share`, with the computer's sound if picked, or stops with none. A share already sending
+/// just that goes on as it is.
+fn set_share(s: &mut Shell, share: Option<Share>, source: Option<Source>) {
     let sound = share.is_some() && SHARE_SOUND && s.calls.share_sound;
+    let source = source.filter(|_| share.is_some());
     let Some(call) = s.calls.call.as_mut() else { return };
+    if share.is_some() && call.screen == share && call.sound == sound && call.shared == source {
+        return;
+    }
     call.screen = share;
+    call.shared = source.clone();
     call.sound = sound;
     if share.is_none() {
         call.stopped_unheard = true;
@@ -1001,7 +1145,7 @@ fn set_share(s: &mut Shell, share: Option<Share>) {
     }
     #[cfg(feature = "livekit")]
     if let Some(media) = s.calls.media.as_mut() {
-        media.share(share.map(|quality| media::ShareWanted { quality, sound }));
+        media.share(share.map(|quality| media::ShareWanted { quality, sound, source }));
     }
     report_media(s);
 }
@@ -1010,12 +1154,12 @@ fn set_share(s: &mut Shell, share: Option<Share>) {
 /// team's limit"), and a picked quality above it stays picked for when the limit goes up.
 fn limit_changed(s: &mut Shell) {
     let Some(call) = s.calls.call.as_ref() else { return };
-    let (camera, screen) = (call.camera, call.screen);
+    let (camera, screen, shared) = (call.camera, call.screen, call.shared.clone());
     if camera.is_some_and(|quality| !s.calls.camera_allowed(quality)) {
         set_camera(s, Some(CameraQuality::P720));
     }
     if screen.is_some_and(|share| !s.calls.share_allowed(share)) {
-        set_share(s, Some(Share::Sharp));
+        set_share(s, Some(Share::Sharp), shared);
     }
 }
 

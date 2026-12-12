@@ -122,7 +122,7 @@ Legend:
 ## Screen share and camera
 
 74. As a presenter, I want to share my screen at Sharp or Balanced quality and see what I'm sending, so that text stays readable. — **Works** (`calls/view.rs` `share_picker`; `calls/media.rs` `publish_screen`, `Preview`)
-75. As a presenter with two monitors, I want to pick which screen or window to share, so that I don't show my email. — **Missing** (`calls/media.rs` `capture` always shares the first screen in `get_source_list()`)
+75. As a presenter with two monitors, I want to pick which screen or window to share, so that I don't show my email. — **Works** (the share picker lists the screens and windows by name when there's more than one to choose from, and "Sharing ..." with Change under the Voice connected panel shares another instead, `calls/view.rs` `sources_to_pick`, `sharing`; `calls/media.rs` `sources`, `capture`. On macOS and on Linux under Wayland the computer's own picker asks instead, and the share picker says so. No thumbnails: the capture library has none without capturing each screen and window)
 76. As a Mac presenter, I want to share my computer's sound with my screen, so that a video plays for everyone. — **Missing** (works on Windows and Linux only; `calls/mod.rs` `NO_SHARE_SOUND`: "isn't available on macOS yet")
 77. As a caller, I want to pick which camera and its quality, so that I use my good webcam. — **Works** (`calls/view.rs` `camera_picker`, 720p and 1080p)
 78. As a caller, I want a camera preview before others see me and an optional background blur, so that I can check how I look. — **Partial** (Preview in Settings, Audio & video, with the `livekit` feature; no blur)
@@ -163,14 +163,13 @@ Legend:
 
 ## Gaps by priority
 
-Totals: 62 Works, 23 Partial, 15 Missing.
+Totals: 63 Works, 23 Partial, 14 Missing.
 
-### P1: daily annoyance or broken expectation for a Slack, Discord or Zoom user (4)
+### P1: daily annoyance or broken expectation for a Slack, Discord or Zoom user (3)
 
 - 34: Paste or drop a screenshot, and image thumbnails (attaching with + works).
 - 44: Unread count on Linux launchers (macOS and Windows have it).
 - 70: Volume sliders (the mic meter and test are done).
-- 75: Pick which screen or window to share.
 
 ### P2 (23)
 
