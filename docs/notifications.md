@@ -10,7 +10,9 @@ A banner comes for each message the room addresses to you (`messages.addressed`)
 message, a mention of you or @everyone, a reply to your message, or any message in a channel set
 to all messages. The app watches this list for every team you're in, so a direct message in
 another team shows too, and the list's `seq` decides what is new. The first answer after
-connecting is what was already waiting and shows nothing.
+connecting is what was already waiting and shows nothing. The list holds only the newest few:
+when none of it was seen before, more may have come than it holds, so the app asks for the rest
+with `after`, a page at a time, before it moves on, and none is left out of the count.
 
 Banners are posted with `rune-notify`: `UNUserNotificationCenter` on macOS, toast notifications
 on Windows, and `org.freedesktop.Notifications` (or the notification portal in Flatpak) on Linux.
@@ -19,7 +21,8 @@ They're silent: the app's own chimes play instead, under the Sounds settings.
 A banner shows who wrote and where ("Maria", or "Maria in #design") over the message's text, cut
 at 180 characters. With **Show message text in banners** off, it says what the message is in its
 place ("Mentioned you", "Sent you a message"). Messages that come within three seconds of a banner
-join it: it's replaced by one that counts them ("3 new messages") rather than stacking.
+join it: it's replaced by one that counts them ("3 new messages") rather than stacking. The app
+keeps only the count and the banner's id for it, however long a burst runs.
 
 Clicking a banner brings the window forward (with the server's activation token on Wayland) and
 opens its conversation, switching team if it's in another one. A click reaches the app while it

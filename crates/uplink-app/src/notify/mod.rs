@@ -104,11 +104,22 @@ pub struct Banner {
     pub channel: String,
 }
 
-/// Messages that went into the banner showing, while more may join it.
+/// The banner showing, while more messages may join it, and how many it counts. It shows the
+/// newest, which a burst's next messages always bring.
 struct Burst {
     id: String,
     at: Instant,
-    alerts: Vec<(String, Alert)>,
+    count: usize,
+}
+
+/// How far a team's alerts are handled.
+struct Seen {
+    team: String,
+    /// The newest alert handled.
+    seq: f64,
+    /// While the alerts since `seq` are asked for a page at a time: the room's latest list, to
+    /// go through once they're in (or in their place, if they can't be had).
+    catching_up: Option<Vec<Alert>>,
 }
 
 pub struct Notify {
@@ -120,9 +131,9 @@ pub struct Notify {
     window: Option<WindowHandle>,
     /// `messages.addressed` for each of your teams, so a banner comes from any of them.
     watches: Vec<(String, Watch)>,
-    /// The newest alert handled in each team; a team is missing until its first answer, which is
-    /// what was already waiting and shows no banner.
-    seen: Vec<(String, f64)>,
+    /// How far each team's alerts are handled; a team is missing until its first answer, which
+    /// is what was already waiting and shows no banner.
+    seen: Vec<Seen>,
     burst: Option<Burst>,
     /// The level choice open in a channel's header.
     pub(crate) level: Option<level::Picking>,
@@ -284,21 +295,104 @@ fn watch_teams(s: &mut Shell) {
             (id, watch)
         })
         .collect();
-    notify.seen.retain(|(team, _)| s.teams.iter().any(|t| t.id == *team));
+    notify.seen.retain(|seen| s.teams.iter().any(|t| t.id == seen.team));
 }
 
+/// The most pages of alerts asked for at once after a gap; past them, the next list finds the
+/// rest.
+const PAGES: usize = 20;
+
+/// How many alerts a page asks for, the most the room gives.
+const PAGE: usize = 50;
+
 /// A new list of what's addressed to you in `team`: a banner for what's new since the last.
+///
+/// The list holds only the newest few. When none of it was handled before, more may have come
+/// than it holds, so the alerts since the last handled are asked for a page at a time first
+/// (`after`, messages.addressed), and none is skipped.
 pub(crate) fn arrived(s: &mut Shell, team: &str, answer: Answer) {
     let Ok(alerts) = answer.and_then(|v| serde_json::from_value::<Vec<Alert>>(v).map_err(|e| e.to_string())) else { return };
+    listed(s, team, alerts);
+}
+
+fn listed(s: &mut Shell, team: &str, alerts: Vec<Alert>) {
     let newest = alerts.iter().map(|a| a.seq).fold(0.0, f64::max);
-    let seen = &mut s.notify.seen;
-    let Some(i) = seen.iter().position(|(t, _)| t == team) else {
+    let all_seen = &mut s.notify.seen;
+    let Some(i) = all_seen.iter().position(|seen| seen.team == team) else {
         // The first list is what was already waiting: only what comes after it shows.
-        seen.push((team.to_owned(), newest));
+        all_seen.push(Seen { team: team.to_owned(), seq: newest, catching_up: None });
         return;
     };
-    let after = seen[i].1;
-    seen[i].1 = after.max(newest);
+    let seen = &mut all_seen[i];
+    if let Some(latest) = &mut seen.catching_up {
+        *latest = alerts;
+        return;
+    }
+    let after = seen.seq;
+    if newest <= after {
+        return;
+    }
+    if !holds_all_since(&alerts, after)
+        && let Some(room) = &s.room
+    {
+        seen.catching_up = Some(alerts);
+        let (client, mine) = (room.client(), team.to_owned());
+        room.run(pages(client, team.to_owned(), after), move |s, _, paged| caught_up(s, &mine, paged));
+        return;
+    }
+    take_in(s, team, alerts);
+}
+
+/// Whether a list of the newest alerts holds every one since `after`: it reaches back to one
+/// handled already. One that doesn't may have left some out.
+pub fn holds_all_since(alerts: &[Alert], after: f64) -> bool {
+    alerts.iter().any(|a| a.seq <= after)
+}
+
+/// Asks for the alerts in `team` since `after`, a page at a time, oldest first.
+async fn pages(client: std::sync::Arc<uplink_core::room::RoomClient>, team: String, after: f64) -> Result<Vec<Alert>, String> {
+    let mut got: Vec<Alert> = Vec::new();
+    let mut cursor = after;
+    for _ in 0..PAGES {
+        let mut args = Map::new();
+        args.insert("teamId".into(), Value::String(team.clone()));
+        args.insert("after".into(), Value::from(cursor));
+        args.insert("limit".into(), Value::from(PAGE));
+        let answer = client.call("messages.addressed", args).await.map_err(|e| e.to_string())?;
+        let page = serde_json::from_value::<Vec<Alert>>(answer).map_err(|e| e.to_string())?;
+        let Some(last) = page.iter().map(|a| a.seq).reduce(f64::max) else { break };
+        cursor = cursor.max(last);
+        got.extend(page);
+    }
+    Ok(got)
+}
+
+/// The alerts since the last handled in `team`, paged (or why not): a banner for them, then the
+/// room's latest list goes through as any list does. Without the pages, the latest list shows
+/// what it holds.
+pub(crate) fn caught_up(s: &mut Shell, team: &str, paged: Result<Vec<Alert>, String>) {
+    let Some(seen) = s.notify.seen.iter_mut().find(|seen| seen.team == team) else { return };
+    let Some(latest) = seen.catching_up.take() else { return };
+    match paged {
+        // The latest list goes through as any does, and asks for pages again only if more came
+        // than it holds since these.
+        Ok(paged) if !paged.is_empty() => {
+            take_in(s, team, paged);
+            listed(s, team, latest);
+        }
+        Ok(_) => take_in(s, team, latest),
+        Err(problem) => {
+            eprintln!("notify: couldn't catch up on messages for you: {problem}");
+            take_in(s, team, latest);
+        }
+    }
+}
+
+/// Moves `team`'s handled mark past `alerts`, and shows a banner for those past it before.
+fn take_in(s: &mut Shell, team: &str, alerts: Vec<Alert>) {
+    let Some(seen) = s.notify.seen.iter_mut().find(|seen| seen.team == team) else { return };
+    let after = seen.seq;
+    seen.seq = alerts.iter().map(|a| a.seq).fold(after, f64::max);
     let mut fresh: Vec<Alert> = alerts.into_iter().filter(|a| a.seq > after).collect();
     if fresh.is_empty() {
         return;
@@ -345,18 +439,18 @@ pub fn level_allows(level: Option<&str>, reason: &str) -> bool {
     }
 }
 
-/// Posts a banner for `alerts`, or folds them into the one showing when it went up moments ago.
+/// Posts a banner for `alerts`, oldest first, or folds them into the one showing when it went up
+/// moments ago.
 fn show(s: &mut Shell, team: &str, alerts: Vec<Alert>, show_text: bool, now: Instant) {
     let notify = &mut s.notify;
-    let (id, mut all) = match notify.burst.take().filter(|b| now.duration_since(b.at) < BURST) {
-        Some(burst) => (burst.id, burst.alerts),
-        None => (format!("message-{}", alerts[0].message_id), Vec::new()),
+    let (Some(first), Some(newest)) = (alerts.first(), alerts.last()) else { return };
+    let (id, before) = match notify.burst.take().filter(|b| now.duration_since(b.at) < BURST) {
+        Some(burst) => (burst.id, burst.count),
+        None => (format!("message-{}", first.message_id), 0),
     };
-    all.extend(alerts.into_iter().map(|a| (team.to_owned(), a)));
-    let shown: Vec<Alert> = all.iter().map(|(_, a)| a.clone()).collect();
-    let (title, body) = words(&shown, show_text);
-    let Some((team, newest)) = all.last() else { return };
-    let banner = Banner { id: id.clone(), title, body, team: team.clone(), channel: newest.channel_id.clone() };
+    let count = before + alerts.len();
+    let (title, body) = words(newest, count, show_text);
+    let banner = Banner { id: id.clone(), title, body, team: team.to_owned(), channel: newest.channel_id.clone() };
     if notify.live {
         let posted = rune_notify::post(
             &rune_notify::Notification::new(&banner.id, &banner.title).body(&banner.body).info("team", &banner.team).info("channel", &banner.channel),
@@ -369,13 +463,13 @@ fn show(s: &mut Shell, team: &str, alerts: Vec<Alert>, show_text: bool, now: Ins
     if notify.posted.len() > KEPT {
         notify.posted.remove(0);
     }
-    notify.burst = Some(Burst { id, at: now, alerts: all });
+    notify.burst = Some(Burst { id, at: now, count });
 }
 
-/// A banner's title and body for `alerts`, oldest first: who wrote and where over what they wrote,
-/// or a count over the newest when there are several. Without the text, what it is in its place.
-pub fn words(alerts: &[Alert], show_text: bool) -> (String, String) {
-    let Some(newest) = alerts.last() else { return (String::new(), String::new()) };
+/// A banner's title and body for `count` messages, `newest` the last: who wrote and where over
+/// what they wrote, or the count over the newest when there are several. Without the text, what
+/// it is in its place.
+pub fn words(newest: &Alert, count: usize, show_text: bool) -> (String, String) {
     let who = newest.as_run.as_ref().map(|r| r.label.as_str()).filter(|n| !n.is_empty()).unwrap_or(match newest.author.name.as_str() {
         "" => "Someone",
         name => name,
@@ -383,8 +477,8 @@ pub fn words(alerts: &[Alert], show_text: bool) -> (String, String) {
     let title = if newest.channel.kind == "direct" { who.to_owned() } else { format!("{who} in {}", newest.channel.label) };
     let preview = newest.preview.trim();
     let body = if show_text && !preview.is_empty() { clip(preview) } else { said(&newest.reason).to_owned() };
-    match alerts.len() {
-        1 => (title, body),
+    match count {
+        0 | 1 => (title, body),
         n => (format!("{n} new messages"), format!("{title}: {body}")),
     }
 }
