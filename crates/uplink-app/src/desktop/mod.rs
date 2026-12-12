@@ -352,6 +352,10 @@ fn follow_link(s: &mut Shell) {
 // ---------- Open at login ----------
 
 fn toggle_login(s: &mut Shell, _: &mut Tx) {
+    change_login(s);
+}
+
+fn change_login(s: &mut Shell) {
     let d = &mut s.desktop;
     let Some(worker) = d.worker.clone() else { return };
     if d.busy {
@@ -447,6 +451,10 @@ fn change_path(add: bool) -> Result<(bool, String), String> {
 }
 
 fn toggle_path(s: &mut Shell, _: &mut Tx) {
+    change_path_now(s);
+}
+
+fn change_path_now(s: &mut Shell) {
     let d = &mut s.desktop;
     let (Some(worker), Some(on)) = (d.worker.clone(), d.on_path) else { return };
     if d.busy {
@@ -505,6 +513,71 @@ fn refresh_menu(s: &Shell) {
     if let Err(e) = worker.app.set_menu(menu(&s.desktop)) {
         eprintln!("uplink-app: menu not set: {e}");
     }
+}
+
+// ---------- Settings, General ----------
+
+/// Where the app stands, for Settings, General: the same actions the app menu offers on macOS
+/// and Windows, which Linux has no menus for.
+pub(crate) struct About {
+    pub version: &'static str,
+    /// Where updates stand, in a sentence.
+    pub status: String,
+    /// Whether Check for updates can run now.
+    pub can_check: bool,
+    /// Whether the app opens at login, where this system and build can say and change it.
+    pub login: Option<bool>,
+    /// Whether `uplink` and `uplink-bridge` run this app's copies, where the app can put them on
+    /// PATH (macOS and Windows).
+    pub on_path: Option<bool>,
+    /// Open at Login or Add to PATH is changing.
+    pub busy: bool,
+}
+
+/// Whether the app can put `uplink` and `uplink-bridge` on PATH here: macOS and Windows. On
+/// Linux the .deb links them into /usr/bin when it installs, and the AppImage can't.
+pub(crate) const CAN_ADD_TO_PATH: bool = !matches!(Os::CURRENT, Os::Linux);
+
+pub(crate) fn about(s: &Shell) -> About {
+    let d = &s.desktop;
+    About {
+        version: VERSION,
+        status: d.updates.status(),
+        can_check: !matches!(d.updates.phase, Phase::Off(_)) && d.updates.can_check_now(),
+        login: d.login.filter(|s| !matches!(s, LoginItemStatus::Unsupported | LoginItemStatus::NotFound)).map(LoginItemStatus::is_enabled),
+        on_path: d.on_path,
+        busy: d.busy,
+    }
+}
+
+/// Check for updates, from Settings: how it ends is said, as from the menu.
+pub(crate) fn check_for_updates(s: &mut Shell) {
+    check(s, true);
+}
+
+/// Open at Login, from Settings: turns it to `on`, unless it already is.
+pub(crate) fn set_open_at_login(s: &mut Shell, on: bool) {
+    if about(s).login.is_some_and(|now| now != on) {
+        change_login(s);
+    }
+}
+
+/// Add to PATH, from Settings: puts the commands on PATH or takes them off, unless they already are.
+pub(crate) fn set_on_path(s: &mut Shell, on: bool) {
+    if s.desktop.on_path.is_some_and(|now| now != on) {
+        change_path_now(s);
+    }
+}
+
+/// Settings, General as an installed build shows it: up to date and opening at login, with the
+/// commands on PATH where the app can put them there.
+pub fn show_sample_about(s: &mut Shell) {
+    let d = &mut s.desktop;
+    d.updates = Updates::new(VERSION, None);
+    d.updates.check(Instant::now());
+    d.updates.not_available();
+    d.login = Some(LoginItemStatus::Enabled);
+    d.on_path = (Os::CURRENT != Os::Linux).then_some(true);
 }
 
 // ---------- The sidebar ----------

@@ -12,8 +12,8 @@ Legend:
 1. As a new user, I want to sign in through my browser on first launch, so that the app and the `uplink` command line share one sign-in. — **Works** (`setup/mod.rs`, `setup/view.rs` "Sign in to Uplink Room"; `crates/uplink-core/src/sign_in.rs`)
 2. As a founder, I want to create a team from the first-run setup, so that my people have a place to start with a #general channel. — **Works** (`setup/view.rs` "Create a team", `teams.create` in `setup/mod.rs`)
 3. As an invited teammate, I want to join from an invite link or a pasted code and be told plainly when it expired, was used, was revoked or is for another account, so that I know what to ask for. — **Works** (`setup/mod.rs` `invites.preview` and `invites.accept`; `desktop/link.rs`; invite states in `setup/view.rs`)
-4. As a Mac user, I want the setup to ask for microphone, camera and screen recording access, so that my first call doesn't fail on a permission. — **Partial** (`setup/permissions.rs` lists Microphone and Screen Recording only; there is no Camera row)
-5. As someone on a shared or work computer, I want to sign out of the app, or switch to another account, so that the next person can't read my teams. — **Missing** (no sign-out in `uplink-app` or `uplink-core`; `account.rs` only connects. Settings > Command line revokes CLI tokens, not this app's sign-in. "Sign in again" exists only inside the wrong-account invite screen in `setup/view.rs`)
+4. As a Mac user, I want the setup to ask for microphone, camera and screen recording access, so that my first call doesn't fail on a permission. — **Partial** (`setup/permissions.rs` lists Microphone and Screen Recording only; there is no Camera row, since Rune exposes the microphone's permission, `rune::MicPermission`, but no camera permission to read or ask for)
+5. As someone on a shared or work computer, I want to sign out of the app, or switch to another account, so that the next person can't read my teams. — **Works** (Settings, Account, Sign out asks once more, then `account.rs` `sign_out` runs `uplink logout`, which revokes this computer's sign-in in the room and forgets it in cli.json, since the app and the command line share it; the app leaves any call, drops the room and everything the account brought, keeps this computer's settings, and shows the setup's sign-in step, where any account can sign in, `shell.rs` `forget_account`, `setup/mod.rs` `signed_out`. Nothing in the room is deleted. A sign-in the room couldn't revoke is still forgotten, and the step says how to revoke it later)
 
 ## Account and profile
 
@@ -28,9 +28,9 @@ Legend:
 
 12. As someone in two teams, I want to switch teams from the rail and add another team there, so that moving between clients takes one click. — **Works** (`shell.rs` team rail, "Add a team")
 13. As an admin, I want to invite by email or link with a role, resend, regenerate or revoke a waiting invite, change roles, remove members and turn invite reminders on or off, so that I run the team without the command line. — **Works** (`settings/members.rs`: `invites.create`, `invites.resend`, `invites.regenerate`, `invites.revoke`, `members.setRole`, `members.remove`, `teams.setInviteReminders`)
-14. As a member, I want to leave a team myself, so that I don't have to ask an admin to remove me. — **Missing** (the setup promises "You can leave a team any time", `setup/view.rs`, but there is no Leave anywhere and the room's `members.remove` is admin-only)
+14. As a member, I want to leave a team myself, so that I don't have to ask an admin to remove me. — **Works** (Settings, Account, Leave asks once more naming the team, then calls the room's `members.leave` (`packages/backend/convex/members.ts`, tested in `packages/backend/tests/membersLeave.test.ts`), which does what `members.remove` does for yourself and refuses the team's only admin; the page says so up front and opens Members instead. The app then opens your next team, or the setup's team step when it was your last, `settings/account.rs`, `account.rs` `left_team`)
 15. As an admin, I want a Team page where I can rename the team and see its settings in one place, so that a typo in the team name isn't permanent. — **Missing** (no team rename in the room or the app; Settings has Members but no Team page, `settings/mod.rs` `Section::ALL`)
-16. As an admin, I want to set the team's call quality limit, so that calls fit our bandwidth. — **Partial** (room has `teams.setCallQualityLimit`, the app never calls it; the camera and share pickers say only "Your team allows Standard call quality at most", `calls/view.rs` `ABOVE_LIMIT`, since there is no page to set it)
+16. As an admin, I want to set the team's call quality limit, so that calls fit our bandwidth. — **Works** (Settings, Calls: No limit, High or Standard, set with `teams.setCallQualityLimit` by admins and shown read-only to everyone else, `settings/calls.rs`; the camera and share pickers say where an admin changes it, `calls/view.rs` `ABOVE_LIMIT`)
 
 ## Channels and private channels
 
@@ -107,7 +107,7 @@ Legend:
 63. As a teammate, I want to join a voice room from the sidebar, see who's inside, and get back to the call from anywhere, so that hopping on a call is instant. — **Works** (`calls/view.rs` `voice_rooms`, call bar "Open call", "Leave the call")
 64. As a caller, I want mute and deafen in the user bar, kept from call to call, so that I never join unmuted by surprise. — **Works** (`calls/view.rs` `user_buttons`; `calls/mod.rs` `muted`, `deafened`)
 65. As a caller, I want to ask a teammate to join, and get a card with Join and Decline when I'm asked, so that pulling someone in is one click. — **Works** (`calls/view.rs` "Ask to join", ring card; `calls.invite`, `calls.invitations`)
-66. As a caller, I want a keyboard shortcut to mute and an optional push-to-talk key, so that I can mute without finding the button. — **Partial** (push to talk with a global hold shortcut from four presets, `av/mod.rs` `sync_talk`, Settings, Audio & video; no mute shortcut)
+66. As a caller, I want a keyboard shortcut to mute and an optional push-to-talk key, so that I can mute without finding the button. — **Works** (push to talk with a global hold shortcut from four presets, `av/mod.rs` `sync_talk`, and a mute shortcut, off by default, from three presets that don't clash with them, `sync_mute`, both in Settings, Audio & video and held only during a call)
 67. As a caller, I want to turn one person's volume up or down, so that a quiet or loud teammate is comfortable to hear. — **Missing** (no volume control anywhere in `calls/`)
 
 ## Audio and video devices
@@ -146,9 +146,9 @@ Legend:
 87. As someone who works in daylight, I want a light theme or one that follows the system, so that the app is easy on my eyes. — **Missing** (DESIGN.md: "dark only")
 88. As someone with tired eyes, I want to make text bigger or zoom the whole app, so that I can read it from my chair. — **Missing** (no text size or zoom setting)
 89. As a Spanish speaker, I want the app in my language, so that my team can use it comfortably. — **Missing** (all copy is English in code; no locale setting)
-90. As a user, I want Open at Login and Add to PATH in Settings, so that I can find them on every platform. — **Partial** (they live only in the app menu on macOS and Windows; Linux has no menus, so they can't be reached there, `desktop/mod.rs` `menu`, `refresh_menu`)
-91. As a user, I want Settings to show my app version and a Check for updates button, so that I know whether I'm current. — **Partial** (automatic checks and the "Restart to update" row work, `desktop/update.rs`, `desktop/mod.rs`; Check for Updates is only in the app menu, not on Linux, and the version shows only inside Copy diagnostics)
-92. As a keyboard user, I want a list of shortcuts (next unread, mark read, mute, search) in Settings, so that I can move fast. — **Missing** (only ⌘K or Ctrl+K and Escape exist; `work/panel.rs` even says "Settle (S in the Inbox)" for a key the Inbox doesn't handle)
+90. As a user, I want Open at Login and Add to PATH in Settings, so that I can find them on every platform. — **Works** (Settings, General has Open at Login wherever the system can say and change it, Linux's installed builds included, and Add to PATH on macOS and Windows, beside the app menu's items, `settings/app.rs`, `desktop/mod.rs` `about`; on Linux the page says the .deb puts the commands on PATH when it installs and the AppImage can't)
+91. As a user, I want Settings to show my app version and a Check for updates button, so that I know whether I'm current. — **Works** (Settings, General shows the version, where updates stand and Check for updates, `settings/app.rs`, `desktop/update.rs`; "Restart to update" shows at the bottom of the sidebar once an update is ready)
+92. As a keyboard user, I want a list of shortcuts (next unread, mark read, mute, search) in Settings, so that I can move fast. — **Partial** (Settings, Keyboard shortcuts lists the shortcuts the app has: ⌘K or Ctrl+K, the quick switcher's keys, Return and Shift+Return in a message, saving a document, Escape, and push to talk and the mute shortcut once they're on, `settings/app.rs`; there are no shortcuts for next unread, mark read or search. The false "Settle (S in the Inbox)" hint is gone from `work/panel.rs`)
 93. As a user, I want to choose whether to share usage data, so that I control what leaves my computer. — **Missing** (the switch is shown off and disabled: "Usage reporting is disabled in this build.", `settings/you.rs` `privacy`)
 94. As a user, I want to export my messages and files, so that I keep a copy of my work. — **Missing**
 95. As someone reporting a bug, I want to open or save the app's logs from Diagnostics, so that support can see what happened. — **Partial** (Copy diagnostics copies version, OS and room status; "Logs aren't available in this build.", `settings/you.rs` `diagnostics`)
@@ -163,23 +163,20 @@ Legend:
 
 ## Gaps by priority
 
-Totals: 57 Works, 25 Partial, 18 Missing.
+Totals: 63 Works, 22 Partial, 15 Missing.
 
-### P1: daily annoyance or broken expectation for a Slack, Discord or Zoom user (7)
+### P1: daily annoyance or broken expectation for a Slack, Discord or Zoom user (4)
 
-- 5: Sign out or switch account.
-- 14: Leave a team (the setup promises it).
-- 16: Call quality limit; there's no page to set it.
 - 34: Paste or drop a screenshot, and image thumbnails (attaching with + works).
 - 44: Unread count on Linux launchers (macOS and Windows have it).
 - 70: Volume sliders (the mic meter and test are done).
 - 75: Pick which screen or window to share.
 
-### P2 (25)
+### P2 (22)
 
-4, 8, 9, 19, 20, 21, 22, 23, 25, 27, 36, 37, 38, 39, 66, 67, 76, 78, 82, 84, 88, 90, 91, 92, 95
+4, 8, 9, 19, 20, 21, 22, 23, 25, 27, 36, 37, 38, 39, 67, 76, 78, 82, 84, 88, 92, 95
 
-- 4: Camera row in the macOS permission step.
+- 4: Camera row in the macOS permission step (needs a camera permission in Rune).
 - 8: Do not disturb and quiet hours.
 - 9: Display name and profile picture.
 - 19, 20, 21: Leave a public channel, remove someone from a private one, archive a channel.
@@ -191,16 +188,13 @@ Totals: 57 Works, 25 Partial, 18 Missing.
 - 37: Mark unread.
 - 38: Typing indicators for people.
 - 39: Drafts that survive a restart.
-- 66: Mute shortcut (push to talk is done).
 - 67: Per-person volume.
 - 76: Share sound on macOS.
 - 78: Background blur (the camera preview is done).
 - 82: Drag and drop, paste screenshots.
 - 84: One search for files, tasks and people.
 - 88: Text size and zoom.
-- 90: Open at Login and Add to PATH in Settings (unreachable on Linux).
-- 91: Version and Check for updates in Settings (unreachable on Linux).
-- 92: Keyboard shortcuts, and fix the "S in the Inbox" hint.
+- 92: Shortcuts for next unread, mark read and search (the list in Settings is done).
 - 95: Logs in Diagnostics.
 
 ### P3 (10)

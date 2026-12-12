@@ -451,6 +451,22 @@ const SCENES: &[Scene] = &[
     ("settings-audio-video", |s| settings_scene(s, settings::Section::AudioVideo)),
     ("settings-notifications", |s| settings_scene(s, settings::Section::Notifications)),
     ("settings-command-line", |s| settings_scene(s, settings::Section::CommandLine)),
+    ("settings-audio-video-mute", |s| {
+        settings_scene(s, settings::Section::AudioVideo);
+        av::change(s, |p| p.mute_shortcut = true);
+    }),
+    ("settings-account", |s| settings_scene(s, settings::Section::Account)),
+    ("settings-calls", |s| settings_scene(s, settings::Section::Calls)),
+    ("settings-general", |s| settings_scene(s, settings::Section::General)),
+    ("settings-shortcuts", |s| {
+        settings_scene(s, settings::Section::Shortcuts);
+        av::change(s, |p| p.push_to_talk = true);
+        av::change(s, |p| p.mute_shortcut = true);
+    }),
+    ("setup-signed-out", |s| {
+        setup::show_sample(s, setup::Step::SignIn);
+        setup::signed_out(s, None);
+    }),
     ("setup-sign-in", |s| setup::show_sample(s, setup::Step::SignIn)),
     ("setup-team", |s| setup::show_sample(s, setup::Step::Team)),
     ("setup-create-team", setup::show_sample_creating),

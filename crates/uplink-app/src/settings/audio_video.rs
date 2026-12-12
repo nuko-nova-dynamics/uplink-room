@@ -5,7 +5,7 @@
 use rune::{El, SurfaceFit, col, el, icon, row, text};
 
 use super::{block, hint, label, on_off, page, panel, steady_button, warn};
-use crate::av::{self, CALL_MEDIA, Choice, Device, Pick, TALK_KEYS};
+use crate::av::{self, CALL_MEDIA, Choice, Device, MUTE_KEYS, Pick, TALK_KEYS};
 use crate::icons;
 use crate::look::{BODY, FAINT, GROUND, HOVER, LINE, MUTED, PRIMARY, RAISED, SMALL, SPEAK, TEXT, color};
 use crate::people::button;
@@ -25,6 +25,7 @@ pub(super) fn view(s: &Shell) -> El {
     panels.push(speaker_panel(s, &prefs));
     panels.push(camera_panel(s, &prefs));
     panels.push(talk_panel(&prefs));
+    panels.push(mute_panel(&prefs));
     page("Audio & video", None, panels)
 }
 
@@ -169,6 +170,34 @@ fn talk_panel(prefs: &av::Prefs) -> El {
     panel("settings/av/talk", blocks)
 }
 
+fn mute_panel(prefs: &av::Prefs) -> El {
+    let mut blocks = vec![
+        block()
+            .child(label("Mute shortcut"))
+            .child(on_off("settings/av/mute", "Mute shortcut", prefs.mute_shortcut, Some(|s: &mut Shell, on: bool| av::change(s, |p| p.mute_shortcut = on))))
+            .child(hint("In calls, the shortcut mutes or unmutes you, whichever app is in front.")),
+    ];
+    if prefs.mute_shortcut {
+        let keys: Vec<El> = MUTE_KEYS
+            .iter()
+            .map(|&key| {
+                let on = prefs.mute_key == key;
+                let said = av::keys_said(key);
+                button(&format!("settings/av/mute/key/{key}"), &said, on).role("radio").checked(on).on_press(move |s: &mut Shell| {
+                    av::change(s, |p| p.mute_key = key.to_owned());
+                })
+            })
+            .collect();
+        blocks.push(
+            block()
+                .child(label("Shortcut"))
+                .child(row().key("settings/av/mute/keys").role("radiogroup").label("Mute shortcut").w_full().gap(8.0).flex_wrap().children(keys))
+                .child(hint("Taken from other apps only while you're in a call. None of these is a push to talk shortcut, so both can be on.")),
+        );
+    }
+    panel("settings/av/mute-shortcut", blocks)
+}
+
 /// What to say under a device list: that the device picked isn't plugged in, that none are, or
 /// `otherwise`.
 fn missing_or(devices: &[Device], chosen: Option<&Choice>, listed: bool, kind: &str, otherwise: &str) -> String {
@@ -196,8 +225,8 @@ fn devices(key: &str, said: &str, devices: &[Device], chosen: Option<&Choice>, d
     list
 }
 
-/// One choice in a device list: a round mark and the device's name.
-fn option(key: &str, said: &str, detail: Option<&str>, picked: bool) -> El {
+/// One choice in a list: a round mark and its name, as a device or the team's call quality limit.
+pub(super) fn option(key: &str, said: &str, detail: Option<&str>, picked: bool) -> El {
     let mut mark = el().size(16.0, 16.0).center().radius(8.0).border(1.5, color(if picked { PRIMARY } else { FAINT }));
     if picked {
         mark = mark.child(el().size(8.0, 8.0).radius(4.0).fill(color(PRIMARY)));
@@ -305,5 +334,18 @@ mod tests {
         rt.click("settings/av/talk/key/ctrl+alt+m");
         settle(&mut rt);
         assert_eq!(rt.state.av.prefs().talk_key, "ctrl+alt+m");
+    }
+
+    #[test]
+    fn the_mute_shortcut_is_off_until_picked_and_offers_its_own_keys() {
+        let mut rt = app(Section::AudioVideo);
+        assert!(rt.presented("settings/av/mute").is_some());
+        assert!(rt.presented("settings/av/mute/keys").is_none());
+        rt.click("settings/av/mute/on");
+        settle(&mut rt);
+        assert!(rt.state.av.prefs().mute_shortcut);
+        rt.click("settings/av/mute/key/alt+shift+m");
+        settle(&mut rt);
+        assert_eq!(rt.state.av.prefs().mute_key, "alt+shift+m");
     }
 }

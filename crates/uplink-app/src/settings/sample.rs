@@ -41,6 +41,7 @@ pub fn show_sample(s: &mut Shell, section: Section) {
         },
     ])));
     settings.members_page.team_settings = Some(take(json!({ "inviteReminders": "on" })));
+    settings.calls.settings = Some(take(json!({ "name": "Nuko Nova", "linkPreviews": "on", "callQualityLimit": "standard", "inviteReminders": "on" })));
 
     settings.agents.keys = Some(take(json!([
         { "keyId": "k-ci", "name": "CI job", "prefix": "ulk_3f9a", "scopes": ["messages.post", "room.read", "work.manage"], "createdAt": days(3.0) },
@@ -122,6 +123,13 @@ pub fn show_sample(s: &mut Shell, section: Section) {
     s.settings = settings;
     if section == Section::AudioVideo {
         crate::av::show_sample(s);
+    }
+    if section == Section::Account {
+        s.account.name = "Julio".into();
+        s.account.email = Some("julio@example.com".into());
+    }
+    if section == Section::General {
+        crate::desktop::show_sample_about(s);
     }
 }
 
