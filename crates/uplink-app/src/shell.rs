@@ -34,6 +34,8 @@ use crate::look::{
 
 #[derive(Default)]
 pub struct Shell {
+    /// You: your name and email, and whether you're signing out.
+    pub account: crate::account::Account,
     /// The teams you're in, in the room's order (`people.me`).
     pub teams: Vec<Team>,
     /// The team the sidebar and main view show, an index into `teams`.
@@ -89,6 +91,22 @@ pub struct Team {
 }
 
 impl Shell {
+    /// Forgets everything the signed-in account brought: the room and its watches, your teams and
+    /// what each page held. What belongs to this computer stays: updates and the menus, sounds,
+    /// audio and video, and the app's store. The old state is let go off the UI thread, since the
+    /// room's runtime stops as it goes.
+    pub(crate) fn forget_account(&mut self) {
+        let kept = Shell {
+            desktop: std::mem::take(&mut self.desktop),
+            sounds: std::mem::take(&mut self.sounds),
+            av: std::mem::take(&mut self.av),
+            setup: self.setup.kept(),
+            ..Shell::default()
+        };
+        let old = std::mem::replace(self, kept);
+        std::thread::spawn(move || drop(old));
+    }
+
     /// The team the sidebar and main view show.
     pub fn team_id(&self) -> Option<&str> {
         self.teams.get(self.team).map(|team| team.id.as_str())

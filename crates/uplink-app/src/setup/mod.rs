@@ -73,6 +73,21 @@ pub struct Setup {
     /// The bridge the app runs (`uplink-bridge run`) while this computer is linked, which shares
     /// it with the team. Dropping it stops the bridge.
     bridge: Option<Watch>,
+    /// You signed out of this computer, so the sign-in step says so.
+    signed_out: bool,
+}
+
+impl Setup {
+    /// What a sign-out keeps: the app's store and the app itself. The rest (the bridge too, which
+    /// stops) starts again with the next sign-in.
+    pub(crate) fn kept(&mut self) -> Setup {
+        Setup { prefs: self.prefs.take(), handle: self.handle.take(), ..Setup::default() }
+    }
+
+    /// Whether this computer's bridge is running, sharing it with the team.
+    pub(crate) fn sharing(&self) -> bool {
+        self.bridge.is_some()
+    }
 }
 
 /// Which way the setup last moved between steps.
@@ -251,6 +266,26 @@ pub fn sign_in(s: &mut Shell, handle: AppHandle<Shell>, problem: Option<String>)
     s.setup.problem = problem;
 }
 
+/// You signed out (Settings, Account): the setup's sign-in step, saying so, with `note` when
+/// something about it needs saying (the sign-in couldn't be revoked in the room).
+pub fn signed_out(s: &mut Shell, note: Option<String>) {
+    s.setup.show(Some(Step::SignIn));
+    s.setup.busy = false;
+    s.setup.signed_out = true;
+    s.setup.problem = note;
+}
+
+/// Why the last thing the setup tried didn't work, as it shows it.
+#[cfg(test)]
+pub fn problem(s: &Shell) -> Option<&str> {
+    s.setup.problem.as_deref()
+}
+
+/// Runs the `uplink` command the app ships with to its end.
+pub(crate) async fn run_uplink(args: Vec<String>) -> Result<String, String> {
+    tools::run("uplink", args).await
+}
+
 /// Signed in: the app opens its store, and runs this computer's bridge if it's linked.
 pub fn connected(s: &mut Shell, handle: AppHandle<Shell>) {
     s.setup.handle = Some(handle);
@@ -263,6 +298,7 @@ pub fn connected(s: &mut Shell, handle: AppHandle<Shell>) {
         s.setup.busy = false;
         s.setup.problem = None;
     }
+    s.setup.signed_out = false;
     // Signed in again for an invite: it's looked at again once your teams load.
     if s.setup.step == Some(Step::Join) {
         s.setup.busy = false;

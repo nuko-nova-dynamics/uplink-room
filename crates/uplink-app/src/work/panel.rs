@@ -113,7 +113,7 @@ fn kv(name: &str, value: El) -> El {
 fn task_actions(card: &Card) -> El {
     let mut actions = row().key("task/actions").w_full().pt(12.0).gap(8.0).center_y();
     if card.all_finished() && !card.settled {
-        actions = actions.child(pressable(primary("task/settle".into(), "Settle", None).help("Settle (S in the Inbox)").on_press(settle), false));
+        actions = actions.child(pressable(primary("task/settle".into(), "Settle", None).on_press(settle), false));
     }
     actions.child(button("task/edit".into(), "Edit").on_press(start_edit))
 }

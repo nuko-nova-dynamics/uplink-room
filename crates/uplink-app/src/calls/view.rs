@@ -535,7 +535,7 @@ fn ring(s: &Shell) -> Option<El> {
 }
 
 /// What the team's limit leaves out, and who can change it (DESIGN.md, Call quality).
-const ABOVE_LIMIT: &str = "Your team allows Standard call quality at most.";
+const ABOVE_LIMIT: &str = "Your team allows Standard call quality at most. An admin can change it in Settings, Calls.";
 
 /// The camera picker: which camera when there are several, its quality, then Turn on camera.
 fn camera_picker(s: &Shell) -> [El; 2] {

@@ -1,4 +1,4 @@
-use super::{Choice, Device, Pick, Prefs, TALK_KEYS, default_index, keys_said, named, resolve};
+use super::{Choice, Device, MUTE_KEYS, Pick, Prefs, TALK_KEYS, default_index, keys_said, named, resolve};
 use crate::shell::Shell;
 
 fn device(id: &str, name: &str) -> Device {
@@ -15,6 +15,8 @@ fn the_defaults_clean_up_your_voice_and_leave_push_to_talk_off() {
     assert!(prefs.echo_cancellation && prefs.noise_suppression && prefs.auto_gain);
     assert!(!prefs.push_to_talk);
     assert_eq!(prefs.talk_key, TALK_KEYS[0]);
+    assert!(!prefs.mute_shortcut, "the mute shortcut is off until picked");
+    assert_eq!(prefs.mute_key, MUTE_KEYS[0]);
     assert_eq!((prefs.mic, prefs.speaker, prefs.camera), (None, None, None));
 }
 
@@ -67,6 +69,43 @@ fn every_push_to_talk_shortcut_is_one_rune_can_register() {
         assert!(shortcut.keycaps().len() >= 2, "{key} has a modifier");
         assert_ne!(keys_said(key), key, "{key} reads as its keys");
     }
+}
+
+#[test]
+fn every_mute_shortcut_registers_and_none_is_a_push_to_talk_one() {
+    for key in MUTE_KEYS {
+        let shortcut: rune::Shortcut = key.parse().unwrap_or_else(|_| panic!("{key} parses"));
+        assert!(shortcut.keycaps().len() >= 2, "{key} has a modifier");
+        for talk in TALK_KEYS {
+            assert_ne!(shortcut, talk.parse::<rune::Shortcut>().unwrap(), "{key} isn't push to talk's {talk}");
+        }
+    }
+}
+
+#[test]
+fn the_mute_shortcut_is_taken_only_during_a_call_and_toggles_mute() {
+    let mut s = Shell::default();
+    super::change(&mut s, |p| p.mute_shortcut = true);
+    assert_eq!(super::mute_wanted(&s), None, "no call, no shortcut");
+    // Pressed outside a call, it does nothing.
+    crate::calls::mute_shortcut(&mut s);
+    assert!(!crate::calls::silent(&s));
+    crate::calls::sample::show(&mut s);
+    super::sync_mute(&mut s);
+    assert_eq!(super::mute_wanted(&s), Some(MUTE_KEYS[0]));
+    let before = crate::calls::silent(&s);
+    crate::calls::mute_shortcut(&mut s);
+    assert_eq!(crate::calls::silent(&s), !before, "a press mutes or unmutes");
+    crate::calls::mute_shortcut(&mut s);
+    assert_eq!(crate::calls::silent(&s), before, "and the next press puts it back");
+    super::change(&mut s, |p| p.mute_key = MUTE_KEYS[2].to_owned());
+    assert_eq!(super::mute_wanted(&s), Some(MUTE_KEYS[2]));
+    // Push to talk alongside it takes its own shortcut.
+    super::change(&mut s, |p| p.push_to_talk = true);
+    assert_eq!(super::talk_wanted(&s), Some(TALK_KEYS[0]));
+    assert_eq!(super::mute_wanted(&s), Some(MUTE_KEYS[2]));
+    super::change(&mut s, |p| p.mute_shortcut = false);
+    assert_eq!(super::mute_wanted(&s), None);
 }
 
 #[test]
