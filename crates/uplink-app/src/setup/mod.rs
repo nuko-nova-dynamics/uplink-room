@@ -75,6 +75,9 @@ pub struct Setup {
     bridge: Option<Watch>,
     /// You signed out of this computer, so the sign-in step says so.
     signed_out: bool,
+    /// The team step opened from the rail's Add a team, beside the teams you have, so a reload of
+    /// your teams leaves it open rather than starting the first-run setup.
+    adding: bool,
 }
 
 impl Setup {
@@ -218,6 +221,7 @@ impl Setup {
         };
         self.step = step;
         self.held = false;
+        self.adding &= step == Some(Step::Team);
     }
 
     /// The first-run setup's steps on this computer: Permissions only where there are any to ask.
@@ -335,7 +339,7 @@ pub fn teams_loaded(s: &mut Shell, me: &str) {
         return;
     }
     let done = s.setup.prefs.as_ref().and_then(|prefs| prefs.get::<bool>(ONBOARDED)).unwrap_or(false);
-    if s.setup.step == Some(Step::Team) || (!done && s.setup.step.is_none()) {
+    if (s.setup.step == Some(Step::Team) && !s.setup.adding) || (!done && s.setup.step.is_none()) {
         first_run(s);
         if made_or_joined {
             hold_welcome(s);
@@ -382,6 +386,15 @@ pub fn first_run(s: &mut Shell) {
     };
     setup.machine = TextEdit::new(name);
     check_link(s);
+}
+
+/// The rail's Add a team: the step for making or joining one, which Not now closes.
+pub fn add_team(s: &mut Shell) {
+    let setup = &mut s.setup;
+    setup.problem = None;
+    setup.tried = None;
+    setup.show(Some(Step::Team));
+    setup.adding = true;
 }
 
 /// Runs `uplink login`, which signs you in in the browser and saves the sign-in for the app and

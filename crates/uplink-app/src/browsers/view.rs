@@ -11,7 +11,7 @@ use super::{
     set_access, set_keep, set_start_access, shown, start, start_with, take_wheel, toggle_panel,
 };
 use crate::icons;
-use crate::inbox::{ago, button, local, wall_ms};
+use crate::inbox::{button, local, wall_ms};
 use crate::look::{
     BODY, BUTTON_HOVER, CURRENT, FAINT, HEAD_HEIGHT, HOVER, LINE, LIVE, MUTED, PANEL_WIDTH, RAISED, SIDEBAR, SMALL,
     STRONG, TEXT, TITLE, WAIT, color, pressable, spinning,
@@ -365,12 +365,9 @@ fn kept_text(keep: Keep, expires_at: Option<f64>) -> String {
     }
 }
 
-/// "just now", "3m ago" (lib/format.ts, `agoText`).
+/// "just now", "3m ago" (lib/format.ts, `agoText`), or past a week "on Nov 28, 4:51 AM".
 fn ago_text(ms: f64, now_ms: f64) -> String {
-    match ago(ms, now_ms).as_str() {
-        "now" => "just now".into(),
-        short => format!("{short} ago"),
-    }
+    crate::inbox::ago_said(ms, now_ms)
 }
 
 /// The channel's saved logins, and what was forgotten lately (SavedLogins.tsx, `SavedLoginsList`).
