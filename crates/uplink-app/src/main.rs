@@ -558,6 +558,8 @@ fn main() {
         }
         // Before the window opens: on Windows it names the process the taskbar groups under.
         notify::register();
+        // So the first sound already knows whether the system asks for quiet.
+        sounds::start();
     }
     let app = App::new(AppSpec {
         min_size: Some(MIN_SIZE),

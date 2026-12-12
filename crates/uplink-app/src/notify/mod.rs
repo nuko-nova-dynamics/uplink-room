@@ -311,7 +311,7 @@ pub(crate) fn arrived(s: &mut Shell, team: &str, answer: Answer) {
     }
     // Levels changed since the room wrote the alert count: the shown team's channels know them.
     let shown_team = s.team_id() == Some(team);
-    let viewing = s.people.focused().then(|| s.chat.open_id()).flatten();
+    let viewing = s.chat.viewing(s.place, s.people.focused());
     let chat = &s.chat;
     let fresh = allowed(fresh, |id| shown_team.then(|| chat.level(id)).flatten(), viewing);
     if fresh.is_empty() {

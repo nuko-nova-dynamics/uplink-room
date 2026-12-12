@@ -477,6 +477,11 @@ impl Channel {
         }
     }
 
+    /// Its counts, as the sounds and the app icon take them.
+    fn counts(&self) -> crate::sounds::Unread {
+        crate::sounds::Unread { channel_id: self.channel_id.clone(), kind: self.kind.clone(), unread: self.unread, mentions: self.mentions, notify: self.notify.clone() }
+    }
+
     /// Set to nothing: the sidebar marks it muted.
     fn muted(&self) -> bool {
         self.notify.as_deref() == Some("none")
@@ -563,10 +568,7 @@ impl Chat {
                 s.chat.apply_channels(answer);
                 // The first list is what was already waiting: only what comes after it chimes.
                 if let (Some(before), Some(after)) = (before, s.chat.unread_counts()) {
-                    let viewing = s.people.focused().then(|| s.chat.open_id().map(str::to_owned)).flatten();
-                    if let Some(sound) = crate::sounds::for_messages(&before, &after, viewing.as_deref()) {
-                        crate::sounds::play(s, sound);
-                    }
+                    chime(s, &before, &after);
                 }
                 open_opening(s);
                 mark_read(s);
@@ -608,10 +610,23 @@ impl Chat {
         self.members_problem.as_deref()
     }
 
-    /// Each conversation's unread counts, for the sounds; None before the room's first list.
+    /// Each conversation's unread counts, your Pairs' too, for the sounds and the app icon; None
+    /// before the room's first list of the team's.
     pub(crate) fn unread_counts(&self) -> Option<Vec<crate::sounds::Unread>> {
         let channels = self.channels.as_ref()?;
-        Some(channels.iter().map(|c| crate::sounds::Unread { channel_id: c.channel_id.clone(), kind: c.kind.clone(), unread: c.unread, mentions: c.mentions, notify: c.notify.clone() }).collect())
+        Some(channels.iter().chain(&self.pairs).map(Channel::counts).collect())
+    }
+
+    /// Your Pairs' unread counts, for the sounds.
+    pub(crate) fn pair_counts(&self) -> Vec<crate::sounds::Unread> {
+        self.pairs.iter().map(Channel::counts).collect()
+    }
+
+    /// The conversation shown in a window that has the focus, where a message arriving makes no
+    /// sound: you see it arrive. A terminal or Space shown over the conversation keeps it for
+    /// Back, but hides it.
+    pub(crate) fn viewing(&self, place: Place, focused: bool) -> Option<&str> {
+        (focused && place == Place::Conversation).then(|| self.open_id()).flatten()
     }
 
     pub(crate) fn apply_channels(&mut self, answer: Answer) {
@@ -1007,6 +1022,15 @@ pub(crate) fn open_when_listed(s: &mut Shell, id: &str) {
 /// What's new in your Pairs changed: the one open is read as you see it.
 pub(crate) fn pairs_changed(s: &mut Shell) {
     mark_read(s);
+}
+
+/// Plays the sound for what came in between two lists of conversations' counts, unless it's in
+/// the conversation you're looking at.
+pub(crate) fn chime(s: &mut Shell, before: &[crate::sounds::Unread], after: &[crate::sounds::Unread]) {
+    let viewing = s.chat.viewing(s.place, s.people.focused());
+    if let Some(sound) = crate::sounds::for_messages(before, after, viewing) {
+        crate::sounds::play(s, sound);
+    }
 }
 
 /// Opens a conversation at one of its messages, highlighted: among the messages around it when

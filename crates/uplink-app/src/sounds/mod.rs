@@ -220,8 +220,11 @@ pub struct Sounds {
     pub player: Player,
     /// When each sound last played.
     last: Vec<(Sound, Instant)>,
-    /// When the ring now playing started.
+    /// When the ask now ringing started to ring. The ring plays while nothing asks for quiet, and
+    /// picks up again if the quiet ends before [`RING_FOR`] has passed.
     ringing_since: Option<Instant>,
+    /// Whether the ring's loop is playing.
+    ring_on: bool,
     /// The ask to join that is ringing, so a new one rings afresh and a stopped one stays quiet.
     ring_for: Option<String>,
 }
@@ -251,6 +254,12 @@ impl Sounds {
     }
 }
 
+/// Starts asking the system whether it wants quiet, as the app starts, so the first sound goes by
+/// its answer.
+pub fn start() {
+    quiet::start();
+}
+
 /// Reads the settings from this computer's preferences.
 pub fn load(s: &mut Shell) {
     let prefs = crate::setup::prefs(s).get::<Prefs>(KEY).unwrap_or_default();
@@ -278,7 +287,7 @@ pub fn change(s: &mut Shell, change: impl FnOnce(&mut Prefs)) {
     let stop_ring = !(prefs.on && !prefs.paused && prefs.kind_on(Kind::Ring));
     s.sounds.prefs = Some(prefs);
     if stop_ring {
-        s.sounds.player.stop(Sound::Ring);
+        s.sounds.stop_ring();
     }
 }
 
@@ -300,7 +309,8 @@ pub fn play(s: &mut Shell, sound: Sound) {
 /// Plays `sound` from Settings, to hear it: at the volume set, even with its kind off or paused.
 pub fn preview(s: &mut Shell, sound: Sound) {
     let gain = s.sounds.prefs().volume.clamp(0.0, 1.0) * sound.level();
-    s.sounds.player.stop(Sound::Ring);
+    s.sounds.stop_ring();
+    s.sounds.ringing_since = None;
     s.sounds.player.play(sound, gain, false);
 }
 
@@ -309,11 +319,16 @@ pub fn preview(s: &mut Shell, sound: Sound) {
 /// instead, so it doesn't talk over the call.
 pub fn ring(s: &mut Shell, invite: Option<String>, in_call: bool) {
     let sounds = &mut s.sounds;
+    // In a call now, perhaps another than the one asked into: the ring stops, not to talk over it.
+    if in_call {
+        sounds.stop_ring();
+        sounds.ringing_since = None;
+    }
     if invite == sounds.ring_for {
         return;
     }
     sounds.ring_for = invite.clone();
-    sounds.player.stop(Sound::Ring);
+    sounds.stop_ring();
     sounds.ringing_since = None;
     if invite.is_none() {
         return;
@@ -323,40 +338,64 @@ pub fn ring(s: &mut Shell, invite: Option<String>, in_call: bool) {
     }
     let now = Instant::now();
     let sounds = &mut s.sounds;
-    if !sounds.allowed(Sound::Ring) {
-        return;
-    }
-    sounds.played(Sound::Ring, now);
-    let gain = sounds.prefs().volume.clamp(0.0, 1.0);
     if in_call {
-        sounds.player.play(Sound::Mention, gain * 0.8, false);
+        if sounds.allowed(Sound::Ring) {
+            sounds.played(Sound::Ring, now);
+            let gain = sounds.prefs().volume.clamp(0.0, 1.0);
+            sounds.player.play(Sound::Mention, gain * 0.8, false);
+        }
     } else {
         sounds.ringing_since = Some(now);
-        sounds.player.play(Sound::Ring, gain, true);
+        sounds.ring_now(now);
+    }
+}
+
+impl Sounds {
+    /// Plays the ring's loop while the ask rings and nothing asks for quiet, and stops it while
+    /// something does.
+    fn ring_now(&mut self, now: Instant) {
+        let wanted = self
+            .ringing_since
+            .is_some_and(|since| now.duration_since(since) < RING_FOR)
+            && self.allowed(Sound::Ring);
+        if wanted && !self.ring_on {
+            self.played(Sound::Ring, now);
+            let gain = self.prefs().volume.clamp(0.0, 1.0);
+            self.player.play(Sound::Ring, gain, true);
+            self.ring_on = true;
+        } else if !wanted {
+            self.stop_ring();
+        }
+    }
+
+    fn stop_ring(&mut self) {
+        self.player.stop(Sound::Ring);
+        self.ring_on = false;
     }
 }
 
 /// You answered the ask `invite`: its ring stops, and stays stopped while the join goes through.
 pub fn answered(s: &mut Shell, invite: &str) {
     let sounds = &mut s.sounds;
-    sounds.player.stop(Sound::Ring);
+    sounds.stop_ring();
     sounds.ringing_since = None;
     sounds.ring_for = Some(invite.to_owned());
 }
 
-/// Ends a ring that has gone on too long, and closes the output once nothing has played for a
-/// while, waking again until it has. Nothing here shows, so it never asks for the view again.
+/// Ends a ring that has gone on too long, quiets it while the system asks for quiet (and brings
+/// it back if that ends first), and closes the output once nothing has played for a while, waking
+/// again until it has. Nothing here shows, so it never asks for the view again.
 pub fn poll(s: &mut Shell, tx: &mut Tx) -> bool {
     let now = Instant::now();
     let sounds = &mut s.sounds;
-    if sounds
-        .ringing_since
-        .is_some_and(|since| now.duration_since(since) >= RING_FOR)
-    {
-        sounds.player.stop(Sound::Ring);
-        sounds.ringing_since = None;
+    if sounds.ringing_since.is_some() {
+        sounds.ring_now(now);
+        if sounds.ringing_since.is_some_and(|since| now.duration_since(since) >= RING_FOR) {
+            sounds.ringing_since = None;
+        }
     }
-    if sounds.player.tidy(now) {
+    let ringing = sounds.ringing_since.is_some();
+    if sounds.player.tidy(now) || ringing {
         tx.wake_after_key(WAKE, Duration::from_millis(500));
     }
     false
@@ -386,11 +425,12 @@ pub fn for_messages(before: &[Unread], after: &[Unread], viewing: Option<&str>) 
         let was = before.iter().find(|b| b.channel_id == now.channel_id);
         let (unread, mentions) = was.map_or((0, 0), |was| (was.unread, was.mentions));
         let more = now.unread > unread;
-        let sound = if more && now.kind == "direct" {
+        let all = now.notify.as_deref() != Some("mentions");
+        let sound = if more && all && now.kind == "direct" {
             Some(Sound::Direct)
         } else if now.mentions > mentions {
             Some(Sound::Mention)
-        } else if more && now.notify.as_deref() != Some("mentions") {
+        } else if more && all {
             Some(Sound::Message)
         } else {
             None

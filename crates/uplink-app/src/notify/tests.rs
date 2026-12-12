@@ -200,6 +200,17 @@ fn the_icon_count_follows_the_sidebar() {
     assert_eq!(rt.state.notify.badge, Some(2));
 }
 
+#[test]
+fn the_icon_counts_your_pairs_too() {
+    let mut rt = Runtime::new(shell(), view, (1920.0, 1080.0), Env::new(true, 1.0));
+    rt.update(|s, tx| {
+        crate::pairs::show_sample(s);
+        poll(s, tx);
+    });
+    // The sidebar's six, and the sample Pair with Ana's two.
+    assert_eq!(rt.state.notify.badge, Some(2 + 4 + 2));
+}
+
 fn settle(rt: &mut Runtime<Shell>) {
     for _ in 0..30 {
         rt.frame(1.0 / 60.0);
