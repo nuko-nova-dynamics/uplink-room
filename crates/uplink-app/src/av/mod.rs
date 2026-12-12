@@ -32,6 +32,10 @@ pub const CALL_MEDIA: bool = cfg!(feature = "livekit");
 /// none is a key typed on its own.
 pub const TALK_KEYS: [&str; 4] = ["ctrl+shift+space", "ctrl+alt+space", "alt+shift+space", "ctrl+alt+m"];
 
+/// The shortcuts the mute shortcut offers: each with a modifier, and none of `TALK_KEYS`, so
+/// both can be on at once.
+pub const MUTE_KEYS: [&str; 3] = ["ctrl+shift+m", "alt+shift+m", "ctrl+alt+u"];
+
 /// A device picked, by its id and its name, so one that's gone can still be named.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Choice {
@@ -67,6 +71,10 @@ pub struct Prefs {
     pub push_to_talk: bool,
     /// The push to talk shortcut, one of `TALK_KEYS`, as Rune writes it.
     pub talk_key: String,
+    /// A shortcut that mutes and unmutes you in a call, from any app.
+    pub mute_shortcut: bool,
+    /// The mute shortcut, one of `MUTE_KEYS`, as Rune writes it.
+    pub mute_key: String,
 }
 
 impl Default for Prefs {
@@ -80,6 +88,8 @@ impl Default for Prefs {
             auto_gain: true,
             push_to_talk: false,
             talk_key: TALK_KEYS[0].to_owned(),
+            mute_shortcut: false,
+            mute_key: MUTE_KEYS[0].to_owned(),
         }
     }
 }
@@ -161,15 +171,16 @@ pub struct AudioVideo {
     pub problem: Option<String>,
     /// Counts each test and preview started, so one that opens after it was stopped is dropped.
     generation: u64,
-    talk: Talk,
+    talk: Grab,
+    mute: Grab,
     /// The call's audio, held while the page shows to list the speakers.
     #[cfg(feature = "livekit")]
     audio: Option<livekit::prelude::PlatformAudio>,
 }
 
-/// Push to talk's shortcut: registered while you're in a call with push to talk on.
+/// A global shortcut the app takes only during a call: push to talk's, or the mute shortcut.
 #[derive(Default)]
-struct Talk {
+struct Grab {
     /// The shortcut registered or being registered.
     wanted: Option<String>,
     id: Option<ShortcutId>,
@@ -216,6 +227,7 @@ pub fn change(s: &mut Shell, change: impl FnOnce(&mut Prefs)) {
         start_preview(s);
     }
     sync_talk(s);
+    sync_mute(s);
 }
 
 /// The page is showing.
@@ -228,6 +240,7 @@ fn showing(s: &Shell) -> bool {
 /// shortcut registered only during a call.
 pub fn poll(s: &mut Shell, tx: &mut Tx) -> bool {
     sync_talk(s);
+    sync_mute(s);
     if !showing(s) {
         let open = s.av.testing || s.av.previewing || s.av.listed;
         if open {
@@ -524,17 +537,82 @@ fn sync_talk(s: &mut Shell) {
 /// Settings and the call say why.
 fn talk_failed(s: &mut Shell, key: &str, error: &ShortcutError, owner: Option<String>) {
     crate::calls::push_to_talk(s, None);
+    let why = why_not(key, error, owner);
+    let problem = format!("Push to talk is off for this call: {why}. Pick another shortcut in Settings, Audio & video.");
+    s.av.problem = Some(problem.clone());
+    crate::calls::note(s, problem);
+}
+
+/// Registers the mute shortcut while you're in a call with it on, and lets it go otherwise, as
+/// push to talk's. Each press mutes or unmutes you, as the user bar's mute button does.
+fn sync_mute(s: &mut Shell) {
+    let prefs = s.av.prefs();
+    let wanted = (prefs.mute_shortcut && crate::calls::in_call(s)).then_some(prefs.mute_key);
+    if wanted == s.av.mute.wanted {
+        return;
+    }
+    let mute = &mut s.av.mute;
+    mute.generation += 1;
+    mute.wanted = wanted.clone();
+    let old = mute.id.take();
+    let handle = crate::setup::handle(s);
+    if let (Some(old), Some(handle)) = (old, handle.clone()) {
+        std::thread::spawn(move || {
+            let _ = handle.unregister_shortcut(old);
+        });
+    }
+    let (Some(key), Some(handle)) = (wanted, handle) else { return };
+    let generation = s.av.mute.generation;
+    let Ok(shortcut) = key.parse::<Shortcut>() else {
+        mute_failed(s, &key, &ShortcutError::InvalidAccelerator(key.clone()), None);
+        return;
+    };
+    std::thread::spawn(move || {
+        let pressed = |s: &mut Shell, _: &mut Tx| crate::calls::mute_shortcut(s);
+        let result = handle.register_shortcut_named(shortcut.clone(), "toggle-mute", "Mute or unmute", pressed);
+        let owner = if result == Err(ShortcutError::Conflict) { handle.shortcut_owner(&shortcut) } else { None };
+        let late = handle.clone();
+        handle.update(move |s, _| {
+            if s.av.mute.generation != generation {
+                if let Ok(id) = result {
+                    std::thread::spawn(move || {
+                        let _ = late.unregister_shortcut(id);
+                    });
+                }
+                return;
+            }
+            match result {
+                Ok(id) => s.av.mute.id = Some(id),
+                Err(error) => mute_failed(s, &key, &error, owner),
+            }
+        });
+    });
+}
+
+/// Why a shortcut couldn't be registered, in words.
+fn why_not(key: &str, error: &ShortcutError, owner: Option<String>) -> String {
     let said = keys_said(key);
-    let why = match (error, owner) {
+    match (error, owner) {
         (ShortcutError::Conflict, Some(owner)) => format!("{said} is in use by {owner}"),
         (ShortcutError::Conflict, None) => format!("{said} is in use by another app"),
         (ShortcutError::PermissionDenied, _) => format!("{said} wasn't allowed by your desktop"),
         (ShortcutError::Unsupported, _) => "this desktop doesn't support global shortcuts".to_owned(),
         _ => format!("{said} couldn't be set up"),
-    };
-    let problem = format!("Push to talk is off for this call: {why}. Pick another shortcut in Settings, Audio & video.");
+    }
+}
+
+/// The mute shortcut couldn't be registered: the mute button still works, and Settings and the
+/// call say why.
+fn mute_failed(s: &mut Shell, key: &str, error: &ShortcutError, owner: Option<String>) {
+    let problem = format!("The mute shortcut is off for this call: {}. Pick another in Settings, Audio & video.", why_not(key, error, owner));
     s.av.problem = Some(problem.clone());
     crate::calls::note(s, problem);
+}
+
+/// The mute shortcut as registered now, for tests.
+#[cfg(test)]
+pub fn mute_wanted(s: &Shell) -> Option<&str> {
+    s.av.mute.wanted.as_deref()
 }
 
 /// Whether push to talk's shortcut is registered now, for tests.

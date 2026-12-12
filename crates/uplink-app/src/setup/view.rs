@@ -195,6 +195,8 @@ fn sign_in(setup: &Setup) -> (String, Vec<El>) {
     )];
     if setup.busy {
         body.push(hint("Finish signing in in your browser, then come back here."));
+    } else if setup.signed_out {
+        body.push(hint("You're signed out. Sign in with any account. If your browser signs you straight back in, sign out of Uplink Room there first to use another.").key("setup/signed-out"));
     }
     ("Sign in to Uplink Room".into(), body)
 }

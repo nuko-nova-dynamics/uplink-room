@@ -827,6 +827,25 @@ fn toggle_mute(s: &mut Shell) {
     crate::sounds::play(s, sound);
 }
 
+/// The mute shortcut, from any app: mutes or unmutes you as the user bar's button does, only
+/// while you're in a call.
+pub(crate) fn mute_shortcut(s: &mut Shell) {
+    if in_call(s) {
+        toggle_mute(s);
+    }
+}
+
+/// Whether you're muted, deafened or not, for tests.
+#[cfg(test)]
+pub(crate) fn silent(s: &Shell) -> bool {
+    s.calls.silent()
+}
+
+/// Leaves the call you're in, if any, as Leave does: signing out leaves it first.
+pub(crate) fn leave_now(s: &mut Shell) {
+    hang_up(s, true);
+}
+
 /// Deafen, from the user bar: you hear nobody, and nobody hears you.
 fn toggle_deafen(s: &mut Shell) {
     s.calls.deafened = !s.calls.deafened;

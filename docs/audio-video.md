@@ -1,7 +1,7 @@
 # Audio & video
 
 Settings, Audio & video (under You, after Sounds) holds the microphone, speaker and camera calls
-use, how a call cleans up your voice, and push to talk. The gear in the call bar opens it during
+use, how a call cleans up your voice, push to talk and the mute shortcut. The gear in the call bar opens it during
 a call. Everything is kept on this computer under the `audioVideo` key of the app's preferences,
 and a call you're in follows a change at once.
 
@@ -51,6 +51,17 @@ Ctrl+Alt+M; on a Mac, Ctrl stands for Control) and is taken from other apps only
 a call. If the desktop refuses it (another app has it, or the desktop has no global shortcuts,
 as on some Wayland desktops), the microphone works as without push to talk and the call and the
 page say why.
+
+## Mute shortcut
+
+The mute shortcut, off until you turn it on, mutes or unmutes you in a call, whichever app is in
+front, as the call bar's microphone button does. It's one of three presets (Ctrl+Shift+M,
+Alt+Shift+M, Ctrl+Alt+U), none of them a push to talk preset, so both can be on. Like push to
+talk it's taken from other apps only while you're in a call, and if the desktop refuses it the
+page says why and you mute with the button.
+
+Settings, Keyboard shortcuts (under App) lists both once they're on, with the app's other
+shortcuts.
 
 ## Devices that come and go
 

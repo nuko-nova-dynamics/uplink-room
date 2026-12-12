@@ -3,11 +3,16 @@
 //! page reads the room live while it's shown and acts through the Room API: members and invites,
 //! agents with their keys, scopes, webhook, MCP Events and A2A endpoint, the hosted assistants
 //! that join through the connector, GitHub, the team's machines and your profiles on them, your
-//! notifications, privacy, command line sign-ins and diagnostics. A secret the room shows once (a new agent key, an invite's token) is held only
+//! notifications, privacy, command line sign-ins and diagnostics, the team's call quality limit,
+//! your account (signing out, leaving the team), and the app on this computer (its version and
+//! updates, Open at Login, the command line on PATH, and its keyboard shortcuts). A secret the room shows once (a new agent key, an invite's token) is held only
 //! while its page shows it, with a Copy button, and goes when the page closes.
 
+mod account;
 mod agents;
+mod app;
 mod audio_video;
+mod calls;
 mod connectors;
 mod github;
 mod machines;
@@ -46,30 +51,38 @@ pub enum Section {
     Agents,
     Connectors,
     GitHub,
+    Calls,
     Machines,
     Profiles,
+    Account,
     Notifications,
     Sounds,
     AudioVideo,
     Privacy,
     CommandLine,
+    General,
+    Shortcuts,
     Diagnostics,
 }
 
 impl Section {
     /// In the order the list shows them, under their group's heading.
-    const ALL: [(Section, &'static str); 12] = [
+    const ALL: [(Section, &'static str); 16] = [
         (Section::Members, "Team"),
         (Section::Agents, "Team"),
         (Section::Connectors, "Team"),
         (Section::GitHub, "Team"),
+        (Section::Calls, "Team"),
         (Section::Machines, "Machines"),
         (Section::Profiles, "Machines"),
+        (Section::Account, "You"),
         (Section::Notifications, "You"),
         (Section::Sounds, "You"),
         (Section::AudioVideo, "You"),
         (Section::Privacy, "You"),
         (Section::CommandLine, "You"),
+        (Section::General, "App"),
+        (Section::Shortcuts, "App"),
         (Section::Diagnostics, "App"),
     ];
 
@@ -79,13 +92,17 @@ impl Section {
             Section::Agents => "Agents",
             Section::Connectors => "Connectors",
             Section::GitHub => "GitHub",
+            Section::Calls => "Calls",
             Section::Machines => "Machines",
             Section::Profiles => "Profiles",
+            Section::Account => "Account",
             Section::Notifications => "Notifications",
             Section::Sounds => "Sounds",
             Section::AudioVideo => "Audio & video",
             Section::Privacy => "Privacy",
             Section::CommandLine => "Command line",
+            Section::General => "General",
+            Section::Shortcuts => "Keyboard shortcuts",
             Section::Diagnostics => "Diagnostics",
         }
     }
@@ -96,13 +113,17 @@ impl Section {
             Section::Agents => "agents",
             Section::Connectors => "connectors",
             Section::GitHub => "github",
+            Section::Calls => "calls",
             Section::Machines => "machines",
             Section::Profiles => "profiles",
+            Section::Account => "account",
             Section::Notifications => "notifications",
             Section::Sounds => "sounds",
             Section::AudioVideo => "audio-video",
             Section::Privacy => "privacy",
             Section::CommandLine => "command-line",
+            Section::General => "general",
+            Section::Shortcuts => "shortcuts",
             Section::Diagnostics => "diagnostics",
         }
     }
@@ -113,13 +134,17 @@ impl Section {
             Section::Agents => &icons::TERMINAL,
             Section::Connectors => &icons::LINK,
             Section::GitHub => &icons::FOLDER,
+            Section::Calls => &icons::PHONE,
             Section::Machines => &icons::COMPUTER,
             Section::Profiles => &icons::LOCK,
+            Section::Account => &icons::USER,
             Section::Notifications => &icons::INBOX,
             Section::Sounds => &icons::VOLUME,
             Section::AudioVideo => &icons::HEADPHONES,
             Section::Privacy => &icons::EYE,
             Section::CommandLine => &icons::TERMINAL,
+            Section::General => &icons::SETTINGS,
+            Section::Shortcuts => &icons::BULB,
             Section::Diagnostics => &icons::ALERT,
         }
     }
@@ -141,6 +166,8 @@ pub struct Settings {
     pub(crate) machines: machines::Page,
     pub(crate) profiles: profiles::Page,
     pub(crate) you: you::Page,
+    pub(crate) calls: calls::Page,
+    pub(crate) account: account::Page,
     /// The room's MCP address, for hosted assistants to add.
     address: Option<String>,
     /// The room's Convex address, which a machine's bridge pairs with.
@@ -214,6 +241,11 @@ impl Settings {
             }
         }
     }
+}
+
+/// Shows `problem` over the page, as a refusal from the room shows.
+pub(crate) fn show_problem(s: &mut Shell, problem: String) {
+    s.settings.refused(problem);
 }
 
 /// Opens Settings at the page it was last on.
@@ -314,7 +346,7 @@ fn start(s: &mut Shell) {
     let settings = &mut s.settings;
     let team = settings.team.clone();
     let mut queries: Vec<(&'static str, bool, Apply)> = Vec::new();
-    if matches!(settings.section, Section::Members | Section::Agents | Section::Machines | Section::Profiles) {
+    if matches!(settings.section, Section::Members | Section::Agents | Section::Calls | Section::Machines | Section::Profiles | Section::Account) {
         queries.push(("teams.members", true, |s, a| s.members = s.take(a).or(s.members.take())));
     }
     match settings.section {
@@ -340,7 +372,8 @@ fn start(s: &mut Shell) {
             queries.push(("machines.list", true, |s, a| s.machines.list = s.take(a)));
         }
         Section::CommandLine => queries.push(("people.signIns", false, |s, a| s.you.sign_ins = s.take(a))),
-        Section::Sounds | Section::AudioVideo | Section::Privacy | Section::Diagnostics => {}
+        Section::Calls => queries.push(("teams.settings", true, |s, a| s.calls.settings = s.take(a))),
+        Section::Account | Section::Sounds | Section::AudioVideo | Section::Privacy | Section::General | Section::Shortcuts | Section::Diagnostics => {}
     }
     for (function, in_team, apply) in queries {
         let args = if in_team {
@@ -474,13 +507,17 @@ pub fn view(s: &Shell) -> El {
         Section::Agents => agents::view(s),
         Section::Connectors => connectors::view(s),
         Section::GitHub => github::view(s),
+        Section::Calls => calls::view(s),
         Section::Machines => machines::view(s),
         Section::Profiles => profiles::view(s),
+        Section::Account => account::view(s),
         Section::Notifications => you::notifications(s),
         Section::Sounds => sounds::view(s),
         Section::AudioVideo => audio_video::view(s),
         Section::Privacy => you::privacy(),
         Section::CommandLine => you::command_line(s),
+        Section::General => app::general(s),
+        Section::Shortcuts => app::shortcuts(s),
         Section::Diagnostics => you::diagnostics(s),
     };
     let mut pane = col().key("settings/pane").w_full().max_w(PANE_WIDTH).px(24.0).py(20.0).gap(16.0);
