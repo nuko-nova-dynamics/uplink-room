@@ -30,6 +30,9 @@ const TICK: WakeKey = WakeKey::new(6);
 pub struct Pairs {
     /// Your Pairs, newest first (`pairs.list`), none before the first answer.
     list: Option<Vec<Pair>>,
+    /// Whether the watch has answered since this sign-in: its first answer is what was already
+    /// waiting, and makes no sound.
+    listed: bool,
     watch: Option<crate::room::Watch>,
     /// Which sign-in the watch is for, counted from the app's start, so what the last sign-in's
     /// watch sent just before it stopped is dropped.
@@ -189,19 +192,30 @@ pub fn forget(s: &mut Shell) {
     sync(s);
 }
 
-/// The room's list of your Pairs.
-fn apply_list(s: &mut Shell, answer: Answer) {
+/// The room's list of your Pairs, with a sound for a new message in one after the first list.
+pub(crate) fn apply_list(s: &mut Shell, answer: Answer) {
     if let Ok(list) = answer.and_then(|v| serde_json::from_value::<Vec<Pair>>(v).map_err(|e| e.to_string())) {
+        let before = s.pairs.listed.then(|| s.chat.pair_counts());
+        s.pairs.listed = true;
         s.pairs.list = Some(list);
-        sync(s);
+        hand_over(s);
+        if let Some(before) = before {
+            let after = s.chat.pair_counts();
+            chat::chime(s, &before, &after);
+        }
+        chat::pairs_changed(s);
     }
 }
 
 /// Hands the conversation view your Pairs as they are now.
 fn sync(s: &mut Shell) {
+    hand_over(s);
+    chat::pairs_changed(s);
+}
+
+fn hand_over(s: &mut Shell) {
     let rooms = s.pairs.list.iter().flatten().map(Pair::room).collect();
     s.chat.set_pairs(rooms);
-    chat::pairs_changed(s);
 }
 
 /// Puts a Pair the room just answered with first in the list, until `pairs.list` has it.
@@ -829,6 +843,45 @@ mod tests {
         rt.click("pair/pair-ana");
         rt.update(|s, _| s.chat.apply_pair_messages("pair-ana", Ok(sample::pair_messages())));
         settle(rt);
+    }
+
+    /// The room's list with one Pair, `pair-x`, with `unread` new messages up to `seq`.
+    fn one_pair(unread: usize, seq: f64) -> serde_json::Value {
+        let people = json!([{ "id": "pp-julio", "name": "Julio", "you": true }, { "id": "pp-ana", "name": "Ana Ruiz" }]);
+        json!([{ "pairId": "pair-x", "seq": seq, "unread": unread, "people": people }])
+    }
+
+    fn played(s: &Shell) -> &[crate::sounds::Sound] {
+        &s.sounds.player.played
+    }
+
+    #[test]
+    fn a_new_message_in_a_pair_chimes_after_the_first_list() {
+        let mut s = Shell::default();
+        crate::sounds::change(&mut s, |p| p.follow_system = false);
+        s.people.window_focus(false);
+        pairs::apply_list(&mut s, Ok(one_pair(2, 4.0)));
+        assert!(played(&s).is_empty(), "the first list is what was already waiting");
+        pairs::apply_list(&mut s, Ok(one_pair(2, 4.0)));
+        assert!(played(&s).is_empty());
+        pairs::apply_list(&mut s, Ok(one_pair(3, 5.0)));
+        assert_eq!(played(&s), [crate::sounds::Sound::Message]);
+    }
+
+    #[test]
+    fn the_pair_youre_looking_at_is_quiet_but_not_behind_a_terminal() {
+        let mut s = Shell::default();
+        crate::sounds::change(&mut s, |p| p.follow_system = false);
+        s.people.window_focus(true);
+        pairs::apply_list(&mut s, Ok(one_pair(0, 1.0)));
+        super::open_pair(&mut s, "pair-x");
+        assert!(s.place == Place::Conversation);
+        pairs::apply_list(&mut s, Ok(one_pair(1, 2.0)));
+        assert!(played(&s).is_empty(), "you see it arrive");
+        // A terminal over the conversation keeps it open for Back, but you don't see it.
+        s.place = Place::Terminal;
+        pairs::apply_list(&mut s, Ok(one_pair(2, 3.0)));
+        assert_eq!(played(&s), [crate::sounds::Sound::Message]);
     }
 
     #[test]

@@ -1,35 +1,65 @@
 //! Whether the system is asking apps to be quiet: Focus or Do Not Disturb on the Mac, and Do
-//! Not Disturb on GNOME. Windows isn't asked (see `ask`). Asked on a
-//! background thread at most every [`EVERY`], so playing a sound never waits on it.
+//! Not Disturb on GNOME. Windows isn't asked (see `ask`). Asked on a background thread as the app
+//! starts and every [`EVERY`] after, so playing a sound never waits on it and never goes by an
+//! answer older than that.
 //!
-//! What can't be read counts as not quiet: the app's own "Pause sounds" covers the rest.
+//! Until the first answer comes, the system counts as quiet: a sound waits a moment for it, and
+//! stays quiet if it still hasn't come. What can't be read counts as not quiet: the app's own
+//! "Pause sounds" covers the rest.
 
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::time::Duration;
 
 const EVERY: Duration = Duration::from_secs(20);
 
-static QUIET: AtomicBool = AtomicBool::new(false);
-/// When the last check started, in seconds since 1970.
-static ASKED: AtomicU64 = AtomicU64::new(0);
+/// How long a sound waits for the first answer.
+const FIRST: Duration = Duration::from_millis(300);
 
-/// The last answer, starting a fresh check in the background when it's older than [`EVERY`].
-pub fn system_quiet() -> bool {
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs());
-    let asked = ASKED.load(Ordering::Relaxed);
-    if now.saturating_sub(asked) >= EVERY.as_secs()
-        && ASKED
-            .compare_exchange(asked, now, Ordering::Relaxed, Ordering::Relaxed)
-            .is_ok()
-    {
-        std::thread::Builder::new()
-            .name("sounds-quiet".into())
-            .spawn(|| QUIET.store(ask(), Ordering::Relaxed))
-            .ok();
+const UNKNOWN: u8 = 0;
+const LOUD: u8 = 1;
+const QUIET: u8 = 2;
+
+static STATE: AtomicU8 = AtomicU8::new(UNKNOWN);
+static STARTED: AtomicBool = AtomicBool::new(false);
+
+/// Starts asking, once: now, and every [`EVERY`] after, for as long as the app runs.
+pub fn start() {
+    if STARTED.swap(true, Ordering::Relaxed) {
+        return;
     }
-    QUIET.load(Ordering::Relaxed)
+    if cfg!(not(any(target_os = "macos", target_os = "linux"))) {
+        STATE.store(LOUD, Ordering::Relaxed);
+        return;
+    }
+    let asking = std::thread::Builder::new().name("sounds-quiet".into()).spawn(|| {
+        loop {
+            STATE.store(if ask() { QUIET } else { LOUD }, Ordering::Relaxed);
+            std::thread::sleep(EVERY);
+        }
+    });
+    if asking.is_err() {
+        // Nothing will ask: go by what can't be read, as not quiet.
+        STATE.store(LOUD, Ordering::Relaxed);
+    }
+}
+
+/// The last answer, waiting up to [`FIRST`] for the first one.
+pub fn system_quiet() -> bool {
+    start();
+    let mut state = STATE.load(Ordering::Relaxed);
+    let step = Duration::from_millis(10);
+    let mut waited = Duration::ZERO;
+    while state == UNKNOWN && waited < FIRST {
+        std::thread::sleep(step);
+        waited += step;
+        state = STATE.load(Ordering::Relaxed);
+    }
+    counts_as_quiet(state)
+}
+
+/// Whether an answer, or the lack of one, keeps the sounds quiet: no answer yet does.
+fn counts_as_quiet(state: u8) -> bool {
+    state != LOUD
 }
 
 /// macOS keeps the Focus that's on in the user's Do Not Disturb store; an entry in its
@@ -86,6 +116,13 @@ fn ask() -> bool {
 #[cfg(test)]
 mod tests {
     use serde_json::json;
+
+    #[test]
+    fn no_answer_yet_counts_as_quiet() {
+        assert!(super::counts_as_quiet(super::UNKNOWN));
+        assert!(super::counts_as_quiet(super::QUIET));
+        assert!(!super::counts_as_quiet(super::LOUD));
+    }
 
     #[test]
     fn a_focus_with_assertions_is_on() {

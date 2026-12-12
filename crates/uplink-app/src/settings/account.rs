@@ -101,23 +101,35 @@ fn leave(settings: &Settings, team: &str) -> El {
     panel("settings/account/team", vec![line])
 }
 
-/// Leaves the team shown (`members.leave`).
+/// Leaves the team shown (`members.leave`). The answer is taken whatever the window shows by then:
+/// a team you left goes from the sidebar even if you closed Settings or moved to another team while
+/// the room was busy.
 fn confirm_leave(s: &mut Shell) {
-    let Some(team) = s.teams.get(s.team) else { return };
-    let (id, name) = (team.id.clone(), team.name.clone());
+    let (Some(room), Some(id)) = (&s.room, s.settings.team.clone()) else { return };
+    let name = s.teams.iter().find(|t| t.id == id).map_or_else(|| "the team".to_owned(), |t| t.name.clone());
     s.settings.account.leaving = false;
     s.settings.account.leave_busy = true;
     s.settings.problem = None;
-    super::call_answer(s, "members.leave", serde_json::Map::new(), move |s, answer| left(s, &id, &name, answer));
+    room.call("members.leave", super::team_args(&id), move |s, tx, answer| {
+        if answer.is_err() && s.settings.team.as_deref() == Some(id.as_str()) {
+            // A refusal changes what the page says about the user's own press: it comes in softly.
+            tx.animated();
+        }
+        left(s, &id, &name, answer);
+    });
 }
 
 /// The room's answer to leaving: you're out and the app moves on, or why it refused (the team's
-/// only admin, say) shows over the page.
+/// only admin, say) shows over the page, if Settings still shows that team.
 pub(super) fn left(s: &mut Shell, team: &str, name: &str, answer: Answer) {
-    s.settings.account.leave_busy = false;
+    let here = s.settings.team.as_deref() == Some(team);
+    if here {
+        s.settings.account.leave_busy = false;
+    }
     match answer {
         Ok(_) => crate::account::left_team(s, team, name),
-        Err(problem) => s.settings.refused(problem),
+        Err(problem) if here => s.settings.refused(problem),
+        Err(_) => {}
     }
 }
 
@@ -246,5 +258,21 @@ mod tests {
         assert!(rt.state.place == Place::Settings);
         assert!(rt.state.settings.problem.as_deref().is_some_and(|p| p.contains("only admin")));
         assert!(rt.presented("settings/account/leave").is_some(), "Leave team can be pressed again");
+    }
+
+    #[test]
+    fn a_leave_that_lands_after_moving_to_another_team_still_drops_the_team() {
+        let mut rt = two_admins(&["Nuko Nova", "Side Project"]);
+        let (left_id, other) = (rt.state.teams[0].id.clone(), rt.state.teams[1].id.clone());
+        rt.update(move |s, _| {
+            s.open_team(1);
+            s.settings.team = Some(other);
+            super::left(s, &left_id, "Nuko Nova", Ok(serde_json::Value::Null));
+        });
+        settle(&mut rt);
+        let s = &rt.state;
+        assert_eq!(s.teams.iter().map(|t| t.name.as_str()).collect::<Vec<_>>(), ["Side Project"]);
+        assert_eq!(s.team_id(), s.teams.first().map(|t| t.id.as_str()), "the team you moved to stays shown");
+        assert_eq!(s.desktop.notice.as_deref(), Some("You left Nuko Nova."));
     }
 }

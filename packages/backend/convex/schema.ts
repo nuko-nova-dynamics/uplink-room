@@ -780,8 +780,12 @@ export default defineSchema({
     memberId: v.id("members"),
     messageId: v.id("messages"),
     seq: v.number(),
+    /** Why it addresses them, for messages.mentions. Missing on rows from before it was kept. */
+    reason: v.optional(v.union(v.literal("mention"), v.literal("reply"), v.literal("everyone"))),
   })
     .index("by_member_channel_seq", ["memberId", "channelId", "seq"])
+    /** A member's mentions in the order they reached them (by creation time), for messages.mentions. */
+    .index("by_member", ["memberId"])
     .index("by_message_member", ["messageId", "memberId"]),
 
   /**

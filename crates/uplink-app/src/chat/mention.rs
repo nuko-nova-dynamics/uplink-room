@@ -66,39 +66,118 @@ pub(crate) fn matches(written: &str, people: &[Person]) -> Vec<Person> {
     found.into_iter().take(SHOWN).map(|(_, p)| p.clone()).collect()
 }
 
-/// The body with each `@Name` of someone picked written as their `<@memberId>` token. A longer
-/// name wins over one it starts with, and a name followed by more of a word isn't that name.
-pub(crate) fn encode(body: &str, picked: &[(String, String)]) -> String {
-    let mut picked: Vec<&(String, String)> = picked.iter().collect();
-    picked.sort_by_key(|(_, name)| std::cmp::Reverse(name.len()));
-    let mut out = String::with_capacity(body.len());
-    let mut rest = body;
-    while let Some(at) = rest.find('@') {
-        out.push_str(&rest[..at]);
-        let after = &rest[at + 1..];
-        let found = picked.iter().find(|(_, name)| {
-            after.starts_with(name.as_str()) && after[name.len()..].chars().next().is_none_or(|c| !(c.is_alphanumeric() || c == '_'))
-        });
-        match found {
-            Some((id, name)) => {
-                out.push_str(&format!("<@{id}>"));
-                rest = &after[name.len()..];
-            }
-            None => {
-                out.push('@');
-                rest = after;
-            }
-        }
+/// The mentions written in a field: where each `@Name` starts and whom it names, kept in step
+/// with the field's text as it changes. Each keeps its own member, so two people who share a name
+/// each get their own token, and editing a message keeps who it named.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct Mentions {
+    /// The text the places below are in.
+    text: String,
+    /// Each mention, by where its `@` is, in order.
+    named: Vec<Named>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct Named {
+    at: usize,
+    id: String,
+    name: String,
+}
+
+impl Named {
+    /// Where its `@Name` ends.
+    fn end(&self) -> usize {
+        self.at + 1 + self.name.len()
     }
-    out.push_str(rest);
+}
+
+impl Mentions {
+    /// Moves each mention along with the change from the text they were in to `now`: one before
+    /// the change stays, one after it moves by what the change added or took, and one the change
+    /// touched goes. Called on every change of the field, so each is one edit; `caret`, where the
+    /// field's caret is after it, says where the change ends when what's around it repeats (taking
+    /// "@Sam and " from "@Sam and @Sam" isn't taking " and @Sam").
+    pub(crate) fn follow(&mut self, now: &str, caret: Option<usize>) {
+        if self.text == now {
+            return;
+        }
+        let was = std::mem::replace(&mut self.text, now.to_owned());
+        let caret = caret.filter(|&c| now.is_char_boundary(c));
+        let same_start: usize = was.chars().zip(now.chars()).take_while(|(a, b)| a == b).map(|(c, _)| c.len_utf8()).sum();
+        let same_start = caret.map_or(same_start, |c| same_start.min(c));
+        let room = (was.len().min(now.len()) - same_start).min(caret.map_or(usize::MAX, |c| now.len() - c));
+        let mut same_end = 0;
+        for (a, b) in was[same_start..].chars().rev().zip(now[same_start..].chars().rev()) {
+            if a != b || same_end + a.len_utf8() > room {
+                break;
+            }
+            same_end += a.len_utf8();
+        }
+        let (changed_end, grew) = (was.len() - same_end, now.len() as isize - was.len() as isize);
+        self.named.retain_mut(|n| {
+            if n.end() <= same_start {
+                true
+            } else if n.at >= changed_end {
+                n.at = n.at.wrapping_add_signed(grew);
+                true
+            } else {
+                false
+            }
+        });
+        let text = &self.text;
+        self.named.retain(|n| text.get(n.at..).is_some_and(|rest| rest.strip_prefix('@').is_some_and(|r| r.starts_with(&n.name))));
+    }
+
+    /// Adds a mention of `id` as `@name` written at `at` in `now`.
+    pub(crate) fn add(&mut self, now: &str, at: usize, id: &str, name: &str) {
+        self.follow(now, None);
+        if !now.get(at..).is_some_and(|rest| rest.strip_prefix('@').is_some_and(|r| r.starts_with(name))) {
+            return;
+        }
+        // A pick over a mention already there (picking Sam again right after "@Sam") takes its place.
+        let end = at + 1 + name.len();
+        self.named.retain(|n| n.end() <= at || n.at >= end);
+        let place = self.named.partition_point(|n| n.at < at);
+        self.named.insert(place, Named { at, id: id.to_owned(), name: name.to_owned() });
+    }
+
+    /// The mentions of `self` and then, after `between`, those of `after`, in their texts joined.
+    pub(crate) fn then(mut self, between: &str, after: Mentions) -> Mentions {
+        let shift = self.text.len() + between.len();
+        self.text.push_str(between);
+        self.text.push_str(&after.text);
+        self.named.extend(after.named.into_iter().map(|n| Named { at: n.at + shift, ..n }));
+        self
+    }
+}
+
+/// The body with each `@Name` of someone picked written as their `<@memberId>` token: each
+/// mention as `mentions` has it where it's written, so two people of one name each get their own.
+/// A name followed by more of a word (`@Marcus` after picking Marc) isn't that name.
+pub(crate) fn encode(body: &str, mentions: &Mentions) -> String {
+    let mut mentions = mentions.clone();
+    mentions.follow(body, None);
+    let mut out = String::with_capacity(body.len());
+    let mut from = 0;
+    for n in &mentions.named {
+        let end = n.end();
+        // Mentions never overlap, but a body is sent as written rather than risk a bad slice.
+        if n.at < from || body[end..].chars().next().is_some_and(|c| c.is_alphanumeric() || c == '_') {
+            continue;
+        }
+        out.push_str(&body[from..n.at]);
+        out.push_str(&format!("<@{}>", n.id));
+        from = end;
+    }
+    out.push_str(&body[from..]);
     out
 }
 
-/// A body to edit: each `<@memberId>` of someone with a name written as `@Name`, with who was
-/// named, so saving writes the same tokens back. Other tokens stay as written.
-pub(crate) fn decode(body: &str, names: &HashMap<String, String>) -> (String, Vec<(String, String)>) {
+/// A body to edit: each `<@memberId>` of someone with a name written as `@Name`, with where each
+/// is and whom it names, so saving writes the same tokens back. Other tokens stay as written.
+pub(crate) fn decode(body: &str, names: &HashMap<String, String>) -> (String, Mentions) {
     let mut out = String::with_capacity(body.len());
-    let mut picked: Vec<(String, String)> = Vec::new();
+    let mut named = Vec::new();
     let mut rest = body;
     while let Some(at) = rest.find("<@") {
         out.push_str(&rest[..at]);
@@ -106,11 +185,9 @@ pub(crate) fn decode(body: &str, names: &HashMap<String, String>) -> (String, Ve
         match crate::markdown::mention_token(token) {
             Some((id, false, len)) if names.contains_key(id) => {
                 let name = &names[id];
+                named.push(Named { at: out.len(), id: id.to_owned(), name: name.clone() });
                 out.push('@');
                 out.push_str(name);
-                if !picked.iter().any(|(p, _)| p == id) {
-                    picked.push((id.to_owned(), name.clone()));
-                }
                 rest = &token[len..];
             }
             _ => {
@@ -120,7 +197,8 @@ pub(crate) fn decode(body: &str, names: &HashMap<String, String>) -> (String, Ve
         }
     }
     out.push_str(rest);
-    (out, picked)
+    let mentions = Mentions { text: out.clone(), named };
+    (out, mentions)
 }
 
 /// The composer a mention is being written in: its draft and key, the mention, and who matches.
@@ -152,15 +230,15 @@ pub(crate) fn writing(s: &Shell) -> Option<Writing> {
 pub(crate) fn pick(s: &mut Shell, i: usize) {
     let Some(Writing { draft, at, found, .. }) = writing(s) else { return };
     let Some(person) = found.get(i).cloned() else { return };
+    s.chat.follow_mentions(&draft);
     let edit = s.chat.draft(&draft);
     let (_, caret) = edit.range();
     edit.set_selection(at, caret);
     edit.insert(&format!("@{} ", person.name));
     edit.focused = true;
-    let picked = s.chat.picked.entry(draft).or_default();
-    if !picked.iter().any(|(id, _)| *id == person.id) {
-        picked.push((person.id, person.name));
-    }
+    let now = edit.text.clone();
+    s.chat.follow_mentions(&draft);
+    s.chat.picked.entry(draft).or_default().add(&now, at, &person.id, &person.name);
     s.chat.mention_pick = 0;
 }
 
@@ -244,7 +322,7 @@ mod tests {
 
     use rune::TextEdit;
 
-    use super::{Person, decode, encode, matches, query};
+    use super::{Mentions, Person, decode, encode, matches, query};
 
     fn at_end(text: &str) -> TextEdit {
         let mut edit = TextEdit::new(text);
@@ -285,22 +363,76 @@ mod tests {
         assert_eq!(names("").len(), 4);
     }
 
+    /// The mentions of `text` picked at each `(at, id, name)`.
+    fn picked(text: &str, at: &[(usize, &str, &str)]) -> Mentions {
+        let mut mentions = Mentions::default();
+        for (at, id, name) in at {
+            mentions.add(text, *at, id, name);
+        }
+        mentions
+    }
+
     #[test]
     fn a_picked_name_is_sent_as_its_token() {
-        let picked = vec![("mmarc00001".to_owned(), "Marc".to_owned()), ("mmaria0001".to_owned(), "Maria Lopez".to_owned())];
-        assert_eq!(encode("@Maria Lopez and @Marc, look", &picked), "<@mmaria0001> and <@mmarc00001>, look");
-        assert_eq!(encode("@Marcus isn't @Marc", &picked), "@Marcus isn't <@mmarc00001>");
-        assert_eq!(encode("mail a@b.c", &picked), "mail a@b.c");
-        assert_eq!(encode("@Codex", &picked), "@Codex", "only names picked become tokens");
+        let text = "@Maria Lopez and @Marc, look";
+        let mentions = picked(text, &[(0, "mmaria0001", "Maria Lopez"), (17, "mmarc00001", "Marc")]);
+        assert_eq!(encode(text, &mentions), "<@mmaria0001> and <@mmarc00001>, look");
+        let marc = picked("@Marc", &[(0, "mmarc00001", "Marc")]);
+        assert_eq!(encode("@Marcus", &marc), "@Marcus", "more of a word isn't the name picked");
+        assert_eq!(encode("mail a@b.c", &Mentions::default()), "mail a@b.c");
+        assert_eq!(encode("@Codex", &marc), "@Codex", "only names picked become tokens");
+    }
+
+    #[test]
+    fn two_people_with_one_name_each_get_their_own_token() {
+        let text = "@Sam and @Sam";
+        let mut mentions = picked(text, &[(0, "msam00001", "Sam"), (9, "msam00002", "Sam")]);
+        assert_eq!(encode(text, &mentions), "<@msam00001> and <@msam00002>");
+        // Taking out the first keeps the second's own.
+        mentions.follow("@Sam", Some(0));
+        assert_eq!(encode("@Sam", &mentions), "<@msam00002>");
+        // Writing inside a mention makes it words; writing around it moves it along.
+        let mut around = picked("hi @Sam", &[(3, "msam00002", "Sam")]);
+        around.follow("oh hi @Sam", Some(3));
+        around.follow("oh hi @Sam!", Some(11));
+        assert_eq!(encode("oh hi @Sam!", &around), "oh hi <@msam00002>!");
+        around.follow("oh hi @Sxam!", Some(8));
+        assert_eq!(encode("oh hi @Sxam!", &around), "oh hi @Sxam!");
+    }
+
+    #[test]
+    fn picking_a_name_again_over_its_mention_keeps_one_and_sends() {
+        let mut mentions = picked("@Sam", &[(0, "msam00001", "Sam")]);
+        mentions.add("@Sam ", 0, "msam00002", "Sam");
+        assert_eq!(encode("@Sam ", &mentions), "<@msam00002> ");
     }
 
     #[test]
     fn a_message_to_edit_shows_names_and_saves_the_same_tokens() {
         let names = HashMap::from([("mmaria0001".to_owned(), "Maria Lopez".to_owned())]);
         let body = "<@mmaria0001> see <@run:rrun000001> and <@nobody0001>";
-        let (text, picked) = decode(body, &names);
+        let (text, mentions) = decode(body, &names);
         assert_eq!(text, "@Maria Lopez see <@run:rrun000001> and <@nobody0001>");
-        assert_eq!(picked, [("mmaria0001".to_owned(), "Maria Lopez".to_owned())]);
-        assert_eq!(encode(&text, &picked), body);
+        assert_eq!(encode(&text, &mentions), body);
+    }
+
+    #[test]
+    fn editing_a_message_keeps_who_each_mention_names() {
+        let names = HashMap::from([("msam00001".to_owned(), "Sam".to_owned()), ("msam00002".to_owned(), "Sam".to_owned())]);
+        let body = "<@msam00002> and <@msam00001>, ready?";
+        let (text, mut mentions) = decode(body, &names);
+        assert_eq!(text, "@Sam and @Sam, ready?");
+        let edited = "So @Sam and @Sam, ready?";
+        mentions.follow(edited, Some(3));
+        assert_eq!(encode(edited, &mentions), "So <@msam00002> and <@msam00001>, ready?");
+    }
+
+    #[test]
+    fn a_refused_message_goes_back_before_what_was_written_since_with_both_s_mentions() {
+        let names = HashMap::from([("msam00001".to_owned(), "Sam".to_owned())]);
+        let (text, back) = decode("hi <@msam00001>", &names);
+        let since = picked("and @Sam", &[(4, "msam00002", "Sam")]);
+        let joined = format!("{text}\n{}", "and @Sam");
+        assert_eq!(encode(&joined, &back.then("\n", since)), "hi <@msam00001>\nand <@msam00002>");
     }
 }

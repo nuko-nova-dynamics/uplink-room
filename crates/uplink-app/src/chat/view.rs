@@ -787,6 +787,11 @@ fn editor(key: &str, editing: &Editing) -> El {
         .color(color(TEXT))
         .caret(color(TEXT), color(REACTED))
         .on_edit(edit_access(|s: &mut Shell| &mut s.chat.editing.as_mut().expect("a message is being edited").edit))
+        .on_input_change(|s: &mut Shell, _| {
+            if let Some(editing) = &mut s.chat.editing {
+                editing.picked.follow(&editing.edit.text, Some(editing.edit.range().1));
+            }
+        })
         .on_submit(|s: &mut Shell, tx| {
             super::save_edit(s);
             tx.instant();
@@ -1030,7 +1035,11 @@ fn composer(chat: &Chat, key: &str, draft: &str, placeholder: &str, notes: &[&st
         .color(color(TEXT))
         .placeholder(placeholder, color(FAINT))
         .caret(color(TEXT), color(REACTED))
-        .on_edit(edit_access(move |s: &mut Shell| s.chat.draft(&owner)))
+        .on_edit(edit_access({
+            let owner = owner.clone();
+            move |s: &mut Shell| s.chat.draft(&owner)
+        }))
+        .on_input_change(move |s: &mut Shell, _| s.chat.follow_mentions(&owner))
         .on_submit(move |s: &mut Shell, tx| send_now(s, reply, tx));
     // Send shows once there's something to send: words, or files that finished uploading. A
     // file still on its way holds it back.

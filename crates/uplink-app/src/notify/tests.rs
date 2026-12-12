@@ -79,17 +79,16 @@ fn a_channels_level_lets_through_what_the_room_would() {
 
 #[test]
 fn a_banner_says_who_where_and_what_or_only_who_and_where() {
-    let one = [parsed(alert(2.0, "design", "channel", "mention", "  Can you look\nat the tiles?  "))];
-    assert_eq!(words(&one, true), ("Maria in #design".to_owned(), "Can you look at the tiles?".to_owned()));
-    assert_eq!(words(&one, false), ("Maria in #design".to_owned(), "Mentioned you".to_owned()));
-    let direct = [parsed(alert(3.0, "ch-maria", "direct", "direct", ""))];
-    assert_eq!(words(&direct, true), ("Maria".to_owned(), "Sent you a message".to_owned()));
+    let one = parsed(alert(2.0, "design", "channel", "mention", "  Can you look\nat the tiles?  "));
+    assert_eq!(words(&one, 1, true), ("Maria in #design".to_owned(), "Can you look at the tiles?".to_owned()));
+    assert_eq!(words(&one, 1, false), ("Maria in #design".to_owned(), "Mentioned you".to_owned()));
+    let direct = parsed(alert(3.0, "ch-maria", "direct", "direct", ""));
+    assert_eq!(words(&direct, 1, true), ("Maria".to_owned(), "Sent you a message".to_owned()));
     let mut run = alert(4.0, "ch-maria", "direct", "direct", "Done");
     run["asRun"] = json!({ "runId": "r1", "label": "Claude Code (Maria)" });
-    let burst = [one[0].clone(), parsed(run)];
-    assert_eq!(words(&burst, true), ("2 new messages".to_owned(), "Claude Code (Maria): Done".to_owned()));
-    let long = [parsed(alert(5.0, "ch-maria", "direct", "direct", &"word ".repeat(100)))];
-    let (_, body) = words(&long, true);
+    assert_eq!(words(&parsed(run), 2, true), ("2 new messages".to_owned(), "Claude Code (Maria): Done".to_owned()));
+    let long = parsed(alert(5.0, "ch-maria", "direct", "direct", &"word ".repeat(100)));
+    let (_, body) = words(&long, 1, true);
     assert!(body.ends_with('\u{2026}') && body.chars().count() <= SHOWN + 1, "{body}");
 }
 
@@ -166,6 +165,60 @@ fn a_burst_is_one_banner_that_counts_it() {
     assert_eq!(third.title, "Maria");
 }
 
+#[test]
+fn a_long_burst_counts_every_message_and_keeps_only_the_count() {
+    let mut s = shell();
+    let start = Instant::now();
+    for i in 0..40u32 {
+        let at = start + Duration::from_secs(u64::from(i));
+        show(&mut s, "team-0", vec![parsed(alert(f64::from(i) + 2.0, "ch-maria", "direct", "direct", "More"))], true, at);
+    }
+    let banner = s.notify.posted.last().expect("a banner");
+    assert_eq!(banner.title, "40 new messages");
+    assert_eq!(s.notify.burst.as_ref().map(|b| b.count), Some(40));
+}
+
+/// `n` direct messages from Maria, from seq `from` on, newest first as the room lists them.
+fn many(from: u32, n: u32) -> Vec<Value> {
+    (from..from + n).rev().map(|seq| alert(f64::from(seq), "ch-maria", "direct", "direct", &format!("Message {seq}"))).collect()
+}
+
+#[test]
+fn a_list_that_doesnt_reach_back_to_what_was_handled_may_have_left_some_out() {
+    let alerts: Vec<Alert> = many(2, 20).into_iter().map(parsed).collect();
+    assert!(!holds_all_since(&alerts, 1.0));
+    assert!(holds_all_since(&alerts, 2.0));
+    assert!(holds_all_since(&alerts, 30.0));
+}
+
+#[test]
+fn more_messages_than_a_list_holds_are_paged_and_all_counted() {
+    let mut s = shell();
+    arrived(&mut s, "team-0", Ok(json!([alert(1.0, "ch-general", "channel", "all", "Old news")])));
+    // 30 came while the app was away; the room's list holds the newest 20, from seq 12. The
+    // app asks for the rest a page at a time, and meanwhile the room's next list waits.
+    let latest: Vec<Alert> = many(12, 20).into_iter().map(parsed).collect();
+    s.notify.seen[0].catching_up = Some(latest);
+    arrived(&mut s, "team-0", Ok(Value::Array(many(13, 20))));
+    assert!(s.notify.posted.is_empty(), "nothing shows until the pages are in");
+    let paged: Vec<Alert> = many(2, 30).into_iter().rev().map(parsed).collect();
+    caught_up(&mut s, "team-0", Ok(paged));
+    let banner = s.notify.posted.last().expect("a banner");
+    assert_eq!(banner.title, "31 new messages", "the 30 paged, and the one the next list brought");
+    assert_eq!(banner.body, "Maria: Message 32");
+    assert_eq!(s.notify.seen[0].seq, 32.0);
+}
+
+#[test]
+fn when_the_pages_cant_be_had_the_list_shows_what_it_holds() {
+    let mut s = shell();
+    arrived(&mut s, "team-0", Ok(json!([alert(1.0, "ch-general", "channel", "all", "Old news")])));
+    s.notify.seen[0].catching_up = Some(many(12, 20).into_iter().map(parsed).collect());
+    caught_up(&mut s, "team-0", Err("offline".into()));
+    assert_eq!(s.notify.posted.last().map(|b| b.title.as_str()), Some("20 new messages"));
+    assert_eq!(s.notify.seen[0].seq, 31.0);
+}
+
 fn unread(kind: &str, unread: usize, mentions: usize, notify: Option<&str>) -> Unread {
     Unread { channel_id: format!("{kind}-{unread}-{mentions}"), kind: kind.into(), unread, mentions, notify: notify.map(str::to_owned) }
 }
@@ -198,6 +251,17 @@ fn the_icon_count_follows_the_sidebar() {
         poll(s, tx);
     });
     assert_eq!(rt.state.notify.badge, Some(2));
+}
+
+#[test]
+fn the_icon_counts_your_pairs_too() {
+    let mut rt = Runtime::new(shell(), view, (1920.0, 1080.0), Env::new(true, 1.0));
+    rt.update(|s, tx| {
+        crate::pairs::show_sample(s);
+        poll(s, tx);
+    });
+    // The sidebar's six, and the sample Pair with Ana's two.
+    assert_eq!(rt.state.notify.badge, Some(2 + 4 + 2));
 }
 
 fn settle(rt: &mut Runtime<Shell>) {
@@ -239,4 +303,20 @@ fn a_direct_message_has_no_level_button() {
     let mut rt = Runtime::new(state, view, (1920.0, 1080.0), Env::new(true, 1.0));
     settle(&mut rt);
     assert!(rt.presented("notify/level").is_none());
+}
+
+#[test]
+fn signing_out_keeps_what_the_window_set_and_the_last_count_so_the_next_frame_clears_it() {
+    let mut rt = Runtime::new(shell(), view, (1920.0, 1080.0), Env::new(true, 1.0));
+    rt.update(|s, tx| {
+        poll(s, tx);
+        s.notify.permission = Some(rune_notify::Permission::Denied);
+        s.forget_account();
+    });
+    assert_eq!(rt.state.notify.badge, Some(2 + 4), "the count last set stays known, so it can be cleared");
+    assert_eq!(rt.state.notify.permission, Some(rune_notify::Permission::Denied));
+    rt.update(|s, tx| {
+        poll(s, tx);
+    });
+    assert_eq!(rt.state.notify.badge, Some(0), "signed out, the icon shows no count");
 }

@@ -515,10 +515,18 @@ impl DeviceWatch {
 }
 
 /// Your camera outside a call, for Settings to show: its pictures, mirrored, as `Heard::Video`
-/// with no member, until `stop`, or `Heard::CameraEnded` with why it stopped.
-pub(super) fn preview_camera(device: Option<String>, stop: Arc<AtomicBool>) -> UnboundedReceiver<Heard> {
+/// with no member, until `stop`, or `Heard::CameraEnded` with why it stopped. It opens the camera
+/// once `before`, the capture of the preview before it, has let go of it, which some cameras give
+/// to one capture at a time; the thread it returns ends once this capture has let go too.
+pub(super) fn preview_camera(device: Option<String>, stop: Arc<AtomicBool>, before: Option<std::thread::JoinHandle<()>>) -> (UnboundedReceiver<Heard>, std::thread::JoinHandle<()>) {
     let (heard, receiver) = unbounded_channel();
-    std::thread::spawn(move || {
+    let thread = std::thread::spawn(move || {
+        if let Some(before) = before {
+            let _ = before.join();
+        }
+        if stop.load(Ordering::Relaxed) {
+            return;
+        }
         let (width, height) = CameraQuality::P720.size();
         // Nothing is published: the frames go nowhere but the preview.
         let source = NativeVideoSource::new(VideoResolution { width, height }, false);
@@ -531,7 +539,7 @@ pub(super) fn preview_camera(device: Option<String>, stop: Arc<AtomicBool>) -> U
             let _ = heard.send(Heard::CameraEnded(problem));
         }
     });
-    receiver
+    (receiver, thread)
 }
 
 /// Publishes your screen as callQuality.ts `sharePublish` does (VP9, simulcast, the share's

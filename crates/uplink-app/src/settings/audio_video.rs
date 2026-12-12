@@ -69,7 +69,7 @@ fn mic_panel(s: &Shell, prefs: &av::Prefs) -> El {
     let noise_on = crate::calls::noise_now(s).unwrap_or(prefs.noise_suppression);
     let noise = block()
         .child(label("Noise suppression"))
-        .child(on_off("settings/av/noise", "Noise suppression", noise_on, Some(|s: &mut Shell, on: bool| av::change(s, |p| p.noise_suppression = on))))
+        .child(on_off("settings/av/noise", "Noise suppression", noise_on, Some(|s: &mut Shell, on: bool| crate::calls::set_noise(s, on))))
         .child(hint("Cuts steady background noise such as fans and typing. Calls at Music quality start without it."));
     let echo = block()
         .child(label("Echo cancellation"))

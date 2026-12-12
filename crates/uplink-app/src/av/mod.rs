@@ -167,6 +167,10 @@ pub struct AudioVideo {
     pub preview: Option<Pixels>,
     #[cfg(feature = "livekit")]
     camera: Option<crate::calls::CameraPreview>,
+    /// The last preview's capture, which the next preview waits on: a camera may be held by one
+    /// capture at a time, and a capture lets go of it a moment after it's told to stop.
+    #[cfg(feature = "livekit")]
+    capture: Option<std::thread::JoinHandle<()>>,
     /// What went wrong with the meter, the preview or push to talk, said on the page.
     pub problem: Option<String>,
     /// Counts each test and preview started, so one that opens after it was stopped is dropped.
@@ -276,7 +280,7 @@ pub fn poll(s: &mut Shell, tx: &mut Tx) -> bool {
                 changed = true;
             }
             Some(Err(problem)) => {
-                s.av.camera = None;
+                let_go(s);
                 s.av.previewing = false;
                 s.av.preview = None;
                 s.av.problem = Some(problem);
@@ -451,17 +455,24 @@ fn start_preview(s: &mut Shell) {
     #[cfg(feature = "livekit")]
     if !crate::calls::camera_on(s) {
         let device = crate::calls::camera_device(s);
-        s.av.camera = Some(crate::calls::CameraPreview::start(device));
+        let before = s.av.capture.take();
+        s.av.camera = Some(crate::calls::CameraPreview::start(device, before));
     }
 }
 
 fn stop_preview(s: &mut Shell) {
     #[cfg(feature = "livekit")]
-    {
-        s.av.camera = None;
-    }
+    let_go(s);
     s.av.previewing = false;
     s.av.preview = None;
+}
+
+/// Stops the camera's preview, keeping its capture for the next preview to wait on.
+#[cfg(feature = "livekit")]
+fn let_go(s: &mut Shell) {
+    if let Some(camera) = s.av.camera.take() {
+        s.av.capture = camera.stop();
+    }
 }
 
 /// Picks the microphone (none for the system's default).

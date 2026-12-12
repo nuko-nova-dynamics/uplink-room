@@ -21,7 +21,7 @@ use crate::room::{Answer, Room, Watch};
 use crate::shell::{Place, Shell};
 
 pub(crate) use lists::{open_thread_at, show_sample_mentions, show_sample_threads};
-use lists::{Mentioned, UnreadThread, watch_mentions, watch_threads};
+use lists::{Mentioned, watch_mentions, watch_threads};
 pub use view::{AgentLook, approvals, channel_rows, conversation, group_rows, head, thread_panel};
 pub(crate) use view::{face, list_time, mentions, tag};
 
@@ -95,8 +95,9 @@ pub struct Chat {
     added_by: HashMap<String, String>,
     /// The emoji picker, while it's open.
     picker: Option<emoji::Picker>,
-    /// The people picked by @-mention in each composer, by draft: their id and name as written.
-    picked: HashMap<String, Vec<(String, String)>>,
+    /// The people picked by @-mention in each composer, by draft: where each is written and whom
+    /// it names.
+    picked: HashMap<String, mention::Mentions>,
     /// Which person the mention popover has picked.
     mention_pick: usize,
     /// The mention Escape put away, by draft and where its @ is, so it stays away.
@@ -107,14 +108,14 @@ pub struct Chat {
     deleting: Option<(String, String)>,
     /// The files picked in each composer, by draft.
     attached: HashMap<String, Vec<attach::Attaching>>,
-    /// A file being saved; dropping it stops the download.
-    _download: Option<Watch>,
+    /// The files being saved, each by its own number; dropping one stops its download.
+    downloads: HashMap<u64, Watch>,
     /// The messages that mention you or reply to you, for Mentions (`messages.mentions`).
     mentioned_list: Option<Result<Vec<Mentioned>, String>>,
     mentioned_watch: Option<Watch>,
     /// The threads with replies you haven't read, by conversation, for Threads
-    /// (`messages.unreadThreads`): each conversation's watch and its last answer.
-    threads: HashMap<String, (Option<Watch>, Option<Vec<UnreadThread>>)>,
+    /// (`messages.unreadThreads`): each conversation's pages, followed to the last.
+    threads: HashMap<String, Vec<lists::ThreadsPage>>,
 }
 
 /// Your message being edited in place: what's written, who it names, and why the room refused
@@ -122,7 +123,7 @@ pub struct Chat {
 struct Editing {
     message_id: String,
     edit: TextEdit,
-    picked: Vec<(String, String)>,
+    picked: mention::Mentions,
     /// The message's revision when editing started, so an edit that landed since isn't lost.
     revision: Option<f64>,
     problem: Option<String>,
@@ -477,6 +478,11 @@ impl Channel {
         }
     }
 
+    /// Its counts, as the sounds and the app icon take them.
+    fn counts(&self) -> crate::sounds::Unread {
+        crate::sounds::Unread { channel_id: self.channel_id.clone(), kind: self.kind.clone(), unread: self.unread, mentions: self.mentions, notify: self.notify.clone() }
+    }
+
     /// Set to nothing: the sidebar marks it muted.
     fn muted(&self) -> bool {
         self.notify.as_deref() == Some("none")
@@ -550,6 +556,8 @@ impl Chat {
             outbox: std::mem::take(&mut self.outbox),
             sending: self.sending,
             next_out: self.next_out,
+            // A file being saved finishes, whichever team shows.
+            downloads: std::mem::take(&mut self.downloads),
             pairs: std::mem::take(&mut self.pairs),
             team: team.clone(),
             me,
@@ -563,10 +571,7 @@ impl Chat {
                 s.chat.apply_channels(answer);
                 // The first list is what was already waiting: only what comes after it chimes.
                 if let (Some(before), Some(after)) = (before, s.chat.unread_counts()) {
-                    let viewing = s.people.focused().then(|| s.chat.open_id().map(str::to_owned)).flatten();
-                    if let Some(sound) = crate::sounds::for_messages(&before, &after, viewing.as_deref()) {
-                        crate::sounds::play(s, sound);
-                    }
+                    chime(s, &before, &after);
                 }
                 open_opening(s);
                 mark_read(s);
@@ -608,10 +613,23 @@ impl Chat {
         self.members_problem.as_deref()
     }
 
-    /// Each conversation's unread counts, for the sounds; None before the room's first list.
+    /// Each conversation's unread counts, your Pairs' too, for the sounds and the app icon; None
+    /// before the room's first list of the team's.
     pub(crate) fn unread_counts(&self) -> Option<Vec<crate::sounds::Unread>> {
         let channels = self.channels.as_ref()?;
-        Some(channels.iter().map(|c| crate::sounds::Unread { channel_id: c.channel_id.clone(), kind: c.kind.clone(), unread: c.unread, mentions: c.mentions, notify: c.notify.clone() }).collect())
+        Some(channels.iter().chain(&self.pairs).map(Channel::counts).collect())
+    }
+
+    /// Your Pairs' unread counts, for the sounds.
+    pub(crate) fn pair_counts(&self) -> Vec<crate::sounds::Unread> {
+        self.pairs.iter().map(Channel::counts).collect()
+    }
+
+    /// The conversation shown in a window that has the focus, where a message arriving makes no
+    /// sound: you see it arrive. A terminal or Space shown over the conversation keeps it for
+    /// Back, but hides it.
+    pub(crate) fn viewing(&self, place: Place, focused: bool) -> Option<&str> {
+        (focused && place == Place::Conversation).then(|| self.open_id()).flatten()
     }
 
     pub(crate) fn apply_channels(&mut self, answer: Answer) {
@@ -925,6 +943,13 @@ impl Chat {
         self.drafts.entry(id.to_owned()).or_insert_with(|| TextEdit::new(""))
     }
 
+    /// Moves the mentions picked in a composer along with what was just written in it.
+    fn follow_mentions(&mut self, draft: &str) {
+        if let (Some(mentions), Some(edit)) = (self.picked.get_mut(draft), self.drafts.get(draft)) {
+            mentions.follow(&edit.text, Some(edit.range().1));
+        }
+    }
+
     /// Finds a message in the open conversation or its thread.
     fn message_mut(&mut self, id: &str) -> Option<&mut Message> {
         let listed = self.open.as_mut().and_then(Open::shown_mut).into_iter().flatten();
@@ -1007,6 +1032,15 @@ pub(crate) fn open_when_listed(s: &mut Shell, id: &str) {
 /// What's new in your Pairs changed: the one open is read as you see it.
 pub(crate) fn pairs_changed(s: &mut Shell) {
     mark_read(s);
+}
+
+/// Plays the sound for what came in between two lists of conversations' counts, unless it's in
+/// the conversation you're looking at.
+pub(crate) fn chime(s: &mut Shell, before: &[crate::sounds::Unread], after: &[crate::sounds::Unread]) {
+    let viewing = s.chat.viewing(s.place, s.people.focused());
+    if let Some(sound) = crate::sounds::for_messages(before, after, viewing) {
+        crate::sounds::play(s, sound);
+    }
 }
 
 /// Opens a conversation at one of its messages, highlighted: among the messages around it when
@@ -1316,7 +1350,7 @@ fn cancel_edit(s: &mut Shell) {
 fn save_edit(s: &mut Shell) {
     let Some(editing) = s.chat.editing.take() else { return };
     let written = editing.edit.text.trim().to_owned();
-    let body = mention::encode(&written, &editing.picked);
+    let body = mention::encode(&editing.edit.text, &editing.picked).trim().to_owned();
     let Some(message) = s.chat.message_mut(&editing.message_id) else { return };
     if body == message.body {
         return;
@@ -1352,25 +1386,48 @@ fn ask_delete(s: &mut Shell, message_id: &str, anchor: &str) {
     s.chat.deleting = Some((message_id.to_owned(), anchor.to_owned()));
 }
 
-/// Deletes the message Delete asked about (`messages.delete`): it shows as deleted at once.
+/// Deletes the message Delete asked about (`messages.delete`): it shows as deleted at once, and
+/// as it was again when the room refuses, so it can be deleted again.
 fn delete(s: &mut Shell) {
     let Some((message_id, _)) = s.chat.deleting.take() else { return };
-    let Some(message) = s.chat.message_mut(&message_id) else { return };
-    message.deleted_at = Some(now_ms());
-    message.body.clear();
-    message.reactions.clear();
-    message.attachments.clear();
+    let at = now_ms();
+    let Some(before) = s.chat.delete_shown(&message_id, at) else { return };
     if s.chat.editing.as_ref().is_some_and(|e| e.message_id == message_id) {
         s.chat.editing = None;
     }
     let (Some(room), Some(team)) = (&s.room, &s.chat.team) else { return };
     let mut args = team_args(team);
     args.insert("messageId".into(), Value::String(message_id));
-    room.call("messages.delete", args, |s, _, answer| {
+    room.call("messages.delete", args, move |s, tx, answer| {
         if let Err(problem) = answer {
+            s.chat.undelete_shown(at, before);
             s.chat.problem = Some(problem);
+            tx.animated();
         }
     });
+}
+
+impl Chat {
+    /// Shows a message as deleted at `at`: no words, reactions or files. Hands back the message
+    /// as it was, for `undelete_shown`.
+    fn delete_shown(&mut self, id: &str, at: f64) -> Option<Message> {
+        let message = self.message_mut(id)?;
+        let before = message.clone();
+        message.deleted_at = Some(at);
+        message.body.clear();
+        message.reactions.clear();
+        message.attachments.clear();
+        Some(before)
+    }
+
+    /// Shows a message `delete_shown` deleted at `at` as it was before, unless the room's list
+    /// has shown it anew since.
+    fn undelete_shown(&mut self, at: f64, before: Message) {
+        let Some(message) = self.message_mut(&before.message_id) else { return };
+        if message.deleted_at == Some(at) {
+            *message = before;
+        }
+    }
 }
 
 /// The popovers the conversation shows, for the shell's root: the emoji picker, the people to
@@ -1426,8 +1483,8 @@ fn send(s: &mut Shell, reply: bool) {
         .enumerate()
         .map(|(index, f)| attach::Attachment { index, name: f.name.clone(), size: f.size as f64 })
         .collect();
-    let body = mention::encode(&written, chat.picked.get(&key).map(Vec::as_slice).unwrap_or_default());
-    chat.picked.remove(&key);
+    let picked = chat.picked.remove(&key).unwrap_or_default();
+    let body = mention::encode(&chat.draft(&key).text, &picked).trim().to_owned();
     chat.attached.remove(&key);
     let draft = chat.draft(&key);
     let focused = draft.focused;
@@ -1492,17 +1549,14 @@ fn send_next(s: &mut Shell) {
 /// names, and its files, which stay uploaded for an hour.
 fn restore(chat: &mut Chat, sent: Outgoing) {
     let (text, picked) = mention::decode(&sent.body, &chat.names);
+    chat.follow_mentions(&sent.draft);
+    let after = chat.picked.remove(&sent.draft).unwrap_or_default();
     let draft = chat.draft(&sent.draft);
-    let joined = if draft.text.is_empty() { text } else { format!("{text}\n{}", draft.text) };
+    let (joined, picked) = if draft.text.is_empty() { (text, picked) } else { (format!("{text}\n{}", draft.text), picked.then("\n", after)) };
     draft.replace_text(joined);
     let caret = draft.text.len();
     draft.set_caret(caret);
-    let mine = chat.picked.entry(sent.draft.clone()).or_default();
-    for one in picked {
-        if !mine.iter().any(|(id, _)| *id == one.0) {
-            mine.push(one);
-        }
-    }
+    chat.picked.insert(sent.draft.clone(), picked);
     let uploads = sent.args.get("attachments").and_then(Value::as_array).cloned().unwrap_or_default();
     for (upload, file) in uploads.iter().zip(&sent.files) {
         let (Some(upload_id), Some(storage_id)) = (upload["uploadId"].as_str(), upload["storageId"].as_str()) else { continue };
@@ -1874,6 +1928,24 @@ mod tests {
         settle(&mut rt);
         let shown = rt.state.chat.open.as_ref().and_then(|o| o.shown()).unwrap();
         assert!(shown.iter().find(|m| m.message_id == "msg-julio").is_some_and(|m| m.deleted_at.is_some()));
+    }
+
+    #[test]
+    fn a_delete_the_room_refuses_shows_the_message_again() {
+        let mut rt = chat();
+        open(&mut rt, "channel/ch-reef", "ch-reef");
+        let julio = |rt: &Runtime<Shell>| rt.state.chat.open.as_ref().and_then(|o| o.shown()).and_then(|m| m.iter().find(|m| m.message_id == "msg-julio").cloned()).unwrap();
+        let before = julio(&rt);
+        let kept = rt.state.chat.delete_shown("msg-julio", 5.0).unwrap();
+        assert!(julio(&rt).deleted_at == Some(5.0) && julio(&rt).body.is_empty());
+        rt.state.chat.undelete_shown(5.0, kept);
+        let after = julio(&rt);
+        assert!(after.deleted_at.is_none() && after.body == before.body && after.reactions.len() == before.reactions.len());
+        // One the room's list has shown anew since stays as the list has it.
+        let kept = rt.state.chat.delete_shown("msg-julio", 6.0).unwrap();
+        rt.state.chat.message_mut("msg-julio").unwrap().deleted_at = Some(7.0);
+        rt.state.chat.undelete_shown(6.0, kept);
+        assert_eq!(julio(&rt).deleted_at, Some(7.0));
     }
 
     #[test]

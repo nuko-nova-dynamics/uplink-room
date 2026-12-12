@@ -76,6 +76,19 @@ fn mentions_only_chimes_for_a_mention_alone() {
 }
 
 #[test]
+fn a_direct_message_set_to_mentions_chimes_only_for_a_mention() {
+    let before = [unread("d", "direct", 0, 0, "mentions")];
+    assert_eq!(
+        for_messages(&before, &[unread("d", "direct", 2, 0, "mentions")], None),
+        None
+    );
+    assert_eq!(
+        for_messages(&before, &[unread("d", "direct", 3, 1, "mentions")], None),
+        Some(Sound::Mention)
+    );
+}
+
+#[test]
 fn a_new_conversation_with_a_message_chimes() {
     assert_eq!(
         for_messages(&[], &[unread("d", "direct", 1, 0, "all")], None),
@@ -217,4 +230,35 @@ fn every_sound_is_short_soft_and_ends_in_silence() {
         );
         assert!(pcm.iter().all(|s| s.is_finite()));
     }
+}
+
+#[test]
+fn joining_another_call_stops_the_ring_of_an_ask_still_waiting() {
+    let mut s = Shell::default();
+    change(&mut s, |p| p.follow_system = false);
+    ring(&mut s, Some("ask-1".into()), false);
+    assert!(s.sounds.player.playing(Sound::Ring));
+    // You joined another call: the ask still waits, and stops ringing over the call.
+    ring(&mut s, Some("ask-1".into()), true);
+    assert!(!s.sounds.player.playing(Sound::Ring));
+    assert_eq!(s.sounds.player.played, vec![Sound::Ring]);
+}
+
+#[test]
+fn a_ring_stops_while_quiet_is_asked_for_and_comes_back_after() {
+    let mut s = Shell::default();
+    change(&mut s, |p| p.follow_system = false);
+    ring(&mut s, Some("ask-1".into()), false);
+    let start = Instant::now();
+    let mut prefs = s.sounds.prefs();
+    prefs.paused = true;
+    s.sounds.prefs = Some(prefs.clone());
+    s.sounds.ring_now(start);
+    assert!(!s.sounds.player.playing(Sound::Ring));
+    prefs.paused = false;
+    s.sounds.prefs = Some(prefs);
+    s.sounds.ring_now(start);
+    assert!(s.sounds.player.playing(Sound::Ring));
+    s.sounds.ring_now(start + RING_FOR);
+    assert!(!s.sounds.player.playing(Sound::Ring), "an unanswered ring ends");
 }

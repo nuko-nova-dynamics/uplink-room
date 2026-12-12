@@ -6,7 +6,7 @@ use serde::Deserialize;
 use serde_json::Value;
 
 use super::{Message, team_args};
-use crate::room::Answer;
+use crate::room::{Answer, Watch};
 use crate::shell::{Place, Shell};
 
 /// A message that mentions you or replies to you, as `messages.mentions` gives it.
@@ -63,6 +63,22 @@ pub(super) struct UnreadThread {
 #[serde(rename_all = "camelCase")]
 struct ThreadPage {
     page: Vec<ThreadItem>,
+    #[serde(default)]
+    continue_cursor: String,
+    #[serde(default)]
+    is_done: bool,
+}
+
+/// One page of a conversation's threads with unread replies: where it starts (None: the first),
+/// its watch, its last answer, and where the page after it starts when there is one. The room
+/// pages candidate threads before leaving out those whose new replies are all yours, so a page
+/// can be empty with more after it: every page is followed to the last.
+#[derive(Default)]
+pub(super) struct ThreadsPage {
+    cursor: Option<String>,
+    watch: Option<Watch>,
+    shown: Option<Vec<UnreadThread>>,
+    next: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -90,7 +106,8 @@ pub(crate) struct ThreadRow {
     pub more_new: bool,
 }
 
-/// The most threads a conversation lists at once (`messages.unreadThreads` takes at most 25).
+/// The most threads a page of a conversation's threads holds (`messages.unreadThreads` takes at
+/// most 25).
 const THREADS_PAGE: usize = 25;
 
 /// Watches the messages that mention you while Mentions is shown, and stops when it isn't.
@@ -135,18 +152,26 @@ pub(super) fn watch_threads(s: &mut Shell) {
         .map(|c| c.channel_id.clone())
         .collect();
     s.chat.threads.retain(|id, _| unread.contains(id));
-    let (Some(room), Some(team)) = (&s.room, &s.chat.team) else { return };
     for id in unread {
-        if s.chat.threads.contains_key(&id) {
-            continue;
+        s.chat.threads.entry(id).or_insert_with(|| vec![ThreadsPage::default()]);
+    }
+    let (Some(room), Some(team)) = (&s.room, &s.chat.team) else { return };
+    // Each page without a watch yet: a conversation's first, or the next one an answer said is there.
+    for (id, pages) in &mut s.chat.threads {
+        for (index, page) in pages.iter_mut().enumerate() {
+            if page.watch.is_some() {
+                continue;
+            }
+            let mut args = team_args(team);
+            args.insert("channelId".into(), Value::String(id.clone()));
+            args.insert("cursor".into(), page.cursor.clone().map_or(Value::Null, Value::String));
+            args.insert("limit".into(), Value::from(THREADS_PAGE));
+            let (channel, cursor) = (id.clone(), page.cursor.clone());
+            page.watch = Some(room.watch("messages.unreadThreads", args, move |s, _, answer| {
+                s.chat.apply_threads(&channel, index, cursor.as_deref(), answer);
+                watch_threads(s);
+            }));
         }
-        let mut args = team_args(team);
-        args.insert("channelId".into(), Value::String(id.clone()));
-        args.insert("cursor".into(), Value::Null);
-        args.insert("limit".into(), Value::from(THREADS_PAGE));
-        let channel = id.clone();
-        let watch = room.watch("messages.unreadThreads", args, move |s, _, answer| s.chat.apply_threads(&channel, answer));
-        s.chat.threads.insert(id, (Some(watch), None));
     }
 }
 
@@ -155,16 +180,33 @@ impl super::Chat {
         self.mentioned_list = Some(answer.and_then(|v| serde_json::from_value::<Vec<Mentioned>>(v).map_err(|e| e.to_string())));
     }
 
-    pub(super) fn apply_threads(&mut self, channel_id: &str, answer: Answer) {
-        let Some((_, shown)) = self.threads.get_mut(channel_id) else { return };
+    /// Takes a conversation's answer for its page at `index`, which starts at `cursor`. When the
+    /// page after it now starts elsewhere, or there's none, the pages after it go; when there is
+    /// one not yet listed, it's added, for `watch_threads` to watch.
+    pub(super) fn apply_threads(&mut self, channel_id: &str, index: usize, cursor: Option<&str>, answer: Answer) {
+        let Some(pages) = self.threads.get_mut(channel_id) else { return };
+        // An answer for a page dropped meanwhile, still on its way.
+        if pages.get(index).is_none_or(|page| page.cursor.as_deref() != cursor) {
+            return;
+        }
         match answer.and_then(|v| serde_json::from_value::<ThreadPage>(v).map_err(|e| e.to_string())) {
-            Ok(page) => {
-                *shown = Some(
-                    page.page
+            Ok(answer) => {
+                let next = (!answer.is_done && !answer.continue_cursor.is_empty()).then_some(answer.continue_cursor);
+                let page = &mut pages[index];
+                page.shown = Some(
+                    answer
+                        .page
                         .into_iter()
                         .map(|t| UnreadThread { channel_id: channel_id.to_owned(), message: t.message, new_replies: t.new_replies, more_new: t.more_new })
                         .collect(),
                 );
+                page.next = next.clone();
+                if pages.get(index + 1).map(|after| after.cursor.clone()) != Some(next.clone()) {
+                    pages.truncate(index + 1);
+                    if let Some(cursor) = next {
+                        pages.push(ThreadsPage { cursor: Some(cursor), ..ThreadsPage::default() });
+                    }
+                }
             }
             Err(problem) => self.problem = Some(problem),
         }
@@ -179,8 +221,9 @@ impl super::Chat {
     /// The threads with replies you haven't read, newest reply first, and whether every
     /// conversation watched has answered.
     pub(super) fn unread_threads(&self) -> (Vec<&UnreadThread>, bool) {
-        let answered = self.threads.values().all(|(_, shown)| shown.is_some());
-        let mut all: Vec<&UnreadThread> = self.threads.values().filter_map(|(_, shown)| shown.as_ref()).flatten().collect();
+        let pages = || self.threads.values().flatten();
+        let answered = pages().all(|page| page.shown.is_some());
+        let mut all: Vec<&UnreadThread> = pages().filter_map(|page| page.shown.as_ref()).flatten().collect();
         all.sort_by(|a, b| b.message.last_reply_at.unwrap_or(0.0).total_cmp(&a.message.last_reply_at.unwrap_or(0.0)));
         (all, answered)
     }
@@ -279,14 +322,42 @@ pub(crate) fn show_sample_mentions(s: &mut Shell) {
 pub(crate) fn show_sample_threads(s: &mut Shell) {
     s.place = Place::Threads;
     for (channel, answer) in crate::sample::unread_threads() {
-        s.chat.threads.insert(channel.to_owned(), (None, None));
-        s.chat.apply_threads(channel, Ok(answer));
+        s.chat.threads.insert(channel.to_owned(), vec![ThreadsPage::default()]);
+        s.chat.apply_threads(channel, 0, None, Ok(answer));
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::plain_line;
+    use serde_json::json;
+
+    use super::{ThreadsPage, plain_line};
+
+    #[test]
+    fn threads_follow_each_page_to_the_last() {
+        let mut chat = super::super::Chat::default();
+        let (_, general) = crate::sample::unread_threads().remove(0);
+        chat.threads.insert("ch-general".into(), vec![ThreadsPage::default()]);
+        // An empty first page with more after it isn't "no threads": the next page is still to come.
+        chat.apply_threads("ch-general", 0, None, Ok(json!({ "page": [], "continueCursor": "40", "isDone": false })));
+        let (shown, answered) = chat.unread_threads();
+        assert!(shown.is_empty() && !answered);
+        assert_eq!(chat.threads["ch-general"].len(), 2);
+        assert_eq!(chat.threads["ch-general"][1].cursor.as_deref(), Some("40"));
+        // An answer for a page that starts elsewhere now is one still on its way: it's left out.
+        chat.apply_threads("ch-general", 1, Some("39"), Ok(general.clone()));
+        assert!(!chat.unread_threads().1);
+        chat.apply_threads("ch-general", 1, Some("40"), Ok(general));
+        let (shown, answered) = chat.unread_threads();
+        assert_eq!(shown.len(), 2);
+        assert!(answered);
+        // The same first page again keeps the page after it; one that's the last drops it.
+        chat.apply_threads("ch-general", 0, None, Ok(json!({ "page": [], "continueCursor": "40", "isDone": false })));
+        assert_eq!(chat.unread_threads().0.len(), 2);
+        chat.apply_threads("ch-general", 0, None, Ok(json!({ "page": [], "continueCursor": "", "isDone": true })));
+        assert_eq!(chat.threads["ch-general"].len(), 1);
+        assert!(chat.unread_threads().0.is_empty());
+    }
 
     #[test]
     fn a_list_row_shows_a_message_without_its_marks() {

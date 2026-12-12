@@ -57,6 +57,8 @@ impl Mix {
 pub struct Player {
     mix: Arc<Mutex<Mix>>,
     output: Option<AudioOutput>,
+    /// Opens the output: the system's default, or one that can't open in tests.
+    opener: fn(Arc<Mutex<Mix>>) -> Option<AudioOutput>,
     /// When the last voice was seen to end, while the output is still open.
     quiet_since: Option<Instant>,
     /// Each sound's PCM, made the first time it plays.
@@ -72,6 +74,7 @@ impl Default for Player {
         Player {
             mix: Arc::default(),
             output: None,
+            opener: open,
             quiet_since: None,
             rendered: Vec::new(),
             played: Vec::new(),
@@ -92,7 +95,13 @@ impl Player {
         }
         let pcm = self.pcm(sound);
         if self.output.is_none() && self.audible {
-            self.output = open(self.mix.clone());
+            self.output = (self.opener)(self.mix.clone());
+            if self.output.is_none() {
+                // Nothing would play it, or take it off the mix: it would wait there and play
+                // with the rest once an output opens.
+                self.mix.lock().unwrap_or_else(PoisonError::into_inner).voices.clear();
+                return;
+            }
         }
         let mut mix = self.mix.lock().unwrap_or_else(PoisonError::into_inner);
         mix.voices.push(Voice {
@@ -223,6 +232,15 @@ mod tests {
         mix.render(&mut out, 1);
         assert_eq!(out, vec![0.1, 0.2, 0.1, 0.2, 0.1]);
         assert_eq!(mix.voices.len(), 1);
+    }
+
+    #[test]
+    fn with_no_output_to_open_nothing_waits_to_play_later() {
+        let mut player = Player { audible: true, opener: |_| None, ..Player::default() };
+        player.play(Sound::Message, 1.0, false);
+        player.play(Sound::Ring, 1.0, true);
+        assert!(!player.playing(Sound::Message) && !player.playing(Sound::Ring));
+        assert_eq!(player.played, vec![Sound::Message, Sound::Ring]);
     }
 
     #[test]

@@ -145,6 +145,7 @@ pub(crate) fn pick(s: &mut Shell, emoji: &str) {
             let edit = s.chat.draft(&draft);
             edit.insert(emoji);
             edit.focused = true;
+            s.chat.follow_mentions(&draft);
         }
         Target::React { message_id, .. } => super::react_with(s, &message_id, emoji),
     }
