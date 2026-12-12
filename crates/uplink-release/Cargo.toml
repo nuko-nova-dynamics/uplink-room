@@ -7,7 +7,7 @@ publish.workspace = true
 
 [dependencies]
 uplink-core.workspace = true
-base64 = "0.22.1"
+base64 = "0.23.1"
 ed25519-dalek = { version = "3.0.0", features = ["pkcs8"] }
 jiff = "1.1.1"
 reqwest = { version = "0.13.5", features = ["blocking"] }

@@ -3,7 +3,7 @@
   "license": "MIT",
   "private": true,
   "type": "module",
-  "packageManager": "pnpm@12.16.1",
+  "packageManager": "pnpm@12.29.0",
   "engines": {
     "node": ">=24"
   },
@@ -17,11 +17,11 @@
     "postinstall": "node scripts/fix-node-pty.mjs"
   },
   "devDependencies": {
-    "@types/node": "26.6.6",
-    "bun-canary": "npm:bun@1.4.5-canary.20261205.1",
-    "oxc-parser": "0.157.0",
-    "tsc-rs": "0.8.0",
+    "@types/node": "26.6.12",
+    "bun-canary": "npm:bun@1.4.5-canary.20261211.1",
+    "oxc-parser": "0.162.0",
+    "tsrs": "7.1.0-rc.3",
     "typescript": "7.0.2",
-    "vitest": "5.0.5"
+    "vitest": "5.1.2"
   }
 }

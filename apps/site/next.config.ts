@@ -2,7 +2,7 @@ import type { NextConfig } from "next";
 import { UPDATES_ORIGIN } from "./lib/feed";
 
 const config: NextConfig = {
-  // The repo type-checks every package with tsc-rs (`pnpm typecheck`), so the build doesn't again.
+  // The repo type-checks every package with tsrs (`pnpm typecheck`), so the build doesn't again.
   typescript: { ignoreBuildErrors: true },
   poweredByHeader: false,
   /**
