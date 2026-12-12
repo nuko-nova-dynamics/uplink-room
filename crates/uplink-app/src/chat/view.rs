@@ -319,6 +319,7 @@ pub fn conversation(chat: &Chat, notes: &Notes, approvals: HashMap<String, El>, 
             .pb(8.0)
             .items_center()
             .scroll(ScrollSpec { stick_bottom: true })
+            .on_layout_tx(|s: &mut Shell, rect, tx: &mut Tx| attach::feed_laid_out(s, "chat/feed", rect, tx))
             .child(column),
         )
     };
@@ -342,6 +343,10 @@ pub fn conversation(chat: &Chat, notes: &Notes, approvals: HashMap<String, El>, 
         format!("Message {}", channel.name)
     };
     let warnings: Vec<&str> = channel.runs.iter().filter_map(|r| r.warning.as_deref()).collect();
+    // Files dropped anywhere on the conversation attach to its message; a Pair takes words only.
+    if chat.open_pair().is_none() {
+        body = drop_target(body, &channel.channel_id);
+    }
     let Some(agent) = agent else {
         return body.child(composer(chat, "composer", &channel.channel_id, &placeholder, &warnings, false, PRIMARY));
     };
@@ -673,7 +678,7 @@ fn message_view(chat: &Chat, scope: &str, message: &Message, shown: Shown<'_>) -
     });
     // Its files, from a person or an agent; one of yours on its way can't be opened yet.
     let opens = sending.is_none().then_some(message.message_id.as_str());
-    if let Some(files) = attach::message_files(&key, opens, &message.attachments) {
+    if let Some(files) = attach::message_files(&key, opens, &message.attachments, &chat.pictures) {
         content = content.child(files);
     }
     // A message that's slow to reach the room says so, so it doesn't look stuck. Most get there
@@ -1041,6 +1046,14 @@ fn composer(chat: &Chat, key: &str, draft: &str, placeholder: &str, notes: &[&st
         }))
         .on_input_change(move |s: &mut Shell, _| s.chat.follow_mentions(&owner))
         .on_submit(move |s: &mut Shell, tx| send_now(s, reply, tx));
+    // A Pair takes words only; elsewhere a pasted picture or copied file is attached.
+    let pair = chat.open_pair().is_some();
+    let field = if pair {
+        field
+    } else {
+        let owner = draft.to_owned();
+        field.on_input_paste(move |s: &mut Shell, content, _| attach::paste(s, &owner, content))
+    };
     // Send shows once there's something to send: words, or files that finished uploading. A
     // file still on its way holds it back.
     let files = chat.attached.get(draft).map(Vec::as_slice).unwrap_or_default();
@@ -1083,14 +1096,13 @@ fn composer(chat: &Chat, key: &str, draft: &str, placeholder: &str, notes: &[&st
         .items_end()
         .radius(20.0)
         .fill(color(RAISED))
-        .border(1.0, color(if focused { FIELD_FOCUS } else { LINE }))
+        .border(1.0, color(if focused || chat.dropping.as_deref() == Some(draft) { FIELD_FOCUS } else { LINE }))
         // The @-mention list under the caret takes the arrows, Return, Tab and Escape first.
         .on_key_preview(mention::steer)
         .child(col().grow(1.0).min_w(0.0).child(auto_grow(field, 1, 8)))
         .child(emoji_button)
         .child(send_button);
-    // A Pair takes words only.
-    let plus = if chat.open_pair().is_some() { attach::no_plus() } else { attach::plus(key, draft) };
+    let plus = if pair { attach::no_plus() } else { attach::plus(key, draft) };
     let mut lines = col().key(key.to_owned()).w_full().max_w(COLUMN_WIDTH).gap(6.0);
     for note in notes {
         lines = lines.child(text(*note).font(SMALL).color(color(WAIT)).wrap());
@@ -1109,6 +1121,9 @@ fn composer(chat: &Chat, key: &str, draft: &str, placeholder: &str, notes: &[&st
     }
     if let Some(files) = attach::composer_files(key, draft, files) {
         lines = lines.child(files);
+    }
+    if chat.dropping.as_deref() == Some(draft) {
+        lines = lines.child(text("Drop to attach to this message").key(format!("{key}/drop")).font(SMALL).color(color(MUTED)));
     }
     lines = lines.child(row().w_full().gap(10.0).items_end().child(plus).child(field_box));
     row().w_full().px(24.0).pb(20.0).justify_center().child(lines)
@@ -1179,9 +1194,27 @@ pub fn thread_panel(chat: &Chat, copied: Option<&str>) -> El {
             .px(20.0)
             .pb(8.0)
             .scroll(ScrollSpec { stick_bottom: true })
+            .on_layout_tx(|s: &mut Shell, rect, tx: &mut Tx| attach::feed_laid_out(s, "thread/feed", rect, tx))
             .children(items),
     );
-    panel.child(composer(chat, "thread/composer", &thread.root, "Reply", &[], true, PRIMARY))
+    drop_target(panel, &thread.root).child(composer(chat, "thread/composer", &thread.root, "Reply", &[], true, PRIMARY))
+}
+
+/// Makes `area` take files dropped on it from another app, attaching them to composer
+/// `draft`'s message; while they're over it, that composer says so.
+fn drop_target(area: El, draft: &str) -> El {
+    let (owner, over) = (draft.to_owned(), draft.to_owned());
+    area.on_drop_files(move |s: &mut Shell, files, _| {
+        s.chat.dropping = None;
+        attach::drop_files(s, &owner, files);
+    })
+    .on_drop_hover(move |s: &mut Shell, hovering, _| {
+        if hovering {
+            s.chat.dropping = Some(over.clone());
+        } else if s.chat.dropping.as_deref() == Some(over.as_str()) {
+            s.chat.dropping = None;
+        }
+    })
 }
 
 #[cfg(test)]

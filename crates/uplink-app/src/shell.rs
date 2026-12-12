@@ -102,6 +102,7 @@ impl Shell {
             av: std::mem::take(&mut self.av),
             notify: self.notify.kept(),
             setup: self.setup.kept(),
+            chat: self.chat.kept(),
             ..Shell::default()
         };
         let old = std::mem::replace(self, kept);

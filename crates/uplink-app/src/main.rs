@@ -175,6 +175,11 @@ const SCENES: &[Scene] = &[
         s.teams = sample::teams(&["Nuko Nova", "Miami Web"]);
         inbox::show_sample(s);
     }),
+    ("chat-pictures", |s| {
+        s.teams = sample::teams(&["Nuko Nova", "Miami Web"]);
+        people::show_sample(s);
+        chat::show_sample_pictures(s);
+    }),
     ("approvals-channel", |s| {
         s.teams = sample::teams(&["Nuko Nova", "Miami Web"]);
         people::show_sample(s);
@@ -581,6 +586,8 @@ fn main() {
         min_size: Some(MIN_SIZE),
         scenes: SCENES,
         poll: Some(poll),
+        // Pictures in chat decode off the UI thread and wake the window when they're ready.
+        setup: Some(|s, waker| s.chat.set_waker(waker)),
         ..AppSpec::new("Uplink Room", SIZE, Shell::default, shell::view)
     })
     // The mockup draws no title bar, so the window keeps the system's own rather than laying
