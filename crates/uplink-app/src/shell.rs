@@ -66,6 +66,8 @@ pub struct Shell {
     pub sounds: crate::sounds::Sounds,
     /// The microphone, speaker and camera, and the settings for them.
     pub av: crate::av::AudioVideo,
+    /// Banners, the count on the app's icon, and each channel's level.
+    pub notify: crate::notify::Notify,
     /// The line to the room, once signed in.
     pub room: Option<Room>,
     /// Updates, links into the app, and the menus.
@@ -292,6 +294,7 @@ pub fn view(s: &Shell, cx: &mut Cx<Shell>) -> El {
     // Popovers, at the root so no scrolling list clips them.
     shell
         .children(private::overlays(s))
+        .children(crate::notify::overlays(s))
         .children(pairs::overlays(s))
         .children(calls::overlays(s))
         .children(setup::overlay(s))
@@ -784,6 +787,7 @@ fn main_view(s: &Shell, docked: bool) -> El {
                 .center_y()
                 .justify_end()
                 .children((s.place == Place::Board).then(|| work::actions(&s.work)).into_iter().flatten())
+                .children(crate::notify::head_button(s))
                 .children(browsers::actions(s))
                 .children(pairs::actions(s))
                 // A Pair is outside the team, so the team's members don't belong beside it.

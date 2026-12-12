@@ -257,6 +257,7 @@ pub fn connected(s: &mut Shell, handle: AppHandle<Shell>) {
     prefs(s);
     crate::sounds::load(s);
     crate::av::load(s);
+    crate::notify::prefs(s);
     if s.setup.step == Some(Step::SignIn) {
         s.setup.show(None);
         s.setup.busy = false;

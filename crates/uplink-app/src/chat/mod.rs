@@ -403,6 +403,21 @@ impl Channel {
         self.kind == "pair"
     }
 
+    /// What it tells you about, with the room's defaults where it says nothing: everything in a
+    /// direct message, mentions in a channel (channels.setNotify).
+    fn level(&self) -> &str {
+        match self.notify.as_deref() {
+            Some(level @ ("all" | "mentions" | "none")) => level,
+            _ if self.kind == "direct" || self.is_pair() => "all",
+            _ => "mentions",
+        }
+    }
+
+    /// Set to nothing: the sidebar marks it muted.
+    fn muted(&self) -> bool {
+        self.notify.as_deref() == Some("none")
+    }
+
     /// Whether the sidebar shows it as having something new.
     fn unread(&self) -> bool {
         self.unread > 0 && self.notify.as_deref() != Some("none")
@@ -727,6 +742,27 @@ impl Chat {
     /// Whether the team's conversations include `id`; None before their first answer.
     pub fn lists(&self, id: &str) -> Option<bool> {
         self.channels.as_ref().map(|channels| channels.iter().any(|c| c.channel_id == id))
+    }
+
+    /// The open conversation's id and notification level ("all", "mentions" or "none"), when it
+    /// is a channel, private or not: their headers carry the choice (notify::level).
+    pub(crate) fn open_level(&self) -> Option<(&str, &str)> {
+        let channel = self.open_channel().filter(|c| c.kind == "channel" || c.kind == "private")?;
+        Some((&channel.channel_id, channel.level()))
+    }
+
+    /// A conversation's notification level, by id.
+    pub(crate) fn level(&self, id: &str) -> Option<&str> {
+        self.channel(id).map(Channel::level)
+    }
+
+    /// Sets a conversation's level as the room will once it takes the change, and gives the one
+    /// it had, to put back if the room refuses.
+    pub(crate) fn set_level(&mut self, id: &str, level: &str) -> Option<String> {
+        let channel = self.channels.as_mut()?.iter_mut().find(|c| c.channel_id == id)?;
+        let was = channel.level().to_owned();
+        channel.notify = Some(level.to_owned());
+        Some(was)
     }
 
     /// A conversation's name, such as the channel a call is in.
@@ -1447,8 +1483,8 @@ mod tests {
         let rt = chat();
         assert_eq!(label(&rt, "channel/ch-reef"), "reef-runner");
         assert_eq!(label(&rt, "channel/ch-general"), "general, 4 unread");
-        // Notifications off: what's unread there isn't shown.
-        assert_eq!(label(&rt, "channel/ch-website"), "website");
+        // Notifications off: what's unread there isn't shown, and it says it's muted.
+        assert_eq!(label(&rt, "channel/ch-website"), "website, muted");
         assert_eq!(label(&rt, "people/mmaria0001"), "Maria, 2 mentions");
         assert_eq!(label(&rt, "people/msam00001"), "Sam");
         assert!(rt.presented("people/mpriya0001").is_none());

@@ -22,6 +22,7 @@ mod lists;
 mod look;
 mod markdown;
 mod notes;
+mod notify;
 mod pairs;
 mod pop;
 mod people;
@@ -279,6 +280,12 @@ const SCENES: &[Scene] = &[
         people::show_sample(s);
         chat::show_sample(s, "ch-reef");
     }),
+    ("channel-notify", |s| {
+        s.teams = sample::teams(&["Nuko Nova", "Miami Web"]);
+        people::show_sample(s);
+        chat::show_sample(s, "ch-reef");
+        notify::show_sample(s);
+    }),
     ("thread", |s| {
         s.teams = sample::teams(&["Nuko Nova", "Miami Web"]);
         people::show_sample(s);
@@ -406,6 +413,7 @@ const SCENES: &[Scene] = &[
     }),
     ("settings-sounds", |s| settings_scene(s, settings::Section::Sounds)),
     ("settings-audio-video", |s| settings_scene(s, settings::Section::AudioVideo)),
+    ("settings-notifications", |s| settings_scene(s, settings::Section::Notifications)),
     ("settings-command-line", |s| settings_scene(s, settings::Section::CommandLine)),
     ("setup-sign-in", |s| setup::show_sample(s, setup::Step::SignIn)),
     ("setup-team", |s| setup::show_sample(s, setup::Step::Team)),
@@ -496,7 +504,8 @@ fn poll(s: &mut Shell, t: f64, tx: &mut rune::Tx) -> bool {
     let chat = chat::poll(s, t, tx);
     let sounds = sounds::poll(s, tx);
     let av = av::poll(s, tx);
-    people::poll(s, t, tx) || inbox || pairs || agents || settings || confirm || chat || sounds || av
+    let notify = notify::poll(s, tx);
+    people::poll(s, t, tx) || inbox || pairs || agents || settings || confirm || chat || sounds || av || notify
 }
 
 fn main() {
@@ -511,6 +520,8 @@ fn main() {
         if !rune::single_instance(desktop::instance_id()) {
             return;
         }
+        // Before the window opens: on Windows it names the process the taskbar groups under.
+        notify::register();
     }
     let app = App::new(AppSpec {
         min_size: Some(MIN_SIZE),
@@ -530,8 +541,9 @@ fn main() {
     .on_open_url(desktop::open_url)
     .on_quit(desktop::on_quit);
     let handle = app.handle();
-    app.on_ready(move |_| {
+    app.on_ready(move |window| {
         desktop::start(handle.clone());
+        notify::start(handle.clone(), window);
         account::connect(handle.clone());
     })
     .run();

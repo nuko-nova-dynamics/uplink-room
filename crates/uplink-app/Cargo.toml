@@ -26,6 +26,7 @@ livekit = [
 uplink-core.workspace = true
 rune = { workspace = true, features = ["native-file-dialog"] }
 rune-kit.workspace = true
+rune-notify.workspace = true
 base64 = "0.23.1"
 ego-tree = "0.11.1"
 getrandom = "0.4.4"

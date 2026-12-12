@@ -29,12 +29,18 @@ pub fn channel_rows(chat: &Chat, place: Place) -> Vec<El> {
         .map(|channel| {
             let private = channel.kind == "private";
             let on = place == Place::Conversation && chat.is_open(&channel.channel_id);
-            let tint = color(if on || channel.unread() { TEXT } else { MUTED });
+            // Set to nothing (notify::level): fainter, with a muted mark, until it's open.
+            let muted = channel.muted();
+            let tint = color(if on || channel.unread() { TEXT } else if muted { FAINT } else { MUTED });
             let id = channel.channel_id.clone();
+            let mut label = if private { format!("{}, private", row_label(channel)) } else { row_label(channel) };
+            if muted {
+                label.push_str(", muted");
+            }
             let mut row = row()
                 .key(format!("channel/{}", channel.channel_id))
                 .role("button")
-                .label(if private { format!("{}, private", row_label(channel)) } else { row_label(channel) })
+                .label(label)
                 .focusable(true)
                 .w_full()
                 .min_h(32.0)
@@ -57,6 +63,9 @@ pub fn channel_rows(chat: &Chat, place: Place) -> Vec<El> {
                         .truncate()
                         .a11y_hidden(),
                 );
+            if muted {
+                row = row.child(text("Muted").key(format!("channel/{}/muted", channel.channel_id)).font(TAG).color(tint).group_color(color(MUTED)).a11y_hidden());
+            }
             if channel.mentions > 0 {
                 row = row.child(count(channel.mentions));
             }

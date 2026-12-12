@@ -205,6 +205,12 @@ impl Prefs {
             self.off.push(kind.key().to_owned());
         }
     }
+
+    /// Paused by hand, or the system asks for quiet and these settings follow it. Banners keep
+    /// the same quiet (notify).
+    pub fn hushed(&self) -> bool {
+        self.paused || (self.follow_system && quiet::system_quiet())
+    }
 }
 
 #[derive(Default)]
@@ -229,10 +235,7 @@ impl Sounds {
     /// Whether `sound` may play now, before its gap since the last.
     fn allowed(&self, sound: Sound) -> bool {
         let prefs = self.prefs();
-        prefs.on
-            && !prefs.paused
-            && prefs.kind_on(sound.kind())
-            && !(prefs.follow_system && quiet::system_quiet())
+        prefs.on && prefs.kind_on(sound.kind()) && !prefs.hushed()
     }
 
     fn due(&self, sound: Sound, now: Instant) -> bool {
@@ -252,6 +255,14 @@ impl Sounds {
 pub fn load(s: &mut Shell) {
     let prefs = crate::setup::prefs(s).get::<Prefs>(KEY).unwrap_or_default();
     s.sounds.prefs = Some(prefs);
+}
+
+/// The settings, read from the preferences the first time they're needed.
+pub fn prefs(s: &mut Shell) -> Prefs {
+    if s.sounds.prefs.is_none() {
+        load(s);
+    }
+    s.sounds.prefs()
 }
 
 /// Changes the settings with `change` and keeps them.
