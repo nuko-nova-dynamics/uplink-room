@@ -1,5 +1,5 @@
-//! Whether the system is asking apps to be quiet: Focus or Do Not Disturb on the Mac, a
-//! full-screen app, presentation or quiet time on Windows, and Do Not Disturb on GNOME. Asked on a
+//! Whether the system is asking apps to be quiet: Focus or Do Not Disturb on the Mac, and Do
+//! Not Disturb on GNOME. Windows isn't asked (see `ask`). Asked on a
 //! background thread at most every [`EVERY`], so playing a sound never waits on it.
 //!
 //! What can't be read counts as not quiet: the app's own "Pause sounds" covers the rest.
@@ -64,20 +64,11 @@ fn focus_on(json: &serde_json::Value) -> bool {
         })
 }
 
-/// Windows says whether a notification would show now: not while a full-screen app or a
-/// presentation runs, during quiet time, or on the lock screen.
-#[cfg(target_os = "windows")]
+/// Windows has no way to ask without unsafe code, which the app forbids: Settings leaves the
+/// choice out there, and "Pause sounds" covers it.
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
 fn ask() -> bool {
-    #[link(name = "shell32")]
-    unsafe extern "system" {
-        fn SHQueryUserNotificationState(state: *mut i32) -> i32;
-    }
-    // QUNS_ACCEPTS_NOTIFICATIONS; the others are reasons not to.
-    const ACCEPTS: i32 = 5;
-    let mut state = 0i32;
-    // SAFETY: the call only writes the one i32 it's handed.
-    let ok = unsafe { SHQueryUserNotificationState(&mut state) } == 0;
-    ok && state != ACCEPTS && state != 0
+    false
 }
 
 /// GNOME turns banners off for Do Not Disturb. Other desktops have no setting to ask.
@@ -90,11 +81,6 @@ fn ask() -> bool {
         return false;
     };
     out.status.success() && String::from_utf8_lossy(&out.stdout).trim() == "false"
-}
-
-#[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
-fn ask() -> bool {
-    false
 }
 
 #[cfg(test)]

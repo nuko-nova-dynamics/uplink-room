@@ -22,7 +22,7 @@ harmonic, a 4 ms attack and a fade to silence, at 48 kHz.
 
 - Sounds are off, paused, or that kind is unchecked in Settings, Sounds.
 - The system asks for quiet and "Quiet while ... is on" is checked: Focus or Do Not Disturb on
-  macOS, a full-screen app, presentation or quiet time on Windows, or GNOME's Do Not Disturb.
+  macOS or GNOME's Do Not Disturb. Windows has no such check yet, so use Pause sounds there.
   This is read in the background every 20 seconds; what can't be read counts as not quiet.
 - The message is in the channel you're looking at while the window has focus.
 - The channel's notifications are set to none, or to mentions only and it isn't a mention.

@@ -12,8 +12,6 @@ use crate::sounds::{self, Kind, Sound};
 /// What the system's quiet is called where the app runs.
 const SYSTEM_QUIET: &str = if cfg!(target_os = "macos") {
     "Quiet while Focus is on"
-} else if cfg!(target_os = "windows") {
-    "Quiet during full-screen apps and presentations"
 } else {
     "Quiet while Do Not Disturb is on"
 };
@@ -78,7 +76,9 @@ pub(super) fn view(s: &Shell) -> El {
                 ))
                 .child(hint("Quiet for now, without changing which sounds are on.")),
         );
-        main.push(
+        // Windows can't be asked whether it's quiet (sounds/quiet.rs), so it has no such choice.
+        if cfg!(not(target_os = "windows")) {
+            main.push(
             block()
                 .child(label(SYSTEM_QUIET))
                 .child(on_off(
@@ -88,7 +88,8 @@ pub(super) fn view(s: &Shell) -> El {
                     Some(|s: &mut Shell, on: bool| sounds::change(s, |p| p.follow_system = on)),
                 ))
                 .child(hint(system_hint())),
-        );
+            );
+        }
     }
     let mut panels = vec![panel("settings/sounds/main", main)];
     if on {
@@ -104,8 +105,6 @@ pub(super) fn view(s: &Shell) -> El {
 fn system_hint() -> &'static str {
     if cfg!(target_os = "macos") {
         "Follows the Focus set in Control Center, where the Mac lets the app see it."
-    } else if cfg!(target_os = "windows") {
-        "Windows tells apps when a full-screen app, game or presentation is up."
     } else {
         "Follows GNOME's Do Not Disturb."
     }
