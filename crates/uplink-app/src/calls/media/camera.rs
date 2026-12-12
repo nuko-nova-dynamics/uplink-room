@@ -74,7 +74,7 @@ pub(in crate::calls) fn choose(modes: &[Mode], want: (u32, u32)) -> Option<Mode>
 }
 
 /// The cameras on this computer.
-pub(super) fn list() -> Result<Vec<Camera>, String> {
+pub(in crate::calls) fn list() -> Result<Vec<Camera>, String> {
     let cameras = nokhwa::query(ApiBackend::Auto).map_err(|e| e.to_string())?;
     Ok(cameras.iter().map(|info| Camera { id: info.index().as_string(), name: info.human_name() }).collect())
 }

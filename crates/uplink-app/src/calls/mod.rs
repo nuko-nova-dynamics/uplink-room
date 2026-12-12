@@ -81,10 +81,12 @@ pub struct Calls {
     heard: Vec<String>,
     /// Who LiveKit heard stop, and when.
     quieted: Vec<(String, Instant)>,
-    /// The cameras on this computer, as the system lists them (`media::cameras`).
+    /// The cameras on this computer, as the system lists them (`media::cameras`). The camera
+    /// picked is kept with the other devices, in Settings, Audio & video (`av::Prefs::camera`).
     cameras: Vec<Camera>,
-    /// The camera picked, kept from call to call; none is the system's first.
-    camera_id: Option<String>,
+    /// Push to talk, while it's on in this call: whether its shortcut is held, which opens the
+    /// microphone.
+    talking: Option<bool>,
     /// The camera quality picked on this computer (`uplink.cameraQuality`).
     camera_quality: CameraQuality,
     /// The screen share quality picked on this computer (`uplink.shareQuality`).
@@ -273,6 +275,13 @@ impl Calls {
     /// What the room is told: deafened is muted too.
     fn silent(&self) -> bool {
         self.muted || self.deafened
+    }
+
+    /// Whether your microphone is closed: muted, or push to talk without its shortcut held. Push
+    /// to talk isn't told to the room, which shows you as muted only when you are.
+    #[cfg_attr(not(feature = "livekit"), allow(dead_code))]
+    fn mic_closed(&self) -> bool {
+        self.silent() || self.talking == Some(false)
     }
 
     /// The team's limit, as callQuality.ts `limitOf` reads it: absent is none.
@@ -492,6 +501,7 @@ fn disconnect(s: &mut Shell) {
 /// ends your old join in the room; a rejoin after the room dropped it has none to end.
 fn start(s: &mut Shell, channel_id: &str, call_id: Option<String>, status: Status, leave: bool) {
     hang_up(s, leave);
+    let noise = crate::av::prefs(s).noise_suppression;
     let calls = &mut s.calls;
     calls.problem = None;
     calls.call = Some(InCall {
@@ -503,7 +513,7 @@ fn start(s: &mut Shell, channel_id: &str, call_id: Option<String>, status: Statu
         camera: None,
         screen: None,
         sound: false,
-        noise: true,
+        noise,
         stopped_unheard: false,
     });
     let (Some(room), Some(team)) = (&s.room, &calls.team) else { return };
@@ -544,7 +554,9 @@ fn joined(s: &mut Shell, generation: u64, answer: Answer) {
     call.call_id = Some(joined.call_id.clone());
     call.participation_id = Some(joined.participation_id.clone());
     call.voice = joined.call_quality;
-    call.noise = joined.call_quality != Voice::Music;
+    // Music starts without noise suppression, whatever Settings says, so music isn't treated as
+    // speech; the call's button still turns it on.
+    call.noise = call.noise && joined.call_quality != Voice::Music;
     let rejoin = call.status == Status::Reconnecting;
     s.calls.failures = 0;
     if !rejoin {
@@ -568,12 +580,16 @@ fn connect(s: &mut Shell, _: Joined) {
 
 #[cfg(feature = "livekit")]
 fn connect(s: &mut Shell, joined: Joined) {
+    let prefs = crate::av::prefs(s);
     let (Some(room), Some(call)) = (s.room.clone(), s.calls.call.as_ref()) else { return };
     let settings = media::Settings {
         voice: call.voice,
-        muted: s.calls.silent(),
+        muted: s.calls.mic_closed(),
         deafened: s.calls.deafened,
         noise: call.noise,
+        echo: prefs.echo_cancellation,
+        auto_gain: prefs.auto_gain,
+        devices: devices(s, &prefs),
     };
     let generation = s.calls.generation;
     let connecting = media::connect(joined.url, joined.token, settings);
@@ -585,11 +601,15 @@ fn connect(s: &mut Shell, joined: Joined) {
             Ok((mut media, heard)) => {
                 // Mute or deafen pressed while joining reached only the room: the call's sound
                 // follows them now, since it started with what was set when joining began.
-                media.set_muted(s.calls.silent());
+                media.set_muted(s.calls.mic_closed());
                 media.set_deafened(s.calls.deafened);
+                // Devices or sound processing changed in Settings while joining.
+                let prefs = crate::av::prefs(s);
+                media.set_devices(devices(s, &prefs));
+                let processed = media.set_echo(prefs.echo_cancellation).and_then(|()| media.set_auto_gain(prefs.auto_gain));
                 // A camera turned on while joining, or kept on through a rejoin, starts now.
                 if let Some(quality) = s.calls.call.as_ref().and_then(|call| call.camera) {
-                    media.camera(Some(media::CameraWanted { device: s.calls.camera_id.clone(), quality }));
+                    media.camera(Some(media::CameraWanted { device: camera_device(s), quality }));
                 }
                 if let Some(call) = s.calls.call.as_ref()
                     && let Some(quality) = call.screen
@@ -597,6 +617,9 @@ fn connect(s: &mut Shell, joined: Joined) {
                     media.share(Some(media::ShareWanted { quality, sound: call.sound }));
                 }
                 s.calls.media = Some(media);
+                if let Err(problem) = processed {
+                    s.calls.problem = Some(problem);
+                }
                 if let Some(call) = s.calls.call.as_mut() {
                     // Your join connected: Joining crosses over to Voice connected. A rejoin the
                     // room caused lands still.
@@ -674,7 +697,11 @@ fn listen(s: &mut Shell, generation: u64, mut heard: tokio::sync::mpsc::Unbounde
                 report_media(s);
                 s.calls.problem = Some(problem);
             }
-            media::Heard::Cameras(cameras) => s.calls.cameras = cameras,
+            media::Heard::Cameras(cameras) => {
+                s.av.cameras = cameras.iter().map(|c| crate::av::Device { id: c.id.clone(), name: c.name.clone() }).collect();
+                s.calls.cameras = cameras;
+            }
+            media::Heard::Devices(note) => s.calls.problem = Some(note),
             media::Heard::Video { member, feed, pixels } => s.calls.video_arrived(member, feed, pixels),
         }
         if generation == s.calls.generation {
@@ -844,11 +871,44 @@ fn close_picker(s: &mut Shell) {
     s.calls.picker = None;
 }
 
-/// Picks the camera to use, and moves a camera that's on to it.
+/// Picks the camera to use, kept for later calls too, and moves a camera that's on to it.
 fn pick_camera(s: &mut Shell, id: &str) {
-    s.calls.camera_id = Some(id.to_owned());
-    if let Some(quality) = s.calls.call.as_ref().and_then(|call| call.camera) {
-        set_camera(s, Some(quality));
+    let Some(camera) = s.calls.cameras.iter().find(|c| c.id == id) else { return };
+    let choice = crate::av::Choice { id: camera.id.clone(), name: camera.name.clone() };
+    crate::av::pick_camera(s, Some(choice));
+}
+
+/// The camera picked's id now, or none for the first. One picked that isn't plugged in gives way
+/// to the first.
+pub(crate) fn camera_device(s: &Shell) -> Option<String> {
+    let prefs = s.av.prefs();
+    let listed: Vec<crate::av::Device>;
+    let cameras = if s.calls.cameras.is_empty() {
+        &s.av.cameras
+    } else {
+        listed = s.calls.cameras.iter().map(|c| crate::av::Device { id: c.id.clone(), name: c.name.clone() }).collect();
+        &listed
+    };
+    match crate::av::resolve(prefs.camera.as_ref(), cameras) {
+        crate::av::Pick::Device(device) => Some(device.id.clone()),
+        crate::av::Pick::Default | crate::av::Pick::Missing(_) => None,
+    }
+}
+
+/// The camera picked, when it's listed as not plugged in: its name.
+fn camera_missing(s: &Shell) -> Option<String> {
+    let cameras: Vec<crate::av::Device> = if s.calls.cameras.is_empty() {
+        s.av.cameras.clone()
+    } else {
+        s.calls.cameras.iter().map(|c| crate::av::Device { id: c.id.clone(), name: c.name.clone() }).collect()
+    };
+    if cameras.is_empty() {
+        return None;
+    }
+    let prefs = s.av.prefs();
+    match crate::av::resolve(prefs.camera.as_ref(), &cameras) {
+        crate::av::Pick::Missing(name) => Some(name.to_owned()),
+        _ => None,
     }
 }
 
@@ -862,6 +922,9 @@ fn pick_camera_quality(s: &mut Shell, quality: CameraQuality) {
 /// "Turn on camera" in the camera picker.
 fn turn_on_camera(s: &mut Shell) {
     s.calls.picker = None;
+    if let Some(name) = camera_missing(s) {
+        s.calls.problem = Some(format!("Your camera, {name}, isn't connected. Using the first camera."));
+    }
     let quality = s.calls.camera_to_send();
     set_camera(s, Some(quality));
 }
@@ -876,9 +939,11 @@ fn set_camera(s: &mut Shell, quality: Option<CameraQuality>) {
         s.calls.set_video(&me, Feed::Camera, None);
     }
     #[cfg(feature = "livekit")]
-    if let Some(media) = s.calls.media.as_mut() {
-        let device = s.calls.camera_id.clone();
-        media.camera(quality.map(|quality| media::CameraWanted { device, quality }));
+    {
+        let device = camera_device(s);
+        if let Some(media) = s.calls.media.as_mut() {
+            media.camera(quality.map(|quality| media::CameraWanted { device, quality }));
+        }
     }
     report_media(s);
 }
@@ -935,23 +1000,157 @@ fn limit_changed(s: &mut Shell) {
     }
 }
 
+/// Noise suppression, from the Voice connected panel: the call's, kept in Settings too, so the
+/// next call starts the same way and Settings, Audio & video shows it.
 fn toggle_noise(s: &mut Shell) {
-    let Some(call) = s.calls.call.as_mut() else { return };
-    call.noise = !call.noise;
-    #[cfg(feature = "livekit")]
-    if let Some(Err(problem)) = s.calls.media.as_ref().map(|media| media.set_noise(call.noise)) {
-        s.calls.problem = Some(problem);
+    let Some(call) = s.calls.call.as_ref() else { return };
+    let on = !call.noise;
+    crate::av::change(s, |p| p.noise_suppression = on);
+}
+
+/// Noise suppression in the call you're in, now: as its button shows it.
+pub(crate) fn noise_now(s: &Shell) -> Option<bool> {
+    s.calls.call.as_ref().map(|call| call.noise)
+}
+
+/// Settings, Audio & video changed: the call you're in follows at once.
+pub(crate) fn prefs_changed(s: &mut Shell, before: &crate::av::Prefs, after: &crate::av::Prefs) {
+    if let Some(call) = s.calls.call.as_mut()
+        && before.noise_suppression != after.noise_suppression
+    {
+        call.noise = after.noise_suppression;
     }
+    #[cfg(feature = "livekit")]
+    {
+        let Some(media) = s.calls.media.as_ref() else { return };
+        let mut done = Ok(());
+        if before.noise_suppression != after.noise_suppression {
+            done = done.and_then(|()| media.set_noise(after.noise_suppression));
+        }
+        if before.echo_cancellation != after.echo_cancellation {
+            done = done.and_then(|()| media.set_echo(after.echo_cancellation));
+        }
+        if before.auto_gain != after.auto_gain {
+            done = done.and_then(|()| media.set_auto_gain(after.auto_gain));
+        }
+        if before.mic != after.mic || before.speaker != after.speaker {
+            media.set_devices(devices(s, after));
+        }
+        if let Err(problem) = done {
+            s.calls.problem = Some(problem);
+        }
+    }
+    if before.camera != after.camera
+        && let Some(quality) = s.calls.call.as_ref().and_then(|call| call.camera)
+    {
+        set_camera(s, Some(quality));
+    }
+}
+
+/// The microphone and speaker the call should use, as picked in Settings.
+#[cfg(feature = "livekit")]
+fn devices(s: &Shell, prefs: &crate::av::Prefs) -> media::Devices {
+    // The microphone's name as Rune lists it, which Settings tests it with; Settings may not
+    // have listed it yet, so the name kept stands.
+    let mic = match crate::av::resolve(prefs.mic.as_ref(), &s.av.mics) {
+        crate::av::Pick::Device(device) => Some(device.name.clone()),
+        crate::av::Pick::Missing(name) => Some(name.to_owned()),
+        crate::av::Pick::Default => None,
+    };
+    media::Devices { mic, speaker: prefs.speaker.clone() }
+}
+
+/// Whether you're in a call or joining one.
+pub(crate) fn in_call(s: &Shell) -> bool {
+    s.calls.call.is_some()
+}
+
+/// Whether your camera is on in the call.
+pub(crate) fn camera_on(s: &Shell) -> bool {
+    s.calls.call.as_ref().is_some_and(|call| call.camera.is_some())
+}
+
+/// Your camera's picture in the call, as it's sent.
+pub(crate) fn own_camera(s: &Shell) -> Option<Pixels> {
+    let me = s.calls.me.as_deref()?;
+    s.calls.video(me, Feed::Camera).cloned()
+}
+
+/// Push to talk: on (`Some`, with whether its shortcut is held) or off. Only the microphone
+/// follows; the room isn't told.
+pub(crate) fn push_to_talk(s: &mut Shell, talking: Option<bool>) {
+    if s.calls.talking == talking {
+        return;
+    }
+    s.calls.talking = talking;
+    #[cfg(feature = "livekit")]
+    if let Some(media) = s.calls.media.as_ref() {
+        media.set_muted(s.calls.mic_closed());
+    }
+}
+
+/// Push to talk as the call holds it now, for tests.
+#[cfg(test)]
+pub(crate) fn talking(s: &Shell) -> Option<bool> {
+    s.calls.talking
+}
+
+/// Says `note` under the voice rooms, as a device that went missing.
+pub(crate) fn note(s: &mut Shell, note: String) {
+    s.calls.problem = Some(note);
 }
 
 /// Mute or deafen changed: the room and the call's sound follow.
 fn media_changed(s: &mut Shell) {
     #[cfg(feature = "livekit")]
     if let Some(media) = s.calls.media.as_ref() {
-        media.set_muted(s.calls.silent());
+        media.set_muted(s.calls.mic_closed());
         media.set_deafened(s.calls.deafened);
     }
     report_media(s);
+}
+
+/// The cameras on this computer, for Settings. One that can't be listed is none.
+#[cfg(feature = "livekit")]
+pub(crate) fn list_cameras() -> Vec<crate::av::Device> {
+    media::camera::list().unwrap_or_default().into_iter().map(|c| crate::av::Device { id: c.id, name: c.name }).collect()
+}
+
+/// Your camera outside a call, for Settings to show.
+#[cfg(feature = "livekit")]
+pub(crate) struct CameraPreview {
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    heard: tokio::sync::mpsc::UnboundedReceiver<media::Heard>,
+}
+
+#[cfg(feature = "livekit")]
+impl CameraPreview {
+    /// Opens the camera (`device`, or the first) off the UI thread.
+    pub(crate) fn start(device: Option<String>) -> Self {
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let heard = media::preview_camera(device, stop.clone());
+        CameraPreview { stop, heard }
+    }
+
+    /// What came since last asked: the picture once it starts (it changes in place after), or why
+    /// the camera stopped.
+    pub(crate) fn take(&mut self) -> Option<Result<Pixels, String>> {
+        while let Ok(heard) = self.heard.try_recv() {
+            match heard {
+                media::Heard::Video { pixels: Some(pixels), .. } => return Some(Ok(pixels)),
+                media::Heard::CameraEnded(problem) => return Some(Err(problem)),
+                _ => {}
+            }
+        }
+        None
+    }
+}
+
+#[cfg(feature = "livekit")]
+impl Drop for CameraPreview {
+    fn drop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
 }
 
 /// Opens or closes the list of who to ask to join.
