@@ -134,6 +134,9 @@ impl Mentions {
         if !now.get(at..).is_some_and(|rest| rest.strip_prefix('@').is_some_and(|r| r.starts_with(name))) {
             return;
         }
+        // A pick over a mention already there (picking Sam again right after "@Sam") takes its place.
+        let end = at + 1 + name.len();
+        self.named.retain(|n| n.end() <= at || n.at >= end);
         let place = self.named.partition_point(|n| n.at < at);
         self.named.insert(place, Named { at, id: id.to_owned(), name: name.to_owned() });
     }
@@ -158,7 +161,8 @@ pub(crate) fn encode(body: &str, mentions: &Mentions) -> String {
     let mut from = 0;
     for n in &mentions.named {
         let end = n.end();
-        if body[end..].chars().next().is_some_and(|c| c.is_alphanumeric() || c == '_') {
+        // Mentions never overlap, but a body is sent as written rather than risk a bad slice.
+        if n.at < from || body[end..].chars().next().is_some_and(|c| c.is_alphanumeric() || c == '_') {
             continue;
         }
         out.push_str(&body[from..n.at]);
@@ -394,6 +398,13 @@ mod tests {
         assert_eq!(encode("oh hi @Sam!", &around), "oh hi <@msam00002>!");
         around.follow("oh hi @Sxam!", Some(8));
         assert_eq!(encode("oh hi @Sxam!", &around), "oh hi @Sxam!");
+    }
+
+    #[test]
+    fn picking_a_name_again_over_its_mention_keeps_one_and_sends() {
+        let mut mentions = picked("@Sam", &[(0, "msam00001", "Sam")]);
+        mentions.add("@Sam ", 0, "msam00002", "Sam");
+        assert_eq!(encode("@Sam ", &mentions), "<@msam00002> ");
     }
 
     #[test]
