@@ -118,6 +118,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ee2b2e91eb5db869ce567ad25f44ac14e1e3d1017d9866214b4314c108909860"
 dependencies = [
  "cfg-if 1.0.5",
+ "getrandom 0.3.4",
  "getrandom 0.4.4",
  "once_cell",
  "serde",
@@ -5361,6 +5362,22 @@ version = "0.1.0"
 source = "git+https://github.com/anomalyco/rune?rev=87fd3cb1add983ce20ad984b27994f9ac1a8ee38#87fd3cb1add983ce20ad984b27994f9ac1a8ee38"
 
 [[package]]
+name = "rune-notify"
+version = "0.0.1"
+source = "git+https://github.com/anomalyco/rune?rev=87fd3cb1add983ce20ad984b27994f9ac1a8ee38#87fd3cb1add983ce20ad984b27994f9ac1a8ee38"
+dependencies = [
+ "async-channel",
+ "async-io",
+ "block2 0.6.2",
+ "futures-lite",
+ "objc2 0.6.5",
+ "windows",
+ "windows-core",
+ "windows-registry 0.6.1",
+ "zbus",
+]
+
+[[package]]
 name = "rune-spell"
 version = "0.0.1"
 source = "git+https://github.com/anomalyco/rune?rev=87fd3cb1add983ce20ad984b27994f9ac1a8ee38#87fd3cb1add983ce20ad984b27994f9ac1a8ee38"
@@ -6435,7 +6452,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.4.4",
+ "getrandom 0.3.4",
  "once_cell",
  "rustix 1.1.6",
  "windows-sys 0.61.2",
@@ -7011,6 +7028,7 @@ dependencies = [
  "ring",
  "rune",
  "rune-kit",
+ "rune-notify",
  "scraper",
  "semver",
  "serde",

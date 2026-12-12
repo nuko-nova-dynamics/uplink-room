@@ -307,6 +307,13 @@ pub fn open_url(s: &mut Shell, url: &str, _: &mut Tx) {
     }
 }
 
+/// Goes to `place` in `team` as an open link would, once the teams and channels show it's
+/// somewhere the person can see: a click on a banner (notify).
+pub fn go(s: &mut Shell, team: String, place: link::Place) {
+    s.desktop.pending = Some((team, place));
+    follow_link(s);
+}
+
 /// Runs at the start of every frame: goes where a waiting link points once it can tell.
 pub fn poll(s: &mut Shell) {
     if s.desktop.pending.is_some() {

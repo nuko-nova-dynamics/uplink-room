@@ -69,18 +69,18 @@ Legend:
 40. As someone who works with agents, I want an Inbox of what needs me, what's working and what's done, with Settle and Snooze that I can Undo, so that I clear my queue fast. — **Works** (`inbox.rs`: "Needs you", "Working", "Done", "Snooze until", "Undo")
 41. As a teammate, I want Mentions to list the messages that mention me, so that I can answer each one. — **Partial** (`lists.rs` `mentions` lists channels with an unread mention count, not the messages themselves)
 42. As a teammate, I want Threads to list the threads I'm in with new replies, so that replies don't get lost. — **Partial** (`lists.rs` `threads` always shows the empty state, saying the room doesn't list them; the room does have `messages.unreadThreads`)
-43. As a teammate, I want a system notification banner for a DM or mention while the app is in the background, so that I don't miss someone waiting on me. — **Missing** (`settings/you.rs`: "This version of the app doesn't play sounds or show system banners yet.")
-44. As a teammate, I want an unread count on the Dock or taskbar icon, so that I can see at a glance that something is waiting. — **Missing** (no badge or tray code anywhere in the app)
-45. As a teammate, I want to choose all messages, mentions only, or nothing for each channel, so that I can mute a noisy channel. — **Partial** (room has `channels.setNotify` with all, mentions, none; no UI)
+43. As a teammate, I want a system notification banner for a DM or mention while the app is in the background, so that I don't miss someone waiting on me. — **Works** (`notify/mod.rs` watches the room's `messages.addressed` in each of your teams and posts through `rune-notify` while the window is in the background, quiet while sounds are paused or Focus is on; a click brings the window forward at the conversation, `notify::clicked`; Settings > Notifications has Desktop banners and Show message text in banners, `settings/you.rs` `banners`. A call ask rings but shows no banner; macOS posts only from the bundled app)
+44. As a teammate, I want an unread count on the Dock or taskbar icon, so that I can see at a glance that something is waiting. — **Partial** (`notify::poll` sets the count with `WindowHandle::set_taskbar`: unread direct messages plus what each channel's level lets through, for the team shown. Rune has no launcher count for Linux, so nothing shows there)
+45. As a teammate, I want to choose all messages, mentions only, or nothing for each channel, so that I can mute a noisy channel. — **Works** (`notify/level.rs`: a button in a channel's header picks All messages, Mentions only or Nothing, `channels.setNotify`; a channel set to nothing is marked Muted in the sidebar, `chat/view.rs` `channel_rows`; banners, sounds and the icon's count follow it)
 46. As a teammate, I want to choose which emails I get, so that I hear about what matters when I'm away. — **Partial** (one switch only, "Someone you invited joins", `settings/you.rs` `notifications`)
 
 ## Sounds
 
-47. As a teammate, I want a short sound when a DM or mention arrives, so that I notice it without watching the window. — **Missing** (no UI sound playback anywhere in the app; the Notifications page says it doesn't play sounds)
-48. As a teammate, I want a ring when someone asks me to join a call, so that I don't miss the ask while in another app. — **Missing** (the ask card in `calls/view.rs` is silent)
-49. As a caller, I want join and leave chimes and a mute or unmute click, so that I know when people arrive and whether I'm live. — **Missing** (no call sounds; `calls/media/sound.rs` only captures a screen share's audio)
-50. As someone running agents, I want a sound when an agent needs my approval or a run finishes, so that I can work elsewhere while it runs. — **Missing**
-51. As a user, I want a Sounds section in Settings to turn sounds on or off, set their volume and pick which events play one, so that the app fits my desk. — **Missing** (no such section in `settings/mod.rs` `Section::ALL`)
+47. As a teammate, I want a short sound when a DM or mention arrives, so that I notice it without watching the window. — **Works** (`sounds/mod.rs` plays a soft tone for channel messages and a brighter one for mentions and direct messages, synthesized in `sounds/synth.rs`; quiet for the conversation you're reading, folded in bursts, and silent when paused or the system's Focus or Do Not Disturb is on)
+48. As a teammate, I want a ring when someone asks me to join a call, so that I don't miss the ask while in another app. — **Works** (`calls/mod.rs` plays `Sound::Ring` on a join ask, repeating until it's answered or dismissed)
+49. As a caller, I want join and leave chimes and a mute or unmute click, so that I know when people arrive and whether I'm live. — **Works** (`calls/mod.rs` plays join and leave chimes for you and others, and a click on mute and unmute)
+50. As someone running agents, I want a sound when an agent needs my approval or a run finishes, so that I can work elsewhere while it runs. — **Works** (`sounds::Sound::Finished` and `Sound::NeedsYou`, played from `inbox.rs` when a run ends or an agent asks for approval)
+51. As a user, I want a Sounds section in Settings to turn sounds on or off, set their volume and pick which events play one, so that the app fits my desk. — **Works** (Settings, Sounds, `settings/sounds.rs`: a main switch, volume, a switch and preview for each kind, Pause sounds, and following the system's quiet mode on macOS and Linux)
 
 ## Agents, runs and approvals
 
@@ -163,9 +163,9 @@ Legend:
 
 ## Gaps by priority
 
-Totals: 44 Works, 29 Partial, 27 Missing.
+Totals: 51 Works, 29 Partial, 20 Missing.
 
-### P1: daily annoyance or broken expectation for a Slack, Discord or Zoom user (18)
+### P1: daily annoyance or broken expectation for a Slack, Discord or Zoom user (12)
 
 - 5: Sign out or switch account.
 - 14: Leave a team (the setup promises it).
@@ -176,13 +176,7 @@ Totals: 44 Works, 29 Partial, 27 Missing.
 - 33: Edit or delete my own message.
 - 34: Attach files with + (the button does nothing) and see files agents attach.
 - 42: Threads view (always empty).
-- 43: System notification banners.
-- 44: Dock or taskbar unread badge.
-- 45: Mute a channel or set mentions only.
-- 47: Sound for a new DM or mention.
-- 48: Ring when asked to join a call.
-- 49: Join and leave chimes, mute click.
-- 51: Sounds section in Settings.
+- 44: Unread count on Linux launchers (macOS and Windows have it).
 - 70: Volume sliders (the mic meter and test are done).
 - 75: Pick which screen or window to share.
 

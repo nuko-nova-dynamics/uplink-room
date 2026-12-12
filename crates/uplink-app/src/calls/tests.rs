@@ -607,7 +607,8 @@ fn motion_gate() {
         // Joining opens the room's conversation, and going somewhere is a cut (R12): the header
         // and the body change at once, and the sidebar's list gives the rising panel its room.
         AllowRow::new("jump", "main%2Fhead", "call/join", "opening the call's conversation is navigation, a cut").max(12),
-        AllowRow::new("pop-in", "main%2F", "call/join", "opening the call's conversation is navigation, a cut").max(4),
+        // Its header's notification level (notify::level) comes in with it.
+        AllowRow::new("pop-in", "main%2F", "call/join", "opening the call's conversation is navigation, a cut").max(5),
         AllowRow::new("pop-out", "main%2Fbody", "call/join", "opening the call's conversation is navigation, a cut").max(1),
         AllowRow::new("text-swap", "main%2Ftitle", "call/join", "opening the call's conversation is navigation, a cut").max(1),
         AllowRow::new("jump", "sidebar%2Fscroller", "call/join", "the list above the panel shortens at once; the panel itself rises").max(3),

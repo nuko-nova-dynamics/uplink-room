@@ -1,6 +1,7 @@
-//! Settings for you rather than the team: the emails you get (views/settings/Notifications.tsx),
-//! usage data (Privacy.tsx), the computers signed in to your account with `uplink login`
-//! (CommandLine.tsx), and what to copy when reporting a problem (Diagnostics.tsx).
+//! Settings for you rather than the team: the banners and emails you get
+//! (views/settings/Notifications.tsx), usage data (Privacy.tsx), the computers signed in to your
+//! account with `uplink login` (CommandLine.tsx), and what to copy when reporting a problem
+//! (Diagnostics.tsx).
 
 use rune::{El, col, row, text};
 use serde::Deserialize;
@@ -44,6 +45,7 @@ pub(super) fn notifications(s: &Shell) -> El {
     let set: Option<fn(&mut Shell, bool)> = address.is_some().then_some(set_joined);
     let sent = address.map_or_else(|| "No email address on your account.".to_owned(), |a| format!("Sent to {a}."));
     page("Notifications", None, vec![
+        banners(s),
         panel("settings/notifications/app", vec![block()
             .child(label("Sounds"))
             .child(hint(&sounds_said(s)).key("settings/notifications/sounds"))
@@ -55,6 +57,56 @@ pub(super) fn notifications(s: &Shell) -> El {
             .child(on_off("settings/notifications/joined", "Someone you invited joins", on, set))
             .child(hint("Email you when someone accepts an invite you or your agents sent."))]),
     ])
+}
+
+/// System banners for what's addressed to you, and whether they show the message (notify).
+fn banners(s: &Shell) -> El {
+    let prefs = s.notify.shown_prefs();
+    let mut blocks = vec![block()
+        .child(label("Desktop banners"))
+        .child(on_off("settings/notifications/banners", "Desktop banners", prefs.banners, Some(|s: &mut Shell, on: bool| crate::notify::change(s, |p| p.banners = on))))
+        .child(hint("A system banner for direct messages, mentions and replies while Uplink Room is in the background. Each channel's header sets what it sends."))
+        .children(banners_state(s).map(|said| hint(&said).key("settings/notifications/banners/state")))];
+    if prefs.banners {
+        blocks.push(block()
+            .child(label("Show message text in banners"))
+            .child(on_off("settings/notifications/text", "Show message text in banners", prefs.show_text, Some(|s: &mut Shell, on: bool| crate::notify::change(s, |p| p.show_text = on))))
+            .child(hint("Off shows only who wrote and where, for a screen other people can see.")));
+    }
+    if let Some(said) = BADGE {
+        blocks.push(block().child(label("Unread count")).child(hint(said).key("settings/notifications/badge")));
+    }
+    panel("settings/notifications/banners", blocks)
+}
+
+/// Where the app's icon shows how many unread messages wait. Rune has no count for Linux's
+/// launchers yet, so there it says nothing.
+const BADGE: Option<&str> = if cfg!(target_os = "macos") {
+    Some("The Dock icon counts unread direct messages, and mentions in channels. Muted channels don't count.")
+} else if cfg!(target_os = "windows") {
+    Some("The taskbar button counts unread direct messages, and mentions in channels. Muted channels don't count.")
+} else {
+    None
+};
+
+/// Why banners on here still won't show, when something stops them.
+fn banners_state(s: &Shell) -> Option<String> {
+    if !s.notify.shown_prefs().banners {
+        return None;
+    }
+    let system = if cfg!(target_os = "macos") {
+        "System Settings, Notifications"
+    } else if cfg!(target_os = "windows") {
+        "Settings, System, Notifications"
+    } else {
+        "your desktop's notification settings"
+    };
+    match s.notify.permission {
+        Some(rune_notify::Permission::Denied) => return Some(format!("Banners from Uplink Room are turned off in {system}.")),
+        Some(rune_notify::Permission::Unavailable) => return Some("This copy of the app can't show system banners here.".to_owned()),
+        _ => {}
+    }
+    s.sounds.prefs().paused.then(|| "Banners are quiet while sounds are paused.".to_owned())
 }
 
 /// What the Sounds page is set to, in a line.
@@ -201,6 +253,30 @@ mod tests {
         rt.click("settings/sign-in/si-laptop/revoke/cancel");
         settle(&mut rt);
         assert!(rt.presented("settings/sign-in/si-laptop/ask").is_none());
+    }
+
+    #[test]
+    fn banners_turn_off_with_their_text_switch_and_say_what_stops_them() {
+        let mut rt = app(Section::Notifications);
+        assert!(rt.presented("settings/notifications/text").is_some());
+        assert!(rt.presented("settings/notifications/banners/state").is_none());
+        rt.click("settings/notifications/text/off");
+        settle(&mut rt);
+        assert!(!rt.state.notify.shown_prefs().show_text);
+        rt.update(|s, _| s.notify.permission = Some(rune_notify::Permission::Denied));
+        settle(&mut rt);
+        assert!(shown_text(&rt, "settings/notifications/banners/state").starts_with("Banners from Uplink Room are turned off in "));
+        rt.update(|s, _| {
+            s.notify.permission = Some(rune_notify::Permission::Allowed);
+            crate::sounds::change(s, |p| p.paused = true);
+        });
+        settle(&mut rt);
+        assert_eq!(shown_text(&rt, "settings/notifications/banners/state"), "Banners are quiet while sounds are paused.");
+        rt.click("settings/notifications/banners/off");
+        settle(&mut rt);
+        assert!(!rt.state.notify.shown_prefs().banners);
+        assert!(rt.presented("settings/notifications/text").is_none());
+        assert!(rt.presented("settings/notifications/banners/state").is_none());
     }
 
     #[test]

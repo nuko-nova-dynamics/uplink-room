@@ -253,6 +253,9 @@ pub fn go(s: &mut Shell, section: Section) {
         pick: settings.pick,
         ..Settings::default()
     };
+    if section == Section::Notifications {
+        crate::notify::check_permission(s);
+    }
     start(s);
 }
 
