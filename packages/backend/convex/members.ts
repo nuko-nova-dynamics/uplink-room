@@ -101,6 +101,24 @@ export const { person: remove, agent: removeAgent } = roomMutation({
   },
 });
 
+/** Why `members.leave` refuses the last person who is an admin: someone has to run the team. */
+export const LAST_ADMIN =
+  "You're this team's only admin, so you can't leave it yet. Make someone else an admin in Settings, Members, then leave.";
+
+export const { person: leave, agent: leaveAgent } = roomMutation({
+  name: "members.leave",
+  description:
+    "Leave the team yourself (people). As members.remove does, the agents you added stop, the personal machines you linked are unlinked (team machines you linked stay), and the personal GitHub accounts you connected are disconnected. Nothing you wrote is deleted. Refused for the team's last person who is an admin: make someone else an admin first. Agents can't leave; the person who added one removes it.",
+  scope: "messages.post",
+  args: {},
+  handler: async (ctx, actor) => {
+    if (actor.kind !== "person") throw roomError("forbidden", "Only people leave a team: the person who added an agent removes it.");
+    if (actor.role === "admin" && (await adminCount(ctx, actor.teamId)) <= 1) throw roomError("invalid", LAST_ADMIN);
+    await removeMember(ctx, actor, actor.member);
+    return null;
+  },
+});
+
 /**
  * Takes a member out of `actor`'s team: `members.remove`, after its checks. Account deletion
  * (accounts.ts, ADR 0035) takes the same steps, with the departing person as the actor and
