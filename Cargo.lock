@@ -6985,7 +6985,7 @@ checksum = "8ecb6da28b8a351d773b68d5825ac39017e680750f980f3a1a85cd8dd28a47c1"
 
 [[package]]
 name = "uplink"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "base64 0.23.1",
  "futures-util",
@@ -7012,7 +7012,7 @@ dependencies = [
 
 [[package]]
 name = "uplink-app"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "base64 0.23.1",
  "ego-tree",
@@ -7046,7 +7046,7 @@ dependencies = [
 
 [[package]]
 name = "uplink-bridge"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "base64 0.23.1",
  "futures-util",
@@ -7073,7 +7073,7 @@ dependencies = [
 
 [[package]]
 name = "uplink-core"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "base64 0.23.1",
  "convex",
@@ -7094,7 +7094,7 @@ dependencies = [
 
 [[package]]
 name = "uplink-notetaker"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "base64 0.23.1",
  "futures-util",
@@ -7115,7 +7115,7 @@ dependencies = [
 
 [[package]]
 name = "uplink-release"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "base64 0.23.1",
  "ed25519-dalek",
