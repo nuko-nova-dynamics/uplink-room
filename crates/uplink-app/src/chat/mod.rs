@@ -44,6 +44,8 @@ pub struct Chat {
     channels: Option<Vec<Channel>>,
     /// Members' names by id, for the `<@memberId>` mentions in messages (`teams.members`).
     names: HashMap<String, String>,
+    /// Why `teams.members` gave no names: the room couldn't be reached, or refused.
+    members_problem: Option<String>,
     open: Option<Open>,
     thread: Option<Thread>,
     /// What's written in each composer and not sent yet: a conversation's by its id, a thread's
@@ -475,24 +477,42 @@ impl Chat {
             ..Chat::default()
         };
         let (Some(room), Some(team)) = (room, team) else { return };
-        let args = team_args(&team);
         let mine = team.clone();
-        self.channels_watch = Some(room.watch("channels.list", args.clone(), move |s, _, answer| {
+        self.channels_watch = Some(room.watch("channels.list", team_args(&team), move |s, _, answer| {
             if s.chat.team.as_deref() == Some(mine.as_str()) {
                 s.chat.apply_channels(answer);
                 open_opening(s);
                 mark_read(s);
             }
         }));
-        self.members_watch = Some(room.watch("teams.members", args, move |s, _, answer| {
-            if s.chat.team.as_deref() == Some(team.as_str())
-                && let Ok(members) = answer.and_then(|v| {
-                    serde_json::from_value::<Vec<Member>>(v).map_err(|e| e.to_string())
-                })
-            {
-                s.chat.names = members.into_iter().map(|m| (m.member_id, m.name)).collect();
+        self.watch_members(room);
+    }
+
+    /// Watches the team's members anew (`teams.members`), whose names show you at the
+    /// sidebar's foot.
+    pub fn watch_members(&mut self, room: &Room) {
+        let Some(team) = self.team.clone() else { return };
+        self.members_problem = None;
+        self.members_watch = Some(room.watch_saying_late("teams.members", team_args(&team), move |s, _, answer| {
+            if s.chat.team.as_deref() == Some(team.as_str()) {
+                s.chat.apply_members(answer);
             }
         }));
+    }
+
+    pub(crate) fn apply_members(&mut self, answer: Answer) {
+        match answer.and_then(|v| serde_json::from_value::<Vec<Member>>(v).map_err(|e| e.to_string())) {
+            Ok(members) => {
+                self.names = members.into_iter().map(|m| (m.member_id, m.name)).collect();
+                self.members_problem = None;
+            }
+            Err(problem) => self.members_problem = Some(problem),
+        }
+    }
+
+    /// Why the room gave no members' names, which leaves you shown only as "You".
+    pub fn members_problem(&self) -> Option<&str> {
+        self.members_problem.as_deref()
     }
 
     pub(crate) fn apply_channels(&mut self, answer: Answer) {

@@ -4,5 +4,6 @@ pub mod joined;
 pub mod live;
 pub mod room;
 pub mod sign_in;
+pub mod tls;
 pub mod updates;
 pub mod wait;

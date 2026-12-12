@@ -17,6 +17,12 @@ use crate::shell::Shell;
 /// The room URL a desktop build ships with, as the `uplink` CLI takes it.
 const BUILT_IN_URL: Option<&str> = option_env!("UPLINK_BUILT_IN_URL");
 
+/// How long a live query may take to give its first answer before the view says why it has none.
+const FIRST_ANSWER: Duration = Duration::from_secs(30);
+
+/// What a live query hands its view when the room gives no first answer in time.
+pub const NO_ANSWER: &str = "Couldn't reach the room: it didn't answer in 30 seconds.";
+
 /// What a call or a live query answers: its result, or the room's message for why not.
 pub type Answer = Result<Value, String>;
 
@@ -103,11 +109,47 @@ impl Room {
         args: Map<String, Value>,
         each: impl Fn(&mut Shell, &mut Tx, Answer) + Send + Sync + 'static,
     ) -> Watch {
+        self.watch_within(function, args, None, each)
+    }
+
+    /// As [`Room::watch`], for a view that takes an error and clears it on its next answer: when
+    /// the first answer takes longer than FIRST_ANSWER, `each` gets [`NO_ANSWER`] once, and the
+    /// watch keeps waiting. Without it, a connection that never opens shows as loading for good.
+    pub fn watch_saying_late(
+        &self,
+        function: &'static str,
+        args: Map<String, Value>,
+        each: impl Fn(&mut Shell, &mut Tx, Answer) + Send + Sync + 'static,
+    ) -> Watch {
+        self.watch_within(function, args, Some(FIRST_ANSWER), each)
+    }
+
+    fn watch_within(
+        &self,
+        function: &'static str,
+        args: Map<String, Value>,
+        late: Option<Duration>,
+        each: impl Fn(&mut Shell, &mut Tx, Answer) + Send + Sync + 'static,
+    ) -> Watch {
         let (client, app) = (self.client.clone(), self.app.clone());
         let each = Arc::new(each);
         let task = self.runtime.spawn(async move {
-            let mut watch = match client.watch(function, args).await {
-                Ok(watch) => watch,
+            let first = async {
+                let mut watch = client.watch(function, args).await?;
+                let answer = watch.next().await;
+                Ok::<_, RoomApiError>((watch, answer))
+            };
+            let said_late = {
+                let (app, each) = (app.clone(), each.clone());
+                move || app.update(move |s, tx| each(s, tx, Err(NO_ANSWER.to_owned())))
+            };
+            let mut watch = match first_answer(first, late, said_late).await {
+                Ok((watch, Some(answer))) => {
+                    let each = each.clone();
+                    app.update(move |s, tx| each(s, tx, answer.map_err(|e| e.to_string())));
+                    watch
+                }
+                Ok((_, None)) => return,
                 Err(e) => {
                     app.update(move |s, tx| each(s, tx, Err(e.to_string())));
                     return;
@@ -164,6 +206,20 @@ impl Room {
     }
 }
 
+/// Waits for `first` to the end. When it takes longer than `late`, calls `said_late` once
+/// meanwhile, and keeps waiting: the watch outlives a slow start.
+async fn first_answer<T>(first: impl Future<Output = T>, late: Option<Duration>, said_late: impl FnOnce()) -> T {
+    let Some(late) = late else { return first.await };
+    tokio::pin!(first);
+    match tokio::time::timeout(late, &mut first).await {
+        Ok(answer) => answer,
+        Err(_) => {
+            said_late();
+            first.await
+        }
+    }
+}
+
 /// A live query, or work started with [`Room::spawn`], in progress; dropping it ends the watch and
 /// its connection, or stops the work.
 pub struct Watch(JoinHandle<()>);
@@ -171,5 +227,37 @@ pub struct Watch(JoinHandle<()>);
 impl Drop for Watch {
     fn drop(&mut self) {
         self.0.abort();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::Cell;
+    use std::time::Duration;
+
+    use super::first_answer;
+
+    /// A room that answers after the deadline: the view hears it's late once, and the answer
+    /// still comes. Ending the watch at the deadline left screens stale until a restart.
+    #[tokio::test]
+    async fn a_late_first_answer_says_so_once_and_still_arrives() {
+        let said = Cell::new(0);
+        let answer = first_answer(
+            async {
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                "members"
+            },
+            Some(Duration::from_millis(100)),
+            || said.set(said.get() + 1),
+        )
+        .await;
+        assert_eq!((answer, said.get()), ("members", 1));
+    }
+
+    #[tokio::test]
+    async fn a_first_answer_in_time_says_nothing() {
+        let said = Cell::new(0);
+        let answer = first_answer(async { "members" }, Some(Duration::from_millis(100)), || said.set(1)).await;
+        assert_eq!((answer, said.get()), ("members", 0));
     }
 }

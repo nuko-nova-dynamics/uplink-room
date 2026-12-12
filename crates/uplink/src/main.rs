@@ -4,6 +4,7 @@ mod mcp;
 use std::process::ExitCode;
 
 fn main() -> ExitCode {
+    uplink_core::tls::install();
     let args: Vec<_> = std::env::args().skip(1).collect();
     use_home(&args);
     let runtime = tokio::runtime::Builder::new_current_thread()

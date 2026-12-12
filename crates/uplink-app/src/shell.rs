@@ -119,6 +119,14 @@ impl Shell {
     }
 }
 
+/// Try again, after the room couldn't be reached: watches the Inbox and the members anew,
+/// leaving the view, conversation and call as they are.
+pub(crate) fn reconnect(s: &mut Shell) {
+    let Some(room) = s.room.clone() else { return };
+    s.inbox.show_team(Some(&room), s.team_id().map(str::to_owned));
+    s.chat.watch_members(&room);
+}
+
 /// Shows the confirmation `key` for `motion::CONFIRM_HOLD`, then lets it go: one at a time,
 /// since a newer one is what the user just did.
 pub(crate) fn confirm(s: &mut Shell, tx: &mut Tx, key: &str) {
@@ -540,12 +548,29 @@ fn me_bar(s: &Shell) -> El {
     let me = s.teams.get(s.team).and_then(|team| team.me.as_deref()).unwrap_or("");
     let known = s.chat.names().get(me).map(String::as_str);
     let name = known.unwrap_or("You");
-    // Before the room has said who you are, a line under "You" says why it's only that.
+    // Before the room has said who you are, a line under "You" says why it's only that. When the
+    // room couldn't be reached, it says so, with Try again, rather than Connecting… for good.
+    let problem = s.chat.members_problem().filter(|_| known.is_none());
     let status = match (known, &s.room) {
         (Some(_), _) => None,
+        (None, _) if problem.is_some() => Some("Can't reach the room"),
         (None, Some(_)) => Some("Connecting\u{2026}"),
         (None, None) => Some("Not signed in"),
     };
+    let retry = problem.map(|why| {
+        pressable(
+            text("Try again")
+                .key("me/retry")
+                .role("button")
+                .label("Try again")
+                .help(why)
+                .focusable(true)
+                .font(SMALL)
+                .color(color(TEXT)),
+            false,
+        )
+        .on_press_tx(nav(reconnect))
+    });
     let gear = icon_button("me/settings", "User settings", &icons::SETTINGS, 32.0)
         .checked(s.place == Place::Settings)
         .on_press_tx(nav(settings::open));
@@ -564,7 +589,8 @@ fn me_bar(s: &Shell) -> El {
                 .grow(1.0)
                 .min_w(0.0)
                 .child(text(name).key("me/name").font(STRONG).color(color(TEXT)).truncate())
-                .children(status.map(|said| text(said).key("me/status").font(SMALL).color(color(FAINT)).truncate())),
+                .children(status.map(|said| text(said).key("me/status").font(SMALL).color(color(FAINT)).truncate()))
+                .children(retry),
         )
         .children(calls::user_buttons(s))
         .child(if s.place == Place::Settings { gear.fill(color(CURRENT)) } else { gear })
@@ -1070,6 +1096,23 @@ mod tests {
     fn your_name_waits_with_why() {
         let rt = shell(&["Nuko Nova"], false, (1320.0, 840.0));
         assert_eq!(shown_text(&rt, "me/status"), "Not signed in");
+    }
+
+    #[test]
+    fn a_room_that_never_answers_says_so_with_try_again_until_it_does() {
+        let mut rt = shell(&["Nuko Nova"], false, (1320.0, 840.0));
+        rt.update(|s, _| s.chat.apply_members(Err(crate::room::NO_ANSWER.to_owned())));
+        settle(&mut rt);
+        assert_eq!(shown_text(&rt, "me/status"), "Can't reach the room");
+        let retry = rt.elements().into_iter().find(|e| e.key.as_deref() == Some("me/retry"));
+        assert_eq!(retry.and_then(|e| e.help).as_deref(), Some(crate::room::NO_ANSWER));
+
+        let julio = sample::JULIO;
+        rt.update(|s, _| s.chat.apply_members(Ok(serde_json::json!([{ "memberId": julio, "name": "Julio" }]))));
+        settle(&mut rt);
+        assert_eq!(shown_text(&rt, "me/name"), "Julio");
+        assert!(rt.presented("me/status").is_none());
+        assert!(rt.presented("me/retry").is_none());
     }
 
     #[test]

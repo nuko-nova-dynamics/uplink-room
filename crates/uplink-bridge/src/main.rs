@@ -67,6 +67,7 @@ const NOT_YET: &[&str] = &[
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> ExitCode {
+    uplink_core::tls::install();
     let args: Vec<String> = std::env::args().skip(1).collect();
     match run(&args).await {
         Ok(()) => ExitCode::SUCCESS,

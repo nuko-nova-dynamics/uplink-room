@@ -494,6 +494,7 @@ fn poll(s: &mut Shell, t: f64, tx: &mut rune::Tx) -> bool {
 }
 
 fn main() {
+    uplink_core::tls::install();
     // Links on the app's scheme reach the running app: a second launch hands its link over and
     // ends (Windows and Linux; macOS hands links to the running app itself). The installers
     // register the scheme: CFBundleURLTypes in the bundle's Info.plist, HKCU\Software\Classes\

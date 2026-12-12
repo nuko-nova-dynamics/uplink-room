@@ -217,7 +217,7 @@ impl Inbox {
         let (Some(room), Some(team)) = (room, team) else { return };
         let mut args = Map::new();
         args.insert("teamId".into(), Value::String(team.clone()));
-        self.watch = Some(room.watch("inbox.get", args, move |s, _, answer| {
+        self.watch = Some(room.watch_saying_late("inbox.get", args, move |s, _, answer| {
             // An answer already on its way when the team changed is the old team's.
             if s.team_id() == Some(team.as_str()) {
                 s.inbox.apply(answer);
@@ -709,13 +709,20 @@ pub fn view(s: &Shell) -> El {
     let calls = &s.notes;
     let mut body = col().key("inbox").w_full().grow(1.0).min_h(0.0);
     if let Some(problem) = &inbox.problem {
-        return body.center().padding(24.0).child(
-            text(problem.as_str())
-                .key("inbox/problem")
-                .font(SMALL)
-                .color(color(FAINT))
-                .wrap(),
-        );
+        return body
+            .center()
+            .padding(24.0)
+            .gap(12.0)
+            .child(
+                text(problem.as_str())
+                    .key("inbox/problem")
+                    .font(SMALL)
+                    .color(color(FAINT))
+                    .wrap(),
+            )
+            .children(s.room.is_some().then(|| {
+                button("inbox/retry".into(), "Try again").on_press(crate::shell::reconnect)
+            }));
     }
     let Some(data) = &inbox.data else {
         // Before the room's first answer, or with no room to ask.
