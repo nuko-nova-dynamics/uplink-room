@@ -115,6 +115,11 @@ pub struct Chat {
     /// Counts the frames that looked for pictures to fetch, so the ones out of view longest are
     /// let go first.
     picture_turn: u64,
+    /// Where each message with a picture last laid out, by message id, in window points.
+    picture_rows: HashMap<String, [f32; 4]>,
+    /// Where the conversation's and the thread's scrolling feeds are, in window points: only
+    /// the pictures in or near them are fetched.
+    feeds: HashMap<&'static str, [f32; 4]>,
     /// Decodes pictures off the UI thread, made when the first one is wanted.
     images: Option<rune::ImageCache>,
     /// Wakes the app when a picture finishes decoding (`AppSpec::setup`).
@@ -570,6 +575,8 @@ impl Chat {
             // A file being saved finishes, whichever team shows.
             downloads: std::mem::take(&mut self.downloads),
             pairs: std::mem::take(&mut self.pairs),
+            // The waker belongs to the window, so a picture decoded later still shows.
+            waker: self.waker.clone(),
             team: team.clone(),
             me,
             ..Chat::default()
@@ -2123,6 +2130,37 @@ mod tests {
         assert!(rt.presented("chat/message/msg-shot/file/0/download").is_some(), "with its name, Open and Download under it");
         assert!(rt.presented("chat/message/msg-codex/file/0/picture").is_none(), "a report stays a card");
         assert!(rt.presented("chat/message/msg-codex/file/0/open").is_some());
+    }
+
+    #[test]
+    fn a_picture_scrolled_far_away_is_no_longer_wanted_so_it_can_be_let_go() {
+        let mut rt = chat();
+        rt.poll = Some(super::poll);
+        rt.click("channel/ch-reef");
+        rt.update(|s, _| s.chat.apply_messages("ch-reef", Ok(sample::messages_with_picture())));
+        rt.update(|s, _| super::attach::fetched_sample_picture(s, "msg-shot", 0, sample::reef_picture(1280, 800)));
+        settle(&mut rt);
+        assert!(rt.state.chat.picture_rows.contains_key("msg-shot"), "the message with the picture says where it is");
+        assert!(rt.state.chat.feeds.contains_key("chat/feed"));
+        assert_eq!(rt.state.chat.pictures["msg-shot/0"].wanted, rt.state.chat.picture_turn, "in view, it's wanted");
+        // The feed scrolled a long way: the message is far above it now.
+        rt.update(|s, _| {
+            if let Some(row) = s.chat.picture_rows.get_mut("msg-shot") {
+                row[1] -= 10_000.0;
+            }
+        });
+        let before = rt.state.chat.pictures["msg-shot/0"].wanted;
+        settle(&mut rt);
+        assert_eq!(rt.state.chat.pictures["msg-shot/0"].wanted, before, "out of view, it's no longer wanted");
+        assert!(rt.state.chat.picture_turn > before);
+    }
+
+    #[test]
+    fn opening_a_team_keeps_the_waker_so_a_decoded_picture_still_shows() {
+        let mut chat = super::Chat::default();
+        chat.set_waker(std::sync::Arc::new(|| {}));
+        chat.show_team(None, Some("team-1".into()), None);
+        assert!(chat.waker.is_some());
     }
 
     #[test]

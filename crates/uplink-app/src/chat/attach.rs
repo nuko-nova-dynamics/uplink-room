@@ -106,7 +106,7 @@ pub(crate) enum Picture {
 /// A message's picture, and when it was last wanted, so the ones out of view longest go first.
 pub(crate) struct Kept {
     pub picture: Picture,
-    wanted: u64,
+    pub(super) wanted: u64,
 }
 
 pub(crate) enum State {
@@ -364,7 +364,33 @@ pub(crate) fn message_files(key: &str, message_id: Option<&str>, files: &[Attach
             .on_press_tx(move |s: &mut Shell, _: &mut Tx| open(s, &open_id, index));
         col().key(format!("{card}/shown")).w_full().gap(6.0).child(picture).child(line)
     });
-    Some(col().key(format!("{key}/files")).w_full().mt(6.0).gap(6.0).children(cards))
+    let files_el = col().key(format!("{key}/files")).w_full().mt(6.0).gap(6.0).children(cards);
+    // A message with a picture says where it is, so only the ones in or near view are fetched.
+    let Some(message) = message_id.filter(|_| files.iter().any(Attachment::shows_picture)) else { return Some(files_el) };
+    let id = message.to_owned();
+    Some(files_el.on_layout_tx(move |s: &mut Shell, rect, tx: &mut Tx| {
+        s.chat.picture_rows.insert(id.clone(), rect);
+        tx.live_only();
+        tx.request_poll();
+    }))
+}
+
+/// Keeps where a scrolling feed is, so the pictures near it are the ones fetched.
+pub(crate) fn feed_laid_out(s: &mut Shell, feed: &'static str, rect: [f32; 4], tx: &mut Tx) {
+    s.chat.feeds.insert(feed, rect);
+    tx.live_only();
+    tx.request_poll();
+}
+
+/// Whether a message laid out at `row` is in or near one of the feeds: within a feed's own
+/// height above or below it, so a picture is ready by the time it scrolls in.
+pub(crate) fn near_view(row: [f32; 4], feeds: &HashMap<&'static str, [f32; 4]>) -> bool {
+    let [x, y, w, h] = row;
+    feeds.values().any(|&[fx, fy, fw, fh]| {
+        let across = x < fx + fw && fx < x + w;
+        let down = y < fy + 2.0 * fh && fy - fh < y + h;
+        across && down && fw > 0.0 && fh > 0.0
+    })
 }
 
 /// Names a message's picture among the ones kept.
@@ -390,10 +416,19 @@ pub(crate) fn poll_pictures(s: &mut Shell) -> bool {
     let thread = chat.thread.as_ref().and_then(|t| t.replies.as_deref()).unwrap_or_default();
     let open = chat.open.as_ref().and_then(|o| o.shown()).map(Vec::as_slice).unwrap_or_default();
     let shown = open.iter().chain(chat.thread_root()).chain(thread);
+    let (rows, feeds) = (&chat.picture_rows, &chat.feeds);
+    // Only the messages in or near view: a long history's pictures aren't all fetched at once,
+    // and the ones scrolled away can be let go past the ones kept.
     let wanted: Vec<(String, Attachment)> = shown
         .filter(|m| m.deleted_at.is_none() && m.system.is_none())
+        .filter(|m| rows.get(&m.message_id).is_some_and(|&row| near_view(row, feeds)))
         .flat_map(|m| m.attachments.iter().filter(|f| f.shows_picture()).map(|f| (m.message_id.clone(), f.clone())))
         .collect();
+    // Where messages no longer shown were, and feeds no longer open, aren't kept.
+    let shown_ids: std::collections::HashSet<String> = open.iter().chain(chat.thread_root()).chain(thread).map(|m| m.message_id.clone()).collect();
+    let (has_open, has_thread) = (chat.open.is_some(), chat.thread.is_some());
+    chat.picture_rows.retain(|id, _| shown_ids.contains(id));
+    chat.feeds.retain(|&feed, _| if feed == "thread/feed" { has_thread } else { has_open });
     for (message_id, file) in wanted {
         match s.chat.pictures.get_mut(&picture_key(&message_id, file.index)) {
             Some(kept) => kept.wanted = turn,
@@ -575,7 +610,9 @@ pub(crate) fn plus(key: &str, draft: &str) -> El {
 
 #[cfg(test)]
 mod tests {
-    use super::{Attaching, State, is_picture, picture_size, ready, size_label};
+    use std::collections::HashMap;
+
+    use super::{Attaching, State, is_picture, near_view, picture_size, ready, size_label};
 
     #[test]
     fn pictures_are_known_by_their_extension() {
@@ -588,6 +625,17 @@ mod tests {
         assert_eq!(picture_size([720, 450]), (360.0, 225.0), "a wide screenshot fits the width");
         assert_eq!(picture_size([300, 900]), (80.0, 240.0), "a tall one fits the height");
         assert_eq!(picture_size([120, 80]), (120.0, 80.0), "a small one stays its own size");
+    }
+
+    #[test]
+    fn only_messages_in_or_near_a_feed_have_their_pictures_fetched() {
+        let feeds = HashMap::from([("chat/feed", [300.0, 100.0, 800.0, 600.0])]);
+        assert!(near_view([320.0, 400.0, 700.0, 300.0], &feeds), "in view");
+        assert!(near_view([320.0, -400.0, 700.0, 300.0], &feeds), "a screen above, about to scroll in");
+        assert!(near_view([320.0, 1200.0, 700.0, 300.0], &feeds), "a screen below");
+        assert!(!near_view([320.0, -2000.0, 700.0, 300.0], &feeds), "far up the history");
+        assert!(!near_view([320.0, 3000.0, 700.0, 300.0], &feeds), "far down");
+        assert!(!near_view([320.0, 400.0, 700.0, 300.0], &HashMap::new()), "no feed laid out yet");
     }
 
     #[test]

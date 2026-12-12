@@ -319,6 +319,7 @@ pub fn conversation(chat: &Chat, notes: &Notes, approvals: HashMap<String, El>, 
             .pb(8.0)
             .items_center()
             .scroll(ScrollSpec { stick_bottom: true })
+            .on_layout_tx(|s: &mut Shell, rect, tx: &mut Tx| attach::feed_laid_out(s, "chat/feed", rect, tx))
             .child(column),
         )
     };
@@ -1193,6 +1194,7 @@ pub fn thread_panel(chat: &Chat, copied: Option<&str>) -> El {
             .px(20.0)
             .pb(8.0)
             .scroll(ScrollSpec { stick_bottom: true })
+            .on_layout_tx(|s: &mut Shell, rect, tx: &mut Tx| attach::feed_laid_out(s, "thread/feed", rect, tx))
             .children(items),
     );
     drop_target(panel, &thread.root).child(composer(chat, "thread/composer", &thread.root, "Reply", &[], true, PRIMARY))
