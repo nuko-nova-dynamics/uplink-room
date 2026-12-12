@@ -835,12 +835,9 @@ fn input(
         .child(input)
 }
 
-/// "made 3d ago", or "made now".
+/// "made 3d ago", "made just now", or past a week "made on Nov 28, 4:51 AM".
 fn ago(at_ms: f64, now_ms: f64) -> String {
-    match crate::inbox::ago(at_ms, now_ms) {
-        now if now == "now" => "just now".into(),
-        span => format!("{span} ago"),
-    }
+    crate::inbox::ago_said(at_ms, now_ms)
 }
 
 /// "Dec 3", or "Dec 3, 2027" outside this year: a day, as invites and sign-ins show when they

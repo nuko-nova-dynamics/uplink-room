@@ -69,6 +69,23 @@ fn signed_in_in_no_team_asks_for_one_and_escape_leaves_it_open() {
 }
 
 #[test]
+fn add_a_team_on_the_rail_opens_the_team_step_beside_your_teams_and_not_now_closes_it() {
+    let mut state = Shell::default();
+    state.teams = sample::teams(&["Nuko Nova", "Miami Web"]);
+    let mut rt = run(state);
+    assert_eq!(step(&mut rt), None);
+    press(&mut rt, "rail/add-team");
+    assert_eq!(step(&mut rt), Some(Step::Team));
+    assert!(shown(&rt, "setup/team/name") && shown(&rt, "setup/team/invite"));
+    rt.update(|s, _| apply_me(s, &me(json!([{ "teamId": "t1", "name": "Nuko Nova", "memberId": "m1" }]))));
+    settle(&mut rt);
+    assert_eq!(step(&mut rt), Some(Step::Team), "a reload of your teams leaves it open");
+    assert_eq!(said(&rt, "setup/next"), "Not now");
+    press(&mut rt, "setup/next");
+    assert_eq!(step(&mut rt), None);
+}
+
+#[test]
 fn a_computer_without_its_first_run_setup_greets_you_by_first_name() {
     let mut rt = run(Shell::default());
     rt.update(|s, _| apply_me(s, &me(json!([{ "teamId": "t1", "name": "Nuko Nova", "memberId": "m1" }]))));

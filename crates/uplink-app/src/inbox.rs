@@ -459,6 +459,16 @@ pub(crate) fn ago(ms: f64, now_ms: f64) -> String {
     }
 }
 
+/// `ago` in a sentence: "just now", "3m ago", and past a week "on Nov 28, 4:51 AM", since a date
+/// read as "Nov 28, 4:51 AM ago" makes no sense.
+pub(crate) fn ago_said(ms: f64, now_ms: f64) -> String {
+    match ago(ms, now_ms) {
+        now if now == "now" => "just now".into(),
+        span if span.len() > 1 && span[..span.len() - 1].bytes().all(|b| b.is_ascii_digit()) => format!("{span} ago"),
+        date => format!("on {date}"),
+    }
+}
+
 /// What to call a harness (lib/format.ts, `HARNESS_LABELS`).
 pub(crate) fn harness_label(harness: &str) -> &str {
     match harness {
@@ -1265,6 +1275,16 @@ mod tests {
         let now = super::wall_ms();
         assert_eq!(super::ago(now - 6.0 * DAY, now), "6d");
         assert_eq!(super::ago(now - 40.0 * DAY, now), super::format_time(now - 40.0 * DAY, now));
+    }
+
+    #[test]
+    fn ago_in_a_sentence_puts_on_before_a_date_rather_than_ago_after_it() {
+        const DAY: f64 = 24.0 * 60.0 * 60.0 * 1000.0;
+        let now = super::wall_ms();
+        assert_eq!(super::ago_said(now, now), "just now");
+        assert_eq!(super::ago_said(now - 3.0 * 60_000.0, now), "3m ago");
+        assert_eq!(super::ago_said(now - 6.0 * DAY, now), "6d ago");
+        assert_eq!(super::ago_said(now - 14.0 * DAY, now), format!("on {}", super::format_time(now - 14.0 * DAY, now)));
     }
 
     fn inbox() -> Runtime<Shell> {

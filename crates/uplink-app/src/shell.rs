@@ -386,6 +386,7 @@ fn team_rail(s: &Shell) -> El {
         .child(
             rail_button(s, "rail/add-team".into(), "Add a team", false)
                 .help("Add a team")
+                .on_press_tx(nav(crate::setup::add_team))
                 .child(icon(&icons::PLUS, 18.0).color(color(TEXT))),
         )
 }
