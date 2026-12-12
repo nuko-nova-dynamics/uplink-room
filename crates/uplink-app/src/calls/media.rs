@@ -14,6 +14,7 @@ mod sound;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
 use std::time::{Duration, Instant};
 
 use futures_util::StreamExt;
@@ -37,6 +38,7 @@ use tokio::task::JoinHandle;
 
 use super::tracks::{InTurn, Supplies};
 use super::{Camera, CameraQuality, Feed, Share, Voice};
+use crate::av::{self, Choice};
 
 /// lib/call.tsx, `FINAL_DISCONNECTS`: endings that joining again wouldn't undo.
 const FOR_GOOD: [livekit::DisconnectReason; 7] = [
@@ -61,6 +63,9 @@ const REMOTE_CAMERA: (u32, u32) = (640, 360);
 const SCREEN_PREVIEW: (u32, u32) = (960, 540);
 const SCREEN_PREVIEW_EVERY: Duration = Duration::from_millis(200);
 
+/// How often the call looks again at which microphones and speakers are plugged in.
+const DEVICES_EVERY: Duration = Duration::from_secs(3);
+
 /// What the call hears from LiveKit, for the app.
 pub(super) enum Heard {
     /// Who's talking now, by member id.
@@ -78,6 +83,8 @@ pub(super) enum Heard {
     /// Someone's camera or screen started (its pixels, which change with every frame) or ended
     /// (none). Your own come with no member.
     Video { member: Option<String>, feed: Feed, pixels: Option<Pixels> },
+    /// A microphone or speaker picked was unplugged, or couldn't be switched to: what to say.
+    Devices(String),
 }
 
 /// The camera to turn on.
@@ -99,6 +106,19 @@ pub(super) struct Settings {
     pub muted: bool,
     pub deafened: bool,
     pub noise: bool,
+    pub echo: bool,
+    /// Automatic input level, which a call at Music quality goes without.
+    pub auto_gain: bool,
+    pub devices: Devices,
+}
+
+/// The microphone and speaker the call uses; none is the system's default. The microphone is
+/// named as Rune lists it, which Settings tests it with; LiveKit's own list may say it otherwise
+/// (`av::named`).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(super) struct Devices {
+    pub mic: Option<String>,
+    pub speaker: Option<Choice>,
 }
 
 /// The call's connection, closed when dropped.
@@ -115,6 +135,10 @@ pub(super) struct Media {
     filming: Option<Arc<AtomicBool>>,
     /// The camera's captures, each opened once the one before has let go of the device.
     cameras: InTurn,
+    /// Whether the call is for speech: Music goes without automatic input level.
+    speech: bool,
+    /// The microphone and speaker wanted, for the watch that keeps the call on them.
+    devices: Sender<Devices>,
 }
 
 /// Connects to the call's LiveKit room and publishes your microphone, as callQuality.ts
@@ -129,12 +153,20 @@ pub(super) async fn connect(
     let audio = PlatformAudio::new().map_err(|e| format!("Couldn't open your microphone and speakers: {e}"))?;
     audio
         .configure_audio_processing(AudioProcessingOptions {
-            echo_cancellation: true,
+            echo_cancellation: settings.echo,
             noise_suppression: settings.noise,
-            auto_gain_control: speech,
+            auto_gain_control: speech && settings.auto_gain,
             ..AudioProcessingOptions::default()
         })
         .map_err(|e| e.to_string())?;
+    let (heard, receiver) = unbounded_channel();
+    // The microphone and speaker are picked before the microphone is published, then watched.
+    let mut watch = DeviceWatch::default();
+    watch.step(&audio, &settings.devices, &heard);
+    let (devices, wanted) = std::sync::mpsc::channel();
+    let watching = (audio.clone(), heard.clone());
+    let picked = settings.devices.clone();
+    std::thread::spawn(move || watch_devices(watching.0, wanted, picked, watch, watching.1));
     let (room, events) = Room::connect(&url, &token, RoomOptions::default())
         .await
         .map_err(|e| format!("Couldn't connect to the call: {e}"))?;
@@ -156,9 +188,20 @@ pub(super) async fn connect(
         return Err(format!("Couldn't turn on your microphone: {e}"));
     }
     let deaf = Arc::new(AtomicBool::new(settings.deafened));
-    let (heard, receiver) = unbounded_channel();
     tokio::spawn(relay(events, deaf.clone(), heard.clone()));
-    let media = Media { room, audio, mic, deaf, heard, runtime: Handle::current(), sharing: None, filming: None, cameras: InTurn::default() };
+    let media = Media {
+        room,
+        audio,
+        mic,
+        deaf,
+        heard,
+        runtime: Handle::current(),
+        sharing: None,
+        filming: None,
+        cameras: InTurn::default(),
+        speech,
+        devices,
+    };
     Ok((media, receiver))
 }
 
@@ -325,6 +368,21 @@ impl Media {
         self.audio.set_noise_suppression(on, false).map_err(|e| e.to_string())
     }
 
+    pub(super) fn set_echo(&self, on: bool) -> Result<(), String> {
+        self.audio.set_echo_cancellation(on, false).map_err(|e| e.to_string())
+    }
+
+    /// Automatic input level, which stays off in a call at Music quality.
+    pub(super) fn set_auto_gain(&self, on: bool) -> Result<(), String> {
+        self.audio.set_auto_gain_control(on && self.speech, false).map_err(|e| e.to_string())
+    }
+
+    /// Moves the call to the microphone and speaker `devices`, now and whenever they're plugged
+    /// in again.
+    pub(super) fn set_devices(&self, devices: Devices) {
+        let _ = self.devices.send(devices);
+    }
+
     /// Starts sharing your screen as `wanted`, or stops with none.
     pub(super) fn share(&mut self, wanted: Option<ShareWanted>) {
         if let Some(stop) = self.sharing.take() {
@@ -371,6 +429,109 @@ impl Drop for Media {
             let _ = room.close().await;
         });
     }
+}
+
+/// Keeps the call on the microphone and speaker wanted, looking again every few seconds: one
+/// unplugged gives way to the system's default, said once, and one plugged back in is used again.
+/// Ends once the call's connection is gone.
+fn watch_devices(audio: PlatformAudio, wanted: Receiver<Devices>, mut devices: Devices, mut watch: DeviceWatch, heard: UnboundedSender<Heard>) {
+    loop {
+        match wanted.recv_timeout(DEVICES_EVERY) {
+            Ok(new) => devices = new,
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => return,
+        }
+        // Several changes at once come to the last.
+        while let Ok(new) = wanted.try_recv() {
+            devices = new;
+        }
+        watch.step(&audio, &devices, &heard);
+    }
+}
+
+/// Which microphone and speaker the call is on (by LiveKit's id; none is the default), and
+/// whether one picked was missing when last looked at.
+#[derive(Default)]
+struct DeviceWatch {
+    mic: Option<Option<String>>,
+    speaker: Option<Option<String>>,
+    mic_missing: bool,
+    speaker_missing: bool,
+}
+
+impl DeviceWatch {
+    fn step(&mut self, audio: &PlatformAudio, devices: &Devices, heard: &UnboundedSender<Heard>) {
+        let mics: Vec<RecordingDeviceInfo> = audio.recording_devices().collect();
+        let names: Vec<&str> = mics.iter().map(|d| d.name.as_str()).collect();
+        let found = devices.mic.as_deref().and_then(|name| av::named(name, &names)).map(|i| &mics[i]);
+        let target = found.map(|d| d.id.as_str().to_owned());
+        // At first nothing was picked by this call, and the system's default stands as it is.
+        if self.mic.as_ref() != Some(&target) && (self.mic.is_some() || target.is_some()) {
+            let switched = match found {
+                Some(device) => audio.switch_recording_device(&device.id),
+                None => audio.switch_recording_device_by_index(av::default_index(&names)),
+            };
+            if let (Err(e), Some(name)) = (switched, devices.mic.as_deref()) {
+                let _ = heard.send(Heard::Devices(format!("Couldn't switch to your microphone, {name}: {e}")));
+            }
+        }
+        self.mic = Some(target);
+        let missing = devices.mic.is_some() && found.is_none();
+        if missing && !self.mic_missing
+            && let Some(name) = &devices.mic
+        {
+            let _ = heard.send(Heard::Devices(format!("Your microphone, {name}, isn't connected. The call uses the system default until it's back.")));
+        }
+        self.mic_missing = missing;
+
+        let speakers: Vec<av::Device> =
+            audio.playout_devices().map(|d| av::Device { id: d.id.as_str().to_owned(), name: d.name }).collect();
+        let found = match av::resolve(devices.speaker.as_ref(), &speakers) {
+            av::Pick::Device(device) => Some(device),
+            av::Pick::Default | av::Pick::Missing(_) => None,
+        };
+        let target = found.map(|d| d.id.clone());
+        if self.speaker.as_ref() != Some(&target) && (self.speaker.is_some() || target.is_some()) {
+            let switched = match found {
+                Some(device) => audio.switch_playout_device(&PlayoutDeviceId::from_unchecked_guid(&device.id)),
+                None => {
+                    let names: Vec<&str> = speakers.iter().map(|d| d.name.as_str()).collect();
+                    audio.switch_playout_device_by_index(av::default_index(&names))
+                }
+            };
+            if let (Err(e), Some(speaker)) = (switched, &devices.speaker) {
+                let _ = heard.send(Heard::Devices(format!("Couldn't switch to your speaker, {}: {e}", speaker.name)));
+            }
+        }
+        self.speaker = Some(target);
+        let missing = devices.speaker.is_some() && found.is_none();
+        if missing && !self.speaker_missing
+            && let Some(speaker) = &devices.speaker
+        {
+            let _ = heard.send(Heard::Devices(format!("Your speaker, {}, isn't connected. The call uses the system default until it's back.", speaker.name)));
+        }
+        self.speaker_missing = missing;
+    }
+}
+
+/// Your camera outside a call, for Settings to show: its pictures, mirrored, as `Heard::Video`
+/// with no member, until `stop`, or `Heard::CameraEnded` with why it stopped.
+pub(super) fn preview_camera(device: Option<String>, stop: Arc<AtomicBool>) -> UnboundedReceiver<Heard> {
+    let (heard, receiver) = unbounded_channel();
+    std::thread::spawn(move || {
+        let (width, height) = CameraQuality::P720.size();
+        // Nothing is published: the frames go nowhere but the preview.
+        let source = NativeVideoSource::new(VideoResolution { width, height }, false);
+        let (opened, is_open) = tokio::sync::oneshot::channel();
+        let captured = camera::capture(device.as_deref(), CameraQuality::P720, &source, &stop, opened, &heard);
+        drop(is_open);
+        if let Err(problem) = captured
+            && !stop.load(Ordering::Relaxed)
+        {
+            let _ = heard.send(Heard::CameraEnded(problem));
+        }
+    });
+    receiver
 }
 
 /// Publishes your screen as callQuality.ts `sharePublish` does (VP9, simulcast, the share's

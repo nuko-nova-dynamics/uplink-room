@@ -64,6 +64,8 @@ pub struct Shell {
     pub browsers: Browsers,
     /// The app's sounds, and the settings for them.
     pub sounds: crate::sounds::Sounds,
+    /// The microphone, speaker and camera, and the settings for them.
+    pub av: crate::av::AudioVideo,
     /// The line to the room, once signed in.
     pub room: Option<Room>,
     /// Updates, links into the app, and the menus.

@@ -30,7 +30,7 @@ Legend:
 13. As an admin, I want to invite by email or link with a role, resend, regenerate or revoke a waiting invite, change roles, remove members and turn invite reminders on or off, so that I run the team without the command line. — **Works** (`settings/members.rs`: `invites.create`, `invites.resend`, `invites.regenerate`, `invites.revoke`, `members.setRole`, `members.remove`, `teams.setInviteReminders`)
 14. As a member, I want to leave a team myself, so that I don't have to ask an admin to remove me. — **Missing** (the setup promises "You can leave a team any time", `setup/view.rs`, but there is no Leave anywhere and the room's `members.remove` is admin-only)
 15. As an admin, I want a Team page where I can rename the team and see its settings in one place, so that a typo in the team name isn't permanent. — **Missing** (no team rename in the room or the app; Settings has Members but no Team page, `settings/mod.rs` `Section::ALL`)
-16. As an admin, I want to set the team's call quality limit, so that calls fit our bandwidth. — **Partial** (room has `teams.setCallQualityLimit`, the app never calls it; the camera and share pickers tell people "An admin can change it in Settings, Calls", `calls/view.rs` `ABOVE_LIMIT`, but there is no Calls page)
+16. As an admin, I want to set the team's call quality limit, so that calls fit our bandwidth. — **Partial** (room has `teams.setCallQualityLimit`, the app never calls it; the camera and share pickers say only "Your team allows Standard call quality at most", `calls/view.rs` `ABOVE_LIMIT`, since there is no page to set it)
 
 ## Channels and private channels
 
@@ -107,17 +107,17 @@ Legend:
 63. As a teammate, I want to join a voice room from the sidebar, see who's inside, and get back to the call from anywhere, so that hopping on a call is instant. — **Works** (`calls/view.rs` `voice_rooms`, call bar "Open call", "Leave the call")
 64. As a caller, I want mute and deafen in the user bar, kept from call to call, so that I never join unmuted by surprise. — **Works** (`calls/view.rs` `user_buttons`; `calls/mod.rs` `muted`, `deafened`)
 65. As a caller, I want to ask a teammate to join, and get a card with Join and Decline when I'm asked, so that pulling someone in is one click. — **Works** (`calls/view.rs` "Ask to join", ring card; `calls.invite`, `calls.invitations`)
-66. As a caller, I want a keyboard shortcut to mute and an optional push-to-talk key, so that I can mute without finding the button. — **Missing** (the only global key is ⌘K or Ctrl+K, `switcher.rs` `key`)
+66. As a caller, I want a keyboard shortcut to mute and an optional push-to-talk key, so that I can mute without finding the button. — **Partial** (push to talk with a global hold shortcut from four presets, `av/mod.rs` `sync_talk`, Settings, Audio & video; no mute shortcut)
 67. As a caller, I want to turn one person's volume up or down, so that a quiet or loud teammate is comfortable to hear. — **Missing** (no volume control anywhere in `calls/`)
 
 ## Audio and video devices
 
-68. As a caller with a headset, I want to pick which microphone the call uses, so that it doesn't use my laptop's built-in mic. — **Missing** (`calls/media.rs` `connect` opens `PlatformAudio::new()`, the system default; no picker)
-69. As a caller, I want to pick which speakers or headphones the call plays through, so that it doesn't blast from my monitor. — **Missing** (same system default, no output picker)
-70. As a caller, I want input and output volume sliders and a mic level meter with a test, so that I know people can hear me before I join. — **Missing**
-71. As a user, I want an Audio and Video page in Settings that I can open outside a call, so that I can set my devices once. — **Missing** (Settings sections are Members, Agents, Connectors, GitHub, Machines, Profiles, Notifications, Privacy, Command line, Diagnostics, `settings/mod.rs`; device choices exist only in the in-call panel)
-72. As a caller in a noisy room, I want to turn noise suppression on or off, so that my keyboard doesn't bother anyone. — **Works** (`calls/view.rs` "Noise suppression", `calls/media.rs` `set_noise`; only during a call)
-73. As a caller, I want to be told and moved to another device when my headset is unplugged mid-call, so that I don't keep talking into nothing. — **Missing** (no device-change handling or notice in `calls/`)
+68. As a caller with a headset, I want to pick which microphone the call uses, so that it doesn't use my laptop's built-in mic. — **Works** (Settings, Audio & video, `settings/audio_video.rs`; applied at join and mid-call by name, `calls/media.rs` `DeviceWatch`)
+69. As a caller, I want to pick which speakers or headphones the call plays through, so that it doesn't blast from my monitor. — **Works** (Settings, Audio & video, with the `livekit` feature; `calls/media.rs` `DeviceWatch`)
+70. As a caller, I want input and output volume sliders and a mic level meter with a test, so that I know people can hear me before I join. — **Partial** (level meter with Test mic in Settings, Audio & video; no volume sliders, since the call's audio has no volume control: use the system's volume and Automatic input level)
+71. As a user, I want an Audio and Video page in Settings that I can open outside a call, so that I can set my devices once. — **Works** (Settings, Audio & video, `settings/audio_video.rs`; the call bar's gear opens it)
+72. As a caller in a noisy room, I want to turn noise suppression on or off, so that my keyboard doesn't bother anyone. — **Works** (`calls/view.rs` "Noise suppression", `calls/media.rs` `set_noise`; also in Settings, Audio & video, kept between calls)
+73. As a caller, I want to be told and moved to another device when my headset is unplugged mid-call, so that I don't keep talking into nothing. — **Works** (`calls/media.rs` `DeviceWatch` checks every 3 seconds, falls back to the system default and says so under the voice rooms)
 
 ## Screen share and camera
 
@@ -125,7 +125,7 @@ Legend:
 75. As a presenter with two monitors, I want to pick which screen or window to share, so that I don't show my email. — **Missing** (`calls/media.rs` `capture` always shares the first screen in `get_source_list()`)
 76. As a Mac presenter, I want to share my computer's sound with my screen, so that a video plays for everyone. — **Missing** (works on Windows and Linux only; `calls/mod.rs` `NO_SHARE_SOUND`: "isn't available on macOS yet")
 77. As a caller, I want to pick which camera and its quality, so that I use my good webcam. — **Works** (`calls/view.rs` `camera_picker`, 720p and 1080p)
-78. As a caller, I want a camera preview before others see me and an optional background blur, so that I can check how I look. — **Missing** (the camera picker shows no preview; no blur)
+78. As a caller, I want a camera preview before others see me and an optional background blur, so that I can check how I look. — **Partial** (Preview in Settings, Audio & video, with the `livekit` feature; no blur)
 79. As a caller, I want to see everyone's cameras and shared screens on the stage, so that the call feels like a meeting. — **Works** (`calls/view.rs` `stage`, `calls/tracks.rs`)
 
 ## Files, docs and search
@@ -163,13 +163,13 @@ Legend:
 
 ## Gaps by priority
 
-Totals: 40 Works, 26 Partial, 34 Missing.
+Totals: 44 Works, 29 Partial, 27 Missing.
 
-### P1: daily annoyance or broken expectation for a Slack, Discord or Zoom user (22)
+### P1: daily annoyance or broken expectation for a Slack, Discord or Zoom user (18)
 
 - 5: Sign out or switch account.
 - 14: Leave a team (the setup promises it).
-- 16: Call quality limit; the app points admins to a "Settings, Calls" page that doesn't exist.
+- 16: Call quality limit; there's no page to set it.
 - 30: Add a new reaction to a message.
 - 31: Emoji picker (the button does nothing).
 - 32: @-mention with autocomplete (mentions can't be made from the app at all).
@@ -183,11 +183,7 @@ Totals: 40 Works, 26 Partial, 34 Missing.
 - 48: Ring when asked to join a call.
 - 49: Join and leave chimes, mute click.
 - 51: Sounds section in Settings.
-- 68: Pick the microphone.
-- 69: Pick speakers or headphones.
-- 70: Volume sliders, mic meter and test.
-- 71: Audio and Video page in Settings.
-- 73: Handle a headset unplugged mid-call.
+- 70: Volume sliders (the mic meter and test are done).
 - 75: Pick which screen or window to share.
 
 ### P2 (28)
@@ -209,10 +205,10 @@ Totals: 40 Works, 26 Partial, 34 Missing.
 - 39: Drafts that survive a restart.
 - 41: Mentions that list the messages.
 - 50: Sound when an agent needs approval or a run finishes.
-- 66: Mute shortcut and push-to-talk.
+- 66: Mute shortcut (push to talk is done).
 - 67: Per-person volume.
 - 76: Share sound on macOS.
-- 78: Camera preview and background blur.
+- 78: Background blur (the camera preview is done).
 - 82: Drag and drop, paste screenshots.
 - 84: One search for files, tasks and people.
 - 88: Text size and zoom.

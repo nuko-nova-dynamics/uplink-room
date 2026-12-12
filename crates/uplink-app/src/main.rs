@@ -8,6 +8,7 @@
 mod account;
 mod approve;
 mod agents;
+mod av;
 mod calls;
 mod browsers;
 mod cat;
@@ -404,6 +405,7 @@ const SCENES: &[Scene] = &[
         settings::show_sample_new_profile(s);
     }),
     ("settings-sounds", |s| settings_scene(s, settings::Section::Sounds)),
+    ("settings-audio-video", |s| settings_scene(s, settings::Section::AudioVideo)),
     ("settings-command-line", |s| settings_scene(s, settings::Section::CommandLine)),
     ("setup-sign-in", |s| setup::show_sample(s, setup::Step::SignIn)),
     ("setup-team", |s| setup::show_sample(s, setup::Step::Team)),
@@ -493,7 +495,8 @@ fn poll(s: &mut Shell, t: f64, tx: &mut rune::Tx) -> bool {
     let confirm = shell::poll_confirm(s, t, tx);
     let chat = chat::poll(s, t, tx);
     let sounds = sounds::poll(s, tx);
-    people::poll(s, t, tx) || inbox || pairs || agents || settings || confirm || chat || sounds
+    let av = av::poll(s, tx);
+    people::poll(s, t, tx) || inbox || pairs || agents || settings || confirm || chat || sounds || av
 }
 
 fn main() {

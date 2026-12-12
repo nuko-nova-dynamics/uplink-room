@@ -120,6 +120,9 @@ pub fn show_sample(s: &mut Shell, section: Section) {
         { "profileId": "pf-codex", "name": "Codex keys", "status": "creating", "expiresAt": days(-1.0), "machine": { "machineId": "mc-cloud", "name": "cloud-build" } },
     ])));
     s.settings = settings;
+    if section == Section::AudioVideo {
+        crate::av::show_sample(s);
+    }
 }
 
 /// Settings, Machines with a pairing code just made for another computer.

@@ -237,6 +237,11 @@ pub fn prefs(s: &mut Shell) -> &mut Prefs {
     s.setup.prefs.get_or_insert_with(|| if cfg!(test) || rune::is_headless() { Prefs::memory() } else { Prefs::open(APP_ID) })
 }
 
+/// The app itself, once it has started, for work that finishes off the UI thread.
+pub fn handle(s: &Shell) -> Option<AppHandle<Shell>> {
+    s.setup.handle.clone()
+}
+
 /// No sign-in this computer can use: the setup asks you to sign in, with `problem` saying what
 /// was wrong with the one it has.
 pub fn sign_in(s: &mut Shell, handle: AppHandle<Shell>, problem: Option<String>) {
@@ -251,6 +256,7 @@ pub fn connected(s: &mut Shell, handle: AppHandle<Shell>) {
     s.setup.handle = Some(handle);
     prefs(s);
     crate::sounds::load(s);
+    crate::av::load(s);
     if s.setup.step == Some(Step::SignIn) {
         s.setup.show(None);
         s.setup.busy = false;

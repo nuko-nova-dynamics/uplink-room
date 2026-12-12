@@ -7,6 +7,7 @@
 //! while its page shows it, with a Copy button, and goes when the page closes.
 
 mod agents;
+mod audio_video;
 mod connectors;
 mod github;
 mod machines;
@@ -49,6 +50,7 @@ pub enum Section {
     Profiles,
     Notifications,
     Sounds,
+    AudioVideo,
     Privacy,
     CommandLine,
     Diagnostics,
@@ -56,7 +58,7 @@ pub enum Section {
 
 impl Section {
     /// In the order the list shows them, under their group's heading.
-    const ALL: [(Section, &'static str); 11] = [
+    const ALL: [(Section, &'static str); 12] = [
         (Section::Members, "Team"),
         (Section::Agents, "Team"),
         (Section::Connectors, "Team"),
@@ -65,6 +67,7 @@ impl Section {
         (Section::Profiles, "Machines"),
         (Section::Notifications, "You"),
         (Section::Sounds, "You"),
+        (Section::AudioVideo, "You"),
         (Section::Privacy, "You"),
         (Section::CommandLine, "You"),
         (Section::Diagnostics, "App"),
@@ -80,6 +83,7 @@ impl Section {
             Section::Profiles => "Profiles",
             Section::Notifications => "Notifications",
             Section::Sounds => "Sounds",
+            Section::AudioVideo => "Audio & video",
             Section::Privacy => "Privacy",
             Section::CommandLine => "Command line",
             Section::Diagnostics => "Diagnostics",
@@ -96,6 +100,7 @@ impl Section {
             Section::Profiles => "profiles",
             Section::Notifications => "notifications",
             Section::Sounds => "sounds",
+            Section::AudioVideo => "audio-video",
             Section::Privacy => "privacy",
             Section::CommandLine => "command-line",
             Section::Diagnostics => "diagnostics",
@@ -112,6 +117,7 @@ impl Section {
             Section::Profiles => &icons::LOCK,
             Section::Notifications => &icons::INBOX,
             Section::Sounds => &icons::VOLUME,
+            Section::AudioVideo => &icons::HEADPHONES,
             Section::Privacy => &icons::EYE,
             Section::CommandLine => &icons::TERMINAL,
             Section::Diagnostics => &icons::ALERT,
@@ -331,7 +337,7 @@ fn start(s: &mut Shell) {
             queries.push(("machines.list", true, |s, a| s.machines.list = s.take(a)));
         }
         Section::CommandLine => queries.push(("people.signIns", false, |s, a| s.you.sign_ins = s.take(a))),
-        Section::Sounds | Section::Privacy | Section::Diagnostics => {}
+        Section::Sounds | Section::AudioVideo | Section::Privacy | Section::Diagnostics => {}
     }
     for (function, in_team, apply) in queries {
         let args = if in_team {
@@ -469,6 +475,7 @@ pub fn view(s: &Shell) -> El {
         Section::Profiles => profiles::view(s),
         Section::Notifications => you::notifications(s),
         Section::Sounds => sounds::view(s),
+        Section::AudioVideo => audio_video::view(s),
         Section::Privacy => you::privacy(),
         Section::CommandLine => you::command_line(s),
         Section::Diagnostics => you::diagnostics(s),

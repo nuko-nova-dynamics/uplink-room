@@ -242,7 +242,10 @@ pub fn connected_panel(s: &Shell) -> Option<El> {
     let disconnect = icon_button("call/disconnect", "Disconnect", &icons::PHONE_OFF, 32.0)
         .hover_fill(color(LIVE))
         .on_press(super::disconnect);
-    let top = row().w_full().gap(8.0).center_y().child(words).children([noise, invite, disconnect]);
+    // Settings, Audio & video: the microphone, speaker and camera this call uses.
+    let settings = icon_button("call/settings", "Audio and video settings", &icons::SETTINGS, 32.0)
+        .on_press_tx(nav(|s: &mut Shell| crate::settings::open_at(s, crate::settings::Section::AudioVideo)));
+    let top = row().w_full().gap(8.0).center_y().child(words).children([noise, settings, invite, disconnect]);
     let camera = act("call/camera", call.camera.is_some(), ("Camera", &icons::VIDEO), ("Camera on", &icons::VIDEO_OFF))
         .on_press(super::toggle_camera);
     let screen = act(
@@ -420,7 +423,7 @@ pub fn overlays(s: &Shell) -> Vec<El> {
     }
     if s.calls.call.is_some() {
         match s.calls.picker {
-            Some(Picker::Camera) => over.extend(camera_picker(&s.calls)),
+            Some(Picker::Camera) => over.extend(camera_picker(s)),
             Some(Picker::Share) => over.extend(share_picker(&s.calls)),
             None => {}
         }
@@ -532,14 +535,16 @@ fn ring(s: &Shell) -> Option<El> {
 }
 
 /// What the team's limit leaves out, and who can change it (DESIGN.md, Call quality).
-const ABOVE_LIMIT: &str = "Your team allows Standard call quality at most. An admin can change it in Settings, Calls.";
+const ABOVE_LIMIT: &str = "Your team allows Standard call quality at most.";
 
 /// The camera picker: which camera when there are several, its quality, then Turn on camera.
-fn camera_picker(calls: &Calls) -> [El; 2] {
+fn camera_picker(s: &Shell) -> [El; 2] {
+    let calls = &s.calls;
     let mut children = Vec::new();
     if calls.cameras.len() > 1 {
         children.push(pop::title("Camera"));
-        let picked = calls.camera_id.as_deref().or(calls.cameras.first().map(|c| c.id.as_str()));
+        let device = super::camera_device(s);
+        let picked = device.as_deref().or(calls.cameras.first().map(|c| c.id.as_str()));
         for (i, camera) in calls.cameras.iter().enumerate() {
             let id = camera.id.clone();
             children.push(

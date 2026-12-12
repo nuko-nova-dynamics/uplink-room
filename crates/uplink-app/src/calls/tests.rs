@@ -203,7 +203,8 @@ fn several_cameras_are_listed_to_choose_from() {
     assert!(rt.state.calls.picker == Some(Picker::Camera));
     assert_eq!(said(&rt, "call/camera/device/0"), "Built-in camera");
     press(&mut rt, "call/camera/device/1");
-    assert_eq!(rt.state.calls.camera_id.as_deref(), Some("cam-usb"));
+    assert_eq!(rt.state.av.prefs().camera.map(|c| c.id).as_deref(), Some("cam-usb"));
+    assert_eq!(super::camera_device(&rt.state).as_deref(), Some("cam-usb"));
     assert!(shown(&rt, "call/camera/picker"));
 }
 
