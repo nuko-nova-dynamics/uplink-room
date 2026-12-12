@@ -252,6 +252,17 @@ impl Calls {
     }
 
     /// The ask to show: the first one you haven't declined, for a call you're not in.
+    /// The others in the call you're connected to, by member id; None outside a connected call
+    /// or before the room lists you in it.
+    fn others(&self) -> Option<Vec<String>> {
+        let call = self.call.as_ref().filter(|call| call.status == Status::Connected)?;
+        let call_id = call.call_id.as_deref()?;
+        let live = self.live.iter().find(|live| live.call_id == call_id)?;
+        let me = self.me.as_deref();
+        let mine = live.participants.iter().any(|p| Some(p.member_id.as_str()) == me);
+        mine.then(|| live.participants.iter().filter(|p| Some(p.member_id.as_str()) != me).map(|p| p.member_id.clone()).collect())
+    }
+
     fn ringing(&self) -> Option<&Invitation> {
         let current = self.call.as_ref().and_then(|call| call.call_id.as_deref());
         self.invitations
@@ -412,7 +423,17 @@ pub fn show_team(s: &mut Shell) {
             // An answer already on its way when the team changed is the old team's.
             if s.calls.team.as_deref() == Some(team.as_str()) {
                 let rang = s.calls.ringing().map(|i| i.invite_id.clone());
+                let others = s.calls.others();
                 apply(&mut s.calls, answer);
+                if function == "calls.invitations" {
+                    ring(s);
+                }
+                if function == "calls.live"
+                    && let (Some(before), Some(after)) = (others, s.calls.others())
+                    && let Some(sound) = crate::sounds::for_call(&before, &after)
+                {
+                    crate::sounds::play(s, sound);
+                }
                 // What the room brings lands still, but a person asking you to join is reaching
                 // you: their ask slides in.
                 if s.calls.ringing().is_some_and(|i| Some(&i.invite_id) != rang.as_ref()) {
@@ -440,6 +461,7 @@ fn join(s: &mut Shell, channel_id: &str) {
 /// Answers an ask to join: into that call, leaving the one you're in.
 fn accept(s: &mut Shell, invite_id: &str) {
     let Some(invite) = s.calls.invitations.iter().find(|i| i.invite_id == invite_id).cloned() else { return };
+    crate::sounds::answered(s, invite_id);
     s.calls.rejoins.clear();
     start(s, &invite.channel_id, Some(invite.call_id), Status::Joining, true);
 }
@@ -447,11 +469,23 @@ fn accept(s: &mut Shell, invite_id: &str) {
 /// Silences an ask on this computer. The room keeps it until the call ends: it has no decline.
 fn decline(s: &mut Shell, invite_id: &str) {
     s.calls.declined.push(invite_id.to_owned());
+    ring(s);
+}
+
+/// Rings for the ask to join that's waiting, or stops when none is.
+fn ring(s: &mut Shell) {
+    let invite = s.calls.ringing().map(|i| i.invite_id.clone());
+    let in_call = s.calls.call.is_some();
+    crate::sounds::ring(s, invite, in_call);
 }
 
 /// Leaves the call from the Voice connected panel.
 fn disconnect(s: &mut Shell) {
+    let was_in = s.calls.call.is_some();
     hang_up(s, true);
+    if was_in {
+        crate::sounds::play(s, crate::sounds::Sound::Left);
+    }
 }
 
 /// Joins `channel_id`'s call (`call_id` for only that call), out of any call you're in. `leave`
@@ -511,7 +545,12 @@ fn joined(s: &mut Shell, generation: u64, answer: Answer) {
     call.participation_id = Some(joined.participation_id.clone());
     call.voice = joined.call_quality;
     call.noise = joined.call_quality != Voice::Music;
+    let rejoin = call.status == Status::Reconnecting;
     s.calls.failures = 0;
+    if !rejoin {
+        crate::sounds::play(s, crate::sounds::Sound::Joined);
+    }
+    ring(s);
     if s.calls.silent() || s.calls.call.as_ref().is_some_and(|call| call.camera.is_some()) {
         report_media(s);
     }
@@ -749,13 +788,16 @@ fn report_media(s: &Shell) {
 /// Mute, from the user bar. Unmuting while deafened undeafens too, as Discord does.
 fn toggle_mute(s: &mut Shell) {
     let calls = &mut s.calls;
-    if calls.silent() {
+    let sound = if calls.silent() {
         calls.muted = false;
         calls.deafened = false;
+        crate::sounds::Sound::Unmuted
     } else {
         calls.muted = true;
-    }
+        crate::sounds::Sound::Muted
+    };
     media_changed(s);
+    crate::sounds::play(s, sound);
 }
 
 /// Deafen, from the user bar: you hear nobody, and nobody hears you.

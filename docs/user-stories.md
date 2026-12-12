@@ -1,0 +1,237 @@
+# Uplink Room: 100 user stories from daily use
+
+These are 100 stories written from the view of someone who opens Uplink Room every day for chat, calls and agents, the way they would use Slack, Discord or Zoom. Each one was checked against the Rust desktop app (`crates/uplink-app`, `crates/uplink-core`) and the room's API (`packages/backend/convex`) as of 2026-12-12. Paths are under `crates/uplink-app/src/` unless they say otherwise.
+
+Legend:
+- **Works**: the app does it today, with the code named.
+- **Partial**: some of it is there, or the room supports it and the app has no UI for it.
+- **Missing**: neither the app nor (usually) the room does it.
+
+## Getting started and sign-in
+
+1. As a new user, I want to sign in through my browser on first launch, so that the app and the `uplink` command line share one sign-in. — **Works** (`setup/mod.rs`, `setup/view.rs` "Sign in to Uplink Room"; `crates/uplink-core/src/sign_in.rs`)
+2. As a founder, I want to create a team from the first-run setup, so that my people have a place to start with a #general channel. — **Works** (`setup/view.rs` "Create a team", `teams.create` in `setup/mod.rs`)
+3. As an invited teammate, I want to join from an invite link or a pasted code and be told plainly when it expired, was used, was revoked or is for another account, so that I know what to ask for. — **Works** (`setup/mod.rs` `invites.preview` and `invites.accept`; `desktop/link.rs`; invite states in `setup/view.rs`)
+4. As a Mac user, I want the setup to ask for microphone, camera and screen recording access, so that my first call doesn't fail on a permission. — **Partial** (`setup/permissions.rs` lists Microphone and Screen Recording only; there is no Camera row)
+5. As someone on a shared or work computer, I want to sign out of the app, or switch to another account, so that the next person can't read my teams. — **Missing** (no sign-out in `uplink-app` or `uplink-core`; `account.rs` only connects. Settings > Command line revokes CLI tokens, not this app's sign-in. "Sign in again" exists only inside the wrong-account invite screen in `setup/view.rs`)
+
+## Account and profile
+
+6. As a teammate, I want to set a custom status like "Reviewing PRs", so that people know what I'm on before they ping me. — **Works** (`people.rs` "Your status", `members.setStatus`)
+7. As a teammate, I want to show as Away automatically when I stop using the app, so that nobody expects an instant answer. — **Works** (`people.rs` `input`, `members.heartbeat`, Away group in the Members panel)
+8. As a teammate, I want to set Do not disturb by hand or on a schedule (quiet hours), so that I can focus or sleep without the app pulling me back. — **Missing** (status is free text only; no presence choice or schedule in `people.rs` or Settings)
+9. As a teammate, I want to change my display name and add a profile picture, so that people recognize me in the sidebar and in calls. — **Missing** (no name field in the app and no rename call in the room; faces are initials, DESIGN.md "People are faces drawn as their initials")
+10. As someone who uses the command line, I want to see which computers are signed in as me and revoke one, so that a lost laptop can't act for me. — **Works** (`settings/you.rs` `command_line`, `people.revokeSignIn`)
+11. As a person leaving the product, I want to delete my account from the app, so that I don't have to email anyone. — **Missing** (deletion only through the Clerk webhook, `packages/backend/convex/accounts.ts` `deleteFromClerk`; no UI)
+
+## Teams, members and roles
+
+12. As someone in two teams, I want to switch teams from the rail and add another team there, so that moving between clients takes one click. — **Works** (`shell.rs` team rail, "Add a team")
+13. As an admin, I want to invite by email or link with a role, resend, regenerate or revoke a waiting invite, change roles, remove members and turn invite reminders on or off, so that I run the team without the command line. — **Works** (`settings/members.rs`: `invites.create`, `invites.resend`, `invites.regenerate`, `invites.revoke`, `members.setRole`, `members.remove`, `teams.setInviteReminders`)
+14. As a member, I want to leave a team myself, so that I don't have to ask an admin to remove me. — **Missing** (the setup promises "You can leave a team any time", `setup/view.rs`, but there is no Leave anywhere and the room's `members.remove` is admin-only)
+15. As an admin, I want a Team page where I can rename the team and see its settings in one place, so that a typo in the team name isn't permanent. — **Missing** (no team rename in the room or the app; Settings has Members but no Team page, `settings/mod.rs` `Section::ALL`)
+16. As an admin, I want to set the team's call quality limit, so that calls fit our bandwidth. — **Partial** (room has `teams.setCallQualityLimit`, the app never calls it; the camera and share pickers tell people "An admin can change it in Settings, Calls", `calls/view.rs` `ABOVE_LIMIT`, but there is no Calls page)
+
+## Channels and private channels
+
+17. As a teammate, I want to create a public or private channel from the sidebar's + and pick who's in a private one, so that conversations have a home. — **Works** (`private.rs` "New channel", `channels.create`, `channels.createPrivate`, `channels.addMembers`)
+18. As a member of a private channel, I want to leave it with a confirm, so that I stop seeing a project I've moved off. — **Works** (`private.rs` "Leave {name}? A member must add you back.")
+19. As a teammate, I want to leave a public channel I no longer need, so that my sidebar stays short. — **Partial** (room's `channels.leave` works for any channel, but the app offers Leave only in a private channel's members popover, `private.rs` `members_button`, shown only for private channels in `chat/view.rs`)
+20. As the person who made a private channel, I want to remove someone from it, so that a contractor loses access when their work ends. — **Partial** (room has `channels.removeMember`, no UI)
+21. As an admin, I want to archive a finished channel and reopen it later, so that old projects stop cluttering the list. — **Partial** (room has `channels.close` and `channels.reopen`, no UI)
+22. As a channel owner, I want to rename a channel or set its topic, so that its purpose is clear to new people. — **Missing** (no rename or topic in the room or the app)
+23. As a teammate, I want to pin important messages and see a channel's pins, so that links and decisions don't scroll away. — **Partial** (room has `messages.pin`, `messages.unpin`, `channels.pins`, no UI)
+
+## Direct messages and Pairs
+
+24. As a teammate, I want to open a direct message from the People section or ⌘K, and see all my DMs in one list, so that one-to-one talk is quick. — **Works** (`chat/mod.rs` `channels.openDirect`; `switcher.rs`; `lists.rs` `directs`)
+25. As a teammate, I want a group DM with two or three people, so that a quick side conversation doesn't need a channel. — **Partial** (room's `channels.openDirect` takes 2 to 10 members; the app always sends one, `chat/mod.rs`)
+26. As someone working with a person outside my team, I want to start a Pair, pass a code, and later leave or end it, so that we can work together without a shared team. — **Works** (`pairs.rs`: `pairs.create`, `pairs.code`, `pairs.join`, `pairs.leave`, `pairs.end`)
+27. As someone in a Pair, I want to send and see files there, so that I can share a screenshot or log. — **Partial** (ADR 0048; room has `pairs.attachUrl` and `pairs.attachmentLink`, the app calls neither and shows no files)
+
+## Messages, threads, reactions, editing, files in chat
+
+28. As a writer, I want Return to send, Shift+Return for a new line, Markdown to render, links to open in my browser and code blocks to copy, so that chat feels normal. — **Works** (`chat/view.rs` `composer`; `markdown/mod.rs` `open_link` and the code block Copy)
+29. As a teammate, I want to reply in a thread that opens beside the conversation, so that side topics don't bury the channel. — **Works** (`chat/view.rs` "Reply in thread", `messages.replies`, `thread_panel`)
+30. As a teammate, I want to add a reaction with any emoji to any message, so that I can acknowledge without writing. — **Partial** (you can only toggle a reaction someone already added, `chat/view.rs` `reactions`; the hover bar has only Reply, so the first reaction can't be added from the app)
+31. As a writer, I want an emoji picker in the composer, so that I can add emoji without memorizing codes. — **Missing** (the "Add an emoji" button in `chat/view.rs` `composer` has no press handler)
+32. As a teammate, I want to @-mention someone with autocomplete, so that they're notified and it counts in their Mentions. — **Missing** (no mention picker; the app never writes the `<@memberId>` tokens that `messages.post` needs, so a typed "@Maria" stays plain text)
+33. As a writer, I want to edit or delete my own message, so that I can fix a typo or pull something sent to the wrong place. — **Partial** (room has `messages.edit` and `messages.delete`; the app has no UI and only draws "Message deleted" and the edited mark)
+34. As a teammate, I want to attach a file or screenshot with the + button, and see files others and agents attached, so that I can share logs and images in chat. — **Partial** (the + button in `chat/view.rs` has no handler; the room stores attachments, `schema.ts` `attachments`, `messages.attachUrl`, but the app's message model has no attachments, so files agents post don't show)
+35. As a teammate, I want to record a voice message with the mic button, so that I can explain something faster than typing. — **Missing** (the "Record a voice message" button in `chat/view.rs` has no handler; the room has no voice messages)
+36. As a reader, I want link previews under shared links, and admins to turn them off, so that I can tell what a link is before opening it. — **Partial** (room builds `linkPreviews` and has `teams.setLinkPreviews` and `messages.hidePreview`; the app draws no previews and has no setting)
+37. As a teammate, I want to mark a message unread, so that I come back to it later. — **Partial** (room has `channels.markUnread`, no UI)
+38. As a teammate, I want to see "Ana is typing" and have others see when I am, so that we don't talk over each other. — **Partial** (the app never sends `channels.typing`; it reads `channels.whoIsTyping` only for agents, `agents/mod.rs`)
+39. As a writer, I want a half-written message to still be there after I quit and reopen the app, so that I don't lose a long reply. — **Partial** (drafts are kept per conversation in memory only, `chat/mod.rs` `drafts`; gone after quit)
+
+## Inbox, mentions and notifications
+
+40. As someone who works with agents, I want an Inbox of what needs me, what's working and what's done, with Settle and Snooze that I can Undo, so that I clear my queue fast. — **Works** (`inbox.rs`: "Needs you", "Working", "Done", "Snooze until", "Undo")
+41. As a teammate, I want Mentions to list the messages that mention me, so that I can answer each one. — **Partial** (`lists.rs` `mentions` lists channels with an unread mention count, not the messages themselves)
+42. As a teammate, I want Threads to list the threads I'm in with new replies, so that replies don't get lost. — **Partial** (`lists.rs` `threads` always shows the empty state, saying the room doesn't list them; the room does have `messages.unreadThreads`)
+43. As a teammate, I want a system notification banner for a DM or mention while the app is in the background, so that I don't miss someone waiting on me. — **Missing** (`settings/you.rs`: "This version of the app doesn't play sounds or show system banners yet.")
+44. As a teammate, I want an unread count on the Dock or taskbar icon, so that I can see at a glance that something is waiting. — **Missing** (no badge or tray code anywhere in the app)
+45. As a teammate, I want to choose all messages, mentions only, or nothing for each channel, so that I can mute a noisy channel. — **Partial** (room has `channels.setNotify` with all, mentions, none; no UI)
+46. As a teammate, I want to choose which emails I get, so that I hear about what matters when I'm away. — **Partial** (one switch only, "Someone you invited joins", `settings/you.rs` `notifications`)
+
+## Sounds
+
+47. As a teammate, I want a short sound when a DM or mention arrives, so that I notice it without watching the window. — **Missing** (no UI sound playback anywhere in the app; the Notifications page says it doesn't play sounds)
+48. As a teammate, I want a ring when someone asks me to join a call, so that I don't miss the ask while in another app. — **Missing** (the ask card in `calls/view.rs` is silent)
+49. As a caller, I want join and leave chimes and a mute or unmute click, so that I know when people arrive and whether I'm live. — **Missing** (no call sounds; `calls/media/sound.rs` only captures a screen share's audio)
+50. As someone running agents, I want a sound when an agent needs my approval or a run finishes, so that I can work elsewhere while it runs. — **Missing**
+51. As a user, I want a Sounds section in Settings to turn sounds on or off, set their volume and pick which events play one, so that the app fits my desk. — **Missing** (no such section in `settings/mod.rs` `Section::ALL`)
+
+## Agents, runs and approvals
+
+52. As someone working with an agent, I want a one-to-one conversation that shows Delivered, its typing, what it's working on with Stop, and its computer with Take over, so that I always know what it's doing. — **Works** (`agents/mod.rs`, `agents/computer.rs`)
+53. As a reviewer, I want to approve or deny an agent's request from the Inbox, the run panel or the conversation, so that I answer wherever I see it. — **Works** (`approve.rs`, `inbox.answer`)
+54. As a teammate, I want to watch a run's shared terminal, ask for or take control, and suggest commands, so that we can steer a run together. — **Works** (`runs/mod.rs`, `runs/terminal.rs`, `terminals.*`)
+55. As an admin, I want to add an agent, make and revoke its keys and scopes, set its webhook, and approve a hosted assistant's connector, so that agents only do what I allow. — **Works** (`settings/agents.rs`, `settings/connectors.rs`)
+56. As an admin, I want to limit an agent key to some channels, so that a bot can't read everything. — **Partial** (ADR 0049; room has `agents.setKeyChannels`, no UI)
+
+## Tasks and projects
+
+57. As a lead, I want to create projects and tasks, see a board, and edit a task's title, owner, project and what it waits for in the side panel, so that work is tracked where we talk. — **Works** (`work/mod.rs` `projects.create`, `tasks.create`, `tasks.board`, `tasks.update`; `work/panel.rs`)
+58. As a meeting attendee, I want to read a call's transcript and notes and accept the tasks the notetaker proposes, so that action items don't vanish. — **Works** (`notes/mod.rs` `calls.transcript`, `calls.acceptProposal`, `calls.dismissProposal`)
+59. As a lead, I want to rename or archive a project, so that finished work leaves the list. — **Partial** (room has `projects.rename` and `projects.archive`, no UI)
+60. As a lead, I want to queue a task for a machine, so that it starts when a machine is free. — **Partial** (room has `tasks.queue` and `tasks.unqueue`; the panel only shows the queue state, `work/panel.rs` "Queued for a machine")
+
+## Machines and profiles
+
+61. As an admin, I want to link a machine with a pairing code, see whether it's online, stop or resume sharing, unlink it, set its access, and manage cloud machines, so that agents have somewhere to run. — **Works** (`settings/machines.rs`)
+62. As a teammate, I want my own profile (logins, settings, skills) on a shared machine, so that my runs use my accounts. — **Works** (`settings/profiles.rs` `profiles.create`, `profiles.remove`)
+
+## Calls
+
+63. As a teammate, I want to join a voice room from the sidebar, see who's inside, and get back to the call from anywhere, so that hopping on a call is instant. — **Works** (`calls/view.rs` `voice_rooms`, call bar "Open call", "Leave the call")
+64. As a caller, I want mute and deafen in the user bar, kept from call to call, so that I never join unmuted by surprise. — **Works** (`calls/view.rs` `user_buttons`; `calls/mod.rs` `muted`, `deafened`)
+65. As a caller, I want to ask a teammate to join, and get a card with Join and Decline when I'm asked, so that pulling someone in is one click. — **Works** (`calls/view.rs` "Ask to join", ring card; `calls.invite`, `calls.invitations`)
+66. As a caller, I want a keyboard shortcut to mute and an optional push-to-talk key, so that I can mute without finding the button. — **Missing** (the only global key is ⌘K or Ctrl+K, `switcher.rs` `key`)
+67. As a caller, I want to turn one person's volume up or down, so that a quiet or loud teammate is comfortable to hear. — **Missing** (no volume control anywhere in `calls/`)
+
+## Audio and video devices
+
+68. As a caller with a headset, I want to pick which microphone the call uses, so that it doesn't use my laptop's built-in mic. — **Missing** (`calls/media.rs` `connect` opens `PlatformAudio::new()`, the system default; no picker)
+69. As a caller, I want to pick which speakers or headphones the call plays through, so that it doesn't blast from my monitor. — **Missing** (same system default, no output picker)
+70. As a caller, I want input and output volume sliders and a mic level meter with a test, so that I know people can hear me before I join. — **Missing**
+71. As a user, I want an Audio and Video page in Settings that I can open outside a call, so that I can set my devices once. — **Missing** (Settings sections are Members, Agents, Connectors, GitHub, Machines, Profiles, Notifications, Privacy, Command line, Diagnostics, `settings/mod.rs`; device choices exist only in the in-call panel)
+72. As a caller in a noisy room, I want to turn noise suppression on or off, so that my keyboard doesn't bother anyone. — **Works** (`calls/view.rs` "Noise suppression", `calls/media.rs` `set_noise`; only during a call)
+73. As a caller, I want to be told and moved to another device when my headset is unplugged mid-call, so that I don't keep talking into nothing. — **Missing** (no device-change handling or notice in `calls/`)
+
+## Screen share and camera
+
+74. As a presenter, I want to share my screen at Sharp or Balanced quality and see what I'm sending, so that text stays readable. — **Works** (`calls/view.rs` `share_picker`; `calls/media.rs` `publish_screen`, `Preview`)
+75. As a presenter with two monitors, I want to pick which screen or window to share, so that I don't show my email. — **Missing** (`calls/media.rs` `capture` always shares the first screen in `get_source_list()`)
+76. As a Mac presenter, I want to share my computer's sound with my screen, so that a video plays for everyone. — **Missing** (works on Windows and Linux only; `calls/mod.rs` `NO_SHARE_SOUND`: "isn't available on macOS yet")
+77. As a caller, I want to pick which camera and its quality, so that I use my good webcam. — **Works** (`calls/view.rs` `camera_picker`, 720p and 1080p)
+78. As a caller, I want a camera preview before others see me and an optional background blur, so that I can check how I look. — **Missing** (the camera picker shows no preview; no blur)
+79. As a caller, I want to see everyone's cameras and shared screens on the stage, so that the call feels like a meeting. — **Works** (`calls/view.rs` `stage`, `calls/tracks.rs`)
+
+## Files, docs and search
+
+80. As a teammate, I want to upload a PDF or image into a project, so that the team has the file where the work is. — **Works** (`files/mod.rs` `upload`, `files.uploadUrl`)
+81. As a writer, I want to create and edit docs and canvases without overwriting a teammate's edits, and comment and resolve on them, so that we review in one place. — **Works** (`files/mod.rs`, `files/view.rs` "Load their version", "Save mine over it", comments)
+82. As a teammate, I want to drag a file onto the window or paste a screenshot, so that sharing is as fast as in other chat apps. — **Missing** (no drop or paste handling in the app)
+83. As a teammate, I want to search messages and narrow by channel, person, date and whether they have files or links, so that I find a decision from last month. — **Works** (`search.rs`, `messages.search`)
+84. As a teammate, I want one search box that also finds files, tasks and people, so that I don't need to know where something lives. — **Partial** (`search.rs` covers messages only; ⌘K finds channels, people, agents and places, `switcher.rs`)
+
+## Shared browsers
+
+85. As a teammate, I want to start a shared browser in a channel, take turns at the controls and reuse saved logins, so that we can debug a site together. — **Works** (`browsers/mod.rs`; opens in the system browser through `browsers/page.rs`)
+86. As a teammate, I want to open a Space desktop on a machine and pass control around, so that we can work in a GUI together. — **Works** (`spaces/mod.rs`)
+
+## Settings and preferences
+
+87. As someone who works in daylight, I want a light theme or one that follows the system, so that the app is easy on my eyes. — **Missing** (DESIGN.md: "dark only")
+88. As someone with tired eyes, I want to make text bigger or zoom the whole app, so that I can read it from my chair. — **Missing** (no text size or zoom setting)
+89. As a Spanish speaker, I want the app in my language, so that my team can use it comfortably. — **Missing** (all copy is English in code; no locale setting)
+90. As a user, I want Open at Login and Add to PATH in Settings, so that I can find them on every platform. — **Partial** (they live only in the app menu on macOS and Windows; Linux has no menus, so they can't be reached there, `desktop/mod.rs` `menu`, `refresh_menu`)
+91. As a user, I want Settings to show my app version and a Check for updates button, so that I know whether I'm current. — **Partial** (automatic checks and the "Restart to update" row work, `desktop/update.rs`, `desktop/mod.rs`; Check for Updates is only in the app menu, not on Linux, and the version shows only inside Copy diagnostics)
+92. As a keyboard user, I want a list of shortcuts (next unread, mark read, mute, search) in Settings, so that I can move fast. — **Missing** (only ⌘K or Ctrl+K and Escape exist; `work/panel.rs` even says "Settle (S in the Inbox)" for a key the Inbox doesn't handle)
+93. As a user, I want to choose whether to share usage data, so that I control what leaves my computer. — **Missing** (the switch is shown off and disabled: "Usage reporting is disabled in this build.", `settings/you.rs` `privacy`)
+94. As a user, I want to export my messages and files, so that I keep a copy of my work. — **Missing**
+95. As someone reporting a bug, I want to open or save the app's logs from Diagnostics, so that support can see what happened. — **Partial** (Copy diagnostics copies version, OS and room status; "Logs aren't available in this build.", `settings/you.rs` `diagnostics`)
+
+## Edge cases
+
+96. As a user on bad Wi-Fi, I want the app to say it can't reach the room and offer Try again, so that I know it's the network and not me. — **Works** (`shell.rs` "Can't reach the room", "Connecting…", "Try again")
+97. As a caller whose network blips, I want the call to reconnect on its own and say so, so that I don't have to rejoin. — **Works** (`calls/mod.rs` heartbeat retries and rejoins; "Reconnecting" in `calls/view.rs`)
+98. As a writer on a slow network, I want to see "Sending…" and get a failed message back in the composer with the reason, so that nothing I wrote is lost. — **Works** (`chat/mod.rs` `SENDING_SAYS`, `send_next`)
+99. As someone back from vacation, I want unread counts that cap at 99+ and a "New" line where I left off, so that a busy channel stays readable. — **Works** (`look.rs` `badge_count`; `chat/view.rs` "New", "Jump to the newest messages")
+100. As someone on a small laptop with long channel and team names, I want names to truncate and the side panel to slide over the conversation, so that nothing overlaps. — **Works** (`.truncate()` across rows; `shell.rs` docks the side panel only when there's room)
+
+## Gaps by priority
+
+Totals: 40 Works, 26 Partial, 34 Missing.
+
+### P1: daily annoyance or broken expectation for a Slack, Discord or Zoom user (22)
+
+- 5: Sign out or switch account.
+- 14: Leave a team (the setup promises it).
+- 16: Call quality limit; the app points admins to a "Settings, Calls" page that doesn't exist.
+- 30: Add a new reaction to a message.
+- 31: Emoji picker (the button does nothing).
+- 32: @-mention with autocomplete (mentions can't be made from the app at all).
+- 33: Edit or delete my own message.
+- 34: Attach files with + (the button does nothing) and see files agents attach.
+- 42: Threads view (always empty).
+- 43: System notification banners.
+- 44: Dock or taskbar unread badge.
+- 45: Mute a channel or set mentions only.
+- 47: Sound for a new DM or mention.
+- 48: Ring when asked to join a call.
+- 49: Join and leave chimes, mute click.
+- 51: Sounds section in Settings.
+- 68: Pick the microphone.
+- 69: Pick speakers or headphones.
+- 70: Volume sliders, mic meter and test.
+- 71: Audio and Video page in Settings.
+- 73: Handle a headset unplugged mid-call.
+- 75: Pick which screen or window to share.
+
+### P2 (28)
+
+4, 8, 9, 19, 20, 21, 22, 23, 25, 27, 35, 36, 37, 38, 39, 41, 50, 66, 67, 76, 78, 82, 84, 88, 90, 91, 92, 95
+
+- 4: Camera row in the macOS permission step.
+- 8: Do not disturb and quiet hours.
+- 9: Display name and profile picture.
+- 19, 20, 21: Leave a public channel, remove someone from a private one, archive a channel.
+- 22: Rename a channel, set a topic.
+- 23: Pins.
+- 25: Group DMs.
+- 27: Files in Pairs.
+- 35: Voice messages (the mic button does nothing; hide it or build it).
+- 36: Link previews.
+- 37: Mark unread.
+- 38: Typing indicators for people.
+- 39: Drafts that survive a restart.
+- 41: Mentions that list the messages.
+- 50: Sound when an agent needs approval or a run finishes.
+- 66: Mute shortcut and push-to-talk.
+- 67: Per-person volume.
+- 76: Share sound on macOS.
+- 78: Camera preview and background blur.
+- 82: Drag and drop, paste screenshots.
+- 84: One search for files, tasks and people.
+- 88: Text size and zoom.
+- 90: Open at Login and Add to PATH in Settings (unreachable on Linux).
+- 91: Version and Check for updates in Settings (unreachable on Linux).
+- 92: Keyboard shortcuts, and fix the "S in the Inbox" hint.
+- 95: Logs in Diagnostics.
+
+### P3 (10)
+
+11, 15, 46, 56, 59, 60, 87, 89, 93, 94
+
+- 11: Delete account from the app.
+- 15: Team page and team rename.
+- 46: More email notification choices.
+- 56: Limit an agent key to some channels.
+- 59: Rename or archive a project.
+- 60: Queue a task for a machine.
+- 87: Light theme (dark only is a recorded design decision).
+- 89: Other languages.
+- 93: Usage data switch (disabled).
+- 94: Export my data.

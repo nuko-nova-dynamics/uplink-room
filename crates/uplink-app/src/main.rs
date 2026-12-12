@@ -32,6 +32,7 @@ mod search;
 mod settings;
 mod setup;
 mod shell;
+mod sounds;
 mod spaces;
 mod switcher;
 mod work;
@@ -402,6 +403,7 @@ const SCENES: &[Scene] = &[
         settings_scene(s, settings::Section::Profiles);
         settings::show_sample_new_profile(s);
     }),
+    ("settings-sounds", |s| settings_scene(s, settings::Section::Sounds)),
     ("settings-command-line", |s| settings_scene(s, settings::Section::CommandLine)),
     ("setup-sign-in", |s| setup::show_sample(s, setup::Step::SignIn)),
     ("setup-team", |s| setup::show_sample(s, setup::Step::Team)),
@@ -490,7 +492,8 @@ fn poll(s: &mut Shell, t: f64, tx: &mut rune::Tx) -> bool {
     let settings = settings::poll(s, tx);
     let confirm = shell::poll_confirm(s, t, tx);
     let chat = chat::poll(s, t, tx);
-    people::poll(s, t, tx) || inbox || pairs || agents || settings || confirm || chat
+    let sounds = sounds::poll(s, tx);
+    people::poll(s, t, tx) || inbox || pairs || agents || settings || confirm || chat || sounds
 }
 
 fn main() {

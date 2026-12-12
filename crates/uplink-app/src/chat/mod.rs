@@ -480,7 +480,15 @@ impl Chat {
         let mine = team.clone();
         self.channels_watch = Some(room.watch("channels.list", team_args(&team), move |s, _, answer| {
             if s.chat.team.as_deref() == Some(mine.as_str()) {
+                let before = s.chat.unread_counts();
                 s.chat.apply_channels(answer);
+                // The first list is what was already waiting: only what comes after it chimes.
+                if let (Some(before), Some(after)) = (before, s.chat.unread_counts()) {
+                    let viewing = s.people.focused().then(|| s.chat.open_id().map(str::to_owned)).flatten();
+                    if let Some(sound) = crate::sounds::for_messages(&before, &after, viewing.as_deref()) {
+                        crate::sounds::play(s, sound);
+                    }
+                }
                 open_opening(s);
                 mark_read(s);
             }
@@ -513,6 +521,12 @@ impl Chat {
     /// Why the room gave no members' names, which leaves you shown only as "You".
     pub fn members_problem(&self) -> Option<&str> {
         self.members_problem.as_deref()
+    }
+
+    /// Each conversation's unread counts, for the sounds; None before the room's first list.
+    pub(crate) fn unread_counts(&self) -> Option<Vec<crate::sounds::Unread>> {
+        let channels = self.channels.as_ref()?;
+        Some(channels.iter().map(|c| crate::sounds::Unread { channel_id: c.channel_id.clone(), kind: c.kind.clone(), unread: c.unread, mentions: c.mentions, notify: c.notify.clone() }).collect())
     }
 
     pub(crate) fn apply_channels(&mut self, answer: Answer) {
@@ -1203,6 +1217,8 @@ fn send_next(s: &mut Shell) {
                 s.chat.problem = not_delivered(&posted);
                 if s.chat.problem.is_some() {
                     tx.animated();
+                } else if sent.is_some() {
+                    crate::sounds::play(s, crate::sounds::Sound::Sent);
                 }
                 // The row stays until the room's list has the message (show_messages hands it
                 // over), unless the list already came first.

@@ -279,6 +279,11 @@ impl People {
         self.calls = self.take("calls.live", Ok(calls)).unwrap_or_default();
     }
 
+    /// Whether the window is in front, taking your keys.
+    pub fn focused(&self) -> bool {
+        self.focused
+    }
+
     /// The window came to the front or went behind another.
     pub fn window_focus(&mut self, focused: bool) {
         self.focused = focused;

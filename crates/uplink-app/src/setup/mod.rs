@@ -231,6 +231,12 @@ impl Setup {
     }
 }
 
+/// This computer's preferences for the app, opened the first time they're needed. Tests and
+/// headless renders keep theirs in memory, so they never read or write the real ones.
+pub fn prefs(s: &mut Shell) -> &mut Prefs {
+    s.setup.prefs.get_or_insert_with(|| if cfg!(test) || rune::is_headless() { Prefs::memory() } else { Prefs::open(APP_ID) })
+}
+
 /// No sign-in this computer can use: the setup asks you to sign in, with `problem` saying what
 /// was wrong with the one it has.
 pub fn sign_in(s: &mut Shell, handle: AppHandle<Shell>, problem: Option<String>) {
@@ -243,7 +249,8 @@ pub fn sign_in(s: &mut Shell, handle: AppHandle<Shell>, problem: Option<String>)
 /// Signed in: the app opens its store, and runs this computer's bridge if it's linked.
 pub fn connected(s: &mut Shell, handle: AppHandle<Shell>) {
     s.setup.handle = Some(handle);
-    s.setup.prefs = Some(Prefs::open(APP_ID));
+    prefs(s);
+    crate::sounds::load(s);
     if s.setup.step == Some(Step::SignIn) {
         s.setup.show(None);
         s.setup.busy = false;

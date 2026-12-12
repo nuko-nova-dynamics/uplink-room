@@ -62,6 +62,8 @@ pub struct Shell {
     pub notes: Notes,
     pub calls: Calls,
     pub browsers: Browsers,
+    /// The app's sounds, and the settings for them.
+    pub sounds: crate::sounds::Sounds,
     /// The line to the room, once signed in.
     pub room: Option<Room>,
     /// Updates, links into the app, and the menus.
