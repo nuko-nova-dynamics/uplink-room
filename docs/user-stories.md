@@ -57,7 +57,7 @@ Legend:
 31. As a writer, I want an emoji picker in the composer, so that I can add emoji without memorizing codes. — **Works** (Add an emoji opens a picker with a search field and grouped emoji, and puts the one picked at the caret, `chat/emoji.rs` `overlay` and `pick`, built on `pop.rs`; Return picks the first match. The set is a curated few hundred common emoji, not the full Unicode list)
 32. As a teammate, I want to @-mention someone with autocomplete, so that they're notified and it counts in their Mentions. — **Works** (typing @ in the composer lists the conversation's people and agents to pick with the arrows, Return, Tab or a press, `chat/mention.rs` `overlay` and `steer`; the pick is written as @Name and sent as the `<@memberId>` token, `mention::encode`, and the feed draws it as the name, `chat/view.rs` `mentions`. In a channel it offers the whole team, in a private channel or direct message its members)
 33. As a writer, I want to edit or delete my own message, so that I can fix a typo or pull something sent to the wrong place. — **Works** (the hover bar has Edit and Delete on messages you may change, `chat/view.rs` `actions`, `chat/mod.rs` `may_edit` and `may_delete`; editing happens in place with Return to save and Escape to cancel, `messages.edit` with `expectedRevision`, and says why if the room refuses; Delete asks first, `delete_pop`, then calls `messages.delete`. An admin, or whoever added the agent, may delete it too; only the author edits)
-34. As a teammate, I want to attach a file or screenshot with the + button, and see files others and agents attached, so that I can share logs and images in chat. — **Partial** (the + button picks a file and uploads it with `messages.attachUrl`, its chip shows above the field until sent, `chat/attach.rs` `choose`, `upload`, `composer_files`; every message shows its files, agents' included, with name, size, Open and Download, `message_files`, through `messages.attachmentLink`. Pictures show as file cards with no preview, a screenshot can't be pasted or dropped in, and a Pair takes no files)
+34. As a teammate, I want to attach a file or screenshot with the + button, and see files others and agents attached, so that I can share logs and images in chat. — **Works** (the + button picks a file and uploads it with `messages.attachUrl`, its chip shows above the field until sent, `chat/attach.rs` `choose`, `upload`, `composer_files`. A picture pasted into the composer becomes a chip named "Pasted image" with the date that uploads the same way, `attach::paste` and `upload_picture`; a file copied in the file manager and pasted is attached as that file. Files dropped on a conversation or a thread attach to its message, with a "Drop to attach to this message" hint while they hover, `chat/view.rs` `drop_target`, `attach::drop_files`. Every message shows its files, agents' included, with name, size, Open and Download, `message_files`, through `messages.attachmentLink`; a png, jpg, gif or webp also shows as a picture up to 360 by 240 that keeps its shape and opens on a press, `poll_pictures`, and a chip for a picture shows it small. A Pair still takes no files, story 27)
 35. As a teammate, I want to record a voice message with the mic button, so that I can explain something faster than typing. — **Missing** (not built: the dead "Record a voice message" button was removed from the composer, whose round button is now Send, dimmed until there is something to send, `chat/view.rs` `composer`; the room has no voice messages)
 36. As a reader, I want link previews under shared links, and admins to turn them off, so that I can tell what a link is before opening it. — **Partial** (room builds `linkPreviews` and has `teams.setLinkPreviews` and `messages.hidePreview`; the app draws no previews and has no setting)
 37. As a teammate, I want to mark a message unread, so that I come back to it later. — **Partial** (room has `channels.markUnread`, no UI)
@@ -132,7 +132,7 @@ Legend:
 
 80. As a teammate, I want to upload a PDF or image into a project, so that the team has the file where the work is. — **Works** (`files/mod.rs` `upload`, `files.uploadUrl`)
 81. As a writer, I want to create and edit docs and canvases without overwriting a teammate's edits, and comment and resolve on them, so that we review in one place. — **Works** (`files/mod.rs`, `files/view.rs` "Load their version", "Save mine over it", comments)
-82. As a teammate, I want to drag a file onto the window or paste a screenshot, so that sharing is as fast as in other chat apps. — **Missing** (no drop or paste handling in the app)
+82. As a teammate, I want to drag a file onto the window or paste a screenshot, so that sharing is as fast as in other chat apps. — **Works** (drop files on a conversation or thread, or paste a picture or a copied file into the composer, and each attaches to the message being written, `chat/view.rs` `drop_target`, `chat/attach.rs` `paste` and `drop_files`; see story 34)
 83. As a teammate, I want to search messages and narrow by channel, person, date and whether they have files or links, so that I find a decision from last month. — **Works** (`search.rs`, `messages.search`)
 84. As a teammate, I want one search box that also finds files, tasks and people, so that I don't need to know where something lives. — **Partial** (`search.rs` covers messages only; ⌘K finds channels, people, agents and places, `switcher.rs`)
 
@@ -163,18 +163,17 @@ Legend:
 
 ## Gaps by priority
 
-Totals: 62 Works, 23 Partial, 15 Missing.
+Totals: 64 Works, 22 Partial, 14 Missing.
 
-### P1: daily annoyance or broken expectation for a Slack, Discord or Zoom user (4)
+### P1: daily annoyance or broken expectation for a Slack, Discord or Zoom user (3)
 
-- 34: Paste or drop a screenshot, and image thumbnails (attaching with + works).
 - 44: Unread count on Linux launchers (macOS and Windows have it).
 - 70: Volume sliders (the mic meter and test are done).
 - 75: Pick which screen or window to share.
 
-### P2 (23)
+### P2 (22)
 
-4, 8, 9, 19, 20, 21, 22, 23, 25, 27, 36, 37, 38, 39, 57, 67, 76, 78, 82, 84, 88, 92, 95
+4, 8, 9, 19, 20, 21, 22, 23, 25, 27, 36, 37, 38, 39, 57, 67, 76, 78, 84, 88, 92, 95
 
 - 4: Camera row in the macOS permission step (needs a camera permission in Rune).
 - 8: Do not disturb and quiet hours.
@@ -192,7 +191,6 @@ Totals: 62 Works, 23 Partial, 15 Missing.
 - 67: Per-person volume.
 - 76: Share sound on macOS.
 - 78: Background blur (the camera preview is done).
-- 82: Drag and drop, paste screenshots.
 - 84: One search for files, tasks and people.
 - 88: Text size and zoom.
 - 92: Shortcuts for next unread, mark read and search (the list in Settings is done).

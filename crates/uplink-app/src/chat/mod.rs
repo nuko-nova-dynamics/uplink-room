@@ -110,6 +110,17 @@ pub struct Chat {
     attached: HashMap<String, Vec<attach::Attaching>>,
     /// The files being saved, each by its own number; dropping one stops its download.
     downloads: HashMap<u64, Watch>,
+    /// The pictures of the messages shown, fetched and decoded small, by message and file.
+    pictures: HashMap<String, attach::Kept>,
+    /// Counts the frames that looked for pictures to fetch, so the ones out of view longest are
+    /// let go first.
+    picture_turn: u64,
+    /// Decodes pictures off the UI thread, made when the first one is wanted.
+    images: Option<rune::ImageCache>,
+    /// Wakes the app when a picture finishes decoding (`AppSpec::setup`).
+    waker: Option<rune::Waker>,
+    /// The composer files are being dragged over, to drop on its message.
+    dropping: Option<String>,
     /// The messages that mention you or reply to you, for Mentions (`messages.mentions`).
     mentioned_list: Option<Result<Vec<Mentioned>, String>>,
     mentioned_watch: Option<Watch>,
@@ -939,6 +950,22 @@ impl Chat {
         self.problem.as_deref()
     }
 
+    /// A new account's chat: nothing of the old one's but the waker, which belongs to the window.
+    pub(crate) fn kept(&self) -> Chat {
+        Chat { waker: self.waker.clone(), ..Chat::default() }
+    }
+
+    /// Hands over the waker the app wakes with, so a picture decoded off the UI thread shows.
+    pub fn set_waker(&mut self, waker: rune::Waker) {
+        self.waker = Some(waker);
+    }
+
+    /// Decodes pictures off the UI thread, waking the app when one is ready.
+    fn images(&mut self) -> &rune::ImageCache {
+        let waker = self.waker.clone();
+        self.images.get_or_insert_with(|| rune::ImageCache::new(waker.unwrap_or_else(|| std::sync::Arc::new(|| {}))))
+    }
+
     fn draft(&mut self, id: &str) -> &mut TextEdit {
         self.drafts.entry(id.to_owned()).or_insert_with(|| TextEdit::new(""))
     }
@@ -1481,7 +1508,7 @@ fn send(s: &mut Shell, reply: bool) {
         .iter()
         .filter(|f| matches!(f.state, attach::State::Ready { .. }))
         .enumerate()
-        .map(|(index, f)| attach::Attachment { index, name: f.name.clone(), size: f.size as f64 })
+        .map(|(index, f)| attach::Attachment { index, name: f.name.clone(), size: f.size as f64, ..Default::default() })
         .collect();
     let picked = chat.picked.remove(&key).unwrap_or_default();
     let body = mention::encode(&chat.draft(&key).text, &picked).trim().to_owned();
@@ -1563,7 +1590,7 @@ fn restore(chat: &mut Chat, sent: Outgoing) {
         let id = chat.next_out;
         chat.next_out += 1;
         let state = attach::State::Ready { upload_id: upload_id.to_owned(), storage_id: storage_id.to_owned() };
-        let back = attach::Attaching { id, name: file.name.clone(), size: file.size as u64, state, _work: None };
+        let back = attach::Attaching { id, name: file.name.clone(), size: file.size as u64, state, preview: None, _work: None };
         chat.attached.entry(sent.draft.clone()).or_default().push(back);
     }
 }
@@ -1599,7 +1626,8 @@ fn lists(messages: &[Message], out: &Outgoing) -> bool {
 }
 
 /// Runs at the start of every frame: a slow load shows its loading line, and a message slow to
-/// send says so. Both start counting the first frame they're on their way.
+/// send says so. Both start counting the first frame they're on their way. The pictures of the
+/// messages shown are fetched, and show once decoded.
 pub fn poll(s: &mut Shell, t: f64, tx: &mut Tx) -> bool {
     let chat = &mut s.chat;
     let loading = match &chat.open {
@@ -1616,7 +1644,7 @@ pub fn poll(s: &mut Shell, t: f64, tx: &mut Tx) -> bool {
     // Mentions and Threads watch the room only while they're shown, however you got there.
     watch_mentions(s);
     watch_threads(s);
-    changed
+    changed | attach::poll_pictures(s)
 }
 
 /// What a Pair message's answer says of the runs whose inbox was full: they missed it, though
@@ -1656,6 +1684,16 @@ pub fn show_sample(s: &mut Shell, open_id: &str) {
     show_sample_channels(s);
     open(s, open_id);
     s.chat.apply_messages(open_id, Ok(crate::sample::messages(open_id)));
+}
+
+/// Opens #reef-runner with a screenshot Maria attached, shown small, and a picture pasted into
+/// the composer, for headless renders.
+pub fn show_sample_pictures(s: &mut Shell) {
+    show_sample_channels(s);
+    open(s, "ch-reef");
+    s.chat.apply_messages("ch-reef", Ok(crate::sample::messages_with_picture()));
+    attach::show_sample_picture(s, "msg-shot", 0, crate::sample::reef_picture(1280, 800));
+    attach::show_sample_pasted(s, "ch-reef", "Pasted image 2026-12-12 10.32.05.png", crate::sample::reef_picture(640, 400));
 }
 
 /// Opens the sample thread on Maria's question, for headless renders.
@@ -1955,6 +1993,149 @@ mod tests {
         assert!(texts_in(&rt, "chat/message/msg-codex/files").contains(&"test-report.html".to_owned()));
         assert!(rt.presented("chat/message/msg-codex/file/0/open").is_some());
         assert!(rt.presented("chat/message/msg-codex/file/0/download").is_some());
+    }
+
+    /// A tiny PNG, as a screenshot pastes.
+    fn screenshot() -> rune::ClipboardImage {
+        rune::ClipboardImage::from_rgba(2, 2, &[255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 255, 255]).expect("a picture")
+    }
+
+    fn attached(rt: &Runtime<Shell>, draft: &str) -> Vec<String> {
+        rt.state.chat.attached.get(draft).map(|files| files.iter().map(|f| f.name.clone()).collect()).unwrap_or_default()
+    }
+
+    /// The middle of a shown element, where a drop lands.
+    fn middle(rt: &Runtime<Shell>, key: &str) -> (f32, f32) {
+        let ([x, y, w, h], _) = rt.presented(key).unwrap_or_else(|| panic!("{key} is not shown"));
+        (x + w / 2.0, y + h / 2.0)
+    }
+
+    #[test]
+    fn a_pasted_picture_becomes_a_chip_that_uploads_and_is_sent_with_the_message() {
+        let mut rt = chat();
+        open(&mut rt, "channel/ch-reef", "ch-reef");
+        rt.update(|s, _| s.chat.draft("ch-reef").focused = true);
+        settle(&mut rt);
+        let picture = screenshot();
+        rt.paste_content(rune::ClipboardContent::new("").with_image(picture.clone()));
+        settle(&mut rt);
+        let files = &rt.state.chat.attached["ch-reef"];
+        assert_eq!(files.len(), 1);
+        let file = &files[0];
+        assert!(file.name.starts_with("Pasted image ") && file.name.ends_with(".png"), "{}", file.name);
+        assert_eq!(file.size, picture.png().len() as u64, "the PNG itself is what uploads");
+        assert!(matches!(file.state, super::attach::State::Uploading));
+        assert!(file.preview.is_some(), "its chip shows the picture");
+        assert_eq!(rt.state.chat.drafts["ch-reef"].text, "", "nothing pasted as words");
+        let chip = format!("composer/file/{}", file.id);
+        assert!(label(&rt, &chip).ends_with("Uploading\u{2026}"));
+        assert!(rt.presented(&format!("{chip}/picture")).is_some());
+        assert!(!sendable(&rt, "composer/send"), "send waits for the upload");
+        let (id, name) = (file.id, file.name.clone());
+        rt.update(move |s, _| super::attach::finish(s, "ch-reef", id, Ok(("u1".into(), "s1".into()))));
+        settle(&mut rt);
+        assert!(sendable(&rt, "composer/send"));
+        rt.click("composer/send");
+        settle(&mut rt);
+        let sent = &rt.state.chat.outbox[0];
+        assert_eq!(sent.args["attachments"][0]["name"], name.as_str());
+        assert_eq!(sent.args["attachments"][0]["uploadId"], "u1");
+        assert!(attached(&rt, "ch-reef").is_empty(), "the composer is empty again");
+    }
+
+    #[test]
+    fn words_pasted_with_a_picture_paste_as_words() {
+        // A spreadsheet's cells copy as words and a picture of them.
+        let mut rt = chat();
+        open(&mut rt, "channel/ch-reef", "ch-reef");
+        rt.update(|s, _| s.chat.draft("ch-reef").focused = true);
+        settle(&mut rt);
+        rt.paste_content(rune::ClipboardContent::new("214 of 214").with_image(screenshot()));
+        settle(&mut rt);
+        assert!(attached(&rt, "ch-reef").is_empty());
+        assert_eq!(rt.state.chat.drafts["ch-reef"].text, "214 of 214");
+    }
+
+    #[test]
+    fn a_file_copied_in_a_file_manager_is_attached_when_pasted() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("build.log");
+        std::fs::write(&log, "ok\n").unwrap();
+        let mut rt = chat();
+        open(&mut rt, "channel/ch-reef", "ch-reef");
+        rt.update(|s, _| s.chat.draft("ch-reef").focused = true);
+        settle(&mut rt);
+        rt.paste_content(rune::ClipboardContent::new(log.display().to_string()).with_files([log.clone()]));
+        settle(&mut rt);
+        assert_eq!(attached(&rt, "ch-reef"), ["build.log"]);
+        assert_eq!(rt.state.chat.drafts["ch-reef"].text, "", "its path isn't pasted as words");
+        assert!(rt.state.chat.attached["ch-reef"][0].preview.is_none(), "a log has no picture");
+    }
+
+    #[test]
+    fn files_dropped_on_a_conversation_or_thread_are_attached_to_its_message() {
+        let dir = tempfile::tempdir().unwrap();
+        let (log, shot, folder) = (dir.path().join("crash.log"), dir.path().join("loader.png"), dir.path().join("assets"));
+        std::fs::write(&log, "panic\n").unwrap();
+        std::fs::write(&shot, screenshot().png()).unwrap();
+        std::fs::create_dir(&folder).unwrap();
+        let mut rt = chat();
+        open(&mut rt, "channel/ch-reef", "ch-reef");
+        let feed = middle(&rt, "chat/feed");
+        rt.drag_files(vec![log.clone(), shot.clone()], Some(feed));
+        settle(&mut rt);
+        assert!(rt.presented("composer/drop").is_some(), "the composer says where they'll go");
+        rt.drop_files(vec![log.clone(), shot.clone()], Some(feed));
+        settle(&mut rt);
+        assert!(rt.presented("composer/drop").is_none());
+        assert_eq!(attached(&rt, "ch-reef"), ["crash.log", "loader.png"]);
+        assert!(rt.state.chat.attached["ch-reef"][1].preview.is_some(), "a picture's chip shows it");
+        // Over the composer too, and a folder says to attach what's in it.
+        let field = middle(&rt, "composer/box");
+        rt.drop_files(vec![folder], Some(field));
+        settle(&mut rt);
+        let refused = &rt.state.chat.attached["ch-reef"][2];
+        assert!(matches!(&refused.state, super::attach::State::Failed(why) if why.contains("is a folder")));
+        // A thread takes what's dropped on it for its own reply.
+        rt.click("chat/message/msg-maria/replies");
+        rt.update(|s, _| s.chat.apply_replies("msg-maria", Ok(sample::replies())));
+        settle(&mut rt);
+        rt.drop_files(vec![log], Some(middle(&rt, "thread/feed")));
+        settle(&mut rt);
+        assert_eq!(attached(&rt, "msg-maria"), ["crash.log"]);
+        assert_eq!(attached(&rt, "ch-reef").len(), 3);
+    }
+
+    #[test]
+    fn a_picture_shows_small_in_its_message_and_other_files_stay_cards() {
+        let mut rt = chat();
+        rt.poll = Some(super::poll);
+        rt.click("channel/ch-reef");
+        rt.update(|s, _| s.chat.apply_messages("ch-reef", Ok(sample::messages_with_picture())));
+        settle(&mut rt);
+        assert!(rt.presented("chat/message/msg-shot/file/0/picture").is_none(), "nothing shows until it's fetched");
+        assert!(rt.presented("chat/message/msg-shot/file/0/open").is_some(), "its card is there meanwhile");
+        rt.update(|s, _| super::attach::fetched_sample_picture(s, "msg-shot", 0, sample::reef_picture(1280, 800)));
+        settle(&mut rt);
+        let ([_, _, w, h], _) = rt.presented("chat/message/msg-shot/file/0/picture").expect("the picture shows once decoded");
+        assert_eq!((w, h), (360.0, 225.0), "it fits its box and keeps its shape");
+        assert_eq!(label(&rt, "chat/message/msg-shot/file/0/picture"), "Open reef-loader.png");
+        assert!(rt.presented("chat/message/msg-shot/file/0/download").is_some(), "with its name, Open and Download under it");
+        assert!(rt.presented("chat/message/msg-codex/file/0/picture").is_none(), "a report stays a card");
+        assert!(rt.presented("chat/message/msg-codex/file/0/open").is_some());
+    }
+
+    #[test]
+    fn a_file_that_is_no_picture_after_all_stays_a_card() {
+        let mut rt = chat();
+        rt.poll = Some(super::poll);
+        rt.click("channel/ch-reef");
+        rt.update(|s, _| s.chat.apply_messages("ch-reef", Ok(sample::messages_with_picture())));
+        rt.update(|s, _| super::attach::fetched_sample_picture(s, "msg-shot", 0, b"not a picture".to_vec()));
+        settle(&mut rt);
+        assert!(matches!(rt.state.chat.pictures["msg-shot/0"].picture, super::attach::Picture::Failed));
+        assert!(rt.presented("chat/message/msg-shot/file/0/picture").is_none());
+        assert!(rt.presented("chat/message/msg-shot/file/0/open").is_some());
     }
 
     fn type_text(rt: &mut Runtime<Shell>, text: &str) {

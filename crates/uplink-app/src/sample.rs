@@ -254,6 +254,64 @@ pub fn messages(channel_id: &str) -> Value {
     }
 }
 
+/// #reef-runner's sample messages with a screenshot Maria attached after the test run.
+pub fn messages_with_picture() -> Value {
+    let maria = person("mmaria0001", "Maria");
+    let mut shot = message("msg-shot", 5, &maria, at(0, 10, 31), "The new loader on the reef tiles, from my phone build.");
+    shot["attachments"] = json!([{ "index": 0, "name": "reef-loader.png", "kind": "image", "contentType": "image/png", "size": 184_320, "restricted": false }]);
+    let mut all = messages("ch-reef");
+    if let Some(list) = all.as_array_mut() {
+        list.push(shot);
+    }
+    all
+}
+
+/// A made-up screenshot of the reef level as PNG, `width` by `height` pixels: water fading
+/// down to sand, coral blocks and the runner. Drawn here, so the samples carry no image file.
+pub fn reef_picture(width: u32, height: u32) -> Vec<u8> {
+    let (w, h) = (width as usize, height as usize);
+    let mut rgba = vec![0u8; w * h * 4];
+    let mix = |a: [u8; 3], b: [u8; 3], t: f32| -> [u8; 3] {
+        let one = |x: u8, y: u8| (f32::from(x) + (f32::from(y) - f32::from(x)) * t).round() as u8;
+        [one(a[0], b[0]), one(a[1], b[1]), one(a[2], b[2])]
+    };
+    let sand_at = h * 4 / 5;
+    for y in 0..h {
+        let water = mix([0x12, 0x3a, 0x6b], [0x1f, 0x8a, 0x9e], y as f32 / sand_at as f32);
+        for x in 0..w {
+            let ripple = (y + x / 9) % 23 == 0 && y < sand_at;
+            let at = if y >= sand_at {
+                if (x / 6 + y / 6) % 7 == 0 { [0xc9, 0xa9, 0x6b] } else { [0xe0, 0xc2, 0x85] }
+            } else if ripple {
+                mix(water, [0xff, 0xff, 0xff], 0.18)
+            } else {
+                water
+            };
+            let i = (y * w + x) * 4;
+            rgba[i..i + 4].copy_from_slice(&[at[0], at[1], at[2], 0xff]);
+        }
+    }
+    let mut block = |x0: usize, y0: usize, bw: usize, bh: usize, fill: [u8; 3]| {
+        for y in y0..(y0 + bh).min(h) {
+            for x in x0..(x0 + bw).min(w) {
+                let i = (y * w + x) * 4;
+                rgba[i..i + 4].copy_from_slice(&[fill[0], fill[1], fill[2], 0xff]);
+            }
+        }
+    };
+    // Coral on the sand, a ledge, the runner on it, and the loader's bar along the top.
+    let tile = (w / 16).max(4);
+    for (i, fill) in [[0xf0, 0x6c, 0x5b], [0xf2, 0x99, 0x4a], [0xb5, 0x5c, 0xd6], [0xf0, 0x6c, 0x5b]].into_iter().enumerate() {
+        let x = tile * (2 + i * 4);
+        block(x, sand_at - tile * (1 + i % 2), tile, tile * (1 + i % 2), fill);
+    }
+    block(tile * 9, h / 2, tile * 4, tile / 2, [0x2e, 0x5e, 0x4e]);
+    block(tile * 10, h / 2 - tile, tile, tile, [0xff, 0xd1, 0x4a]);
+    block(0, 0, w, tile / 2, [0x0c, 0x24, 0x44]);
+    block(tile / 4, tile / 8, w * 5 / 8, tile / 4, [0x3e, 0xcf, 0x8e]);
+    rune::ClipboardImage::from_rgba(width, height, &rgba).map(|png| png.png().to_vec()).unwrap_or_default()
+}
+
 /// A `pairs.list` answer: a live Pair with someone from another company, one with three others,
 /// one waiting for someone to join, and one that ended.
 pub fn pairs() -> Value {
