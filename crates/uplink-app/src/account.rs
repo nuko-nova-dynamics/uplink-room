@@ -126,9 +126,16 @@ pub(crate) fn signed_out(s: &mut Shell, problem: Option<String>) {
 /// You left `team` (`members.leave`): it goes from your teams, the next one opens (or the setup
 /// asks you to make or join one when it was your last), and your teams load again from the room.
 pub(crate) fn left_team(s: &mut Shell, team: &str, name: &str) {
+    let shown = s.team_id().map(str::to_owned);
     s.teams.retain(|t| t.id != team);
-    s.place = Place::Inbox;
-    s.open_team(0);
+    // Another team on screen stays there; only the team you left gives way to the first one.
+    match shown.and_then(|id| s.teams.iter().position(|t| t.id == id)) {
+        Some(i) => s.team = i,
+        None => {
+            s.place = Place::Inbox;
+            s.open_team(0);
+        }
+    }
     s.desktop.notice = Some(format!("You left {name}."));
     if s.teams.is_empty() {
         let me = s.account.name.clone();

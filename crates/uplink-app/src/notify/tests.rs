@@ -304,3 +304,19 @@ fn a_direct_message_has_no_level_button() {
     settle(&mut rt);
     assert!(rt.presented("notify/level").is_none());
 }
+
+#[test]
+fn signing_out_keeps_what_the_window_set_and_the_last_count_so_the_next_frame_clears_it() {
+    let mut rt = Runtime::new(shell(), view, (1920.0, 1080.0), Env::new(true, 1.0));
+    rt.update(|s, tx| {
+        poll(s, tx);
+        s.notify.permission = Some(rune_notify::Permission::Denied);
+        s.forget_account();
+    });
+    assert_eq!(rt.state.notify.badge, Some(2 + 4), "the count last set stays known, so it can be cleared");
+    assert_eq!(rt.state.notify.permission, Some(rune_notify::Permission::Denied));
+    rt.update(|s, tx| {
+        poll(s, tx);
+    });
+    assert_eq!(rt.state.notify.badge, Some(0), "signed out, the icon shows no count");
+}

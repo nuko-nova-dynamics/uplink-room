@@ -100,6 +100,7 @@ impl Shell {
             desktop: std::mem::take(&mut self.desktop),
             sounds: std::mem::take(&mut self.sounds),
             av: std::mem::take(&mut self.av),
+            notify: self.notify.kept(),
             setup: self.setup.kept(),
             ..Shell::default()
         };

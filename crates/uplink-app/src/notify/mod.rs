@@ -166,6 +166,23 @@ impl Default for Notify {
     }
 }
 
+impl Notify {
+    /// What outlives a sign-out: the window and the way back to the UI thread (set only once, when
+    /// the window opens), the banner settings and the system's answer on banners, and the count last
+    /// set, so the next frame clears it. The watches and banners of the account go.
+    pub(crate) fn kept(&mut self) -> Notify {
+        Notify {
+            prefs: self.prefs.take(),
+            app: self.app.take(),
+            window: self.window.take(),
+            badge: self.badge,
+            permission: self.permission.take(),
+            live: self.live,
+            ..Notify::default()
+        }
+    }
+}
+
 /// The identity the system shows banners under. Call it before the window opens: on Windows it
 /// names the process (its AppUserModelID, the installer's icon beside it); on Linux it names the
 /// desktop entry the installers write (`uplink-room.desktop`), where the server finds the icon.
