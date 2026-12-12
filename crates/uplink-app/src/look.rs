@@ -259,6 +259,13 @@ thread_local! {
     static KIT: rune_kit::Kit = rune_kit::Kit::neutral(true);
 }
 
+/// A slider from 0 to 1 in steps of 5%, its label read out but not shown and `said` the value
+/// read out. `change` gets each value as it's dragged, `done` true where the drag ends.
+pub(crate) fn slider<S: 'static>(key: &str, value: f32, label: &str, said: String, change: impl Fn(&mut S, f32, bool) + 'static) -> El {
+    let slider = rune_kit::Slider::new(key, value).range(0.0..=1.0).step(0.05).label(label).hide_label().value_text(said).width(240.0).on_change(change);
+    KIT.with(|kit| slider.build(kit))
+}
+
 /// A number that rolls its digits when it changes, for a count the user changed themselves.
 pub(crate) fn rolling(key: String, said: String, font: TextStyle, ink: Color) -> El {
     KIT.with(|kit| rune_kit::RollingText::new(key, said).font(font).color(ink).duration(motion::COUNT_ROLL).build(kit))

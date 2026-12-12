@@ -220,9 +220,27 @@ impl Inbox {
         self.watch = Some(room.watch_saying_late("inbox.get", args, move |s, _, answer| {
             // An answer already on its way when the team changed is the old team's.
             if s.team_id() == Some(team.as_str()) {
+                let before = s.inbox.rows();
                 s.inbox.apply(answer);
+                // The first answer is what was already there: only what changes after it chimes.
+                if let (Some(before), Some(after)) = (before, s.inbox.rows())
+                    && let Some(sound) = crate::sounds::for_inbox(&before, &after)
+                {
+                    crate::sounds::play(s, sound);
+                }
             }
         }));
+    }
+
+    /// The rows' ids by where they stand, for the sounds; None before the first answer.
+    pub(crate) fn rows(&self) -> Option<crate::sounds::Rows> {
+        let data = self.data.as_ref()?;
+        let ids = |rows: &[Row]| rows.iter().map(|row| row.id().to_owned()).collect();
+        Some(crate::sounds::Rows {
+            needs_you: ids(&data.needs_you),
+            working: ids(&data.working),
+            done: ids(&data.done),
+        })
     }
 
     /// Takes in a new `inbox.get` answer.

@@ -5,7 +5,7 @@
 use rune::{El, col, row, text};
 use serde::Deserialize;
 
-use super::{Settings, actions, ago, arg, block, call_account, call_answer, day, hint, label, on_off, page, panel, steady_button, warn};
+use super::{Section, Settings, actions, ago, arg, block, call_account, call_answer, day, hint, label, on_off, page, panel, steady_button, warn};
 use crate::look::{BODY, MUTED, STRONG, TEXT, color};
 use crate::people::button;
 use crate::shell::Shell;
@@ -45,8 +45,9 @@ pub(super) fn notifications(s: &Shell) -> El {
     let sent = address.map_or_else(|| "No email address on your account.".to_owned(), |a| format!("Sent to {a}."));
     page("Notifications", None, vec![
         panel("settings/notifications/app", vec![block()
-            .child(label("Sounds and system notifications"))
-            .child(hint("This version of the app doesn't play sounds or show system banners yet. Requests, mentions and messages show in the Inbox."))]),
+            .child(label("Sounds"))
+            .child(hint(&sounds_said(s)).key("settings/notifications/sounds"))
+            .child(row().child(button("settings/notifications/sounds/open", "Sound settings", false).on_press(|s: &mut Shell| super::go(s, Section::Sounds))))]),
         panel("settings/notifications/email", vec![block()
             .child(label("Email notifications"))
             .child(hint(&sent).key("settings/notifications/email/to"))
@@ -54,6 +55,18 @@ pub(super) fn notifications(s: &Shell) -> El {
             .child(on_off("settings/notifications/joined", "Someone you invited joins", on, set))
             .child(hint("Email you when someone accepts an invite you or your agents sent."))]),
     ])
+}
+
+/// What the Sounds page is set to, in a line.
+fn sounds_said(s: &Shell) -> String {
+    let prefs = s.sounds.prefs();
+    if !prefs.on {
+        "Sounds are off.".to_owned()
+    } else if prefs.paused {
+        "Sounds are paused.".to_owned()
+    } else {
+        "Chimes for messages, mentions, calls and agents are on.".to_owned()
+    }
 }
 
 /// Moves the switch at once, so it slides with the press, and puts it back if the room refuses.
