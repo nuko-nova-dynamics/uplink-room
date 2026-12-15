@@ -208,6 +208,21 @@ fn segments(key: &str, label: &str, choices: Vec<El>) -> El {
         .children(choices.into_iter().map(|choice| choice.justify_center()))
 }
 
+/// Choices as many as the channel has (its saved logins, any number and up to 60 characters each):
+/// they wrap in their track, as equal columns can't hold them.
+fn wrapping_segments(key: &str, label: &str, choices: Vec<El>) -> El {
+    row()
+        .key(key.to_owned())
+        .role("radiogroup")
+        .label(label)
+        .gap(4.0)
+        .padding(3.0)
+        .radius(16.0)
+        .fill(color(RAISED))
+        .flex_wrap()
+        .children(choices)
+}
+
 fn segment(key: String, label: &str, on: bool) -> El {
     let mut segment = row()
         .key(key)
@@ -348,7 +363,7 @@ fn logins_picker(seat: &Seat) -> El {
                 }
             });
             picker
-                .child(segments("browser/logins/use", "Saved logins", choices.collect()))
+                .child(wrapping_segments("browser/logins/use", "Saved logins", choices.collect()))
                 .child(hint("browser/logins/hint", "New sign-ins are saved when the browser ends."))
         }
     };
