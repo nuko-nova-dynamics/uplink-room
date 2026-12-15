@@ -134,7 +134,7 @@ fn bar(s: &Shell, open: &OpenTerminal, seat: &Seat) -> El {
         .gap(10.0)
         .flex_wrap()
         .center_y()
-        .child(access_control(&level, set_access))
+        .child(access_control(&level, set_access, false))
         .child(el().grow(1.0))
         .child(controls);
     let machine = terminal.machine.as_ref().map(|m| m.name.as_str());
@@ -330,7 +330,11 @@ pub(crate) fn cap(level: &Level) -> Option<String> {
 /// "Teammates can" and the level: a choice for whoever may open it up (up to the machine's limit)
 /// and whoever the machine belongs to (only lower), plain words for everyone else
 /// (components/WorkHead.tsx, `AccessControl`).
-pub(crate) fn access_control(level: &Level, set: fn(&mut Shell, Access)) -> El {
+/// Who may do what, as a row of levels beside "Teammates can" in a view's bar. `in_panel` (a
+/// shared browser's side panel, 368pt wide) lays the four levels out as a two by two grid that
+/// fills the panel, under the label: on one line they ran past its edge, and wrapped they left
+/// Take control alone on a second row.
+pub(crate) fn access_control(level: &Level, set: fn(&mut Shell, Access), in_panel: bool) -> El {
     let key = level.surface.key();
     let label = text("Teammates can").font(SMALL).color(color(MUTED));
     let lowered = level.lowered_from.map(|was| {
@@ -375,7 +379,7 @@ pub(crate) fn access_control(level: &Level, set: fn(&mut Shell, Access)) -> El {
             .px(12.0)
             .py(5.0)
             .center_y()
-            .radius(99.0)
+            .radius(if in_panel { 9.0 } else { 99.0 })
             .child(icon(access_icon(choice), 14.0).color(color(tint)))
             .child(text(choice.label()).font(SEGMENT).color(color(tint)).a11y_hidden());
         if on {
@@ -387,18 +391,26 @@ pub(crate) fn access_control(level: &Level, set: fn(&mut Shell, Access)) -> El {
         }
         segment
     });
-    // In a narrow panel (a shared browser's) the levels wrap under the label instead of running
-    // past the panel's edge.
+    if in_panel {
+        let grid = col()
+            .role("radiogroup")
+            .label("Teammates can")
+            .w_full()
+            .equal_columns(2)
+            .gap(4.0)
+            .padding(3.0)
+            .radius(12.0)
+            .fill(color(RAISED))
+            .children(segments.map(|segment| segment.justify_center()));
+        return col().key(format!("{key}/access")).w_full().gap(6.0).child(label).child(grid).children(lowered);
+    }
     row()
         .key(format!("{key}/access"))
         .gap(8.0)
-        .flex_wrap()
         .center_y()
         .child(label)
         // `.tabs`.
-        // The levels wrap inside their track too: in a shared browser's panel four don't fit on
-        // one line, and Take control sat past the panel's edge.
-        .child(row().role("radiogroup").label("Teammates can").gap(4.0).padding(3.0).radius(16.0).flex_wrap().min_w(0.0).shrink().fill(color(RAISED)).children(segments))
+        .child(row().role("radiogroup").label("Teammates can").gap(4.0).padding(3.0).radius(99.0).fill(color(RAISED)).children(segments))
         .children(lowered)
 }
 

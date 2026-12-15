@@ -1505,6 +1505,8 @@ fn send(s: &mut Shell, reply: bool) {
     let focused = draft.focused;
     *draft = TextEdit::new("");
     draft.focused = focused;
+    // The emptied composer leaves no list put away with Escape behind for the next message's @.
+    chat.follow_mentions(&key);
     args.insert(if pair { "text" } else { "body" }.into(), Value::String(body.clone()));
     if !uploads.is_empty() {
         args.insert("attachments".into(), Value::Array(uploads));

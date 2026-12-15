@@ -193,16 +193,19 @@ fn not_configured(env_var: &str, admin: bool) -> El {
 
 /// A row of choices, one always picked (`.seg`).
 fn segments(key: &str, label: &str, choices: Vec<El>) -> El {
-    row()
+    // Equal segments across the panel: a track sized to its words left an empty stretch beside it.
+    let columns = choices.len().max(1);
+    col()
         .key(key.to_owned())
         .role("radiogroup")
         .label(label)
+        .w_full()
+        .equal_columns(columns)
         .gap(4.0)
         .padding(3.0)
         .radius(99.0)
         .fill(color(RAISED))
-        .flex_wrap()
-        .children(choices)
+        .children(choices.into_iter().map(|choice| choice.justify_center()))
 }
 
 fn segment(key: String, label: &str, on: bool) -> El {
@@ -262,7 +265,7 @@ fn start_form(seat: &Seat) -> El {
     form.child(title(&format!("Browse together in #{}", seat.channel)))
         .child(said("browser/start/said", "Everyone in this channel can watch. You start in control."))
         .child(col().w_full().gap(6.0).child(label("Open at")).child(url))
-        .child(col().w_full().gap(6.0).child(access_control(&level, set_start_access)).child(hint("browser/start/access", access_line(&level))))
+        .child(col().w_full().gap(6.0).child(access_control(&level, set_start_access, true)).child(hint("browser/start/access", access_line(&level))))
         .child(logins_picker(seat))
         .child(row().child(go))
         .child(hint("browser/start/hint", format!("It ends after {idle} minutes without input, or 5 minutes with nobody watching.")))
@@ -500,12 +503,18 @@ fn controls(panel: &Panel, id: &str, name: &str) -> El {
             });
             bar.children(keeps).child(cancel(format!("{key}/keep/cancel")))
         }
-        None => bar
-            .child(button(format!("{key}/keep"), "Keep for\u{2026}").on_press(change(|_| Change::Keep)))
-            .child(button(format!("{key}/rename"), "Rename").on_press(change(|name| {
-                Change::Rename(Box::new(rune::TextEdit::new(name)))
-            })))
-            .child(with_icon(&format!("{key}/forget"), "Forget", &icons::TRASH, false).on_press(change(|_| Change::Forget))),
+        // Three buttons sharing the panel's width, as its other rows fill it.
+        None => bar.child(
+            col()
+                .w_full()
+                .equal_columns(3)
+                .gap(8.0)
+                .child(button(format!("{key}/keep"), "Keep for\u{2026}").justify_center().on_press(change(|_| Change::Keep)))
+                .child(button(format!("{key}/rename"), "Rename").justify_center().on_press(change(|name| {
+                    Change::Rename(Box::new(rune::TextEdit::new(name)))
+                })))
+                .child(with_icon(&format!("{key}/forget"), "Forget", &icons::TRASH, false).justify_center().on_press(change(|_| Change::Forget))),
+        ),
     }
 }
 
@@ -786,7 +795,7 @@ fn wheel_and_end(seat: &Seat, browser: &Browser, level: &Level, driving: bool, s
             }))
         };
     }
-    col().key("browser/access-bar").w_full().gap(10.0).pt(4.0).child(access_control(level, set_access)).child(controls)
+    col().key("browser/access-bar").w_full().gap(10.0).pt(4.0).child(access_control(level, set_access, true)).child(controls)
 }
 
 /// Whom the driver can hand control to: below Ask for control, only back to whoever started it.
