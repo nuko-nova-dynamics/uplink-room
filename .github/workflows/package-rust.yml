@@ -171,9 +171,18 @@ jobs:
           sudo apt-get install -y --no-install-recommends libvulkan1 libxkbcommon-dev libwayland-dev libglib2.0-dev squashfs-tools
       - name: Install Rust
         run: rustup toolchain install ${{ env.RUSTUP_TOOLCHAIN }} --profile minimal --no-self-update
-      # The notetaker joins calls only with its livekit feature.
+      # The app has call sound (microphone, speaker, camera, screen share) and the notetaker joins
+      # calls only with their livekit features. Without the app's, a call connects in silence.
       - name: Build the app, the programs and the release tool
-        run: cargo build --release --locked -p uplink-app -p uplink -p uplink-bridge -p uplink-notetaker -p uplink-release --features uplink-notetaker/livekit
+        run: cargo build --release --locked -p uplink-app -p uplink -p uplink-bridge -p uplink-notetaker -p uplink-release --features uplink-app/livekit,uplink-notetaker/livekit
+      - name: Check that the app has call sound
+        run: |
+          app=target/release/uplink-app
+          [ -f "$app" ] || app=target/release/uplink-app.exe
+          if ! grep -qai "webrtc" "$app"; then
+            echo "::error::$app was built without its livekit feature, so its calls would have no sound."
+            exit 1
+          fi
 
       - name: Set up macOS signing
         if: runner.os == 'macOS'
