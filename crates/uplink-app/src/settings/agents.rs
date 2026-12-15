@@ -200,7 +200,9 @@ pub(super) fn view(s: &Shell) -> El {
     }
     let shown = selected(settings).unwrap_or(agents[0]);
     let list = col().key("settings/agents/list").w(220.0).gap(2.0).children(agents.iter().map(|a| agent_row(a, a.member_id == shown.member_id)));
-    children.push(row().w_full().gap(16.0).items_start().child(list).child(agent_panel(s, shown)));
+    // Beside the list while the details keep a readable width; under it in a narrow window,
+    // where beside it they wrapped one word to a line under a checkbox drawn over the name.
+    children.push(row().w_full().gap(16.0).flex_wrap().items_start().child(list).child(agent_panel(s, shown).grow(1.0).min_w(360.0)));
     page("Agents", Some(add), children)
 }
 
@@ -861,6 +863,8 @@ fn add_form(adding: &Adding) -> El {
     let mut add = button(&format!("{key}/add"), "Add agent", true);
     if !adding.name.text.trim().is_empty() {
         add = add.on_press(add_agent);
+    } else {
+        add = add.disabled(true).opacity(0.5);
     }
     let connections = CONNECTIONS.iter().map(|(id, said)| {
         let id = *id;
@@ -872,6 +876,7 @@ fn add_form(adding: &Adding) -> El {
     });
     panel(key, vec![
         block()
+            .on_escape(|s: &mut Shell, _| s.settings.agents.adding = None)
             .child(label("Add agent"))
             .child(field(&adding.name, &format!("{key}/name"), "Name", "Lookout", |s| {
                 &mut s.settings.agents.adding.as_mut().expect("the agent is being added").name

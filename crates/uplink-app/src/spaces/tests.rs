@@ -118,7 +118,10 @@ fn the_driver_settles_suggestions_and_teammates_make_them() {
     let rt = space(JULIO, "suggest");
     assert!(shown(&rt, "space/suggestion/ss-1/done"));
     assert!(shown(&rt, "space/suggestion/ss-1/dismiss"));
-    assert!(shown(&rt, "space/request/sw-1/grant"), "the driver answers Sam's request too");
+    // The room refuses a hand-off below Ask for control (spaces.ts answerWheelRequest), so at
+    // Suggest the driver can only say Not now.
+    assert!(!shown(&rt, "space/request/sw-1/grant"), "no hand-off the room would refuse");
+    assert!(shown(&rt, "space/request/sw-1/deny"), "the driver answers Sam's request too");
     assert!(!shown(&rt, "space/suggest/field"), "the driver doesn't suggest to themselves");
 
     let mut rt = space(MARIA, "drive");

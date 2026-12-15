@@ -101,7 +101,7 @@ pub struct Chat {
     /// Which person the mention popover has picked.
     mention_pick: usize,
     /// The mention Escape put away, by draft and where its @ is, so it stays away.
-    mention_hidden: Option<(String, usize)>,
+    mention_hidden: Option<(String, usize, String)>,
     /// Your message being edited in place.
     editing: Option<Editing>,
     /// The message whose Delete asks to be sure, by id, with its button's key.
@@ -948,6 +948,16 @@ impl Chat {
         if let (Some(mentions), Some(edit)) = (self.picked.get_mut(draft), self.drafts.get(draft)) {
             mentions.follow(&edit.text, Some(edit.range().1));
         }
+        // A list put away with Escape comes back once what was written then is gone: the @
+        // deleted, or the name deleted back past where it was.
+        if let Some((hid_draft, hid_at, hid_written)) = &self.mention_hidden
+            && hid_draft == draft
+        {
+            let still = self.drafts.get(draft).and_then(mention::query).is_some_and(|(at, written)| at == *hid_at && written.starts_with(hid_written.as_str()));
+            if !still {
+                self.mention_hidden = None;
+            }
+        }
     }
 
     /// Finds a message in the open conversation or its thread.
@@ -1235,6 +1245,11 @@ fn mark_read(s: &mut Shell) {
 
 /// Opens the replies to `root` in the side panel, live.
 fn open_thread(s: &mut Shell, root: &str) {
+    // Pressed again while it's open, it stays as it is: opening it afresh dropped its replies and
+    // left the panel blank until they loaded again.
+    if s.chat.thread.as_ref().is_some_and(|t| t.root == root) {
+        return;
+    }
     s.notes.close_transcript();
     s.chat.thread = Some(Thread {
         root: root.to_owned(),
@@ -1490,6 +1505,8 @@ fn send(s: &mut Shell, reply: bool) {
     let focused = draft.focused;
     *draft = TextEdit::new("");
     draft.focused = focused;
+    // The emptied composer leaves no list put away with Escape behind for the next message's @.
+    chat.follow_mentions(&key);
     args.insert(if pair { "text" } else { "body" }.into(), Value::String(body.clone()));
     if !uploads.is_empty() {
         args.insert("attachments".into(), Value::Array(uploads));

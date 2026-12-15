@@ -73,7 +73,7 @@ fn shortcut_list(s: &Shell) -> Vec<(String, &'static str)> {
         ("Escape".to_owned(), "Close the quick switcher, a menu, or the side panel"),
     ];
     if prefs.push_to_talk {
-        list.push((av::keys_said(&prefs.talk_key), "Hold to talk while you're muted in a call"));
+        list.push((av::keys_said(&prefs.talk_key), "Hold to talk in a call"));
     }
     if prefs.mute_shortcut {
         list.push((av::keys_said(&prefs.mute_key), "Mute or unmute in a call, whichever app is in front"));
@@ -85,7 +85,9 @@ pub(super) fn shortcuts(s: &Shell) -> El {
     let list = shortcut_list(s);
     let prefs_said = match (list.iter().any(|(_, w)| w.starts_with("Hold")), list.iter().any(|(_, w)| w.starts_with("Mute"))) {
         (true, true) => None,
-        _ => Some("Push to talk and the mute shortcut are listed here once they're on in Audio & video."),
+        (true, false) => Some("The mute shortcut is listed here once it's on in Audio & video."),
+        (false, true) => Some("Push to talk is listed here once it's on in Audio & video."),
+        (false, false) => Some("Push to talk and the mute shortcut are listed here once they're on in Audio & video."),
     };
     let mut rows = col().key("settings/shortcuts/list").w_full().gap(10.0);
     for (i, (keys, what)) in list.iter().enumerate() {

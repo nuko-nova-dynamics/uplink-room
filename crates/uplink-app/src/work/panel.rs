@@ -72,7 +72,7 @@ pub fn panel(work: &Work) -> El {
         None => body.child(task_actions(card)),
     };
     body = body.child(state_line(work, card)).child(facts(work, open, card));
-    if let Some(description) = card.description.as_deref().filter(|d| !d.is_empty()) {
+    if let Some(description) = card.description.as_deref().filter(|d| !d.is_empty() && open.edit.is_none()) {
         body = body.child(text(description).key("task/description").font(BODY).color(color(MUTED)).wrap().pt(14.0));
     }
     body = body.children(plan(card));

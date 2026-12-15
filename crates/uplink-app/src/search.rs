@@ -267,6 +267,10 @@ fn run(s: &mut Shell) {
     let query = s.search.field.text.trim().to_owned();
     if !query.is_empty() {
         search_for(s, query);
+    } else {
+        // An empty search shows nothing, not the last search's results under an empty field.
+        s.search.searched = None;
+        s.search.pages.clear();
     }
 }
 

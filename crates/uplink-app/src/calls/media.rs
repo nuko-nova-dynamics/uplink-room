@@ -535,6 +535,18 @@ pub(super) fn preview_camera(device: Option<String>, stop: Arc<AtomicBool>, befo
             return;
         }
         let (width, height) = CameraQuality::P720.size();
+        // A video source starts a Tokio task (libwebrtc's black-frame keepalive), and this thread,
+        // started from Settings, has no runtime: without one the source panicked and the preview
+        // stayed on "Opening your camera". Nothing is published, so the task needn't run; the
+        // runtime only lets it start, and goes with the thread.
+        let runtime = match tokio::runtime::Builder::new_current_thread().build() {
+            Ok(runtime) => runtime,
+            Err(e) => {
+                let _ = heard.send(Heard::CameraEnded(format!("Couldn't open your camera: {e}")));
+                return;
+            }
+        };
+        let _entered = runtime.enter();
         // Nothing is published: the frames go nowhere but the preview.
         let source = NativeVideoSource::new(VideoResolution { width, height }, false);
         let (opened, is_open) = tokio::sync::oneshot::channel();

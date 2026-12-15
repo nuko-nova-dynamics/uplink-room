@@ -82,9 +82,9 @@ fn banners(s: &Shell) -> El {
 /// Where the app's icon shows how many unread messages wait. Rune has no count for Linux's
 /// launchers yet, so there it says nothing.
 const BADGE: Option<&str> = if cfg!(target_os = "macos") {
-    Some("The Dock icon counts unread direct messages, and mentions in channels. Muted channels don't count.")
+    Some("The Dock icon counts unread direct messages and Pairs, and in channels what their notification level lets through. Muted conversations don't count.")
 } else if cfg!(target_os = "windows") {
-    Some("The taskbar button counts unread direct messages, and mentions in channels. Muted channels don't count.")
+    Some("The taskbar button counts unread direct messages and Pairs, and in channels what their notification level lets through. Muted conversations don't count.")
 } else {
     None
 };
@@ -201,7 +201,7 @@ fn sign_in_row(settings: &Settings, sign_in: &SignIn) -> El {
                 }),
                 button(&format!("{key}/revoke/cancel"), "Cancel", false).on_press(|s: &mut Shell| s.settings.you.revoking = None),
             ]),
-        ]));
+        ], |s: &mut Shell| s.settings.you.revoking = None));
     }
     line
 }

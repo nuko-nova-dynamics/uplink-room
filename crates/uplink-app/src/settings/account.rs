@@ -54,7 +54,7 @@ fn you(s: &Shell) -> El {
                 }),
                 button(&format!("{key}/cancel"), "Cancel", false).on_press(|s: &mut Shell| s.settings.account.signing_out = false),
             ]),
-        ]));
+        ], |s: &mut Shell| s.settings.account.signing_out = false));
     } else {
         who = who.child(row().child(button(key, "Sign out", false).on_press(|s: &mut Shell| s.settings.account.signing_out = true)));
     }
@@ -88,7 +88,7 @@ fn leave(settings: &Settings, team: &str) -> El {
                 button(&format!("{key}/yes"), &format!("Leave {team}"), true).on_press(confirm_leave),
                 button(&format!("{key}/cancel"), "Cancel", false).on_press(|s: &mut Shell| s.settings.account.leaving = false),
             ]),
-        ]));
+        ], |s: &mut Shell| s.settings.account.leaving = false));
     } else {
         let mut leave = button(key, "Leave team", false);
         if settings.members.is_some() {

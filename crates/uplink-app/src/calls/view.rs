@@ -208,6 +208,7 @@ pub fn connected_panel(s: &Shell) -> Option<El> {
             // moves from waiting to speaking and the words cross over.
             row()
                 .key("call/status")
+                .min_w(0.0)
                 .gap(6.0)
                 .center_y()
                 .motion(motion::STATE)
@@ -246,7 +247,9 @@ pub fn connected_panel(s: &Shell) -> Option<El> {
     // Settings, Audio & video: the microphone, speaker and camera this call uses.
     let settings = icon_button("call/settings", "Audio and video settings", &icons::SETTINGS, 32.0)
         .on_press_tx(nav(|s: &mut Shell| crate::settings::open_at(s, crate::settings::Section::AudioVideo)));
-    let top = row().w_full().gap(8.0).center_y().child(words).children([noise, settings, invite, disconnect]);
+    // The buttons sit close, each with its own round hover, so the status keeps its words.
+    let buttons = row().gap(2.0).center_y().children([noise, settings, invite, disconnect]);
+    let top = row().w_full().gap(6.0).center_y().child(words).child(buttons);
     let camera = act("call/camera", call.camera.is_some(), ("Camera", &icons::VIDEO), ("Camera on", &icons::VIDEO_OFF))
         .on_press(super::toggle_camera);
     let screen = act(
@@ -435,6 +438,8 @@ fn status_words(status: &str, tint: u32) -> El {
         .key(format!("call/status/{status}"))
         .font(STRONG)
         .color(color(tint))
+        .truncate()
+        .min_w(0.0)
         .transition(Transition::opacity())
         .transition_motion(motion::SWAP, motion::SWAP)
 }
@@ -516,7 +521,7 @@ fn ring(s: &Shell) -> Option<El> {
     let invite = s.calls.ringing()?;
     let room = s.chat.channel_name(&invite.channel_id).unwrap_or("a call");
     let asked = format!("{} asks you to join", invite.invited_by.name);
-    let (decline_id, join_id) = (invite.invite_id.clone(), invite.invite_id.clone());
+    let (decline_id, join_id, escape_id) = (invite.invite_id.clone(), invite.invite_id.clone(), invite.invite_id.clone());
     let decline = icon_button("ring/decline", "Decline", &icons::PHONE_OFF, 36.0)
         .hover_fill(color(LIVE))
         .on_press(move |s: &mut Shell| super::decline(s, &decline_id));
@@ -544,6 +549,8 @@ fn ring(s: &Shell) -> Option<El> {
         row()
             .key("ring")
             .role("alertdialog")
+            // Escape declines it, as the topmost thing open.
+            .on_escape(move |s: &mut Shell, _| super::decline(s, &escape_id))
             .label(format!("{asked}, in {room}"))
             // A person reaching you is the one thing the room brings that moves: it slides in from
             // the window's edge, beside which it's pinned, and fades when answered.
@@ -606,18 +613,16 @@ fn camera_picker(s: &Shell) -> [El; 2] {
     if !calls.camera_allowed(CameraQuality::P1080) {
         children.push(pop::note("call/camera/limit", ABOVE_LIMIT));
     }
-    children.push(
-        row()
-            .w_full()
-            .px(8.0)
-            .pt(10.0)
-            .pb(4.0)
-            .gap(8.0)
-            .justify_end()
-            .child(button("call/camera/cancel", "Cancel", false).on_press(super::close_picker))
-            .child(button("call/camera/on", "Turn on camera", true).on_press(super::turn_on_camera)),
-    );
-    pop::pop("call/camera/picker", "Turn on camera", "call/camera", Align::Start, super::close_picker, children)
+    let actions = row()
+        .w_full()
+        .px(8.0)
+        .pt(10.0)
+        .pb(4.0)
+        .gap(8.0)
+        .justify_end()
+        .child(button("call/camera/cancel", "Cancel", false).on_press(super::close_picker))
+        .child(button("call/camera/on", "Turn on camera", true).on_press(super::turn_on_camera));
+    pop::pop_with_actions("call/camera/picker", "Turn on camera", "call/camera", Align::Start, super::close_picker, children, Some(actions))
 }
 
 /// The share picker: which screen or window when there's a choice, the share's quality, whether
@@ -645,20 +650,18 @@ fn share_picker(calls: &Calls) -> [El; 2] {
         tick("call/share/sound", "Share sound", detail, SHARE_SOUND && calls.share_sound, SHARE_SOUND)
             .on_press(super::toggle_share_sound),
     );
-    children.push(
-        row()
-            .w_full()
-            .px(8.0)
-            .pt(10.0)
-            .pb(4.0)
-            .gap(8.0)
-            .justify_end()
-            .child(button("call/share/cancel", "Cancel", false).on_press(super::close_picker))
-            .child(button("call/share/start", "Share", true).on_press(super::start_share)),
-    );
+    let actions = row()
+        .w_full()
+        .px(8.0)
+        .pt(10.0)
+        .pb(4.0)
+        .gap(8.0)
+        .justify_end()
+        .child(button("call/share/cancel", "Cancel", false).on_press(super::close_picker))
+        .child(button("call/share/start", "Share", true).on_press(super::start_share));
     let sharing = calls.call.as_ref().is_some_and(|call| call.screen.is_some());
     let label = if sharing { "Change what you share" } else { "Share your screen" };
-    pop::pop("call/share/picker", label, "call/screen", Align::End, super::close_picker, children)
+    pop::pop_with_actions("call/share/picker", label, "call/screen", Align::End, super::close_picker, children, Some(actions))
 }
 
 /// The share picker's screens and windows to choose from, with the one to share marked. With one
@@ -791,7 +794,7 @@ impl<'a> Tile<'a> {
 ///
 /// You may be in the call from another device too: the room's flags for you are for all your
 /// devices together, so what that device sends shows beside what this one does.
-pub fn stage(s: &Shell) -> Option<El> {
+pub fn stage(s: &Shell, window_height: f32) -> Option<El> {
     let calls = &s.calls;
     let call = calls.call.as_ref()?;
     if s.place != Place::Conversation || !s.chat.is_open(&call.channel_id) {
@@ -830,16 +833,18 @@ pub fn stage(s: &Shell) -> Option<El> {
         return None;
     }
     let mut stage = col().key("stage").role("region").label("Call stage").w_full().px(16.0).pt(4.0).pb(12.0).gap(8.0);
+    // Beside a screen the cameras are a strip under it; alone they're the stage.
+    let (width, gap) = match (screens.is_empty(), cameras.len() > ROOMY) {
+        (true, false) => (248.0, 8.0),
+        (true, true) | (false, false) => (176.0, 8.0),
+        (false, true) => (132.0, 6.0),
+    };
+    let strip = if cameras.is_empty() { 0.0 } else { width * 9.0 / 16.0 + 8.0 };
+    let each = screen_height(window_height, screens.len(), strip);
     for screen in &screens {
-        stage = stage.child(screen_tile(calls, screen));
+        stage = stage.child(screen_tile(calls, screen, each));
     }
     if !cameras.is_empty() {
-        // Beside a screen the cameras are a strip under it; alone they're the stage.
-        let (width, gap) = match (screens.is_empty(), cameras.len() > ROOMY) {
-            (true, false) => (248.0, 8.0),
-            (true, true) | (false, false) => (176.0, 8.0),
-            (false, true) => (132.0, 6.0),
-        };
         let more = cameras.len().saturating_sub(MOST_CAMERAS);
         let shown = if more > 0 { MOST_CAMERAS - 1 } else { cameras.len() };
         let mut strip = row().key("stage/cameras").w_full().gap(gap).flex_wrap().justify_center();
@@ -863,8 +868,27 @@ pub fn stage(s: &Shell) -> Option<El> {
     Some(stage)
 }
 
+/// How tall each shared screen is: up to `SCREEN_HEIGHT`, less when several screens and the
+/// cameras under them would leave the conversation under the stage too little room to read the
+/// latest messages and write.
+fn screen_height(window_height: f32, screens: usize, strip: f32) -> f32 {
+    if screens == 0 {
+        return SCREEN_HEIGHT;
+    }
+    let stage = window_height - crate::look::HEAD_HEIGHT - CONVERSATION_KEEPS;
+    let gaps = 16.0 + 8.0 * (screens - 1) as f32;
+    ((stage - strip - gaps) / screens as f32).clamp(SMALLEST_SCREEN, SCREEN_HEIGHT)
+}
+
+/// A shared screen's height when there's room.
+const SCREEN_HEIGHT: f32 = 320.0;
+/// Shorter than this and a shared screen can't be read: below it, the conversation gives way.
+const SMALLEST_SCREEN: f32 = 90.0;
+/// What the conversation under the stage keeps: the message box and the latest messages.
+const CONVERSATION_KEEPS: f32 = 220.0;
+
 /// A shared screen, letterboxed so nothing of it is cut.
-fn screen_tile(calls: &Calls, tile: &Tile) -> El {
+fn screen_tile(calls: &Calls, tile: &Tile, height: f32) -> El {
     let whose = match (tile.you, tile.elsewhere) {
         (_, true) => "Your screen from another device".to_owned(),
         (true, false) => "Your screen".to_owned(),
@@ -875,7 +899,7 @@ fn screen_tile(calls: &Calls, tile: &Tile) -> El {
         .role("img")
         .label(whose.clone())
         .w_full()
-        .h(320.0)
+        .h(height)
         .radius(10.0)
         .fill(color(DOCK));
     match calls.video(&tile.key(), Feed::Screen) {

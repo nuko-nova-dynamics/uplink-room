@@ -252,7 +252,7 @@ impl Place {
 }
 
 pub fn view(s: &Shell, cx: &mut Cx<Shell>) -> El {
-    let (width, _) = cx.window_size();
+    let (width, height) = cx.window_size();
     let rail = s.teams.len() >= 2;
     let beside = SIDEBAR_WIDTH + if rail { RAIL_WIDTH } else { 0.0 };
     // Whether you're using this window, for the presence the app beats (people::poll).
@@ -279,7 +279,7 @@ pub fn view(s: &Shell, cx: &mut Cx<Shell>) -> El {
     // A side panel sits beside the main view while that leaves it at least the panel's width; over
     // it when the window is narrower, so the conversation keeps its width at the smallest size.
     let docked = width - beside - PANEL_WIDTH >= PANEL_WIDTH;
-    shell = shell.child(sidebar(s)).child(main_view(s, docked));
+    shell = shell.child(sidebar(s)).child(main_view(s, docked, height));
     if s.members_open || s.chat.thread_open() || work::panel_open(s) || notes::panel_open(s) || browsers::panel_open(s) {
         // A thread takes the panel while it's open; closing it brings the members back.
         let panel = if s.chat.thread_open() {
@@ -737,7 +737,7 @@ fn members_shown(s: &Shell) -> bool {
 }
 
 /// `.main`: its header row over what the place shows.
-fn main_view(s: &Shell, docked: bool) -> El {
+fn main_view(s: &Shell, docked: bool, height: f32) -> El {
     let members = icon_button(
         "main/members",
         if s.members_open { "Hide members" } else { "Show members" },
@@ -800,10 +800,11 @@ fn main_view(s: &Shell, docked: bool) -> El {
         )
         .child(row().key("main/head/middle").children(middle))
         .child(
+            // Its buttons can't shrink, so it keeps their width and the start's title truncates
+            // first; with min_w(0) they ran left over the middle's tabs.
             row()
                 .key("main/head/end")
                 .grow(1.0)
-                .min_w(0.0)
                 .gap(4.0)
                 .center_y()
                 .justify_end()
@@ -836,12 +837,12 @@ fn main_view(s: &Shell, docked: bool) -> El {
     } else if s.place == Place::DirectMessages {
         body = body.child(crate::lists::directs(s));
     } else if s.place == Place::Conversation {
-        body = body.children(calls::stage(s));
+        body = body.children(calls::stage(s, height));
         body = body.child(chat::conversation(&s.chat, &s.notes, chat::approvals(s), agents::look(s), copied(s)));
     } else if s.place == Place::Board {
         body = body.child(work::view(&s.work));
     } else if s.place == Place::Files {
-        body = body.child(files::view(s));
+        body = body.child(files::view(s, docked));
     } else if s.place == Place::Search {
         body = body.child(search::view(s));
     } else if s.place == Place::Settings {
@@ -868,7 +869,7 @@ pub(crate) fn head_title(lead: El, name: &str, detail: Option<&str>) -> El {
         .gap(8.0)
         .center_y()
         .child(lead)
-        .child(text(name).key("main/title").font(STRONG).color(color(TEXT)).truncate())
+        .child(text(name).key("main/title").font(STRONG).color(color(TEXT)).truncate().min_w(0.0).shrink())
         .children(detail.map(|detail| {
             text(detail).key("main/head/detail").font(SMALL).color(color(FAINT)).truncate().min_w(0.0).shrink()
         }))

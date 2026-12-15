@@ -308,7 +308,7 @@ fn bar(s: &Shell, seat: &Seat) -> El {
     controls = controls.child(toggle);
     let level = level(seat);
     // At the smallest window the controls fold under the access levels instead of running off.
-    let first = row().w_full().gap(10.0).flex_wrap().center_y().child(access_control(&level, set_access)).child(el().grow(1.0)).child(controls);
+    let first = row().w_full().gap(10.0).flex_wrap().center_y().child(access_control(&level, set_access, false)).child(el().grow(1.0)).child(controls);
     let os = space.os.as_deref().map_or("Space", os_label);
     let machine = space.machine.as_ref().map(|m| m.name.as_str());
     let mut place = rich(
@@ -412,12 +412,18 @@ pub fn side(s: &Shell) -> Option<El> {
                     .gap(8.0)
                     .pb(12.0)
                     .child(text(format!("{} wants control", request.from.name)).font(BODY).color(color(TEXT)))
-                    .child(
-                        row()
-                            .gap(8.0)
-                            .child(primary(&format!("space/request/{id}/grant"), "Hand off").on_press(move |s: &mut Shell| answer_request(s, &id, true)))
-                            .child(button(format!("space/request/{no}/deny"), "Not now").on_press(move |s: &mut Shell| answer_request(s, &no, false))),
-                    ),
+                    .child({
+                        // Below Ask for control the room refuses a hand-off (spaces.ts requireAtLeast
+                        // "drive"), so the request offers only Not now and says why.
+                        let mut answers = row().gap(8.0);
+                        if seat.space.access >= Access::Drive {
+                            answers = answers.child(primary(&format!("space/request/{id}/grant"), "Hand off").on_press(move |s: &mut Shell| answer_request(s, &id, true)));
+                        }
+                        answers.child(button(format!("space/request/{no}/deny"), "Not now").on_press(move |s: &mut Shell| answer_request(s, &no, false)))
+                    })
+                    .children((seat.space.access < Access::Drive).then(|| {
+                        text("To hand off control, set Teammates can to Ask for control or more.").font(SMALL).color(color(MUTED)).wrap()
+                    })),
             );
         }
     }

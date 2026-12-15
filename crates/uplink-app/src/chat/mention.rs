@@ -218,7 +218,13 @@ pub(crate) fn writing(s: &Shell) -> Option<Writing> {
     let (draft, key) = thread.into_iter().chain(open).find(|(draft, _)| chat.drafts.get(draft).is_some_and(|e| e.focused))?;
     let edit = chat.drafts.get(&draft)?;
     let (at, written) = query(edit)?;
-    if chat.mention_hidden.as_ref() == Some(&(draft.clone(), at)) {
+    // Escape hid it for this name: it stays hidden while you go on typing it, and comes back
+    // once you delete back past what you'd written and type again.
+    if let Some((hid_draft, hid_at, hid_written)) = &chat.mention_hidden
+        && *hid_draft == draft
+        && *hid_at == at
+        && written.starts_with(hid_written.as_str())
+    {
         return None;
     }
     let found = matches(written, &chat.mentionable());
@@ -251,7 +257,10 @@ pub(crate) fn steer(s: &mut Shell, ev: &KeyEvent, tx: &mut Tx) -> bool {
         Key::Down => s.chat.mention_pick = (s.chat.mention_pick.min(shown - 1) + 1) % shown,
         Key::Up => s.chat.mention_pick = (s.chat.mention_pick.min(shown - 1) + shown - 1) % shown,
         Key::Enter | Key::Tab if !ev.mods.shift => pick(s, s.chat.mention_pick.min(shown - 1)),
-        Key::Escape => s.chat.mention_hidden = Some((writing.draft, writing.at)),
+        Key::Escape => {
+            let written = s.chat.drafts.get(&writing.draft).and_then(query).map(|(_, w)| w.to_owned()).unwrap_or_default();
+            s.chat.mention_hidden = Some((writing.draft, writing.at, written));
+        }
         _ => {
             s.chat.mention_pick = 0;
             return false;

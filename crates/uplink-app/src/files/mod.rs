@@ -208,6 +208,8 @@ struct Open {
     adding: Option<Adding>,
     /// Delete was pressed, and waits for Delete file or Keep it.
     deleting: bool,
+    /// In a window too narrow for the comments beside the file, they open over it from here.
+    comments_open: bool,
     problem: Option<String>,
     _watches: Vec<Watch>,
     _threads_watch: Option<Watch>,
@@ -483,6 +485,7 @@ fn open(s: &mut Shell, file_id: &str) {
         source: false,
         adding: None,
         deleting: false,
+        comments_open: false,
         problem: None,
         _watches: Vec::new(),
         _threads_watch: None,
@@ -568,6 +571,8 @@ fn start_comment(s: &mut Shell, pin: Pin) {
     let mut edit = TextEdit::new("");
     edit.focused = true;
     open.draft = Some(Draft { pin, edit, sending: false });
+    // In a narrow window the comments are a drawer: it opens to show the comment being written.
+    open.comments_open = true;
     open.selected = None;
     if open.resolved {
         open.resolved = false;

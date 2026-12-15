@@ -410,6 +410,8 @@ fn start_pop(start: &Start, creating: bool) -> [El; 2] {
             let mut join_button = button("pairs/join/confirm", "Join", true);
             if !read_code(&field.text).is_empty() && !busy {
                 join_button = join_button.on_press(join);
+            } else {
+                join_button = join_button.disabled(true).opacity(0.5);
             }
             vec![
                 title("Join with a code"),

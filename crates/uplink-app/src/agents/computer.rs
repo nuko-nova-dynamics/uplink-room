@@ -278,6 +278,8 @@ pub fn panel(s: &Shell, docked: bool) -> Option<El> {
             .h_full()
             .fill(color(SIDEBAR))
             .border_sides([0.0, 0.0, 0.0, 1.0], color(LINE))
+            // Escape closes it, as it does the other side panels.
+            .on_escape(|s: &mut Shell, _| close(s))
             .child(head)
             .child(body),
     )

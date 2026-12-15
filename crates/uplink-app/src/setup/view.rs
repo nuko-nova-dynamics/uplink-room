@@ -211,12 +211,17 @@ fn team_step(setup: &Setup) -> (String, Vec<El>) {
         "Create"
     };
     let mut create = steady_button("setup/team/create", &["Create", "Creating", "Try again"], said, true);
+    // Dimmed while it can't be pressed: a bright Create over an empty name did nothing.
     if !setup.busy && !setup.team_name.text.trim().is_empty() {
         create = create.on_press(super::create_team);
+    } else {
+        create = create.disabled(true).opacity(0.5);
     }
     let mut join = button("setup/team/join", "Continue", false);
     if !setup.busy && !setup.invite.text.trim().is_empty() {
         join = join.on_press(super::paste_invite);
+    } else {
+        join = join.disabled(true).opacity(0.5);
     }
     let body = vec![
         lead("setup/lead", "Teams add channels, calls, projects and shared agents. Pairs work without a team."),
@@ -342,7 +347,7 @@ fn join_nav(setup: &Setup, has_teams: bool) -> Vec<El> {
         let next = steady_button("setup/next", &JOIN_SAYS, said, true);
         buttons.push(match press {
             Some(press) => next.on_press(press),
-            None => next.disabled(true),
+            None => next.disabled(true).opacity(0.5),
         });
     }
     buttons
@@ -609,7 +614,7 @@ fn nav(setup: &Setup, step: Step, has_teams: bool) -> El {
     if let Some((button, press)) = primary {
         nav = nav.child(match press {
             Some(press) => button.on_press(press),
-            None => button,
+            None => button.disabled(true).opacity(0.5),
         });
     }
     nav
