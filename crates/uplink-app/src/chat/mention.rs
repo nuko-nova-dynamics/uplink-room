@@ -224,7 +224,6 @@ pub(crate) fn writing(s: &Shell) -> Option<Writing> {
         && *hid_draft == draft
         && *hid_at == at
         && written.starts_with(hid_written.as_str())
-        && !written.is_empty()
     {
         return None;
     }

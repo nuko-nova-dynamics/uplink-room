@@ -79,10 +79,10 @@ pub fn view(s: &Shell, roomy: bool) -> El {
     let mut layout = row().key("files").w_full().h_full().child(list(files)).child(middle);
     if let Some(open) = &files.open {
         if roomy {
-            layout = layout.child(rail(files, open));
+            layout = layout.child(rail(files, open, false));
         } else if open.comments_open {
             layout = layout.child(
-                rail(files, open)
+                rail(files, open, true)
                     .pin(None, Some(0.0), Some(0.0), Some(0.0))
                     .raise()
                     .shadow(8.0, 24.0, rune::Color { a: 0.45, ..color(0x000000) })
@@ -713,7 +713,7 @@ fn numbered(open: &Open) -> impl Iterator<Item = (usize, &Thread)> {
 }
 
 /// `.comment-rail`: Open and Resolved, what a new comment can be on, then the comments.
-fn rail(files: &Files, open: &Open) -> El {
+fn rail(files: &Files, open: &Open, drawer: bool) -> El {
     let open_count = files.row(&open.file_id).map_or(0, |row| row.open_comments);
     let toggle = |key: &str, label: String, on: bool, resolved: bool| {
         let choice = button(format!("comments/{key}"), &label)
@@ -742,7 +742,9 @@ fn rail(files: &Files, open: &Open) -> El {
                 .border_sides([0.0, 0.0, 1.0, 0.0], color(LINE))
                 .child(text("Comments").font(TITLE).color(color(TEXT)).grow(1.0))
                 .child(toggle("open", open_label, !open.resolved, false))
-                .child(toggle("resolved", "Resolved".into(), open.resolved, true)),
+                .child(toggle("resolved", "Resolved".into(), open.resolved, true))
+                // Over the file, it covers the header's Comments button: it closes from here.
+                .children(drawer.then(|| icon_button("comments/close", "Close comments", &crate::icons::X, 28.0).on_press(|s: &mut Shell| toggle_comments(s, false)))),
         );
     rail = rail.child(match &open.draft {
         Some(draft) => draft_card(draft),

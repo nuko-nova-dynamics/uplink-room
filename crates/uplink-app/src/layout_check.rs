@@ -21,7 +21,18 @@ fn findings(scene: fn(&mut Shell), size: (f32, f32)) -> Vec<String> {
     r.idle(1.0);
     r.step();
     let els = r.rt.elements();
-    let by_path = |path: &str| els.iter().position(|e| e.path == path.trim());
+    // Rune shortens the paths in its findings to their last keyed segments: an exact path, else
+    // the one element whose path ends with it.
+    let by_path = |path: &str| {
+        let path = path.trim();
+        els.iter().position(|e| e.path == path).or_else(|| {
+            let mut ends = els.iter().enumerate().filter(|(_, e)| e.path.ends_with(path));
+            match (ends.next(), ends.next()) {
+                (Some((i, _)), None) => Some(i),
+                _ => None,
+            }
+        })
+    };
     let mut found: Vec<String> = r
         .finish()
         .into_iter()
@@ -43,6 +54,16 @@ fn findings(scene: fn(&mut Shell), size: (f32, f32)) -> Vec<String> {
         .map(|f| format!("overlap {} {}", f.element, f.detail))
         .collect();
     for (i, e) in els.iter().enumerate() {
+        // A control past the window's edge, on an axis nothing scrolls it along, can't be
+        // reached: checked before visibility, since one clipped from view entirely is the worst.
+        if e.focusable && !e.inert && !e.exiting && e.opacity >= 0.15 {
+            let [x, y, w, h] = e.rect;
+            let past_x = x + w > size.0 + 0.5 || x < -0.5;
+            let past_y = y + h > size.1 + 0.5 || y < -0.5;
+            if (past_x && !scrolls_along(&els, i, 0)) || (past_y && !scrolls_along(&els, i, 1)) {
+                found.push(format!("off-window {} at {x:.0},{y:.0} {w:.0}x{h:.0}", name(e)));
+            }
+        }
         if !counts(e) {
             continue;
         }
@@ -56,12 +77,6 @@ fn findings(scene: fn(&mut Shell), size: (f32, f32)) -> Vec<String> {
                 if c.focusable && counts(c) && !related(&els, i, j) && layer(&els, i) == layer(&els, j) && !in_canvas(&els, i) && meet(&e.visible, &c.visible) > TOUCH {
                     found.push(format!("covers {} {words:?} runs over {}", name(e), name(c)));
                 }
-            }
-        }
-        if e.focusable && !e.inert && !scrolls(&els, i) {
-            let [x, y, w, h] = e.rect;
-            if x + w > size.0 + 0.5 || y + h > size.1 + 0.5 || x < -0.5 || y < -0.5 {
-                found.push(format!("off-window {} at {x:.0},{y:.0} {w:.0}x{h:.0}", name(e)));
             }
         }
     }
@@ -104,6 +119,11 @@ fn related(els: &[ElementInfo], a: usize, b: usize) -> bool {
 /// Inside something that scrolls, which can bring it into view.
 fn scrolls(els: &[ElementInfo], i: usize) -> bool {
     ancestors(els, i).any(|p| els[p].scroll_axes.iter().any(|a| *a))
+}
+
+/// Inside something that scrolls along `axis` (0 across, 1 down).
+fn scrolls_along(els: &[ElementInfo], i: usize, axis: usize) -> bool {
+    ancestors(els, i).any(|p| els[p].scroll_axes[axis])
 }
 
 /// The layer an element is drawn in: the nearest popover, menu, picker, dialog, scrim, side

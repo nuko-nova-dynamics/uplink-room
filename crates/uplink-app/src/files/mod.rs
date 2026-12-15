@@ -571,6 +571,8 @@ fn start_comment(s: &mut Shell, pin: Pin) {
     let mut edit = TextEdit::new("");
     edit.focused = true;
     open.draft = Some(Draft { pin, edit, sending: false });
+    // In a narrow window the comments are a drawer: it opens to show the comment being written.
+    open.comments_open = true;
     open.selected = None;
     if open.resolved {
         open.resolved = false;

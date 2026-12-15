@@ -948,6 +948,16 @@ impl Chat {
         if let (Some(mentions), Some(edit)) = (self.picked.get_mut(draft), self.drafts.get(draft)) {
             mentions.follow(&edit.text, Some(edit.range().1));
         }
+        // A list put away with Escape comes back once what was written then is gone: the @
+        // deleted, or the name deleted back past where it was.
+        if let Some((hid_draft, hid_at, hid_written)) = &self.mention_hidden
+            && hid_draft == draft
+        {
+            let still = self.drafts.get(draft).and_then(mention::query).is_some_and(|(at, written)| at == *hid_at && written.starts_with(hid_written.as_str()));
+            if !still {
+                self.mention_hidden = None;
+            }
+        }
     }
 
     /// Finds a message in the open conversation or its thread.

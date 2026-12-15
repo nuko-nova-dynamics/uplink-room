@@ -171,7 +171,9 @@ pub fn card(approvals: &Approvals, key: &str, ask: &Ask, may_answer: bool, me: O
     // Answered, it waits on the machine, not on you: the header's words cross over in place, so
     // nothing under it moves.
     if answerable && !ask.offline {
-        let (said, tint) = if yours.or(theirs).is_some() { ("Answered", MUTED) } else { ("Needs you", WAIT) };
+        // An answer T3 Code took (or one it can't take again) is answered too.
+        let answered = yours.or(theirs).is_some() || delivery.and_then(locked_detail).is_some();
+        let (said, tint) = if answered { ("Answered", MUTED) } else { ("Needs you", WAIT) };
         card = card.child(
             row()
                 .mb(8.0)

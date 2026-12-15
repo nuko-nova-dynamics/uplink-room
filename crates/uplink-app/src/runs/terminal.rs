@@ -396,7 +396,9 @@ pub(crate) fn access_control(level: &Level, set: fn(&mut Shell, Access)) -> El {
         .center_y()
         .child(label)
         // `.tabs`.
-        .child(row().role("radiogroup").label("Teammates can").gap(4.0).padding(3.0).radius(99.0).fill(color(RAISED)).children(segments))
+        // The levels wrap inside their track too: in a shared browser's panel four don't fit on
+        // one line, and Take control sat past the panel's edge.
+        .child(row().role("radiogroup").label("Teammates can").gap(4.0).padding(3.0).radius(16.0).flex_wrap().min_w(0.0).shrink().fill(color(RAISED)).children(segments))
         .children(lowered)
 }
 
