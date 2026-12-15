@@ -279,6 +279,10 @@ fn create_profile(s: &mut Shell) {
     let Some(making) = &settings.profiles.making else { return };
     let Some(machine) = hosts(settings).find(|m| making.machine.as_deref() == Some(m.machine_id.as_str())) else { return };
     let readable = matches!(&machine.belongs_to, BelongsTo::Person { member } if settings.me.as_deref() != Some(member.member_id.as_str()));
+    // Return in the name field comes here too: it waits for what the Create button waits for.
+    if making.busy || making.name.text.trim().is_empty() || (readable && !making.accepted) {
+        return;
+    }
     let mut args = arg("machineId", machine.machine_id.as_str());
     args.insert("name".into(), Value::String(making.name.text.trim().to_owned()));
     let (_, keep_ms) = keep_lengths(machine.longest_profile_ms, making.keep_ms);

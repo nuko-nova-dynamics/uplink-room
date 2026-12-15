@@ -127,9 +127,12 @@ fn bar(s: &Shell, open: &OpenTerminal, seat: &Seat) -> El {
     }
     controls = controls.child(side_toggle(s, open, seat));
     let level = level(seat);
+    // At the smallest window the controls fold under the access levels instead of running off,
+    // as a Space's do.
     let first = row()
         .w_full()
         .gap(10.0)
+        .flex_wrap()
         .center_y()
         .child(access_control(&level, set_access))
         .child(el().grow(1.0))
@@ -384,9 +387,12 @@ pub(crate) fn access_control(level: &Level, set: fn(&mut Shell, Access)) -> El {
         }
         segment
     });
+    // In a narrow panel (a shared browser's) the levels wrap under the label instead of running
+    // past the panel's edge.
     row()
         .key(format!("{key}/access"))
         .gap(8.0)
+        .flex_wrap()
         .center_y()
         .child(label)
         // `.tabs`.

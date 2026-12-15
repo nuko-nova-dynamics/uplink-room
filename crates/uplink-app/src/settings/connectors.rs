@@ -144,9 +144,12 @@ fn waiting_block(settings: &Settings, connector: &Connector, team: &str) -> El {
     let mut add = button(&format!("{key}/add"), &format!("Add to {team}"), true);
     if !review.busy && !review.name.text.trim().is_empty() && !review.scopes.is_empty() {
         add = add.on_press(approve);
+    } else {
+        add = add.disabled(true).opacity(0.5);
     }
     block()
         .key(key.clone())
+        .on_escape(|s: &mut Shell, _| s.settings.connectors.reviewing = None)
         .child(top)
         .child(field(&review.name, &format!("{key}/name"), "Name", "", |s| {
             &mut s.settings.connectors.reviewing.as_mut().expect("the connection is under review").name

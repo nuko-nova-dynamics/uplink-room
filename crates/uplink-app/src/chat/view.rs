@@ -749,8 +749,12 @@ fn actions(chat: &Chat, scope: &str, key: &str, message: &Message) -> El {
     if scope == "chat" {
         let root = id.clone();
         bar = bar.child(
-            icon_button(&format!("{key}/reply"), "Reply in thread", &icons::MESSAGES_SQUARE, 28.0)
-                .on_press_tx(nav(move |s: &mut Shell| super::open_thread(s, &root))),
+            icon_button(&format!("{key}/reply"), "Reply in thread", &icons::MESSAGES_SQUARE, 28.0).on_press_tx(move |s: &mut Shell, tx: &mut Tx| {
+                super::open_thread(s, &root);
+                // Typing goes where you meant to write: the thread's Reply field.
+                tx.focus_when_shown("thread/composer/field", false);
+                tx.instant();
+            }),
         );
     }
     let (may_edit, may_delete) = chat.may(message);

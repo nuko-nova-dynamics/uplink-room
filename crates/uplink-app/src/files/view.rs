@@ -67,17 +67,36 @@ pub fn head(s: &Shell) -> (Option<El>, Option<El>) {
     (Some(text(name).key("main/title").font(BODY).color(color(TEXT)).truncate()), tabs(s))
 }
 
-pub fn view(s: &Shell) -> El {
+/// The list, the file and its comments. `roomy` (the window leaves the main view a side panel's
+/// width to spare, as `shell::view` reckons it) puts the comments beside the file; narrower, they
+/// sat beside it too and left the file 80pt, so there they open over it from the file's header.
+pub fn view(s: &Shell, roomy: bool) -> El {
     let files = &s.files;
     let middle = match &files.open {
-        Some(open) => viewer(files, open),
+        Some(open) => viewer(files, open, roomy),
         None => nothing_open(files),
     };
     let mut layout = row().key("files").w_full().h_full().child(list(files)).child(middle);
     if let Some(open) = &files.open {
-        layout = layout.child(rail(files, open));
+        if roomy {
+            layout = layout.child(rail(files, open));
+        } else if open.comments_open {
+            layout = layout.child(
+                rail(files, open)
+                    .pin(None, Some(0.0), Some(0.0), Some(0.0))
+                    .raise()
+                    .shadow(8.0, 24.0, rune::Color { a: 0.45, ..color(0x000000) })
+                    .on_escape(|s: &mut Shell, _| toggle_comments(s, false)),
+            );
+        }
     }
     layout
+}
+
+fn toggle_comments(s: &mut Shell, open: bool) {
+    if let Some(file) = &mut s.files.open {
+        file.comments_open = open;
+    }
 }
 
 /// `.btn` with an icon.
@@ -346,14 +365,14 @@ fn now_ms() -> f64 {
 }
 
 /// `.viewer-col`: the file's header over the file.
-fn viewer(files: &Files, open: &Open) -> El {
+fn viewer(files: &Files, open: &Open, roomy: bool) -> El {
     let mut column = col().key("file").grow(1.0).min_w(0.0).h_full();
     let file = match &open.file {
         None => return column.child(note("file/loading", "Opening\u{2026}")),
         Some(Err(problem)) => return column.child(note("file/problem", problem)),
         Some(Ok(file)) => file,
     };
-    column = column.child(viewer_head(open, file));
+    column = column.child(viewer_head(files, open, file, roomy));
     if open.deleting {
         column = column.child(
             row()
@@ -399,7 +418,7 @@ fn note(key: &str, said: &str) -> El {
 }
 
 /// `.viewer-head`: the kind, name and size, who changed it last, and what can be done to it.
-fn viewer_head(open: &Open, file: &File) -> El {
+fn viewer_head(files: &Files, open: &Open, file: &File, roomy: bool) -> El {
     let mut head = row()
         .key("file/head")
         .w_full()
@@ -441,6 +460,16 @@ fn viewer_head(open: &Open, file: &File) -> El {
                 },
             ))
             .child(icon_button("file/download", "Download", &glyphs::DOWNLOAD, 28.0).on_press_tx(|s: &mut Shell, tx| download(s, tx)));
+    }
+    if !roomy {
+        let count = files.row(&open.file_id).map_or(0, |row| row.open_comments);
+        let said = if count > 0 { format!("Comments, {count} open") } else { "Comments".to_owned() };
+        let shown = open.comments_open;
+        head = head.child(
+            icon_button("file/comments", &said, &crate::icons::MESSAGE_CIRCLE, 28.0)
+                .checked(shown)
+                .on_press(move |s: &mut Shell| toggle_comments(s, !shown)),
+        );
     }
     head.child(icon_button("file/delete", "Delete file", &glyphs::TRASH, 28.0).on_press(|s: &mut Shell| {
         if let Some(open) = &mut s.files.open {
@@ -624,7 +653,11 @@ fn board(open: &Open) -> El {
             };
             let key = format!("canvas/add/{}", kind.label().to_lowercase());
             let on = open.adding.as_ref().is_some_and(|adding| adding.kind == kind);
-            let tool = icon_button(&key, &format!("Add a {}", kind.label().to_lowercase()), glyph, 32.0)
+            let tool = icon_button(&key, &match kind.label() {
+                "Text" => "Add text".to_owned(),
+                "Ellipse" => "Add an ellipse".to_owned(),
+                other => format!("Add a {}", other.to_lowercase()),
+            }, glyph, 32.0)
                 .checked(on)
                 .on_press(move |s: &mut Shell| start_shape(s, kind));
             if on { tool.fill(color(CURRENT)) } else { tool }

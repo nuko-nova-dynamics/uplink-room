@@ -1098,6 +1098,7 @@ fn snooze_choices(section: Section, item: &Row, now_ms: f64) -> El {
         .key(format!("{key}/choices"))
         .role("group")
         .label("Snooze until")
+        .on_escape(|s: &mut Shell, _| s.inbox.snoozing = None)
         .w_full()
         // Under the row's words: past its padding, mark and gap.
         .pl(54.0)

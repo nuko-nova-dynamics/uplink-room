@@ -557,6 +557,9 @@ fn join(s: &mut Shell, channel_id: &str) {
 fn accept(s: &mut Shell, invite_id: &str) {
     let Some(invite) = s.calls.invitations.iter().find(|i| i.invite_id == invite_id).cloned() else { return };
     crate::sounds::answered(s, invite_id);
+    // Answered, so it stops asking: until the room answers the join the call has no id to match
+    // the ask against, and its card stayed up over the call bar.
+    s.calls.declined.push(invite_id.to_owned());
     s.calls.rejoins.clear();
     start(s, &invite.channel_id, Some(invite.call_id), Status::Joining, true);
 }

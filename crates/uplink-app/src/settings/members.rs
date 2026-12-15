@@ -211,7 +211,7 @@ fn member_row(settings: &Settings, m: &Member, admin: bool, team: &str) -> El {
                 button(&format!("{key}/remove/confirm"), "Remove", true).on_press(move |s: &mut Shell| remove(s, &id)),
                 button(&format!("{key}/remove/cancel"), "Cancel", false).on_press(|s: &mut Shell| s.settings.members_page.removing = None),
             ]),
-        ]));
+        ], |s: &mut Shell| s.settings.members_page.removing = None));
     }
     row_block
 }
@@ -287,7 +287,7 @@ fn invite_row(settings: &Settings, invite: &Invite, admin: bool) -> El {
                     }),
                     button(&format!("{key}/revoke/cancel"), "Cancel", false).on_press(|s: &mut Shell| s.settings.members_page.revoking = None),
                 ]),
-            ]));
+            ], |s: &mut Shell| s.settings.members_page.revoking = None));
         }
     }
     content
@@ -343,6 +343,8 @@ fn invite_form(inviting: &Inviting) -> El {
     let mut send = steady_button("settings/invite/send", &["Send invite", "Create invite"], if inviting.keep_link { "Create invite" } else { "Send invite" }, true);
     if !inviting.email.text.trim().is_empty() && !inviting.busy {
         send = send.on_press(send_invite);
+    } else {
+        send = send.disabled(true).opacity(0.5);
     }
     let role = |admin: bool| {
         let said = if admin { "Admin" } else { "Member" };

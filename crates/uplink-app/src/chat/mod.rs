@@ -101,7 +101,7 @@ pub struct Chat {
     /// Which person the mention popover has picked.
     mention_pick: usize,
     /// The mention Escape put away, by draft and where its @ is, so it stays away.
-    mention_hidden: Option<(String, usize)>,
+    mention_hidden: Option<(String, usize, String)>,
     /// Your message being edited in place.
     editing: Option<Editing>,
     /// The message whose Delete asks to be sure, by id, with its button's key.
@@ -1235,6 +1235,11 @@ fn mark_read(s: &mut Shell) {
 
 /// Opens the replies to `root` in the side panel, live.
 fn open_thread(s: &mut Shell, root: &str) {
+    // Pressed again while it's open, it stays as it is: opening it afresh dropped its replies and
+    // left the panel blank until they loaded again.
+    if s.chat.thread.as_ref().is_some_and(|t| t.root == root) {
+        return;
+    }
     s.notes.close_transcript();
     s.chat.thread = Some(Thread {
         root: root.to_owned(),

@@ -619,7 +619,8 @@ pub fn foot(s: &Shell) -> Option<El> {
                         .color(color(TEXT))
                         .grow(1.0)
                         .min_w(0.0)
-                        .truncate(),
+                        // Beside Restart to update it had room for "Version 0.3.1 is r…": it wraps.
+                        .wrap(),
                 )
                 .child(crate::people::button("update-ready/restart", "Restart to update", false).on_press_tx(restart)),
         );

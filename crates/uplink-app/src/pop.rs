@@ -17,6 +17,21 @@ const FIELD: TextStyle = TextStyle::new(14.0, 400.0).lh(20.0);
 /// The panel, under `anchor` and lined up with its `align` edge, with a scrim behind it that
 /// closes it on a press outside.
 pub(crate) fn pop(key: &str, label: &str, anchor: &str, align: Align, close: fn(&mut Shell), children: Vec<El>) -> [El; 2] {
+    pop_with_actions(key, label, anchor, align, close, children, None)
+}
+
+/// As [`pop`], with `actions` (its Cancel and what it does) under the choices and outside their
+/// scroll: in a short window the choices scroll and the buttons stay in view. Inside the scroll,
+/// a picker's Share sat below the window's edge with nothing showing it was there.
+pub(crate) fn pop_with_actions(
+    key: &str,
+    label: &str,
+    anchor: &str,
+    align: Align,
+    close: fn(&mut Shell),
+    children: Vec<El>,
+    actions: Option<El>,
+) -> [El; 2] {
     let outside = el()
         .key(format!("{key}/outside"))
         .w_full()
@@ -56,7 +71,8 @@ pub(crate) fn pop(key: &str, label: &str, anchor: &str, align: Align, close: fn(
                 .gap(2.0)
                 .scroll(ScrollSpec { stick_bottom: false })
                 .children(children),
-        );
+        )
+        .children(actions);
     [outside, panel]
 }
 
@@ -123,6 +139,7 @@ pub(crate) fn field(
         .color(color(TEXT))
         .placeholder(placeholder, color(FAINT))
         .caret(color(TEXT), color(REACTED))
+        .single_line()
         .on_edit(access);
     if let Some(submit) = submit {
         input = input.on_submit(move |s: &mut Shell, _| submit(s));

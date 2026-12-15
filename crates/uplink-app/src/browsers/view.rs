@@ -255,7 +255,7 @@ fn start_form(seat: &Seat) -> El {
     let blocked = panel.start_blocked();
     let mut go = with_icon("browser/start/go", "Start browser", &icons::BROWSER, true);
     go = match blocked {
-        Some(why) => go.disabled(true).help(why),
+        Some(why) => go.disabled(true).opacity(0.5).help(why),
         None => go.on_press(start),
     };
     let idle = panel.settings.as_ref().map_or(0, |s| s.idle_minutes);

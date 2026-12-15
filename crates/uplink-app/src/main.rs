@@ -38,6 +38,8 @@ mod sounds;
 mod spaces;
 mod switcher;
 mod work;
+#[cfg(test)]
+mod layout_check;
 
 use rune::{App, AppSpec, Chrome};
 

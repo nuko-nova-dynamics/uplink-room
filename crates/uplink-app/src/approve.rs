@@ -161,14 +161,32 @@ pub fn card(approvals: &Approvals, key: &str, ask: &Ask, may_answer: bool, me: O
         .radius(14.0)
         .fill(color(RAISED))
         .border(1.0, color(LINE));
+    // Yours, once the room has it, before the run view says so: what you chose, in your words.
+    let delivery = ask.delivery();
+    let yours = approvals.given(ask).map(|allow| ("You", allow));
+    let theirs = ask.last.filter(|_| delivery == Some("pending")).map(|last| {
+        let who = if Some(last.by.member_id.as_str()) == me { "You" } else { last.by.name.as_str() };
+        (who, last.answer == "allow")
+    });
+    // Answered, it waits on the machine, not on you: the header's words cross over in place, so
+    // nothing under it moves.
     if answerable && !ask.offline {
+        let (said, tint) = if yours.or(theirs).is_some() { ("Answered", MUTED) } else { ("Needs you", WAIT) };
         card = card.child(
             row()
                 .mb(8.0)
                 .gap(6.0)
                 .center_y()
-                .child(icon(&icons::HAND, 14.0).color(color(WAIT)))
-                .child(text("Needs you").font(NEEDS_YOU).color(color(WAIT))),
+                .motion_intent(rune::MotionIntent::COMPOSITE)
+                .child(icon(&icons::HAND, 14.0).color(color(tint)))
+                .child(
+                    text(said)
+                        .key(format!("{key}/needs/{said}"))
+                        .font(NEEDS_YOU)
+                        .color(color(tint))
+                        .transition(rune::Transition::opacity())
+                        .transition_motion(motion::SWAP, motion::SWAP),
+                ),
         );
     }
     card = card.child(
@@ -201,19 +219,12 @@ pub fn card(approvals: &Approvals, key: &str, ask: &Ask, may_answer: bool, me: O
             .transition(motion::reveal())
             .transition_motion(motion::REVEAL_IN, motion::REVEAL_OUT)
     };
-    let delivery = ask.delivery();
     if let Some(locked) = delivery.and_then(locked_detail) {
         return card.child(hint(locked.into(), MUTED));
     }
     if ask.offline {
         return card.child(hint(format!("{} is offline, so an answer can't reach it.", ask.machine()), MUTED));
     }
-    // Yours, once the room has it, before the run view says so: what you chose, in your words.
-    let yours = approvals.given(ask).map(|allow| ("You", allow));
-    let theirs = ask.last.filter(|_| delivery == Some("pending")).map(|last| {
-        let who = if Some(last.by.member_id.as_str()) == me { "You" } else { last.by.name.as_str() };
-        (who, last.answer == "allow")
-    });
     if let Some((who, allowed)) = yours.or(theirs) {
         let verb = if allowed { "allowed" } else { "denied" };
         let said = format!("{who} {verb} it. Waiting on {}.", ask.machine());

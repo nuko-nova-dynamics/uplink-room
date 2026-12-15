@@ -129,6 +129,8 @@ fn new_channel(s: &Shell, new: &NewChannel) -> [El; 2] {
     let mut create = button("private/new/create", "Create", true);
     if !clean(&new.name.text).is_empty() && !new.busy {
         create = create.on_press(create_channel);
+    } else {
+        create = create.disabled(true).opacity(0.5);
     }
     items.push(foot(vec![
         text(picked).font(SMALL).color(color(MUTED)).grow(1.0).min_w(0.0),
@@ -341,6 +343,8 @@ fn members_pop(s: &Shell, members: &Members, (_, name, listed, created_by): Open
             let mut add = button("private/add/confirm", "Add", true);
             if !members.picker.picked.is_empty() {
                 add = add.on_press(add_members);
+            } else {
+                add = add.disabled(true).opacity(0.5);
             }
             items.push(foot(vec![button("private/add/back", "Back", false).on_press(|s: &mut Shell| set_mode(s, Mode::List)), add]));
         }

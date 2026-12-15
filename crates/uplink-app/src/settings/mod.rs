@@ -493,7 +493,19 @@ fn arg(name: &str, value: impl Into<Value>) -> Map<String, Value> {
 /// The main view's body while Settings is open: the list of pages beside the page shown.
 pub fn view(s: &Shell) -> El {
     let settings = &s.settings;
-    let mut nav = col().key("settings/nav").role("navigation").label("Settings sections").w(NAV_WIDTH).h_full().py(12.0).px(8.0).gap(2.0);
+    // It scrolls: at the smallest window the last pages are below its bottom edge.
+    let mut nav = col()
+        .key("settings/nav")
+        .role("navigation")
+        .label("Settings sections")
+        .w(NAV_WIDTH)
+        .h_full()
+        .min_h(0.0)
+        .py(12.0)
+        .px(8.0)
+        .gap(2.0)
+        .scroll(ScrollSpec { stick_bottom: false })
+        .scroll_edge_fade(24.0);
     let mut group = "";
     for (section, heading) in Section::ALL {
         if heading != group {
@@ -667,10 +679,14 @@ fn on_off(key: &str, label: &str, on: bool, set: Option<fn(&mut Shell, bool)>) -
         }
         seg
     };
+    let fixed = set.is_none();
     row()
         .key(key.to_owned())
         .role("radiogroup")
         .label(label)
+        .opacity(if fixed { 0.5 } else { 1.0 })
+        // Its two segments' width: stretched across the card, the empty track read as a field.
+        .self_start()
         // The sliding fill passes under the words on purpose: one switch, drawn in layers.
         .motion_intent(rune::MotionIntent::COMPOSITE)
         .padding(2.0)
@@ -773,8 +789,10 @@ fn revealed(e: El) -> El {
 }
 
 /// A question that waits on one more press (Remove? Revoke?), dropping in under its row.
-fn asking(key: &str, children: Vec<El>) -> El {
-    revealed(col().key(format!("{key}/asking")).w_full().gap(8.0).children(children))
+/// The once-more ask under a control: its words and buttons. Escape cancels it, as its Cancel
+/// does (DESIGN.md, Keys: Escape closes the topmost open thing).
+fn asking(key: &str, children: Vec<El>, cancel: fn(&mut Shell)) -> El {
+    revealed(col().key(format!("{key}/asking")).w_full().gap(8.0).children(children)).on_escape(move |s: &mut Shell, _| cancel(s))
 }
 
 /// A note in the warning color, as `.note.warn`.
