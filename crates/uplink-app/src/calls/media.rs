@@ -352,11 +352,7 @@ fn rgba(buffer: &mut I420Buffer, most: (u32, u32), mirror: bool) -> Option<(u32,
 
 impl Media {
     pub(super) fn set_muted(&self, muted: bool) {
-        if muted {
-            self.mic.mute();
-        } else {
-            self.mic.unmute();
-        }
+        mute(&self.runtime, &self.mic, muted);
     }
 
     /// Silences everyone else's sound here, and the sound of anyone who joins while it lasts.
@@ -424,6 +420,18 @@ impl Media {
             // opening it says what went wrong.
             let _ = heard.send(Heard::Cameras(camera::list().unwrap_or_default()));
         });
+    }
+}
+
+/// Mutes or unmutes your microphone's track. LiveKit tells the room about it from a Tokio task
+/// (its publication's mute handler calls `tokio::spawn`), and the app calls this from the UI
+/// thread, which has no runtime: without entering the call's, muting panicked and quit the app.
+fn mute(runtime: &Handle, mic: &LocalAudioTrack, muted: bool) {
+    let _entered = runtime.enter();
+    if muted {
+        mic.mute();
+    } else {
+        mic.unmute();
     }
 }
 
